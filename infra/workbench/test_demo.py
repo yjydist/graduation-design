@@ -1,6 +1,7 @@
 import hashlib
 import io
 import json
+import shutil
 import tempfile
 import time
 import unittest
@@ -10,7 +11,7 @@ from unittest.mock import patch
 
 from demo import Demo, logs, main, status
 from demo_state import DemoState, OperationError, Resource, check_ports, docker_engine, owned_resources, preflight, projects
-from ops import ACCOUNTS, PORTS
+from ops import ACCOUNTS, PORTS, ROOT
 
 
 class DemoTest(unittest.TestCase):
@@ -223,6 +224,19 @@ class CleanupTests(DemoTest):
         self.assertEqual(self.objects, [self.foreign])
         self.assertTrue((self.config / "b/model-api-key").is_file())
 
+    def test_down_and_clean_succeed_without_model_inputs(self):
+        shutil.rmtree(self.config)
+        self.assertFalse(self.config.exists())
+        with patch("demo.ROOT", self.store.local.parent):
+            with patch("sys.argv", ["demo", "down"]):
+                main()
+            self.assertEqual(self.store.load()["stage"], "stopped")
+            self.assertTrue(all(r.kind == "volume" for r in self.objects))
+            with patch("sys.argv", ["demo", "clean"]):
+                main()
+        self.assertFalse(self.store.root.exists())
+        self.assertEqual(self.objects, [self.foreign])
+
 
 class RecoveryTests(DemoTest):
     def setUp(self):
@@ -268,6 +282,7 @@ class RecoveryTests(DemoTest):
     def prepare(self, args, **kwargs):
         if "prepare" not in args:
             return
+        self.assertEqual(kwargs.get("cwd"), ROOT)
         self.calls.append("prepare")
         output = args[-1]
         for d, (_, password) in ACCOUNTS.items():
@@ -321,3 +336,17 @@ class RecoveryTests(DemoTest):
             self.demo.up()
         self.assertEqual(self.store.load(), before)
         self.assertEqual(self.calls.count("up"), 1)
+
+
+class CommandTests(DemoTest):
+    def test_ledger_command_runs_from_repo_root(self):
+        state = self.store.create()
+        demo = Demo(self.store, state)
+        with patch("demo.run") as invoke:
+            demo.ledger("check")
+        invoke.assert_called_once()
+        args = invoke.call_args.args[0]
+        kwargs = invoke.call_args.kwargs
+        self.assertEqual(args, ["go", "run", "grad/platform/cmd/ledgerctl", "check", "--dir", self.store.fabric])
+        self.assertEqual(kwargs["cwd"], ROOT)
+        self.assertEqual(kwargs["env"]["GRAD_DEMO_OWNER"], state["owner"])

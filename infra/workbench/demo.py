@@ -66,7 +66,7 @@ class Demo:
 
     def ledger(self, action):
         run(["go", "run", "grad/platform/cmd/ledgerctl", action, "--dir", self.store.fabric],
-            env={"GRAD_DEMO_OWNER": self.state["owner"]}, stdout=subprocess.DEVNULL)
+            cwd=ROOT, env={"GRAD_DEMO_OWNER": self.state["owner"]}, stdout=subprocess.DEVNULL)
 
     def binding(self):
         return Workbench(self.state["project"], self.store.mounts, self.state["images"], self.state["owner"])
@@ -104,7 +104,7 @@ class Demo:
             if pending.exists():
                 shutil.rmtree(pending)
             run(["go", "run", "grad/platform/cmd/workbench", "prepare",
-                 "--fabric", store.fabric, "--output", pending])
+                 "--fabric", store.fabric, "--output", pending], cwd=ROOT)
             inputs = store.model_inputs(store.local / "demo-config")
             for domain in ("a", "b"):
                 for name in ("llm.env", "model-api-key"):

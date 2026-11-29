@@ -150,8 +150,8 @@ class Workbench:
 
 def selected_workbench():
     demo = ROOT / ".local/demo"
-    instance = Path(os.environ.get("FABRIC_INSTANCE", demo / "fabric")).resolve()
-    mounts = Path(os.environ.get("WORKBENCH_ROOT", demo / "workbench")).resolve()
+    instance = Path(os.environ.get("FABRIC_INSTANCE") or demo / "fabric").resolve()
+    mounts = Path(os.environ.get("WORKBENCH_ROOT") or demo / "workbench").resolve()
     project = network_project(instance)
     if instance == demo / "fabric" and mounts == demo / "workbench":
         manifest = json.loads((demo / "instance.json").read_text())

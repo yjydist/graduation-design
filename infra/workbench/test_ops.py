@@ -1,11 +1,12 @@
 import json
+import os
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from ops import PORTS, TAGS, OperationError, Workbench, build_images
+from ops import PORTS, TAGS, OperationError, Workbench, build_images, selected_workbench
 
 
 class WorkbenchTests(unittest.TestCase):
@@ -76,3 +77,21 @@ class WorkbenchTests(unittest.TestCase):
                 self.assertEqual(env["WORKBENCH_FABRIC_NETWORK"], wb.project + "_default")
                 for name, ref in images.items():
                     self.assertEqual(env[f"WORKBENCH_{name.upper()}_IMAGE"], ref)
+
+    def test_selected_workbench_falls_back_to_demo_on_empty_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            demo = repo / ".local/demo"
+            project = "grad-fabric-0123456789ab"
+            images = {"frontend": "sha256:" + "a" * 64, "backend": "sha256:" + "b" * 64}
+            (demo / "fabric").mkdir(parents=True)
+            (demo / "fabric/network.env").write_text(f"COMPOSE_PROJECT_NAME={project}\n")
+            (demo / "instance.json").write_text(json.dumps({
+                "root": str(demo),
+                "project": project,
+                "owner": "a" * 32,
+                "images": images,
+            }))
+            with patch("ops.ROOT", repo), patch.dict(os.environ, {"FABRIC_INSTANCE": "", "WORKBENCH_ROOT": ""}):
+                wb = selected_workbench()
+            self.assertEqual(wb, Workbench(project, demo / "workbench", images, "a" * 32))

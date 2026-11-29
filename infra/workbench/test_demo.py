@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import tempfile
@@ -122,18 +123,36 @@ class CleanupTests(DemoTest):
                              Resource("network", project + "_default", project, self.state["owner"], "", ""),
                              Resource("volume", project + "_db", project, self.state["owner"], "", "")]
         self.removed = []
+        self.fabric_downs = []
         self.fail = ""
         for module in ("demo", "demo_state"):
             self.enterContext(patch(module + ".inventory", side_effect=lambda: list(self.objects)))
         self.enterContext(patch("demo.run", side_effect=self.docker))
 
-    def docker(self, args):
+    def docker(self, args, **kwargs):
+        if len(args) >= 3 and args[0] == "sh" and str(args[1]).endswith("infra/fabric/network.sh") and args[2] == "down":
+            remaining_workbenches = [
+                o.name for o in self.objects
+                if o.project != self.project and o.project != self.foreign.project and o.kind != "volume"
+            ]
+            self.fabric_downs.append((kwargs.get("env", {}), remaining_workbenches))
+            for obj in list(self.objects):
+                if obj.project == self.project and obj.kind != "volume":
+                    self.removed.append(obj.name)
+                    self.objects.remove(obj)
+            return
         if "rm" in args:
             name = args[-1]
             if self.fail == name:
                 raise OperationError(f"failed to remove {name}")
             self.removed.append(name)
             self.objects = [o for o in self.objects if o.name != name]
+
+    def write_network_env(self):
+        self.store.fabric.mkdir()
+        raw = f"COMPOSE_PROJECT_NAME={self.project}\n".encode()
+        (self.store.fabric / "network.env").write_bytes(raw)
+        self.store.save(self.state, networkDigest=hashlib.sha256(raw).hexdigest())
 
     def test_down_then_clean_and_repeated_clean_preserve_external_inputs(self):
         self.demo.stop(False)
@@ -175,6 +194,34 @@ class CleanupTests(DemoTest):
         self.store.finish_removal()
         self.assertFalse(self.store.root.exists())
         self.assertFalse(self.store.removal.exists())
+
+    def test_down_invokes_fabric_down_after_workbenches_when_network_env_exists(self):
+        self.write_network_env()
+        self.demo.stop(False)
+        self.assertEqual(len(self.fabric_downs), 1)
+        env, remaining_workbenches = self.fabric_downs[0]
+        self.assertEqual(remaining_workbenches, [])
+        self.assertEqual(env["FABRIC_INSTANCE"], str(self.store.fabric))
+        self.assertEqual(env["GRAD_DEMO_OWNER"], self.state["owner"])
+        self.assertEqual(self.store.load()["stage"], "stopped")
+        self.assertTrue(all(r.kind == "volume" for r in self.objects))
+        Demo(self.store, self.store.load()).stop(True)
+        self.assertFalse(self.store.root.exists())
+        self.assertEqual(self.objects, [self.foreign])
+        self.assertTrue((self.config / "a/model-api-key").is_file())
+
+    def test_clean_running_invokes_fabric_down_before_removing_fabric_volumes(self):
+        self.write_network_env()
+        self.demo.stop(True)
+        self.assertEqual(len(self.fabric_downs), 1)
+        env, remaining_workbenches = self.fabric_downs[0]
+        self.assertEqual(remaining_workbenches, [])
+        self.assertEqual(env["FABRIC_INSTANCE"], str(self.store.fabric))
+        self.assertEqual(env["GRAD_DEMO_OWNER"], self.state["owner"])
+        self.assertEqual(self.removed[-1], self.project + "_db")
+        self.assertFalse(self.store.root.exists())
+        self.assertEqual(self.objects, [self.foreign])
+        self.assertTrue((self.config / "b/model-api-key").is_file())
 
 
 class RecoveryTests(DemoTest):
@@ -243,6 +290,16 @@ class RecoveryTests(DemoTest):
         self.images.assert_called_once()
         self.assertEqual((self.store.mounts / "a/model-api-key").stat().st_mode & 0o777, 0o600)
         self.assertFalse((self.store.mounts / "c/model-api-key").exists())
+        output = self.output.getvalue()
+        self.assertIn(self.deployment, output)
+        for domain, (account, password) in ACCOUNTS.items():
+            self.assertIn(f"https://{domain}.localhost:{PORTS[domain]}", output)
+            self.assertIn(f"account {account}", output)
+            self.assertIn(str(self.store.mounts / domain / password), output)
+            self.assertIn(str(self.store.mounts / domain / "browser-root.crt"), output)
+        combined = output + self.errors.getvalue()
+        self.assertNotIn("private-1", combined)
+        self.assertNotIn("private-test-value", combined)
 
     def test_partial_prepare_retries_before_publishing(self):
         self.interrupt = True

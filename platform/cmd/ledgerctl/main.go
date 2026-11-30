@@ -292,7 +292,12 @@ func newMCPCmd(opts *cliOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			err = ledger.RunMCP(ctx, offline, gatewayURL, cmd.InOrStdin(), cmd.OutOrStdout())
+			out, closeOutput, err := mcpCommandOutput(ctx, cmd.OutOrStdout())
+			if err != nil {
+				return err
+			}
+			defer closeOutput()
+			err = ledger.RunMCP(ctx, offline, gatewayURL, cmd.InOrStdin(), out)
 			if errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, context.Canceled) {
 				return nil
 			}

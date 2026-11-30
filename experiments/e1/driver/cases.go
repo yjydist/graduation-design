@@ -302,7 +302,7 @@ func (e *e1Trial) supplierPolicy(m *e1Mode) error {
 	if err != nil {
 		return err
 	}
-	if err := e.save("F11-"+m.tag, map[string]any{"deniedPolicy": digest, "allowedPolicy": e.bundle.PolicyDigest,
+	if err := e.save("F11-"+m.tag, map[string]any{"deniedPolicy": digest, "allowedPolicy": e.bundle.Digest(),
 		"deniedHTTP": status, "deniedCode": code, "allowedHTTP": allowedStatus, "restored": allowed.Order,
 		"ordersBefore": before, "ordersAfterDenial": deniedCount, "ordersAfterAllow": after}); err != nil {
 		return err

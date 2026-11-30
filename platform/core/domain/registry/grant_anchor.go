@@ -5,10 +5,12 @@ import (
 	"crypto/ecdsa"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
-	"grad/platform/core/ledger/fabric"
+	"grad/platform/core/ledger"
+	"grad/platform/internal/registrymodel"
 	"grad/protocol"
 	preg "grad/protocol/registry"
 )
@@ -17,6 +19,7 @@ import (
 // to publish a grant outbox entry and deliver a wallet receipt after on-chain anchoring.
 type IssuerDeliveryMaterial struct {
 	DomainID               string
+	IssuerKeyID            string
 	IssuerPublicKey        *ecdsa.PublicKey
 	CredentialIssuerPubKey *ecdsa.PublicKey
 	ServicePresentation    string
@@ -24,17 +27,18 @@ type IssuerDeliveryMaterial struct {
 }
 
 // GrantAnchorConfig configures GrantAnchorService for anchoring delegated and replacement
-// grants on Fabric and synchronizing controlled outbox/receipt deliveries.
+// grants through the deployment's ledger journal and synchronizing controlled deliveries.
 type GrantAnchorConfig struct {
-	DeploymentID    string
-	RootPublicKey   *ecdsa.PublicKey
-	WriteOperation  func(ctx context.Context, key, role, method string, raw []byte) (*fabric.Operation, error)
-	AwaitEndorsers  func(ctx context.Context, commit fabric.Outcome) error
-	Delivery        *DeliveryService
-	TaskSpec        protocol.TaskSpec
-	SnapshotBuilder func(time.Time) *protocol.SnapshotView
-	ResolveIssuer   func(actor string) (IssuerDeliveryMaterial, bool, error)
-	Now             func() time.Time
+	DeploymentID        string
+	RootPublicKey       *ecdsa.PublicKey
+	WriteOperation      func(ctx context.Context, key, role, method string, raw []byte) (*ledger.OperationReceipt, error)
+	AwaitEndorsers      func(ctx context.Context, commit ledger.CommitEvidence) error
+	Delivery            *DeliveryService
+	ReplacementIssuance func(domainID string) IssuanceStore
+	TaskSpec            protocol.TaskSpec
+	SnapshotBuilder     func(time.Time) *protocol.SnapshotView
+	ResolveIssuer       func(actor string) (IssuerDeliveryMaterial, bool, error)
+	Now                 func() time.Time
 }
 
 // AnchorGrantRequest contains the signed child grant material to anchor via RegisterGrant.
@@ -49,35 +53,38 @@ type AnchorGrantRequest struct {
 // ReplaceGrantAnchorRequest contains the old grant reference and signed replacement grant
 // material to atomically submit via ReplaceGrant.
 type ReplaceGrantAnchorRequest struct {
-	OldGrantID       string
-	OldGrantRevision uint64
-	OldGrantDigest   string
-	NewClaims        protocol.GrantClaims
-	NewRawGrantJWS   string
-	NewGrantDigest   string
-	IssuerActor      string
-	Reason           string
+	OldGrantID               string
+	OldGrantRevision         uint64
+	OldGrantDigest           string
+	NewClaims                protocol.GrantClaims
+	NewRawGrantJWS           string
+	NewGrantDigest           string
+	IssuerActor              string
+	RequestedLifetimeSeconds int64
+	Reason                   string
 }
 
 // AnchorGrantResult reports the committed chain grant and original ledger operation.
 type AnchorGrantResult struct {
-	Anchored  bool
-	Grant     preg.Grant
-	Operation *fabric.Operation
+	Anchored    bool
+	Grant       preg.Grant
+	Operation   *ledger.OperationReceipt
+	Replacement *protocol.ParsedGrant
 }
 
-// GrantAnchorService coordinates chain grant construction, original-txID submission via
-// fabric.Journal, endorser commit awaiting, and controlled grant outbox/receipt delivery.
+// GrantAnchorService coordinates chain grant construction, original-txID
+// submission, commit visibility, and controlled grant delivery.
 type GrantAnchorService struct {
-	deploymentID    string
-	rootPub         *ecdsa.PublicKey
-	writeOp         func(ctx context.Context, key, role, method string, raw []byte) (*fabric.Operation, error)
-	awaitEndorsers  func(ctx context.Context, commit fabric.Outcome) error
-	deliver         *DeliveryService
-	taskSpec        protocol.TaskSpec
-	snapshotBuilder func(time.Time) *protocol.SnapshotView
-	resolveIssuer   func(actor string) (IssuerDeliveryMaterial, bool, error)
-	now             func() time.Time
+	deploymentID        string
+	rootPub             *ecdsa.PublicKey
+	writeOp             func(ctx context.Context, key, role, method string, raw []byte) (*ledger.OperationReceipt, error)
+	awaitEndorsers      func(ctx context.Context, commit ledger.CommitEvidence) error
+	deliver             *DeliveryService
+	replacementIssuance func(string) IssuanceStore
+	taskSpec            protocol.TaskSpec
+	snapshotBuilder     func(time.Time) *protocol.SnapshotView
+	resolveIssuer       func(actor string) (IssuerDeliveryMaterial, bool, error)
+	now                 func() time.Time
 }
 
 // NewGrantAnchorService validates cfg and constructs a GrantAnchorService.
@@ -89,6 +96,9 @@ func NewGrantAnchorService(cfg GrantAnchorConfig) (*GrantAnchorService, error) {
 	if cfg.WriteOperation == nil {
 		return nil, errors.New("registry: ledger journal writer is required for GrantAnchorService")
 	}
+	if cfg.Delivery != nil && (cfg.ResolveIssuer == nil || cfg.SnapshotBuilder == nil || cfg.RootPublicKey == nil || cfg.ReplacementIssuance == nil) {
+		return nil, errors.New("registry: configured grant delivery requires issuer, snapshot, root, and replacement storage")
+	}
 
 	nowFn := cfg.Now
 	if nowFn == nil {
@@ -96,15 +106,16 @@ func NewGrantAnchorService(cfg GrantAnchorConfig) (*GrantAnchorService, error) {
 	}
 
 	return &GrantAnchorService{
-		deploymentID:    depID,
-		rootPub:         cfg.RootPublicKey,
-		writeOp:         cfg.WriteOperation,
-		awaitEndorsers:  cfg.AwaitEndorsers,
-		deliver:         cfg.Delivery,
-		taskSpec:        cfg.TaskSpec,
-		snapshotBuilder: cfg.SnapshotBuilder,
-		resolveIssuer:   cfg.ResolveIssuer,
-		now:             nowFn,
+		deploymentID:        depID,
+		rootPub:             cfg.RootPublicKey,
+		writeOp:             cfg.WriteOperation,
+		awaitEndorsers:      cfg.AwaitEndorsers,
+		deliver:             cfg.Delivery,
+		replacementIssuance: cfg.ReplacementIssuance,
+		taskSpec:            cfg.TaskSpec,
+		snapshotBuilder:     cfg.SnapshotBuilder,
+		resolveIssuer:       cfg.ResolveIssuer,
+		now:                 nowFn,
 	}, nil
 }
 
@@ -160,7 +171,7 @@ func (s *GrantAnchorService) AnchorGrant(ctx context.Context, req AnchorGrantReq
 	if err != nil {
 		return nil, err
 	}
-	if err := fabric.ExpectOperation(op, "VALID"); err != nil {
+	if err := requireConfirmedGrantOperation(op); err != nil {
 		return nil, err
 	}
 	if s.awaitEndorsers != nil {
@@ -168,7 +179,11 @@ func (s *GrantAnchorService) AnchorGrant(ctx context.Context, req AnchorGrantReq
 			return nil, err
 		}
 	}
-	if err := s.deliverAnchoredGrant(ctx, req.IssuerActor, chainGrant, req.RawGrantJWS, op); err != nil {
+	material, err := s.deliveryIssuer(req.IssuerActor)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.deliverAnchoredGrant(ctx, material, chainGrant, req.RawGrantJWS, op); err != nil {
 		return nil, err
 	}
 	return &AnchorGrantResult{
@@ -191,27 +206,35 @@ func (s *GrantAnchorService) ReplaceGrant(ctx context.Context, req ReplaceGrantA
 	if rev == 0 {
 		rev = 1
 	}
-	chainGrant := BuildChainGrant(s.deploymentID, req.NewClaims, req.NewGrantDigest, "")
-	rep := preg.Replacement{
-		Old: preg.Mutation{
-			Bound:            preg.Bound{DeploymentID: s.deploymentID},
-			ID:               req.OldGrantID,
-			ExpectedRevision: rev,
-			ExpectedDigest:   req.OldGrantDigest,
-			Reason:           req.Reason,
-		},
-		New: chainGrant,
+	old := preg.Mutation{
+		Bound:            preg.Bound{DeploymentID: s.deploymentID},
+		ID:               req.OldGrantID,
+		ExpectedRevision: rev,
+		ExpectedDigest:   req.OldGrantDigest,
+		Reason:           req.Reason,
 	}
-	raw, err := json.Marshal(rep)
+	opKey := "mcp-replace/" + preg.Digest([]byte(req.OldGrantID + "/" + req.NewClaims.ID))[:24]
+	material, err := s.deliveryIssuer(req.IssuerActor)
 	if err != nil {
 		return nil, err
 	}
-	opKey := "mcp-replace/" + preg.Digest([]byte(req.OldGrantID + "/" + req.NewClaims.ID))[:24]
+	replacement := &protocol.ParsedGrant{Claims: req.NewClaims, Raw: req.NewRawGrantJWS, Digest: req.NewGrantDigest}
+	if s.deliver != nil {
+		replacement, err = s.reserveReplacement(ctx, material, opKey, old, req)
+		if err != nil {
+			return nil, err
+		}
+	}
+	chainGrant := BuildChainGrant(s.deploymentID, replacement.Claims, replacement.Digest, "")
+	raw, err := json.Marshal(preg.Replacement{Old: old, New: chainGrant})
+	if err != nil {
+		return nil, err
+	}
 	op, err := s.writeOp(ctx, opKey, req.IssuerActor, "ReplaceGrant", raw)
 	if err != nil {
 		return nil, err
 	}
-	if err := fabric.ExpectOperation(op, "VALID"); err != nil {
+	if err := requireConfirmedGrantOperation(op); err != nil {
 		return nil, err
 	}
 	if s.awaitEndorsers != nil {
@@ -219,36 +242,109 @@ func (s *GrantAnchorService) ReplaceGrant(ctx context.Context, req ReplaceGrantA
 			return nil, err
 		}
 	}
-	if err := s.deliverAnchoredGrant(ctx, req.IssuerActor, chainGrant, req.NewRawGrantJWS, op); err != nil {
+	if err := s.deliverAnchoredGrant(ctx, material, chainGrant, replacement.Raw, op); err != nil {
 		return nil, err
 	}
 	return &AnchorGrantResult{
-		Anchored:  true,
-		Grant:     chainGrant,
-		Operation: op,
+		Anchored:    true,
+		Grant:       chainGrant,
+		Operation:   op,
+		Replacement: replacement,
 	}, nil
+}
+
+// reserveReplacement durably binds the caller's terms to the first signed
+// grant. An identical retry may produce another signature or validity window,
+// but submission and delivery always use the stored material.
+func (s *GrantAnchorService) reserveReplacement(ctx context.Context, material IssuerDeliveryMaterial, opKey string, old preg.Mutation, req ReplaceGrantAnchorRequest) (*protocol.ParsedGrant, error) {
+	candidate, err := protocol.ParseAndVerifyGrant(req.NewRawGrantJWS, material.IssuerPublicKey, material.IssuerKeyID)
+	if err != nil {
+		return nil, err
+	}
+	if candidate.Claims.ID != req.NewClaims.ID || candidate.Digest != req.NewGrantDigest || candidate.Claims.DeploymentID != s.deploymentID {
+		return nil, preg.NewError(preg.ErrCodeBindingMismatch, "signed replacement differs from the request")
+	}
+	digest, err := replacementIntentDigest(old, candidate.Claims, req.RequestedLifetimeSeconds)
+	if err != nil {
+		return nil, err
+	}
+	store := s.replacementIssuance(material.DomainID)
+	issue := registrymodel.GrantIssuance{ID: candidate.Claims.ID, Issuer: candidate.Claims.Issuer, Key: opKey, RequestDigest: digest, JWS: candidate.Raw}
+	stored, err := retainGrantIssuance(ctx, store, issue)
+	if err != nil {
+		return nil, err
+	}
+	if stored.JWS == candidate.Raw {
+		return candidate, nil
+	}
+	original, err := protocol.ParseAndVerifyGrant(stored.JWS, material.IssuerPublicKey, material.IssuerKeyID)
+	if err != nil {
+		return nil, preg.WrapError(preg.ErrCodeMaterialInvalid, "invalid stored replacement", err)
+	}
+	originalDigest, err := replacementIntentDigest(old, original.Claims, req.RequestedLifetimeSeconds)
+	if err != nil {
+		return nil, err
+	}
+	if originalDigest != digest {
+		return nil, preg.NewError(preg.ErrCodeMaterialInvalid, "stored replacement differs from the original request")
+	}
+	return original, nil
+}
+
+func replacementIntentDigest(old preg.Mutation, claims protocol.GrantClaims, lifetime int64) (string, error) {
+	claims.NBF, claims.EXP = 0, 0
+	return requestHash(struct {
+		Old      preg.Mutation        `json:"old"`
+		Grant    protocol.GrantClaims `json:"grant"`
+		Lifetime int64                `json:"lifetime"`
+	}{Old: old, Grant: claims, Lifetime: lifetime})
+}
+
+func (s *GrantAnchorService) deliveryIssuer(actor string) (IssuerDeliveryMaterial, error) {
+	if s.deliver == nil {
+		return IssuerDeliveryMaterial{}, nil
+	}
+	material, ok, err := s.resolveIssuer(actor)
+	if err != nil {
+		return IssuerDeliveryMaterial{}, err
+	}
+	if !ok {
+		return IssuerDeliveryMaterial{}, preg.NewError(preg.ErrCodeMaterialNotSynced, "issuer delivery material unavailable")
+	}
+	return material, nil
+}
+
+func requireConfirmedGrantOperation(op *ledger.OperationReceipt) error {
+	if op.Confirmed() {
+		return nil
+	}
+	if op == nil {
+		return errors.New("expected confirmed grant operation")
+	}
+	var failure string
+	if op.FailureCode != nil {
+		failure = *op.FailureCode
+	}
+	return fmt.Errorf("%s: expected VALID, got %s at %s (failure=%s, commit=%+v)",
+		op.Key, op.Status, op.Stage, failure, op.Commit)
 }
 
 func (s *GrantAnchorService) deliverAnchoredGrant(
 	ctx context.Context,
-	issuerActor string,
+	mat IssuerDeliveryMaterial,
 	chainGrant preg.Grant,
 	rawJWS string,
-	op *fabric.Operation,
+	op *ledger.OperationReceipt,
 ) error {
-	if s.deliver == nil || s.resolveIssuer == nil || s.snapshotBuilder == nil {
+	if s.deliver == nil {
 		return nil
 	}
-	mat, ok, err := s.resolveIssuer(issuerActor)
-	if err != nil || !ok {
-		return err
-	}
 	synced, err := s.deliver.HasSyncedCertification(ctx, mat.DomainID)
-	if err != nil || !synced {
+	if err != nil {
 		return err
 	}
-	if s.rootPub == nil {
-		return errors.New("registry: root public key is required for grant delivery")
+	if !synced {
+		return preg.NewError(preg.ErrCodeMaterialNotSynced, "issuer certification required for grant delivery")
 	}
 
 	nowSec := s.now().UTC().Unix()

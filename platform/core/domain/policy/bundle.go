@@ -45,6 +45,17 @@ type TrustRoot struct {
 	DocumentDigest string `json:"didDocumentDigest"`
 }
 
+func pinnedTrustRoot(deploymentID string, root api.RootRecord) TrustRoot {
+	return TrustRoot{
+		DeploymentID:   deploymentID,
+		RootDID:        root.DID,
+		KeyID:          root.KeyID,
+		KeyVersion:     root.KeyVersion,
+		PublicKey:      root.PublicKey,
+		DocumentDigest: root.DocumentDigest,
+	}
+}
+
 // FileDigest records the raw byte SHA-256 hex digest of a bundle content file.
 type FileDigest struct {
 	Path   string `json:"path"`
@@ -106,14 +117,33 @@ func (s InputSchema) validate() error {
 	return nil
 }
 
-// VerifiedBundle holds a cryptographically and structurally verified OPA bundle and prepared Rego query.
+// VerifiedBundle holds immutable verified policy configuration and a prepared Rego query.
 type VerifiedBundle struct {
-	Manifest     Manifest
-	PolicyDigest string
-	Resources    ResourcesConfig
-	RegoSource   string
-	roles        RolesConfig
-	query        rego.PreparedEvalQuery
+	manifest  Manifest
+	digest    string
+	resources ResourcesConfig
+	roles     RolesConfig
+	query     rego.PreparedEvalQuery
+}
+
+// Digest returns the SHA-256 of the canonical verified manifest.
+func (b *VerifiedBundle) Digest() string { return b.digest }
+
+// LimitExpiration applies the verified policy's optional deadline to expiresAt.
+func (b *VerifiedBundle) LimitExpiration(expiresAt int64) int64 {
+	if deadline := b.resources.PolicyDeadline; deadline != nil {
+		return min(expiresAt, *deadline)
+	}
+	return expiresAt
+}
+
+// ValidateBinding checks whether this bundle may be used for the given deployment,
+// resource service, and trusted ledger root.
+func (b *VerifiedBundle) ValidateBinding(deploymentID, serviceDID string, root api.RootRecord) error {
+	if b == nil || b.digest == "" {
+		return api.NewError(protocol.ErrCodeStateUnavailable, "verified policy bundle is required")
+	}
+	return validateManifestBinding(b.manifest, deploymentID, serviceDID, root)
 }
 
 // DefaultProcurementRego defines the deterministic Rego v1 policy under package procurement.
@@ -231,14 +261,7 @@ func BuildCustomBundle(
 		PolicyID:      DefaultPolicyID,
 		PolicyVersion: policyVersion,
 		ServiceDID:    serviceDID,
-		TrustRoots: []TrustRoot{{
-			DeploymentID:   depID,
-			RootDID:        root.DID,
-			KeyID:          root.KeyID,
-			KeyVersion:     root.KeyVersion,
-			PublicKey:      root.PublicKey,
-			DocumentDigest: root.DocumentDigest,
-		}},
+		TrustRoots:    []TrustRoot{pinnedTrustRoot(depID, root)},
 	}
 	manifestBytes, err := protocol.MarshalJCS(manifest)
 	if err != nil {
@@ -274,25 +297,8 @@ func VerifyAndLoadBundle(
 	if manifest.DeploymentID == "" || manifest.ServiceDID == "" || manifest.PolicyID == "" || manifest.PolicyVersion == "" {
 		return nil, api.NewError(protocol.ErrCodeInvalidSchema, "policy manifest missing required identity or version metadata")
 	}
-	if expectedDepID != "" && manifest.DeploymentID != expectedDepID {
-		return nil, api.NewError(protocol.ErrCodeBindingMismatch, fmt.Sprintf("policy deploymentId %q != %q", manifest.DeploymentID, expectedDepID))
-	}
-	if expectedServiceDID != "" && manifest.ServiceDID != expectedServiceDID {
-		return nil, api.NewError(protocol.ErrCodeBindingMismatch, fmt.Sprintf("policy serviceDid %q != %q", manifest.ServiceDID, expectedServiceDID))
-	}
-
-	// Verify fixed T trust root cannot be replaced by any bundle update.
-	if len(manifest.TrustRoots) != 1 {
-		return nil, api.NewError(protocol.ErrCodeRootAuthorityInvalid, "policy manifest trustRoots must contain exactly one pinned T root")
-	}
-	tr := manifest.TrustRoots[0]
-	if tr.DeploymentID != manifest.DeploymentID ||
-		tr.RootDID != onChainRoot.DID ||
-		tr.KeyID != onChainRoot.KeyID ||
-		tr.KeyVersion != onChainRoot.KeyVersion ||
-		tr.PublicKey != onChainRoot.PublicKey ||
-		tr.DocumentDigest != onChainRoot.DocumentDigest {
-		return nil, api.NewError(protocol.ErrCodeRootAuthorityInvalid, "policy bundle trustRoots mismatches pinned on-chain RootRecord")
+	if err := validateManifestBinding(manifest, expectedDepID, expectedServiceDID, onChainRoot); err != nil {
+		return nil, err
 	}
 
 	// Verify sorted file SHA-256 digests and exact file set membership.
@@ -374,13 +380,28 @@ func VerifyAndLoadBundle(
 	}
 
 	return &VerifiedBundle{
-		Manifest:     manifest,
-		PolicyDigest: policyDigest,
-		Resources:    resources,
-		RegoSource:   regoSrc,
-		roles:        roles,
-		query:        query,
+		manifest:  manifest,
+		digest:    policyDigest,
+		resources: resources,
+		roles:     roles,
+		query:     query,
 	}, nil
+}
+
+func validateManifestBinding(manifest Manifest, deploymentID, serviceDID string, root api.RootRecord) error {
+	if deploymentID != "" && manifest.DeploymentID != deploymentID {
+		return api.NewError(protocol.ErrCodeBindingMismatch, fmt.Sprintf("policy deploymentId %q != %q", manifest.DeploymentID, deploymentID))
+	}
+	if serviceDID != "" && manifest.ServiceDID != serviceDID {
+		return api.NewError(protocol.ErrCodeBindingMismatch, fmt.Sprintf("policy serviceDid %q != %q", manifest.ServiceDID, serviceDID))
+	}
+	if len(manifest.TrustRoots) != 1 {
+		return api.NewError(protocol.ErrCodeRootAuthorityInvalid, "policy manifest trustRoots must contain exactly one pinned T root")
+	}
+	if manifest.TrustRoots[0] != pinnedTrustRoot(manifest.DeploymentID, root) {
+		return api.NewError(protocol.ErrCodeRootAuthorityInvalid, "policy bundle trustRoots mismatches pinned on-chain RootRecord")
+	}
+	return nil
 }
 
 func validateRolesConfig(roles RolesConfig) error {

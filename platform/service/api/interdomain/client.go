@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -13,6 +14,7 @@ import (
 	"grad/platform/core/domain/evidence"
 	domgw "grad/platform/core/domain/gateway"
 	"grad/platform/core/domain/procurement"
+	domreg "grad/platform/core/domain/registry"
 	"grad/platform/internal/httpx"
 	"grad/protocol/registry"
 )
@@ -36,7 +38,17 @@ const (
 	PathOrderOutcomeReceipts = "/v1/internal/order-outcome-receipts"
 
 	maxPeerResponseBytes = 2 * 1024 * 1024
+	// The original registration can already be durable when its delivery fails.
+	headerOriginalOperationID = "X-Original-Operation-Id"
 )
+
+type peerOperationError struct {
+	operationID string
+	cause       error
+}
+
+func (e *peerOperationError) Error() string { return e.cause.Error() }
+func (e *peerOperationError) Unwrap() error { return e.cause }
 
 var (
 	_ procurement.PeerClient      = (*PeerClient)(nil)
@@ -61,6 +73,10 @@ func NewPeerClient(peers map[string]PeerBinding, clients map[string]*http.Client
 func (c *PeerClient) RequestRoot(ctx context.Context, req procurement.RootGrantRequest) (procurement.RootGrantResponse, error) {
 	var out procurement.RootGrantResponse
 	err := c.callPeer(ctx, "C", http.MethodPost, PathRoot, req, &out)
+	var failure *peerOperationError
+	if errors.As(err, &failure) {
+		out.Operation = &domreg.OperationView{OperationID: failure.operationID}
+	}
 	return out, err
 }
 
@@ -142,7 +158,11 @@ func (c *PeerClient) callPeer(ctx context.Context, domain, method, path string, 
 		return err
 	}
 	defer resp.Body.Close()
-	return readPeerResponse(resp.StatusCode, resp.Body, out)
+	err = readPeerResponse(resp.StatusCode, resp.Body, out)
+	if id := resp.Header.Get(headerOriginalOperationID); err != nil && id != "" {
+		return &peerOperationError{operationID: id, cause: err}
+	}
+	return err
 }
 
 func readPeerResponse(status int, body io.Reader, out any) error {

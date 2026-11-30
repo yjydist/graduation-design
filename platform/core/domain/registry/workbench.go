@@ -2,12 +2,13 @@ package registry
 
 import (
 	"context"
+	"time"
+
 	"grad/platform/core/domain/wallet"
-	"grad/platform/core/ledger/fabric"
+	"grad/platform/core/ledger"
 	"grad/platform/internal/registrymodel"
 	"grad/protocol"
 	preg "grad/protocol/registry"
-	"time"
 )
 
 // GrantRecipient identifies the intended recipient DID and credential ID.
@@ -38,7 +39,6 @@ type GrantDelivery struct {
 type RootGrantResponse struct {
 	Operation *OperationView `json:"operation,omitempty"`
 	Delivery  *GrantDelivery `json:"delivery,omitempty"`
-	Code      string         `json:"code,omitempty"`
 }
 
 // RootGrantReceipt acknowledges recipient-side receipt of a delivered root grant.
@@ -55,7 +55,7 @@ type IssuanceStore interface {
 
 // GrantLedger reads the locally applied registry and original commit evidence.
 type GrantLedger interface {
-	ReadRecords(context.Context, []string) (*fabric.RegistryReadback, error)
+	ReadRecords(context.Context, []string) (*ledger.RegistryReadback, error)
 	GrantSnapshot(context.Context, string, time.Time) (*protocol.SnapshotView, error)
 	AppliedVersionValue(context.Context, string, string, int64, string, int) ([]byte, bool, error)
 	FirstVersionCommit(context.Context, string, uint64) (string, int64, bool, error)

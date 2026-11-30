@@ -20,12 +20,17 @@ import (
 )
 
 func main() {
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer cancel()
-	if err := newCommand().ExecuteContext(ctx); err != nil {
+	if err := executeWithSignals(newCommand().ExecuteContext); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
+}
+
+// executeWithSignals shares process cancellation across the server and workers.
+func executeWithSignals(execute func(context.Context) error) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return execute(ctx)
 }
 
 func newCommand() *cobra.Command {
@@ -75,14 +80,16 @@ func serveWorkbench(ctx context.Context, app *bootstrap.Workbench) error {
 		return errors.New("browser handler and listener address are required")
 	}
 
+	requestCtx, cancelRequests := context.WithCancel(ctx)
+	defer cancelRequests()
 	listeners := []workbenchListener{
-		{name: "browser", server: newHTTPServer(app.BrowserAddr, app.Browser, 60*time.Second)},
+		{name: "browser", server: newHTTPServer(requestCtx, app.BrowserAddr, app.Browser, 60*time.Second)},
 	}
 	if app.InternalAddr != "" {
 		if app.Internal == nil || app.InternalTLS == nil || app.InternalTLS.ClientAuth != tls.RequireAndVerifyClientCert {
 			return errors.New("the internal listener requires mutually authenticated TLS")
 		}
-		internal := newHTTPServer(app.InternalAddr, app.Internal, 35*time.Second)
+		internal := newHTTPServer(requestCtx, app.InternalAddr, app.Internal, 35*time.Second)
 		internal.TLSConfig = app.InternalTLS
 		listeners = append(listeners, workbenchListener{name: "internal", server: internal})
 	}
@@ -118,6 +125,8 @@ func serveWorkbench(ctx context.Context, app *bootstrap.Workbench) error {
 		remaining--
 	case <-ctx.Done():
 	}
+	// Signal active handlers to unwind their I/O before releasing app resources.
+	cancelRequests()
 
 	shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
@@ -169,10 +178,11 @@ func (l workbenchListener) shutdown(ctx context.Context) error {
 	return nil
 }
 
-func newHTTPServer(addr string, handler http.Handler, writeTimeout time.Duration) *http.Server {
+func newHTTPServer(ctx context.Context, addr string, handler http.Handler, writeTimeout time.Duration) *http.Server {
 	return &http.Server{
 		Addr:              addr,
 		Handler:           handler,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      writeTimeout,

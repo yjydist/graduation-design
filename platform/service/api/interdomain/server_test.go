@@ -501,6 +501,61 @@ func TestPeerAuditUsesVerifiedBIdentityAndGlobalErrors(t *testing.T) {
 	}
 }
 
+type rootPublicationStub struct {
+	supplierOperations
+	attempts int
+}
+
+func (s *rootPublicationStub) IssueRemoteRoot(_ context.Context, req domreg.RootGrantRequest) (*domreg.GrantDelivery, *domreg.OperationView, error) {
+	s.attempts++
+	op := &domreg.OperationView{OperationID: "op-original", Status: "CONFIRMED"}
+	if s.attempts == 1 {
+		return nil, op, errors.New("database connection lost after confirmation")
+	}
+	return &domreg.GrantDelivery{Operation: *op, Digest: req.GrantID}, op, nil
+}
+
+func TestPeerRootPublicationFailurePreservesOriginalOperation(t *testing.T) {
+	peers := samplePeers()
+	role, did := TransportRole("A")
+	supplier := &rootPublicationStub{}
+	srv, err := newDomainCServer(Bindings{Peers: peers}, supplier, nil, "", http.NotFoundHandler())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var status int
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, r)
+		status = rec.Code
+		for key, values := range rec.Header() {
+			w.Header()[key] = values
+		}
+		w.WriteHeader(status)
+		_, _ = w.Write(rec.Body.Bytes())
+	})
+	client := NewPeerClient(peers, map[string]*http.Client{"C": mtls.NewLocalClient(h, mtls.Identity{
+		Role: role, DID: did, Fingerprint: peers["A"].Fingerprint,
+	})})
+	input := domreg.RootGrantRequest{
+		TaskID: testDigest("task"), GrantID: testDigest("grant"),
+		Recipient: domreg.GrantRecipient{DID: "did:web:a.local", CredentialID: "cred"},
+		TaskSpec: protocol.TaskSpec{
+			SupplierID: "supplier", ProductID: "product", MaxQuantity: 1,
+			Currency: "CNY", Resources: []string{"resource"}, Actions: []string{"quote.read"},
+		},
+		MaxAmountMinor: 1, Depth: 2,
+	}
+	failed, err := client.RequestRoot(t.Context(), input)
+	if status != http.StatusInternalServerError || registry.CodeOf(err) != "INTERNAL_ERROR" || failed.Operation == nil || failed.Operation.OperationID != "op-original" {
+		t.Fatalf("publication failure lost its classification or operation, status %d, reply %+v, error %v", status, failed, err)
+	}
+	completed, err := client.RequestRoot(t.Context(), input)
+	if err != nil || status != http.StatusOK || completed.Delivery == nil || completed.Delivery.Operation.OperationID != failed.Operation.OperationID {
+		t.Fatalf("retry did not return the original operation and delivery, status %d, reply %+v, error %v", status, completed, err)
+	}
+}
+
 func TestBuildSecureTransport(t *testing.T) {
 	t.Parallel()
 

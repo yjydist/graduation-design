@@ -63,11 +63,13 @@ func (v *Online) Start(ctx context.Context) (func(), error) {
 		return nil, err
 	}
 	v.started = time.Now()
+	// The recorded probe must match the actual sender, even if its files change later.
+	v.probeIdentity = sender.role
 	v.attempts = map[string]time.Time{}
 	v.emit("probe_config", map[string]any{
 		"interval":        v.Interval.String(),
 		"lifetime":        v.TimeLimit.String(),
-		"identity":        sender.role,
+		"identity":        v.probeIdentity,
 		"monotonicOrigin": v.started.UTC(),
 	})
 	c, cancel := context.WithCancel(ctx)
@@ -93,8 +95,8 @@ func (v *Online) probeLoop(ctx context.Context, p *PeerClient) {
 		case busy <- struct{}{}:
 			wg.Go(func() {
 				defer func() { <-busy }()
-				if err := v.sendProbe(ctx, p); err != nil && ctx.Err() == nil {
-					v.emit("probe_error", err.Error())
+				if err := v.sendProbe(ctx, p); err != nil {
+					v.emitFailure(ctx, "probe_error", err)
 				}
 			})
 		default:
@@ -177,12 +179,9 @@ func (v *Online) lease(ctx context.Context, tx dao.Tx, h Point) (*ProbeEvidence,
 	if !ready || len(ids) == 0 {
 		return nil, epoch, registry.WrapError(protocol.ErrCodeStateStale, "no applied original probe within its deadline", ledger.ErrStale)
 	}
-	m, _, err := v.Instance.Role(v.Role)
-	if err != nil {
-		return nil, epoch, err
-	}
+	identity := v.probeIdentity
 	rows, err := tx.Query(ctx, `SELECT tx_id, block_no, value FROM fabric_version
-		WHERE deployment=$1 AND key=$2 AND block_no<=$3 AND tx_id=ANY($4)`, v.Deployment.DeploymentID, registry.ProbeKey(m), h.Number, ids)
+		WHERE deployment=$1 AND key=$2 AND block_no<=$3 AND tx_id=ANY($4)`, v.Deployment.DeploymentID, registry.ProbeKey(identity), h.Number, ids)
 	if err != nil {
 		return nil, epoch, err
 	}
@@ -193,7 +192,7 @@ func (v *Online) lease(ctx context.Context, tx dao.Tx, h Point) (*ProbeEvidence,
 	var best *ProbeEvidence
 	for _, entry := range entries {
 		var probe registry.Probe
-		if err := json.Unmarshal(entry.Value, &probe); err != nil || probe.TxID != entry.TxID || probe.Identity != m {
+		if err := json.Unmarshal(entry.Value, &probe); err != nil || probe.TxID != entry.TxID || probe.Identity != identity {
 			return nil, epoch, fmt.Errorf("invalid applied probe %s", entry.TxID)
 		}
 		sent := candidates[entry.TxID]
@@ -201,7 +200,7 @@ func (v *Online) lease(ctx context.Context, tx dao.Tx, h Point) (*ProbeEvidence,
 		if best == nil || deadline.After(best.Deadline) {
 			best = &ProbeEvidence{
 				TxID:         entry.TxID,
-				Identity:     m,
+				Identity:     identity,
 				ProbeBlock:   entry.BlockNo,
 				View:         h,
 				Sent:         sent,

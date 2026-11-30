@@ -14,38 +14,40 @@ import (
 	"grad/platform/core/domain/auth"
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/domain/wallet"
-	"grad/platform/core/ledger/fabric"
 	m "grad/platform/internal/workbenchmodel"
 	preg "grad/protocol/registry"
 )
 
-// ServiceConfig configures the Domain A procurement coordinator and Domain C root/context handlers.
+// ServiceConfig binds the procurement coordinator to its deployment and the
+// parties authorized to register tasks and control their delegations.
 type ServiceConfig struct {
-	Store       RunStore
-	Deployment  *fabric.Deployment
-	ReadGrant   GrantReader
-	DomainID    string
-	DelegateDID string
-	Actors      map[string]GrantActor
-	Recipients  map[string]GrantRecipient
-	Management  *domreg.Service
-	Grants      ProcurementGrants
-	Wallet      *wallet.WalletContext
-	Advisor     DraftAdvisor
-	Delegator   DelegateRunner
-	Peers       PeerClient
-	Now         func() time.Time
+	Store          RunStore
+	DeploymentID   string
+	TaskCreatorDID string
+	ResourceID     string
+	ReadGrant      GrantReader
+	DomainID       string
+	DelegateDID    string
+	Actors         map[string]GrantActor
+	Recipients     map[string]GrantRecipient
+	Management     *domreg.Service
+	Grants         ProcurementGrants
+	Wallet         *wallet.WalletContext
+	Advisor        DraftAdvisor
+	Delegator      DelegateRunner
+	Peers          PeerClient
+	Now            func() time.Time
+	ReportFailure  m.RunFailureReporter
 }
 
-// Service owns procurement drafts, runs, grant controls, background stage progression,
-// and Domain C remote root/context operations without inbound HTTP or L4 callback inversion.
+// Service owns buyer drafts, runs, grant controls, and procurement stage progression.
 type Service struct {
 	cfg ServiceConfig
 }
 
 // NewService constructs a procurement Service.
 func NewService(cfg ServiceConfig) (*Service, error) {
-	if cfg.Store == nil || cfg.Deployment == nil || cfg.Deployment.DeploymentID == "" ||
+	if cfg.Store == nil || cfg.DeploymentID == "" ||
 		(cfg.DomainID != "A" && cfg.DomainID != "B" && cfg.DomainID != "C") {
 		return nil, errors.New("procurement service requires database, deployment, and domainId (A/B/C)")
 	}
@@ -66,7 +68,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	return &Service{cfg: cfg}, nil
 }
 
-func (s *Service) deploymentID() string { return s.cfg.Deployment.DeploymentID }
+func (s *Service) deploymentID() string { return s.cfg.DeploymentID }
 func (s *Service) now() time.Time       { return s.cfg.Now() }
 
 func (s *Service) recipient(actor string) GrantRecipient {
@@ -249,11 +251,13 @@ func (s *Service) addToolTraces(ctx context.Context, run Run) (Run, error) {
 }
 
 // SuspendRun submits an idempotent SuspendGrant control for the run's G1 grant.
+// It returns StateChanged if a concurrent attempt owns the run.
 func (s *Service) SuspendRun(ctx context.Context, owner, runID, requestKey string) (Run, error) {
 	return s.controlRun(ctx, owner, runID, requestKey, "SuspendGrant")
 }
 
 // ResumeRun submits an idempotent ResumeGrant control for the run's G1 grant.
+// It returns StateChanged if a concurrent attempt owns the run.
 func (s *Service) ResumeRun(ctx context.Context, owner, runID, requestKey string) (Run, error) {
 	return s.controlRun(ctx, owner, runID, requestKey, "ResumeGrant")
 }
@@ -262,8 +266,12 @@ func (s *Service) controlRun(ctx context.Context, owner, runID, requestKey, meth
 	if requestKey == "" {
 		return Run{}, preg.NewError(preg.ErrCodeInvalidSchema, "idempotency key required")
 	}
+	// Accept controls within the browser response budget, even if a short
+	// repository operation or management preflight stalls.
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
 	var terminal bool
-	run, err := s.withRun(ctx, owner, runID, false, true, func(ctx context.Context, run *Run) error {
+	run, err := s.withRun(ctx, owner, runID, false, func(ctx context.Context, run *Run) error {
 		control, err := s.cfg.Store.Control(ctx, runID, requestKey)
 		if errors.Is(err, ErrNotFound) {
 			mutation, err := s.grantMutation(ctx, *run)
@@ -290,6 +298,9 @@ func (s *Service) controlRun(ctx context.Context, owner, runID, requestKey, meth
 		return nil
 	})
 	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return Run{}, preg.NewError(preg.ErrCodeStateUnavailable, "run control deadline exceeded")
+		}
 		return Run{}, err
 	}
 	if terminal {
@@ -306,7 +317,7 @@ func (s *Service) grantMutation(ctx context.Context, run Run) (preg.Mutation, er
 	if err != nil {
 		return preg.Mutation{}, err
 	}
-	if g.Task != run.TaskID || g.Issuer != s.cfg.Deployment.Bootstrap.TaskCreator.Subject {
+	if g.Task != run.TaskID || g.Issuer != s.cfg.TaskCreatorDID {
 		return preg.Mutation{}, preg.NewError(preg.ErrCodeBindingMismatch, "grant differs from current run")
 	}
 	return preg.Mutation{Bound: g.Bound, ID: g.ID, ExpectedRevision: g.Revision, ExpectedDigest: g.Digest}, nil
@@ -330,27 +341,20 @@ func (s *Service) submitControl(ctx context.Context, owner, key, method string, 
 	return s.cfg.Management.Submit(ctx, u.Management, method, key, mutation)
 }
 
-func (s *Service) withRun(ctx context.Context, owner, id string, advance, wait bool, fn func(context.Context, *Run) error) (Run, error) {
+var errRunBusy = preg.NewError(preg.ErrCodeStateChanged, "procurement run is busy")
+
+// withRun attempts one claim. Background workers skip occupied runs, and
+// synchronous controls expose the conflict without queuing a mutation.
+func (s *Service) withRun(ctx context.Context, owner, id string, advance bool, fn func(context.Context, *Run) error) (Run, error) {
 	const leaseDuration = 5 * time.Minute
-	retry := time.NewTicker(100 * time.Millisecond)
-	defer retry.Stop()
-	for {
-		run, token, err := s.cfg.Store.ClaimRun(ctx, owner, id, advance, leaseDuration)
-		if err != nil {
-			return Run{}, err
-		}
-		if token != "" {
-			return s.runClaim(ctx, owner, token, run, leaseDuration, fn)
-		}
-		if !wait {
-			return Run{}, nil
-		}
-		select {
-		case <-ctx.Done():
-			return Run{}, ctx.Err()
-		case <-retry.C:
-		}
+	run, token, err := s.cfg.Store.ClaimRun(ctx, owner, id, advance, leaseDuration)
+	if err != nil {
+		return Run{}, err
 	}
+	if token == "" {
+		return Run{}, errRunBusy
+	}
+	return s.runClaim(ctx, owner, token, run, leaseDuration, fn)
 }
 
 func (s *Service) runClaim(ctx context.Context, owner, token string, run Run, leaseDuration time.Duration, fn func(context.Context, *Run) error) (Run, error) {
@@ -403,10 +407,11 @@ func appendStep(run *Run, stage string, result StageResult, now time.Time) {
 }
 
 func (s *Service) advanceRun(ctx context.Context, owner, id string) error {
-	_, err := s.withRun(ctx, owner, id, true, false, func(ctx context.Context, run *Run) error {
+	_, err := s.withRun(ctx, owner, id, true, func(ctx context.Context, run *Run) error {
 		stage := run.Stage
 		result, err := s.AdvanceStage(ctx, *run)
 		if err != nil {
+			s.cfg.ReportFailure.Report(ctx, id, stage, preg.ErrCodeStateUnavailable, err)
 			result.Status = run.Status
 			result.Code = preg.CodeOf(err)
 			if result.Code == "" {
@@ -437,6 +442,9 @@ func (s *Service) advanceRun(ctx context.Context, owner, id string) error {
 		}
 		return nil
 	})
+	if errors.Is(err, errRunBusy) {
+		return nil
+	}
 	return err
 }
 
@@ -465,7 +473,7 @@ func (s *Service) refreshControls(ctx context.Context) error {
 	}
 	for _, c := range controls {
 		var terminal bool
-		_, err := s.withRun(ctx, c.Owner, c.ID, false, false, func(ctx context.Context, run *Run) error {
+		_, err := s.withRun(ctx, c.Owner, c.ID, false, func(ctx context.Context, run *Run) error {
 			key := "workbench/" + c.ID + "/control/" + preg.Digest([]byte(c.Key))
 			op, err := s.submitControl(ctx, c.Owner, key, c.Method, c.Input)
 			if err != nil {
@@ -474,6 +482,9 @@ func (s *Service) refreshControls(ctx context.Context) error {
 			terminal = applyControlResult(run, c.Method, c.Input, op, s.now())
 			return nil
 		})
+		if errors.Is(err, errRunBusy) {
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -558,7 +569,7 @@ func (s *Service) registerTask(ctx context.Context, run Run) (StageResult, error
 		CreatorKeyVersion: actor.Signer.KeyVersion,
 		Domain:            s.cfg.DomainID,
 		Mode:              run.Task.Mode,
-		Resource:          s.cfg.Deployment.Bootstrap.ResourceID,
+		Resource:          s.cfg.ResourceID,
 		Digest:            digest,
 		Interval:          preg.Interval{NBF: run.ConfirmedAt - 5, EXP: run.Task.ExpiresAt},
 	}
@@ -596,9 +607,6 @@ func (s *Service) obtainRoot(ctx context.Context, run Run) (StageResult, error) 
 	step := StageResult{Operation: result.Operation, GrantID: req.GrantID}
 	if err != nil {
 		return stageError(step, err)
-	}
-	if result.Code != "" {
-		return stageError(step, preg.NewError(result.Code, "root publication awaiting verification"))
 	}
 	if result.Delivery == nil {
 		if result.Operation == nil || result.Operation.Status != "FAILED" {
@@ -649,7 +657,7 @@ func (s *Service) localGrant(ctx context.Context, actor, grantID string) error {
 	return s.cfg.Wallet.AddGrantBundle(bundle)
 }
 
-func (s *Service) childOperation(ctx context.Context, actor, grantID string) *domreg.OperationView {
+func (s *Service) childOperation(ctx context.Context, runID, actor, grantID string) *domreg.OperationView {
 	if s.cfg.Management == nil {
 		return nil
 	}
@@ -658,7 +666,10 @@ func (s *Service) childOperation(ctx context.Context, actor, grantID string) *do
 		return nil
 	}
 	key := domreg.ChildGrantOperationKey(grantID)
-	op, _ := s.cfg.Management.Operation(ctx, a.Management, domreg.ManagementOperationID(s.deploymentID(), a.Management, "RegisterGrant", key))
+	op, err := s.cfg.Management.Operation(ctx, a.Management, domreg.ManagementOperationID(s.deploymentID(), a.Management, "RegisterGrant", key))
+	if err != nil && !preg.HasCode(err, preg.ErrCodeOperationUnknown) {
+		s.cfg.ReportFailure.Report(ctx, runID, "read_child_operation", preg.ErrCodeStateUnavailable, err)
+	}
 	return op
 }
 
@@ -697,7 +708,7 @@ func (s *Service) issueG1(ctx context.Context, run Run) (StageResult, error) {
 			MaxAmountMinor:    run.Task.MaxAmountMinor,
 			RemainingDepth:    1,
 		})
-		step.Operation = s.childOperation(ctx, "U", id)
+		step.Operation = s.childOperation(ctx, run.RunID, "U", id)
 		if step.Operation != nil && step.Operation.Status == "FAILED" {
 			step.Status = RunFailed
 			return step, nil
@@ -786,19 +797,23 @@ func (s *Service) delegateDispatch(ctx context.Context, run Run) (StageResult, e
 				}
 			},
 		})
+		s.cfg.ReportFailure.Report(ctx, run.RunID, "delegate_model", "MODEL_REQUEST_FAILED", runnerErr)
 		if err := s.storeModelRun(ctx, run.RunID, modelRun); err != nil {
 			return step, err
 		}
 		if traceErr != nil {
 			return step, traceErr
 		}
-		step.Operation = s.childOperation(ctx, "A1", id)
+		step.Operation = s.childOperation(ctx, run.RunID, "A1", id)
 		if step.Operation != nil && step.Operation.Status == "FAILED" {
 			step.Status = RunFailed
 			return step, nil
 		}
 		delivery, err = s.cfg.Grants.Published(ctx, recipient, id)
 		if err != nil {
+			if !preg.HasCode(err, preg.ErrCodeMaterialNotSynced) {
+				s.cfg.ReportFailure.Report(ctx, run.RunID, "read_child_delivery", preg.ErrCodeStateUnavailable, err)
+			}
 			if step.Operation == nil && runnerErr == nil {
 				step.Status = RunStopped
 			}

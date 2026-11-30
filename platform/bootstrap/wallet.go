@@ -17,6 +17,7 @@ import (
 	domgw "grad/platform/core/domain/gateway"
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/domain/wallet"
+	"grad/platform/core/ledger"
 	"grad/platform/core/ledger/fabric"
 	"grad/platform/core/ledger/provision"
 	"grad/platform/internal/mtls"
@@ -140,21 +141,23 @@ func BuildWallet(
 		}
 		replaceFn = func(callCtx context.Context, req wallet.ReplaceGrantRequest) (*wallet.ReplaceGrantResult, error) {
 			res, err := anchorer.ReplaceGrant(callCtx, domreg.ReplaceGrantAnchorRequest{
-				OldGrantID:       req.OldGrantID,
-				OldGrantRevision: req.OldGrantRevision,
-				OldGrantDigest:   req.OldGrantDigest,
-				NewClaims:        req.NewClaims,
-				NewRawGrantJWS:   req.NewRawGrantJWS,
-				NewGrantDigest:   req.NewGrantDigest,
-				IssuerActor:      req.IssuerActor,
-				Reason:           req.Reason,
+				OldGrantID:               req.OldGrantID,
+				OldGrantRevision:         req.OldGrantRevision,
+				OldGrantDigest:           req.OldGrantDigest,
+				NewClaims:                req.NewClaims,
+				NewRawGrantJWS:           req.NewRawGrantJWS,
+				NewGrantDigest:           req.NewGrantDigest,
+				IssuerActor:              req.IssuerActor,
+				RequestedLifetimeSeconds: req.RequestedLifetimeSeconds,
+				Reason:                   req.Reason,
 			})
 			if err != nil {
 				return nil, err
 			}
 			return &wallet.ReplaceGrantResult{
-				Anchored:   res.Anchored,
-				TrustPaths: mat.trustPathsForMode(req.NewClaims.AuthorizationMode),
+				Anchored:    res.Anchored,
+				Replacement: res.Replacement,
+				TrustPaths:  mat.trustPathsForMode(req.NewClaims.AuthorizationMode),
 			}, nil
 		}
 	}
@@ -307,13 +310,19 @@ func newWalletGrantAnchorer(
 	}
 	journal := fabric.NewJournal(inst, db, dep.DeploymentID)
 	return domreg.NewGrantAnchorService(domreg.GrantAnchorConfig{
-		DeploymentID:   dep.DeploymentID,
-		RootPublicKey:  root,
-		WriteOperation: journal.Write,
+		DeploymentID:  dep.DeploymentID,
+		RootPublicKey: root,
+		WriteOperation: func(ctx context.Context, key, role, method string, raw []byte) (*ledger.OperationReceipt, error) {
+			op, err := journal.Write(ctx, key, role, method, raw)
+			return op.Receipt(), err
+		},
 		AwaitEndorsers: inst.AwaitEndorsers,
 		Delivery:       domreg.NewDeliveryService(dao.NewRegistryStore(db), dep.DeploymentID),
-		TaskSpec:       fx.ProcurementTaskSpec,
-		Now:            nowFn,
+		ReplacementIssuance: func(domainID string) domreg.IssuanceStore {
+			return dao.NewGrantStore(db, dep.DeploymentID, domainID)
+		},
+		TaskSpec: fx.ProcurementTaskSpec,
+		Now:      nowFn,
 		SnapshotBuilder: func(at time.Time) *protocol.SnapshotView {
 			return seed.BuildFixtureSnapshot(dep, fx, at)
 		},
@@ -340,6 +349,7 @@ func newWalletGrantAnchorer(
 			}
 			return domreg.IssuerDeliveryMaterial{
 				DomainID:               issuerRec.Domain,
+				IssuerKeyID:            issuerRec.KeyID,
 				IssuerPublicKey:        grantorPub,
 				CredentialIssuerPubKey: credIssuerPub,
 				ServicePresentation:    grantorSD,

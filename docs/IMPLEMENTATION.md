@@ -40,7 +40,7 @@ C 在同一份授权视图中核对主体密钥, 祖先授权和任务. Fabric �
 - **L4 Agent 推理层**: LLM 客户端与任务编排智能体, 严格通过标准 MCP 协议调用 L3 工具, 不直接访问私钥, 数据库或 Fabric 网关.
 - **L5 应用层**: A/B/C 共用浏览器工作台前端 (`web/`) 与命令行/进程入口 (`workbench`, `ledgerctl`).
 
-L2 领域仓储由 `core/dao` 实现. 钱包 HTTP 客户端, Fabric 委托状态读取与密码哈希由 `adapter/` 提供, 经 `bootstrap/` 注入领域端口. L3 HTTP 包共享 `internal/httpx` 并独立调用 L2, MCP 输入 Schema 由 L3 定义. L4 的 OpenAI 与 Anthropic 共用有界工具循环, 支持注入已连接的 MCP 客户端会话. `arch_test.go` 阻断领域生产代码导入数据库驱动, HTTP, 文件系统或具体适配器, 阻断 API 包之间横向导入, 生产代码引用测试辅助及 CLI 直连 `core/`.
+L2 领域仓储由 `core/dao` 实现. 钱包 HTTP 客户端, 浏览器权限及委托登记读取与密码哈希由 `adapter/` 提供, 经 `bootstrap/` 注入领域端口. 状态源, 原交易回执和提交坐标使用 `core/ledger` 的公共契约. L3 HTTP 包共享 `internal/httpx` 并独立调用 L2, MCP 输入 Schema 由 L3 定义. L4 的 OpenAI 与 Anthropic 共用有界工具循环, 支持注入已连接的 MCP 客户端会话. `arch_test.go` 阻断领域生产代码导入数据库驱动, HTTP, 文件系统, 具体账本实现或出站适配器, 阻断 L4 直接导入 `service/` 和 `adapter/`, 以及 API 包之间横向导入, 生产代码引用测试辅助及 CLI 直连 `core/`.
 
 各层核心组件与选型如下:
 
@@ -468,6 +468,8 @@ sequenceDiagram
 
 对于接入 LLM 的智能体 (`A₁`, `B₁`/`B₂`), 上述登记, 验签, 摘要计算, 凭证封装与 `client_actions` 意图锁均封装为受控的确定性本地协议工具 (`inspect_wallet`, `delegate_grant`, `request_quote`, `create_order`, `reconcile_order` 等). LLM 仅根据 `taskSpec`, 收到的委托上限, 报价与网关错误码决定业务意图参数并触发工具调用; 工具层负责强制校验参数结构, 执行密码学签名和发件/意图锁, 防止模型越过密钥隔离或篡改协议字节.
 
+`delegate_grant` 与 `replace_grant` 将非正额度作为 `INVALID_SCHEMA` 拒绝, `inspect_wallet` 读取意图仓储失败时报告 `STATE_UNAVAILABLE`. 在线改派在提交前持久化原签名和请求摘要. 改派提交后缺失可验证的签发域认证材料时返回 `MATERIAL_NOT_SYNCED`. 相同参数的重试继续查询原交易并用原签名向新受托者交付, 同一替换 ID 下不同申请返回 `IDEMPOTENCY_CONFLICT`.
+
 ### 4.2 固定高度的读取器
 
 在线读取返回部署, 区块号/哈希, 登记依赖和探针原期限. 可用结果表示登记事实在该进程的期限内可用. 应用签名, DID 文档, 策略及采购准入仍按后续校验. 历史模式按显式高度返回块末尾事实, 与在线就绪和探针期限分离. 业务网关领域层 (`platform/core/domain/gateway`) 经 `GatewayStore` 和 `UnitOfWork` 访问 PostgreSQL 业务事实, 账本侧依赖 `core/ledger` 的 `ledger.StateSource` / `ledger.HistoricalStateSource` 契约与 `CertificationChecker` 接口, 不直接耦合 `core/domain/wallet`, `core/domain/registry`, `agent/` 或 `bootstrap`.
@@ -482,6 +484,8 @@ sequenceDiagram
 | 最终复核 | 取得业务锁后短时共享锁定检查点, 比对初验的 h/hash. 变化则回滚并整次重验. 再遇竞争返回 409 STATE_CHANGED |
 
 `check` 输出 mode=online 和已采用的探针, `inspect --block` 输出 mode=historical 和明确的历史高度. C 的可信 Peer 保留完整区块供重放. 逐项 Evaluate 用于部署检查或对照测试, 在线装配走上述视图事务.
+
+部署内只读观测通过 Fabric `View.ListAppliedBlocks` 按检查点枚举已应用区块和原始字节. 交易的 `ProposedRegistryWrites` 可连同交易校验码导出提议写集. `View.ReadAppliedVersion` 返回指定高度以内的最新有效版本及原交易坐标, 并区分删除标记与键尚未登记. 在线探针租约复用连接初始化时已验证的发送方身份.
 
 静态验签缓存键包含原始字节摘要, 算法, 应用 keyId 和密钥版本. 采用新高度时必须核对当前根, 域资格, 版本和状态. 当前认证有效但正文缺失返回 MATERIAL_NOT_SYNCED, 域状态无效报 DOMAIN_INACTIVE, 当前域认证无效报 DOMAIN_CERTIFICATION_INVALID, 越界声明报 ISSUER_SCOPE_INVALID. T 根文档从核对过摘要的本地副本读取, 访问期间无需调用 T. 见[4.3 撤销后的决策窗口](DESIGN.md#43-撤销后的决策窗口).
 
@@ -533,6 +537,8 @@ sequenceDiagram
 ### 5.1 OPA 输入与策略包
 
 网关先完成 schema, 密码学及双链验证, 再构造 OPA 输入. 客户端不能上传 `verified=true` 来替代验证. 所有祖先角色, 公钥, 凭证状态, 任务状态和有效上界由服务端计算.
+
+默认和自定义策略包均须绑定当前部署, C 服务 DID 及可信 `RootRecord`. 网关在装配, 就绪, 执行和历史复核时核对对应根绑定, 业务求值使用加载时已校验的包内容.
 
 ```json
 {
@@ -795,7 +801,13 @@ T 和各域采用相同操作键和提交规则. 域认证更新走 T 接口, �
 
 浏览器错误使用同一 `{requestId,code,decisionId,message}` 信封. 会话缺失或撤销返回 401 `SESSION_REQUIRED`, 用户名或密码无效返回 401 `LOGIN_FAILED`, CSRF 验证失败返回 403 `CSRF_INVALID`. 无权读取的原交易与未知操作统一返回 404 `OPERATION_UNKNOWN`. PA 同键同输入由管理服务复用原 `operationId`. 同键不同输入返回 409 `IDEMPOTENCY_CONFLICT`, 新操作版本过期返回 409 `STATE_CHANGED`.
 
+A 域暂停和恢复请求在运行租约被占用时返回 409 `STATE_CHANGED`, 本次占用冲突不会受理新控制. 请求可用相同幂等键重试. 已取得租约后的同步受理上限为 15 秒.
+
+工作台进程收到终止信号后取消在途请求和后台工作, 限时关闭 HTTP 监听, 等待数据库连接归还. Compose 为后端实例配置 30 秒退出宽限. `ledgerctl mcp` 在取消后最多为受阻 stdout 等待 250 毫秒, 随后中断写入并关闭会话.
+
 #### 6.4.1 域间工作台接口
+
+C 域根材料发布失败使用统一错误信封. 已有原操作时附带 `X-Original-Operation-Id` 响应头, A 域用相同任务和授权请求继续交付, 保留原交易关联.
 
 B 域在 mTLS 服务监听器上接受已绑定的 A 域工作台服务调用. `POST /internal/workbench/dispatch/{runId}/quote` 和 `POST /internal/workbench/dispatch/{runId}/order` 分别使用与 B1 MCP 的 `request_quote` 和 `create_order` 相同的输入和结果. B 从原派单选定 B1, 复核任务和 G2, 复用运行固定的报价和订单业务键. 待执行或已定案的运行可调用相应操作, 网关定案和业务键约束仍然适用. 订单结果未知时由原运行的核账流程推进. 同一运行的 HTTP 操作和后台执行串行, 执行已占用时返回 409 `STATE_CHANGED`.
 

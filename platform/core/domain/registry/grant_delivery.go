@@ -106,7 +106,7 @@ func (g *GrantOperations) Published(ctx context.Context, recipient GrantRecipien
 	if parsed.Claims.GranteeCredentialID != recipient.CredentialID {
 		return nil, preg.NewError(preg.ErrCodeBindingMismatch, "publication recipient credential differs")
 	}
-	dep := g.cfg.Deployment.DeploymentID
+	dep := g.cfg.DeploymentID
 	opID := ManagementOperationID(dep, a.Management, "RegisterGrant", issue.Key)
 	op, err := g.cfg.Management.Operation(ctx, a.Management, opID)
 	if err != nil {
@@ -122,7 +122,7 @@ func (g *GrantOperations) Published(ctx context.Context, recipient GrantRecipien
 // applied registry, then stores or reuses that domain's wallet receipt.
 func (g *GrantOperations) Receive(ctx context.Context, recipient GrantRecipient, delivery GrantDelivery) (wallet.GrantBundle, string, error) {
 	pkg := delivery.Package
-	if pkg.Recipient != recipient.DID || pkg.DeploymentID != g.cfg.Deployment.DeploymentID {
+	if pkg.Recipient != recipient.DID || pkg.DeploymentID != g.cfg.DeploymentID {
 		return wallet.GrantBundle{}, "", preg.NewError(preg.ErrCodeBindingMismatch, "delivery is addressed to another wallet or deployment")
 	}
 	canonical, digest, err := pkg.Digest()
@@ -319,7 +319,7 @@ func (g *GrantOperations) verifyPackage(snap *protocol.SnapshotView, pkg GrantDe
 		return bundle, proofs, preg.NewError(preg.ErrCodeTaskInactive, "delivered task is inactive or expired")
 	}
 	root := chain[0].Claims
-	if root.AuthorizationMode == preg.RP && root.Issuer != g.cfg.Deployment.Bootstrap.ResourceOwner {
+	if root.AuthorizationMode == preg.RP && root.Issuer != g.cfg.Bootstrap.ResourceOwner {
 		return bundle, proofs, preg.NewError(preg.ErrCodeRootAuthorityInvalid, "root issuer differs from deployment resource authority")
 	}
 	issuer := snap.Identities[c.Issuer]

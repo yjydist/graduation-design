@@ -26,6 +26,7 @@ import (
 	"grad/platform/internal/walletmodel"
 	"grad/platform/seed"
 	"grad/protocol"
+	"grad/protocol/registry"
 )
 
 func TestMain(m *testing.M) {
@@ -47,6 +48,29 @@ func postTrustedContext(t *testing.T, h http.Handler, taskID string, now time.Ti
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusOK, rec.Code, "seed context %s: %s", taskID, rec.Body.String())
+}
+
+func TestCentralStackRejectsPolicyBoundToAnotherRoot(t *testing.T) {
+	ctx := t.Context()
+	db := testutil.OpenMigratedPool(t)
+	inst, deployment := fabricfixture.NewOfflineInstance(t)
+	fixtures, err := seed.PrepareFixtures(inst, deployment, nil)
+	require.NoError(t, err)
+	otherRoot := deployment.Bootstrap.Root
+	otherRoot.DID = "did:web:other.example"
+	serviceDID := fixtures.Identities["C"].ID
+	files, digest, err := policy.BuildDefaultBundle(deployment.DeploymentID, serviceDID, policy.DefaultPolicyVersion, otherRoot, nil)
+	require.NoError(t, err)
+	bundle, err := policy.VerifyAndLoadBundle(ctx, files, deployment.DeploymentID, serviceDID, otherRoot, digest)
+	require.NoError(t, err)
+
+	stack, err := StartCentralGatewayStack(ctx, inst, db, deployment, fixtures, WithPolicyBundle(bundle))
+	if stack != nil {
+		defer stack.Close()
+	}
+	require.Error(t, err)
+	assert.Equal(t, protocol.ErrCodeRootAuthorityInvalid, registry.CodeOf(err))
+	assert.Nil(t, stack)
 }
 
 func TestCentralStackEndToEndQuoteOrderResponseLossAndReconcile(t *testing.T) {

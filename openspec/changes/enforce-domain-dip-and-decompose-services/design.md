@@ -84,7 +84,7 @@ core/domain/
     - `platform/bootstrap/prepare/` (或 `platform/tooling/prepare/`): 独立承载三域工作台配置与证书制备 (去掉生产调用 `"wrongB"` 与 `GenerateTestCA`, 改用正式受控 CA 生成器与明确角色配置);
     - `ScanDirForPrivateKeys`/`CollectRegistryPublicFiles` 移入 `internal/testutil`; 删除全部死代码与无调用透传壳.
   - 全栈接入 `log/slog`: `bootstrap/workbench.go` 的后台循环记录错误与指数退避而非 `_ = run(ctx)`; `cmd/ledgerctl` 接入 `signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)`; `cmd/workbench` 为浏览器与内部监听分别配置合理 `WriteTimeout` 并聚合双服务器退出错误.
-  - **公开实验观测 API**: 在 `core/domain/gateway` 暴露只读 `Observer` 接口/方法 (`ListDecisions`, `ListChallenges`, `ListQuotes`, `ListOrders`, `ListBusinessKeys`, `ListCatalogPrices`, `GetTrustedContext`), 在 `core/ledger` 保留公开 `DecodeBlock`/`ParseWrites`/`ReadAppliedSnapshot`/`ListAppliedBlocks`, 供第 3 阶段实验模块零 SQL, 零 Protobuf 直连使用.
+  - **公开实验观测 API**. 在 `core/domain/gateway` 暴露只读 `Observer` (决策, 挑战, 报价, 订单, 业务键, 目录价格和可信上下文). Fabric `View.ListAppliedBlocks` 按同一已应用检查点枚举区块, `BlockTx.ProposedRegistryWrites` 返回强类型提议写集, `View.ReadAppliedVersion` 保留指定高度以内的有效版本与原交易坐标. 实验驱动经公开接口消费这些证据.
 
 ## Risks / Trade-offs
 

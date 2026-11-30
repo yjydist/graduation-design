@@ -22,6 +22,7 @@ services:
     labels: *demo-labels
     image: ${WORKBENCH_BACKEND_IMAGE:-grad-workbench-backend:local}
     command: ["--config", "/run/workbench/config.json"]
+    stop_grace_period: 30s
     user: "${WORKBENCH_UID:?set the mount owner UID}:${WORKBENCH_GID:?set the mount owner GID}"
     environment:
       WORKBENCH_DATABASE_HOST: workbench-db:5432

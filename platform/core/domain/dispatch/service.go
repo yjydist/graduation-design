@@ -8,7 +8,6 @@ import (
 
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/domain/wallet"
-	"grad/platform/core/ledger/fabric"
 	"grad/platform/internal/walletmodel"
 	m "grad/platform/internal/workbenchmodel"
 	preg "grad/protocol/registry"
@@ -16,16 +15,17 @@ import (
 
 // DispatchConfig configures the Domain B dispatch & execution coordinator.
 type DispatchConfig struct {
-	Store       DispatchStore
-	Deployment  *fabric.Deployment
-	DomainID    string
-	DelegateDID string
-	ActorB1     GrantRecipient
-	Grants      *domreg.GrantOperations
-	Wallet      *wallet.WalletContext
-	Executor    ExecuteRunner
-	Peers       ContextProvider
-	Now         func() time.Time
+	Store         DispatchStore
+	DeploymentID  string
+	DomainID      string
+	DelegateDID   string
+	ActorB1       GrantRecipient
+	Grants        *domreg.GrantOperations
+	Wallet        *wallet.WalletContext
+	Executor      ExecuteRunner
+	Peers         ContextProvider
+	Now           func() time.Time
+	ReportFailure m.RunFailureReporter
 }
 
 // DispatchService owns Domain B's dispatch acceptance, persisted execution queue,
@@ -36,7 +36,7 @@ type DispatchService struct {
 
 // NewDispatchService constructs a DispatchService for Domain B.
 func NewDispatchService(cfg DispatchConfig) (*DispatchService, error) {
-	if cfg.Store == nil || cfg.Deployment == nil || cfg.Deployment.DeploymentID == "" {
+	if cfg.Store == nil || cfg.DeploymentID == "" {
 		return nil, errors.New("dispatch service requires database and deployment")
 	}
 	if cfg.DomainID == "" {
@@ -52,7 +52,7 @@ func NewDispatchService(cfg DispatchConfig) (*DispatchService, error) {
 	return &DispatchService{cfg: cfg}, nil
 }
 
-func (s *DispatchService) deploymentID() string { return s.cfg.Deployment.DeploymentID }
+func (s *DispatchService) deploymentID() string { return s.cfg.DeploymentID }
 func (s *DispatchService) now() time.Time       { return s.cfg.Now() }
 
 // ValidDispatchID verifies that run.RunID is a 64-hex digest and run.TaskID matches the
@@ -243,6 +243,7 @@ func (s *DispatchService) executeB1(ctx context.Context, run Run) ExecutionOutco
 	// Recover an existing intent before considering a new model invocation.
 	ops, err := s.loadB1(ctx, run, false)
 	if err != nil {
+		s.cfg.ReportFailure.Report(ctx, run.RunID, "load_execution_grant", preg.ErrCodeStateUnavailable, err)
 		return ExecutionOutcome{Status: RunPending, Code: statusCode(err)}
 	}
 	if outcome := s.orderIntentWithOps(ctx, run, ops); outcome.Status != "" {
@@ -255,10 +256,12 @@ func (s *DispatchService) executeB1(ctx context.Context, run Run) ExecutionOutco
 		if code := preg.CodeOf(err); code == preg.ErrCodeGrantInactive || code == preg.ErrCodeAncestorInactive {
 			return ExecutionOutcome{Status: RunFailed, Code: code}
 		}
+		s.cfg.ReportFailure.Report(ctx, run.RunID, "check_execution_grant", preg.ErrCodeStateUnavailable, err)
 		return ExecutionOutcome{Status: RunPending, Code: statusCode(err)}
 	}
 	if s.cfg.Peers != nil {
 		if err := s.cfg.Peers.EnsureContext(ctx, run.TaskID); err != nil {
+			s.cfg.ReportFailure.Report(ctx, run.RunID, "refresh_supplier_context", preg.ErrCodeStateUnavailable, err)
 			return ExecutionOutcome{Status: RunPending, Code: statusCode(err)}
 		}
 	}
@@ -281,7 +284,9 @@ func (s *DispatchService) executeB1(ctx context.Context, run Run) ExecutionOutco
 			}
 		},
 	})
-	if err := s.storeModelRun(ctx, run.RunID, res); err != nil || traceErr != nil {
+	s.cfg.ReportFailure.Report(ctx, run.RunID, "execute_model", "MODEL_REQUEST_FAILED", modelErr)
+	if err := errors.Join(s.storeModelRun(ctx, run.RunID, res), traceErr); err != nil {
+		s.cfg.ReportFailure.Report(ctx, run.RunID, "store_execution_trace", preg.ErrCodeStateUnavailable, err)
 		return ExecutionOutcome{Status: RunPending, Code: preg.ErrCodeStateUnavailable}
 	}
 	if outcome := s.orderIntentWithOps(ctx, run, ops); outcome.Status != "" {
@@ -373,6 +378,7 @@ func invokeClaimedOperation[In, Out any](s *DispatchService, ctx context.Context
 func (s *DispatchService) orderIntentWithOps(ctx context.Context, run Run, ops *wallet.BoundOperations) ExecutionOutcome {
 	action, found, err := ops.OrderIntent(ctx)
 	if err != nil {
+		s.cfg.ReportFailure.Report(ctx, run.RunID, "read_order_intent", preg.ErrCodeStateUnavailable, err)
 		return ExecutionOutcome{Status: RunPending, Code: preg.ErrCodeStateUnavailable}
 	}
 	if !found {
@@ -386,6 +392,7 @@ func (s *DispatchService) orderIntentWithOps(ctx context.Context, run Run, ops *
 	default:
 		out, err := ops.ReconcileOrder(ctx, wallet.ReconcileOrderInput{})
 		if err != nil {
+			s.cfg.ReportFailure.Report(ctx, run.RunID, "reconcile_order", preg.ErrCodeStateUnavailable, err)
 			return ExecutionOutcome{Status: RunUnknown, Code: statusCode(err)}
 		}
 		trace := ToolTrace{
@@ -400,6 +407,7 @@ func (s *DispatchService) orderIntentWithOps(ctx context.Context, run Run, ops *
 			},
 		}
 		if err := s.StoreTrace(ctx, run.RunID, trace); err != nil {
+			s.cfg.ReportFailure.Report(ctx, run.RunID, "store_reconciliation_trace", preg.ErrCodeStateUnavailable, err)
 			return ExecutionOutcome{Status: RunUnknown, Code: preg.ErrCodeStateUnavailable}
 		}
 		if out.ActionStatus == walletmodel.ActionStatusReconciled || out.ActionStatus == walletmodel.ActionStatusCompleted {

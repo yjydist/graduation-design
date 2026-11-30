@@ -17,6 +17,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"grad/platform/adapter/fabricauthority"
 	"grad/platform/adapter/fabricregistry"
 	"grad/platform/adapter/gatewayclient"
 	"grad/platform/adapter/password"
@@ -34,6 +35,7 @@ import (
 	"grad/platform/core/ledger"
 	"grad/platform/core/ledger/fabric"
 	"grad/platform/core/ledger/provision"
+	"grad/platform/internal/workbenchmodel"
 	"grad/platform/seed"
 	apigw "grad/platform/service/api/gateway"
 	"grad/platform/service/api/interdomain"
@@ -145,12 +147,13 @@ func StartWorkbench(parent context.Context, configPath string) (*Workbench, erro
 	}
 	grantLedger := fabricregistry.NewGrantLedger(db, dep)
 	delivery := domreg.NewDeliveryService(dao.NewRegistryStore(db), dep.DeploymentID)
-	certifications, err := domreg.SyncCertifications(setup, grantLedger, delivery, dep, cfg.DomainID, rawCerts, time.Now())
+	certifications, err := domreg.SyncCertifications(setup, grantLedger, delivery, dep.DeploymentID, dep.Bootstrap.Root, cfg.DomainID, rawCerts, time.Now())
 	if err != nil {
 		return nil, err
 	}
 	grants, err := domreg.NewGrantOperations(domreg.GrantOperationsConfig{
-		Deployment:     dep,
+		DeploymentID:   dep.DeploymentID,
+		Bootstrap:      dep.Bootstrap,
 		DomainID:       cfg.DomainID,
 		Store:          dao.NewGrantStore(db, dep.DeploymentID, cfg.DomainID),
 		Ledger:         grantLedger,
@@ -223,24 +226,32 @@ func StartWorkbench(parent context.Context, configPath string) (*Workbench, erro
 		}
 	}
 
-	authority := procurement.FabricAuthority{Deployment: dep, Instance: inst}
+	authority := procurement.RegistryAuthority{
+		Registry:       fabricauthority.Registry{Instance: inst},
+		DeploymentID:   dep.DeploymentID,
+		TaskCreator:    dep.Bootstrap.TaskCreator,
+		RootKeyVersion: dep.Bootstrap.Root.KeyVersion,
+	}
 	switch cfg.DomainID {
 	case "A":
 		authority.EligibleServiceIDs = []string{cfg.Actors["PA"].DID}
 		browserProc, err = procurement.NewService(procurement.ServiceConfig{
-			Store:       dao.NewProcurementStore(db, dep.DeploymentID, cfg.DomainID),
-			Deployment:  dep,
-			ReadGrant:   readWorkbenchRecord[registry.Grant](inst, registry.KeyKindGrant),
-			DomainID:    cfg.DomainID,
-			DelegateDID: cfg.Actors["A1"].DID,
-			Actors:      actors,
-			Recipients:  recipients,
-			Management:  mgmt,
-			Grants:      grants,
-			Wallet:      walletCtx,
-			Advisor:     &draftAdvisorAdapter{runner: runnerCfg, delegateDID: cfg.Actors["A1"].DID},
-			Delegator:   &delegateRunnerAdapter{runner: runnerCfg},
-			Peers:       peerClient,
+			Store:          dao.NewProcurementStore(db, dep.DeploymentID, cfg.DomainID),
+			DeploymentID:   dep.DeploymentID,
+			TaskCreatorDID: dep.Bootstrap.TaskCreator.Subject,
+			ResourceID:     dep.Bootstrap.ResourceID,
+			ReadGrant:      readWorkbenchRecord[registry.Grant](inst, registry.KeyKindGrant),
+			DomainID:       cfg.DomainID,
+			DelegateDID:    cfg.Actors["A1"].DID,
+			Actors:         actors,
+			Recipients:     recipients,
+			Management:     mgmt,
+			Grants:         grants,
+			Wallet:         walletCtx,
+			Advisor:        &draftAdvisorAdapter{runner: runnerCfg, delegateDID: cfg.Actors["A1"].DID},
+			Delegator:      &delegateRunnerAdapter{runner: runnerCfg},
+			Peers:          peerClient,
+			ReportFailure:  workbenchRunFailures(slog.With("domain", "A", "worker", "procurement")),
 		})
 		if err != nil {
 			return nil, err
@@ -248,15 +259,16 @@ func StartWorkbench(parent context.Context, configPath string) (*Workbench, erro
 	case "B":
 		authority.EligibleServiceIDs = []string{prepare.BPurchasingAuthorityDID}
 		dispatchSvc, err = dispatch.NewDispatchService(dispatch.DispatchConfig{
-			Store:       dao.NewDispatchStore(db, dep.DeploymentID),
-			Deployment:  dep,
-			DomainID:    cfg.DomainID,
-			DelegateDID: cfg.Actors["A1"].DID,
-			ActorB1:     recipients["B1"],
-			Grants:      grants,
-			Wallet:      walletCtx,
-			Executor:    &executeRunnerAdapter{runner: runnerCfg},
-			Peers:       peerClient,
+			Store:         dao.NewDispatchStore(db, dep.DeploymentID),
+			DeploymentID:  dep.DeploymentID,
+			DomainID:      cfg.DomainID,
+			DelegateDID:   cfg.Actors["A1"].DID,
+			ActorB1:       recipients["B1"],
+			Grants:        grants,
+			Wallet:        walletCtx,
+			Executor:      &executeRunnerAdapter{runner: runnerCfg},
+			Peers:         peerClient,
+			ReportFailure: workbenchRunFailures(slog.With("domain", "B", "worker", "dispatch")),
 		})
 		if err != nil {
 			return nil, err
@@ -376,6 +388,14 @@ func StartWorkbench(parent context.Context, configPath string) (*Workbench, erro
 	return out, nil
 }
 
+// workbenchRunFailures logs resolved attempt faults without backing off other
+// runs in the same worker. The worker reports failed iterations separately.
+func workbenchRunFailures(logger *slog.Logger) workbenchmodel.RunFailureReporter {
+	return func(ctx context.Context, failure workbenchmodel.RunFailure) {
+		logger.WarnContext(ctx, "workbench run attempt failed", "runId", failure.RunID, "stage", failure.Stage, "code", failure.Code)
+	}
+}
+
 // runWorkbenchWorker retries failed iterations with capped exponential backoff.
 func runWorkbenchWorker(ctx context.Context, logger *slog.Logger, run func(context.Context) error) {
 	const interval, maxDelay = time.Second, 30 * time.Second
@@ -388,7 +408,8 @@ func runWorkbenchWorker(ctx context.Context, logger *slog.Logger, run func(conte
 		if err == nil {
 			delay = interval
 		} else {
-			logger.WarnContext(ctx, "workbench background operation failed", "error", err, "retryIn", delay)
+			code := workbenchmodel.FailureCode(err, registry.ErrCodeStateUnavailable)
+			logger.WarnContext(ctx, "workbench background operation failed", "code", code, "retryIn", delay)
 		}
 		select {
 		case <-ctx.Done():

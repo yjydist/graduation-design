@@ -567,6 +567,44 @@ func TestStateProviderFailClosedOnCorruptOrBrokenLinks(t *testing.T) {
 	assert.True(t, registry.HasCode(err, registry.ErrCodeMissingDependency))
 }
 
+func TestOnlineLeaseUsesEstablishedProbeIdentity(t *testing.T) {
+	pool := testutil.OpenMigratedPool(t)
+	ctx := t.Context()
+	fixture := makeTestFixtureSet(t, "lease-identity")
+	point := Point{Number: 2, Hash: registry.Digest([]byte("probe block"))}
+	_, err := pool.Exec(ctx, `INSERT INTO fabric_block(deployment, block_no, hash, parent, data) VALUES($1,$2,$3,$4,$5)`,
+		fixture.dep.DeploymentID, point.Number, point.Hash, registry.Digest([]byte("parent")), []byte("raw"))
+	require.NoError(t, err)
+	identity := registry.Management{MSPID: "CMsp", CertificateSHA256: registry.Digest([]byte("connected probe sender"))}
+	probe := registry.Probe{TxID: registry.Digest([]byte("lease transaction")), Identity: identity}
+	raw, err := json.Marshal(probe)
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `INSERT INTO fabric_version(deployment, key, block_no, tx_index, tx_id, value) VALUES($1,$2,$3,0,$4,$5)`,
+		fixture.dep.DeploymentID, registry.ProbeKey(identity), point.Number, probe.TxID, raw)
+	require.NoError(t, err)
+	started := time.Now()
+	runtime := Online{
+		View:          View{DB: pool, Deployment: fixture.dep},
+		started:       started,
+		probeIdentity: identity,
+		TimeLimit:     time.Minute,
+		ready:         true,
+		attempts:      map[string]time.Time{probe.TxID: started},
+	}
+	// Lease reads remain independent of the connection's enrollment files.
+	err = dao.RunRepeatableReadTx(ctx, pool, func(tx dao.Tx) error {
+		lease, _, err := runtime.lease(ctx, tx, point)
+		if err != nil {
+			return err
+		}
+		assert.Equal(t, probe.TxID, lease.TxID)
+		assert.Equal(t, identity, lease.Identity)
+		assert.Equal(t, point, lease.View)
+		return nil
+	})
+	require.NoError(t, err)
+}
+
 func TestViewFirstVersionCommitAndAppliedVersionValue(t *testing.T) {
 	pool := testutil.OpenMigratedPool(t)
 	ctx := t.Context()

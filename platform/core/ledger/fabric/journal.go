@@ -19,17 +19,13 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"grad/platform/core/dao"
+	"grad/platform/core/ledger"
 	"grad/protocol/registry"
 )
 
 // Outcome records the block coordinate, transaction index, and peer validation code
 // of an original committed Fabric transaction.
-type Outcome struct {
-	ObservedPeer string `json:"observedPeer"`
-	Point
-	Index int    `json:"transactionIndex"`
-	Code  string `json:"validationCode"`
-}
+type Outcome = ledger.CommitEvidence
 
 // Operation records the durable original-txID journal state stored in fabric_operation.
 type Operation struct {
@@ -53,6 +49,18 @@ type Operation struct {
 	SignedAt     *time.Time          `json:"signedAt,omitempty"`
 	BroadcastAt  *time.Time          `json:"firstBroadcastAt,omitempty"`
 	ObservedAt   *time.Time          `json:"firstObservedAt,omitempty"`
+}
+
+// Receipt projects a durable operation onto the fields needed by callers that
+// check its original ledger outcome. A missing operation has no receipt.
+func (op *Operation) Receipt() *ledger.OperationReceipt {
+	if op == nil {
+		return nil
+	}
+	return &ledger.OperationReceipt{
+		Key: op.Key, TxID: op.TxID, Stage: op.Stage, Status: op.Status,
+		FailureCode: op.FailureCode, Commit: op.Commit,
+	}
 }
 
 // Journal persists and recovers idempotent Fabric operations strictly in the fabric_operation table,

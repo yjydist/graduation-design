@@ -2,57 +2,76 @@ package procurement
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"time"
 
 	"grad/platform/core/domain/auth"
 	domreg "grad/platform/core/domain/registry"
-	"grad/platform/core/ledger/fabric"
+	"grad/platform/core/ledger"
 	"grad/protocol"
 	preg "grad/protocol/registry"
 )
 
-// FabricAuthority resolves browser principals and PA eligibility from the deployment's pinned peer.
-type FabricAuthority struct {
-	Deployment         *fabric.Deployment
-	Instance           *fabric.Instance
+// AuthorityRecords exposes the registry facts required for browser authorization.
+// Methods inherit the enclosing read's context and return ledger.ErrRecordNotFound for absence.
+type AuthorityRecords interface {
+	Domain(string) (preg.Domain, error)
+	Certification(string) (preg.Certification, error)
+	Identity(string) (preg.Identity, error)
+}
+
+// AuthorityRegistry opens one registry read scope for an authorization check.
+// The reader is confined to the callback's lifetime.
+type AuthorityRegistry interface {
+	Read(context.Context, func(AuthorityRecords) error) error
+}
+
+// RegistryAuthority verifies browser principals and PA eligibility against the
+// authority rules and pinned bootstrap values for one deployment.
+type RegistryAuthority struct {
+	Registry           AuthorityRegistry
+	DeploymentID       string
+	TaskCreator        preg.TaskAuthority
+	RootKeyVersion     uint64
 	EligibleServiceIDs []string
 }
 
-var _ AuthorityReader = FabricAuthority{}
+var _ AuthorityReader = RegistryAuthority{}
 
-func (a FabricAuthority) VerifyPrincipal(ctx context.Context, principal auth.Principal) error {
+func (a RegistryAuthority) VerifyPrincipal(ctx context.Context, principal auth.Principal) error {
 	if !auth.ValidPrincipal(principal, principal.DomainID) {
 		return principalForbidden()
 	}
-	peer, err := a.Instance.ReadPeer()
-	if err != nil {
-		return err
-	}
-	defer peer.Close()
-	domain, err := fabric.ReadLedgerRecord[preg.Domain](ctx, peer, "domain", principal.DomainID)
+	return a.Registry.Read(ctx, func(records AuthorityRecords) error {
+		return a.verifyPrincipal(records, principal)
+	})
+}
+
+func (a RegistryAuthority) verifyPrincipal(records AuthorityRecords, principal auth.Principal) error {
+	domain, err := records.Domain(principal.DomainID)
 	if err != nil {
 		return authorityReadError(err)
 	}
-	if domain.ID != principal.DomainID || domain.DeploymentID != a.Deployment.DeploymentID ||
+	if domain.ID != principal.DomainID || domain.DeploymentID != a.DeploymentID ||
 		domain.Status != preg.Active || domain.Certification == "" {
 		return principalForbidden()
 	}
-	cert, err := fabric.ReadLedgerRecord[preg.Certification](ctx, peer, "certification", domain.Certification)
+	cert, err := records.Certification(domain.Certification)
 	if err != nil {
 		return authorityReadError(err)
 	}
-	if cert.DeploymentID != a.Deployment.DeploymentID || cert.ID != domain.Certification || cert.Domain != domain.ID ||
-		cert.Status != preg.Active || cert.RootKeyVersion != a.Deployment.Bootstrap.Root.KeyVersion ||
+	if cert.DeploymentID != a.DeploymentID || cert.ID != domain.Certification || cert.Domain != domain.ID ||
+		cert.Status != preg.Active || cert.RootKeyVersion != a.RootKeyVersion ||
 		!cert.Interval.Current(time.Now(), preg.PeerTimeWindow+preg.ClockError) {
 		return principalForbidden()
 	}
-	domainIdentity, err := fabric.ReadLedgerRecord[preg.Identity](ctx, peer, "identity", domain.DID)
+	domainIdentity, err := records.Identity(domain.DID)
 	if err != nil {
 		return authorityReadError(err)
 	}
-	if !identityMatches(domainIdentity, a.Deployment.DeploymentID, domain.ID, domain.DID, domain.Admin) || domainIdentity.Kind != preg.EntityDomain {
+	if !identityMatches(domainIdentity, a.DeploymentID, domain.ID, domain.DID, domain.Admin) || domainIdentity.Kind != preg.EntityDomain {
 		return principalForbidden()
 	}
 	if principal.Role == auth.RoleAdmin || principal.Role == auth.RoleAuditor {
@@ -61,14 +80,14 @@ func (a FabricAuthority) VerifyPrincipal(ctx context.Context, principal auth.Pri
 		}
 		return principalForbidden()
 	}
-	id, err := fabric.ReadLedgerRecord[preg.Identity](ctx, peer, "identity", principal.SubjectID)
+	id, err := records.Identity(principal.SubjectID)
 	if err != nil {
 		return authorityReadError(err)
 	}
-	if !identityMatches(id, a.Deployment.DeploymentID, domain.ID, principal.SubjectID, principal.Management) {
+	if !identityMatches(id, a.DeploymentID, domain.ID, principal.SubjectID, principal.Management) {
 		return principalForbidden()
 	}
-	buyer := a.Deployment.Bootstrap.TaskCreator
+	buyer := a.TaskCreator
 	if principal.Role == auth.RoleBuyer && id.Kind == preg.EntityUser && buyer.Domain == domain.ID && buyer.Subject == id.ID && buyer.Management == id.Management {
 		return nil
 	}
@@ -81,7 +100,7 @@ func identityMatches(id preg.Identity, deploymentID, domainID, subjectID string,
 }
 
 func authorityReadError(err error) error {
-	if fabric.IsMissingRecord(err) {
+	if errors.Is(err, ledger.ErrRecordNotFound) {
 		return principalForbidden()
 	}
 	return err
@@ -91,19 +110,24 @@ func principalForbidden() error {
 	return preg.NewError(preg.ErrCodeIdentityManagementForbidden, "local principal inactive or does not match registry")
 }
 
-func (a FabricAuthority) ReadPurchasingAuthority(ctx context.Context, principal auth.Principal) (PurchasingAuthority, error) {
+func (a RegistryAuthority) ReadPurchasingAuthority(ctx context.Context, principal auth.Principal) (PurchasingAuthority, error) {
 	var view PurchasingAuthority
-	peer, err := a.Instance.ReadPeer()
-	if err != nil {
-		return view, err
-	}
-	defer peer.Close()
-	domain, err := fabric.ReadLedgerRecord[preg.Domain](ctx, peer, "domain", principal.DomainID)
+	err := a.Registry.Read(ctx, func(records AuthorityRecords) error {
+		var err error
+		view, err = a.readPurchasingAuthority(records, principal)
+		return err
+	})
+	return view, err
+}
+
+func (a RegistryAuthority) readPurchasingAuthority(records AuthorityRecords, principal auth.Principal) (PurchasingAuthority, error) {
+	var view PurchasingAuthority
+	domain, err := records.Domain(principal.DomainID)
 	if err != nil {
 		return view, authorityReadError(err)
 	}
 	if principal.Role != auth.RoleAdmin || domain.ID != principal.DomainID || domain.DID != principal.SubjectID ||
-		domain.DeploymentID != a.Deployment.DeploymentID || domain.Status != preg.Active || domain.Admin != principal.Management {
+		domain.DeploymentID != a.DeploymentID || domain.Status != preg.Active || domain.Admin != principal.Management {
 		return view, principalForbidden()
 	}
 	view.DomainID = domain.ID
@@ -118,7 +142,7 @@ func (a FabricAuthority) ReadPurchasingAuthority(ctx context.Context, principal 
 		if candidate == "" {
 			continue
 		}
-		if err := a.checkPurchasingAuthority(ctx, peer, principal, candidate); err != nil {
+		if err := a.checkPurchasingAuthority(records, principal, candidate); err != nil {
 			if preg.HasCode(err, preg.ErrCodePurchasingAuthorityInvalid) {
 				continue
 			}
@@ -129,24 +153,21 @@ func (a FabricAuthority) ReadPurchasingAuthority(ctx context.Context, principal 
 	return view, nil
 }
 
-func (a FabricAuthority) CheckPurchasingAuthority(ctx context.Context, principal auth.Principal, subject string) error {
+func (a RegistryAuthority) CheckPurchasingAuthority(ctx context.Context, principal auth.Principal, subject string) error {
 	if principal.Role != auth.RoleAdmin {
 		return principalForbidden()
 	}
-	peer, err := a.Instance.ReadPeer()
-	if err != nil {
-		return err
-	}
-	defer peer.Close()
-	return a.checkPurchasingAuthority(ctx, peer, principal, subject)
+	return a.Registry.Read(ctx, func(records AuthorityRecords) error {
+		return a.checkPurchasingAuthority(records, principal, subject)
+	})
 }
 
-func (a FabricAuthority) checkPurchasingAuthority(ctx context.Context, peer *fabric.PeerClient, principal auth.Principal, subject string) error {
-	id, err := fabric.ReadLedgerRecord[preg.Identity](ctx, peer, "identity", subject)
-	if err != nil && !fabric.IsMissingRecord(err) {
+func (a RegistryAuthority) checkPurchasingAuthority(records AuthorityRecords, principal auth.Principal, subject string) error {
+	id, err := records.Identity(subject)
+	if err != nil && !errors.Is(err, ledger.ErrRecordNotFound) {
 		return err
 	}
-	if !identityMatches(id, a.Deployment.DeploymentID, principal.DomainID, subject, id.Management) || id.Kind != preg.EntityService ||
+	if !identityMatches(id, a.DeploymentID, principal.DomainID, subject, id.Management) || id.Kind != preg.EntityService ||
 		!id.Management.Valid() || id.Management.MSPID != principal.DomainID+"Msp" {
 		return preg.Reject(preg.ErrCodePurchasingAuthorityInvalid)
 	}

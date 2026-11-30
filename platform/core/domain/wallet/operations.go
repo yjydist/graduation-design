@@ -175,7 +175,7 @@ func (w *WalletContext) InspectWallet(ctx context.Context, in InspectWalletInput
 		signer, ok := w.signers[in.Actor]
 		if !ok {
 			w.mu.Unlock()
-			return InspectWalletOutput{}, fmt.Errorf("unknown actor %q in wallet", in.Actor)
+			return InspectWalletOutput{}, registry.NewError(protocol.ErrCodeInvalidSchema, "unknown wallet actor")
 		}
 		actorDID = signer.DID
 		out.DID = signer.DID
@@ -222,7 +222,10 @@ func (w *WalletContext) InspectWallet(ctx context.Context, in InspectWalletInput
 	})
 
 	actions, err := w.repo.ListClientActions(ctx, actorDID, in.TaskID)
-	if err == nil && len(actions) > 0 {
+	if err != nil {
+		return InspectWalletOutput{}, registry.WrapError(protocol.ErrCodeStateUnavailable, "read wallet intents", err)
+	}
+	if len(actions) > 0 {
 		out.ClientActions = make([]ClientActionView, len(actions))
 		for i, a := range actions {
 			out.ClientActions[i] = clientActionView(a)
@@ -233,17 +236,11 @@ func (w *WalletContext) InspectWallet(ctx context.Context, in InspectWalletInput
 
 // DelegateGrant signs and optionally anchors a narrowed child delegation grant.
 func (w *WalletContext) DelegateGrant(ctx context.Context, in DelegateGrantInput) (DelegateGrantOutput, error) {
-	if in.IssuerActor == "" {
-		return DelegateGrantOutput{}, errors.New("issuerActor is required")
+	if in.IssuerActor == "" || in.ParentGrantID == "" {
+		return DelegateGrantOutput{}, registry.NewError(protocol.ErrCodeInvalidSchema, "issuerActor and parentGrantId are required")
 	}
-	if in.ParentGrantID == "" {
-		return DelegateGrantOutput{}, errors.New("parentGrantId is required")
-	}
-	if in.MaxAmountMinor <= 0 {
-		return DelegateGrantOutput{}, errors.New("maxAmountMinor must be > 0")
-	}
-	if in.RemainingDepth < 0 {
-		return DelegateGrantOutput{}, errors.New("remainingDepth must be >= 0")
+	if err := validateGrantTerms(in.MaxAmountMinor, in.RemainingDepth, in.ExpiresInSeconds); err != nil {
+		return DelegateGrantOutput{}, err
 	}
 
 	var recipient *GrantRecipient
@@ -262,7 +259,7 @@ func (w *WalletContext) DelegateGrant(ctx context.Context, in DelegateGrantInput
 	issuer, ok := w.signers[in.IssuerActor]
 	if !ok {
 		w.mu.Unlock()
-		return DelegateGrantOutput{}, fmt.Errorf("unknown issuerActor %q", in.IssuerActor)
+		return DelegateGrantOutput{}, registry.NewError(protocol.ErrCodeInvalidSchema, "unknown issuerActor")
 	}
 	parent, err := w.findGrantLocked(issuer.DID, in.ParentGrantID, in.TaskID, in.AuthorizationMode)
 	if err != nil {
@@ -280,7 +277,7 @@ func (w *WalletContext) DelegateGrant(ctx context.Context, in DelegateGrantInput
 	signed, err := w.signChildGrantLocked(issuer, parent, granteeSigner, subjectDID, in.GrantID, in.TaskID, in.AuthorizationMode, in.MaxAmountMinor, in.RemainingDepth, in.ExpiresInSeconds)
 	if err != nil {
 		w.mu.Unlock()
-		return DelegateGrantOutput{}, errors.New(w.SanitizeString(err.Error()))
+		return DelegateGrantOutput{}, err
 	}
 	parentID := parent.Claims.ID
 	anchorHook := w.cfg.AnchorChildFunc
@@ -351,17 +348,17 @@ func (w *WalletContext) DelegateGrant(ctx context.Context, in DelegateGrantInput
 // ReplaceGrant atomically revokes an old child grant and issues/delivers a narrowed replacement to a new delegate.
 func (w *WalletContext) ReplaceGrant(ctx context.Context, in ReplaceGrantInput) (ReplaceGrantOutput, error) {
 	if in.IssuerActor == "" || in.OldGrantID == "" {
-		return ReplaceGrantOutput{}, errors.New("issuerActor and oldGrantId are required")
+		return ReplaceGrantOutput{}, registry.NewError(protocol.ErrCodeInvalidSchema, "issuerActor and oldGrantId are required")
 	}
-	if in.MaxAmountMinor <= 0 || in.RemainingDepth < 0 {
-		return ReplaceGrantOutput{}, registry.NewError(protocol.ErrCodeInvalidSchema, "maxAmountMinor must be positive and remainingDepth must be nonnegative")
+	if err := validateGrantTerms(in.MaxAmountMinor, in.RemainingDepth, in.ExpiresInSeconds); err != nil {
+		return ReplaceGrantOutput{}, err
 	}
 
 	w.mu.Lock()
 	issuer, ok := w.signers[in.IssuerActor]
 	if !ok {
 		w.mu.Unlock()
-		return ReplaceGrantOutput{}, fmt.Errorf("unknown issuerActor %q", in.IssuerActor)
+		return ReplaceGrantOutput{}, registry.NewError(protocol.ErrCodeInvalidSchema, "unknown issuerActor")
 	}
 	oldBundle, err := w.findGrantLocked("", in.OldGrantID, "", "")
 	if err != nil {
@@ -370,7 +367,7 @@ func (w *WalletContext) ReplaceGrant(ctx context.Context, in ReplaceGrantInput) 
 	}
 	if oldBundle.Claims.Issuer != issuer.DID {
 		w.mu.Unlock()
-		return ReplaceGrantOutput{}, fmt.Errorf("old grant %q was issued by %q, not %q", in.OldGrantID, oldBundle.Claims.Issuer, issuer.DID)
+		return ReplaceGrantOutput{}, registry.NewError(protocol.ErrCodeBindingMismatch, "replacement issuer does not own the old grant")
 	}
 	if oldBundle.Replaced {
 		w.mu.Unlock()
@@ -395,10 +392,16 @@ func (w *WalletContext) ReplaceGrant(ctx context.Context, in ReplaceGrantInput) 
 		oldRev = 1
 	}
 	oldDigest := oldBundle.Digest
-	signed, err := w.signChildGrantLocked(issuer, parent, granteeSigner, subjectDID, in.NewGrantID, oldBundle.Claims.TaskID, oldBundle.Claims.AuthorizationMode, in.MaxAmountMinor, in.RemainingDepth, in.ExpiresInSeconds)
+	replacementID := in.NewGrantID
+	if replacementID == "" {
+		// An old grant can only be replaced once. Keep its default successor ID
+		// stable across retries, even when the first response was lost.
+		replacementID = registry.Digest([]byte(w.cfg.DeploymentID + "/replace-grant/" + in.OldGrantID))
+	}
+	signed, err := w.signChildGrantLocked(issuer, parent, granteeSigner, subjectDID, replacementID, oldBundle.Claims.TaskID, oldBundle.Claims.AuthorizationMode, in.MaxAmountMinor, in.RemainingDepth, in.ExpiresInSeconds)
 	if err != nil {
 		w.mu.Unlock()
-		return ReplaceGrantOutput{}, errors.New(w.SanitizeString(err.Error()))
+		return ReplaceGrantOutput{}, err
 	}
 	replaceHook := w.cfg.ReplaceGrantFunc
 	w.mu.Unlock()
@@ -407,21 +410,29 @@ func (w *WalletContext) ReplaceGrant(ctx context.Context, in ReplaceGrantInput) 
 	note := "replaced locally with isolated actor key"
 	if replaceHook != nil {
 		res, err := replaceHook(ctx, ReplaceGrantRequest{
-			OldGrantID:       in.OldGrantID,
-			OldGrantRevision: oldRev,
-			OldGrantDigest:   oldDigest,
-			NewClaims:        signed.claims,
-			NewRawGrantJWS:   signed.rawJWS,
-			NewGrantDigest:   signed.digest,
-			IssuerActor:      in.IssuerActor,
-			NewGranteeDID:    subjectDID,
-			Reason:           in.Reason,
+			OldGrantID:               in.OldGrantID,
+			OldGrantRevision:         oldRev,
+			OldGrantDigest:           oldDigest,
+			NewClaims:                signed.claims,
+			NewRawGrantJWS:           signed.rawJWS,
+			NewGrantDigest:           signed.digest,
+			IssuerActor:              in.IssuerActor,
+			NewGranteeDID:            subjectDID,
+			RequestedLifetimeSeconds: in.ExpiresInSeconds,
+			Reason:                   in.Reason,
 		})
 		if err != nil {
-			return ReplaceGrantOutput{}, fmt.Errorf("replace grant on registry: %s", w.SanitizeString(err.Error()))
+			if code := registry.CodeOf(err); code != "" {
+				return ReplaceGrantOutput{}, registry.NewError(code, "replace grant on registry failed")
+			}
+			return ReplaceGrantOutput{}, registry.NewError(protocol.ErrCodeStateUnavailable, "replace grant on registry failed")
 		}
 		if res != nil {
 			anchored = res.Anchored
+			if replacement := res.Replacement; replacement != nil {
+				signed.claims, signed.rawJWS, signed.digest = replacement.Claims, replacement.Raw, replacement.Digest
+				signed.chain[len(signed.chain)-1] = replacement.Raw
+			}
 			if len(res.TrustPaths) > 0 {
 				signed.trustPaths = slices.Clone(res.TrustPaths)
 			}
@@ -984,7 +995,7 @@ func (w *WalletContext) resolveSubjectLocked(subjectActor, subjectDID string) (s
 	if subjectActor != "" {
 		s, ok := w.signers[subjectActor]
 		if !ok {
-			return "", nil, fmt.Errorf("unknown subjectActor %q", subjectActor)
+			return "", nil, registry.NewError(protocol.ErrCodeInvalidSchema, "unknown subjectActor")
 		}
 		granteeSigner = s
 		if subjectDID == "" {
@@ -999,9 +1010,16 @@ func (w *WalletContext) resolveSubjectLocked(subjectActor, subjectDID string) (s
 		}
 	}
 	if subjectDID == "" {
-		return "", nil, errors.New("subjectDid or subjectActor is required")
+		return "", nil, registry.NewError(protocol.ErrCodeInvalidSchema, "subjectDid or subjectActor is required")
 	}
 	return subjectDID, granteeSigner, nil
+}
+
+func validateGrantTerms(amount int64, depth int, lifetime int64) error {
+	if amount <= 0 || depth < 0 || lifetime < 0 {
+		return registry.NewError(protocol.ErrCodeInvalidSchema, "invalid delegation amount, depth or duration")
+	}
+	return nil
 }
 
 type signedChildGrant struct {
@@ -1024,10 +1042,10 @@ func (w *WalletContext) signChildGrantLocked(
 	expiresInSeconds int64,
 ) (*signedChildGrant, error) {
 	if remainingDepth < 0 || remainingDepth >= int(parent.Claims.RemainingDepth) {
-		return nil, fmt.Errorf("remainingDepth %d must be non-negative and strictly less than parent %s remainingDepth %d", remainingDepth, parent.Claims.ID, parent.Claims.RemainingDepth)
+		return nil, registry.NewError(protocol.ErrCodeDelegationExpansion, "remainingDepth must be less than the parent depth")
 	}
 	if maxAmountMinor > parent.Claims.MaxAmountMinor {
-		return nil, fmt.Errorf("maxAmountMinor %d exceeds parent %s ceiling %d", maxAmountMinor, parent.Claims.ID, parent.Claims.MaxAmountMinor)
+		return nil, registry.NewError(protocol.ErrCodeDelegationExpansion, "maxAmountMinor exceeds the parent ceiling")
 	}
 	granteeKeyVersion := uint64(1)
 	granteeCredentialID := "cred:" + subjectDID
@@ -1041,13 +1059,13 @@ func (w *WalletContext) signChildGrantLocked(
 		taskID = parent.Claims.TaskID
 	}
 	if taskID != parent.Claims.TaskID {
-		return nil, fmt.Errorf("taskId %q does not match parent taskId %q", taskID, parent.Claims.TaskID)
+		return nil, registry.NewError(protocol.ErrCodeBindingMismatch, "taskId differs from parent")
 	}
 	if mode == "" {
 		mode = parent.Claims.AuthorizationMode
 	}
 	if mode != parent.Claims.AuthorizationMode {
-		return nil, fmt.Errorf("authorizationMode %q does not match parent mode %q", mode, parent.Claims.AuthorizationMode)
+		return nil, registry.NewError(protocol.ErrCodeBindingMismatch, "authorizationMode differs from parent")
 	}
 	if childID == "" {
 		childID = fmt.Sprintf("G-%s-%s", taskID, randomHex(4))
@@ -1058,11 +1076,11 @@ func (w *WalletContext) signChildGrantLocked(
 		nbf = max(parent.Claims.NBF, now-5)
 	}
 	exp := parent.Claims.EXP
-	if expiresInSeconds > 0 && now+expiresInSeconds < exp {
+	if expiresInSeconds > 0 && expiresInSeconds < exp-now {
 		exp = now + expiresInSeconds
 	}
 	if exp <= nbf {
-		return nil, errors.New("child grant expiration window is empty")
+		return nil, registry.NewError(protocol.ErrCodeGrantExpired, "child grant expiration window is empty")
 	}
 
 	parentIDCopy := parent.Claims.ID
@@ -1101,7 +1119,10 @@ func (w *WalletContext) signChildGrantLocked(
 	}
 	rawJWS, digest, err := protocol.SignGrant(issuer.PrivateKey, issuer.KeyID, &claims)
 	if err != nil {
-		return nil, fmt.Errorf("sign child grant: %w", err)
+		if code := registry.CodeOf(err); code != "" {
+			return nil, registry.NewError(code, "unable to sign child grant")
+		}
+		return nil, registry.NewError(protocol.ErrCodeStateUnavailable, "unable to sign child grant")
 	}
 	return &signedChildGrant{
 		claims:     claims,

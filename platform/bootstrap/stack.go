@@ -296,6 +296,21 @@ func assembleGatewayStack(
 	cfg stackOptions,
 	stopState func(),
 ) (*Stack, error) {
+	pol := cfg.policyBundle
+	serviceDID := f.Identities["C"].ID
+	if pol == nil {
+		files, digest, err := policy.BuildDefaultBundle(d.DeploymentID, serviceDID, policy.DefaultPolicyVersion, d.Bootstrap.Root, nil)
+		if err != nil {
+			return nil, err
+		}
+		pol, err = policy.VerifyAndLoadBundle(ctx, files, d.DeploymentID, serviceDID, d.Bootstrap.Root, digest)
+		if err != nil {
+			return nil, err
+		}
+	} else if err := pol.ValidateBinding(d.DeploymentID, serviceDID, d.Bootstrap.Root); err != nil {
+		return nil, err
+	}
+
 	didSrv, resolver, err := StartRegistryDIDResolver(inst, d)
 	if err != nil {
 		return nil, err
@@ -303,20 +318,6 @@ func assembleGatewayStack(
 	cleanup := []func(){func() { _ = didSrv.Close() }}
 	if stopState != nil {
 		cleanup = append([]func(){stopState}, cleanup...)
-	}
-
-	pol := cfg.policyBundle
-	if pol == nil {
-		files, digest, err := policy.BuildDefaultBundle(d.DeploymentID, f.Identities["C"].ID, policy.DefaultPolicyVersion, d.Bootstrap.Root, nil)
-		if err != nil {
-			_ = didSrv.Close()
-			return nil, err
-		}
-		pol, err = policy.VerifyAndLoadBundle(ctx, files, d.DeploymentID, f.Identities["C"].ID, d.Bootstrap.Root, digest)
-		if err != nil {
-			_ = didSrv.Close()
-			return nil, err
-		}
 	}
 
 	auditors := cfg.auditorDIDs
@@ -335,7 +336,7 @@ func assembleGatewayStack(
 		AuditorDIDs:    auditors,
 		VerifierID:     auditors[0],
 		DeploymentID:   d.DeploymentID,
-		ServiceDID:     f.Identities["C"].ID,
+		ServiceDID:     serviceDID,
 		Audience:       defaultAudience,
 		SupplierID:     defaultSupplierID,
 		NowFn:          cfg.nowFn,

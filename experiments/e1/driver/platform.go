@@ -7,16 +7,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	platformseed "grad/platform/seed"
+	"math"
 	"os"
 	"os/exec"
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
 	"grad/platform/core/ledger"
 	"grad/platform/core/ledger/fabric"
+	platformseed "grad/platform/seed"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
@@ -197,26 +196,28 @@ func (e *e1Trial) waitApplied(block uint64) error {
 }
 
 func (e *e1Trial) rawAt(kind, id string, block uint64) ([]byte, error) {
-	var raw []byte
-	err := e.db.QueryRow(e.ctx, `SELECT value FROM fabric_version WHERE deployment=$1 AND key=$2 AND block_no<=$3 ORDER BY block_no DESC,tx_index DESC LIMIT 1`,
-		e.d.DeploymentID, registry.Key(kind, id), block).Scan(&raw)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
+	view := fabric.View{DB: e.db, Deployment: e.dep}
+	version, err := view.ReadAppliedVersion(e.ctx, registry.Key(kind, id), block)
+	if err != nil || version == nil || version.Deleted {
+		return nil, err
 	}
-	return raw, err
+	return version.Value, nil
 }
 
 func currentRecord[T any](e *e1Trial, kind, id string) (T, error) {
 	var value T
-	var raw []byte
-	if err := e.db.QueryRow(e.ctx, `SELECT value FROM fabric_current WHERE deployment=$1 AND key=$2`, e.d.DeploymentID, registry.Key(kind, id)).Scan(&raw); err != nil {
+	raw, err := e.rawAt(kind, id, math.MaxUint64)
+	if err != nil {
 		return value, err
+	}
+	if raw == nil {
+		return value, ledger.ErrRecordNotFound
 	}
 	return value, json.Unmarshal(raw, &value)
 }
 
 func (e *e1Trial) absent(kind, id string) error {
-	if _, err := currentRecord[json.RawMessage](e, kind, id); errors.Is(err, pgx.ErrNoRows) {
+	if _, err := currentRecord[json.RawMessage](e, kind, id); errors.Is(err, ledger.ErrRecordNotFound) {
 		return nil
 	}
 	return fmt.Errorf("expected %s/%s absent from the Fabric view", kind, id)

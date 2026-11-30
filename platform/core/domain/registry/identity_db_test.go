@@ -22,7 +22,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"grad/platform/core/dao"
-	"grad/platform/core/ledger/fabric"
+	"grad/platform/core/ledger"
 	"grad/platform/internal/testutil"
 	"grad/protocol"
 	preg "grad/protocol/registry"
@@ -163,7 +163,7 @@ func TestRegistrationChallengeDualProofFlow(t *testing.T) {
 	opID := ManagementOperationID(depID, caller, "RegisterIdentity", opKey)
 	lostConfirmation := errors.New("registration response lost")
 	err = rc.AcceptRegistrationBundle(ctx, opKey, caller, validBundle, "AMsp", []*x509.Certificate{mgmtCert}, docBytes, now.Unix(),
-		func(attempt context.Context, key string) (*fabric.Operation, error) {
+		func(attempt context.Context, key string) (*ledger.OperationReceipt, error) {
 			assert.Equal(t, opID, key)
 			// Another transaction can lock the challenge while submission is in flight.
 			var challengeID string
@@ -178,9 +178,9 @@ func TestRegistrationChallengeDualProofFlow(t *testing.T) {
 	require.ErrorIs(t, err, lostConfirmation)
 	checkNotConsumed()
 
-	err = rc.AcceptRegistrationBundle(ctx, opKey, caller, validBundle, "AMsp", []*x509.Certificate{mgmtCert}, docBytes, now.Unix()+61, func(_ context.Context, key string) (*fabric.Operation, error) {
+	err = rc.AcceptRegistrationBundle(ctx, opKey, caller, validBundle, "AMsp", []*x509.Certificate{mgmtCert}, docBytes, now.Unix()+61, func(_ context.Context, key string) (*ledger.OperationReceipt, error) {
 		require.Equal(t, opID, key)
-		return &fabric.Operation{Key: key, Status: "CONFIRMED",
+		return &ledger.OperationReceipt{Key: key, Status: "CONFIRMED",
 			TxID:   preg.Digest([]byte("tx-" + opID)),
 			Commit: testCommit(42, preg.Digest([]byte("block-42")), "VALID"),
 		}, nil

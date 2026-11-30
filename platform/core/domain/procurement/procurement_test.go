@@ -1,7 +1,9 @@
 package procurement
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -197,4 +199,64 @@ func TestApplyControlResultAndAppendStep(t *testing.T) {
 	require.Equal(t, uint64(3), run.GrantRevision)
 	require.Equal(t, preg.Active, run.GrantStatus)
 	require.Equal(t, []string{"suspend"}, run.AllowedActions)
+}
+
+func TestProcessPendingReportsStageFailureAndPreservesRetry(t *testing.T) {
+	t.Parallel()
+	store := &stageFailureStore{run: Run{
+		RunID: "run", Stage: StageRoot, Status: RunPending,
+		Task: Draft{Mode: preg.RP, ExpiresAt: time.Now().Add(time.Hour).Unix()},
+	}}
+	peer := &rootRequestFailure{err: errors.New("private remote error detail")}
+	var reported []workbenchmodel.RunFailure
+	svc, err := NewService(ServiceConfig{
+		Store: store, DeploymentID: "deployment", DomainID: "A", Peers: peer,
+		ReportFailure: func(_ context.Context, failure workbenchmodel.RunFailure) {
+			reported = append(reported, failure)
+		},
+	})
+	require.NoError(t, err)
+
+	require.NoError(t, svc.ProcessPending(t.Context()))
+	require.Equal(t, []workbenchmodel.RunFailure{{RunID: "run", Stage: StageRoot, Code: preg.ErrCodeStateUnavailable}}, reported)
+	require.Equal(t, RunPending, store.run.Status)
+	require.Equal(t, preg.ErrCodeStateUnavailable, store.run.Steps[0].Code)
+	peer.err = nil
+	require.NoError(t, svc.ProcessPending(t.Context()))
+	require.Equal(t, 2, peer.calls)
+	require.Len(t, reported, 1)
+	require.Equal(t, RunPending, store.run.Status)
+}
+
+type rootRequestFailure struct {
+	PeerClient
+	err   error
+	calls int
+}
+
+func (p *rootRequestFailure) RequestRoot(context.Context, RootGrantRequest) (RootGrantResponse, error) {
+	p.calls++
+	return RootGrantResponse{}, p.err
+}
+
+type stageFailureStore struct {
+	RunStore
+	run Run
+}
+
+func (s *stageFailureStore) PendingRuns(context.Context) ([]workbenchmodel.RunKey, error) {
+	return []workbenchmodel.RunKey{{ID: s.run.RunID, Owner: "buyer"}}, nil
+}
+
+func (s *stageFailureStore) ClaimRun(context.Context, string, string, bool, time.Duration) (Run, string, error) {
+	return s.run, "lease", nil
+}
+
+func (s *stageFailureStore) SaveRun(_ context.Context, _, _ string, run Run) error {
+	s.run = run
+	return nil
+}
+
+func (*stageFailureStore) PendingControls(context.Context) ([]workbenchmodel.Control, error) {
+	return nil, nil
 }

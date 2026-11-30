@@ -11,7 +11,7 @@ import (
 	"errors"
 	"time"
 
-	"grad/platform/core/ledger/fabric"
+	"grad/platform/core/ledger"
 	"grad/platform/internal/registrymodel"
 	"grad/protocol"
 	preg "grad/protocol/registry"
@@ -122,7 +122,7 @@ func (rc *RegistrationCoordinator) AcceptRegistrationBundle(
 	authorizedCerts []*x509.Certificate,
 	didDocBytes []byte,
 	now int64,
-	submitFn func(context.Context, string) (*fabric.Operation, error),
+	submitFn func(context.Context, string) (*ledger.OperationReceipt, error),
 ) error {
 	if rc == nil || rc.store == nil {
 		return preg.NewError(preg.ErrCodeStateUnavailable, "registration store not configured")
@@ -181,7 +181,7 @@ func (rc *RegistrationCoordinator) AcceptRegistrationBundle(
 	attempt, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	res, err := submitFn(attempt, operationID)
-	if err == nil && (res == nil || res.Key != operationID || res.Status != "CONFIRMED" || !hasValidCommit(res.TxID, res.Commit)) {
+	if err == nil && (!res.Confirmed() || res.Key != operationID || !hasValidCommit(res.TxID, res.Commit)) {
 		err = preg.NewError(preg.ErrCodeStateUnavailable, "confirmed registration transaction evidence required")
 	}
 	if err != nil {

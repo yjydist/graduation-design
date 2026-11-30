@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,12 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"time"
-
-	cb "github.com/hyperledger/fabric-protos-go-apiv2/common"
-	"github.com/hyperledger/fabric-protos-go-apiv2/ledger/rwset"
-	"github.com/hyperledger/fabric-protos-go-apiv2/ledger/rwset/kvrwset"
-	pb "github.com/hyperledger/fabric-protos-go-apiv2/peer"
-	"google.golang.org/protobuf/proto"
 
 	"grad/experiments/harness"
 	"grad/platform/core/ledger/fabric"
@@ -141,122 +134,57 @@ func (e *e1Trial) copyRunMaterials() error {
 }
 
 func (e *e1Trial) exportBlocks(ctx context.Context) (err error) {
-	rows, err := e.db.Query(ctx, `SELECT block_no,hash,parent,data FROM fabric_block WHERE deployment=$1 ORDER BY block_no`, e.d.DeploymentID)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
 	index, err := os.Create(filepath.Join(e.dir, "blocks.jsonl"))
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, index.Close()) }()
 	enc := json.NewEncoder(index)
-	for rows.Next() {
-		var p fabric.Point
-		var parent string
-		var raw []byte
-		if err := rows.Scan(&p.Number, &p.Hash, &parent, &raw); err != nil {
-			return err
-		}
-		var block cb.Block
-		if err := proto.Unmarshal(raw, &block); err != nil {
-			return err
-		}
-		if block.Header == nil || block.Header.Number != p.Number || hex.EncodeToString(block.Header.PreviousHash) != parent {
-			return fmt.Errorf("stored block %d differs from view index", p.Number)
-		}
-		txs, err := blockTransactions(&block)
+	view := fabric.View{DB: e.db, Deployment: e.dep}
+	for applied, err := range view.ListAppliedBlocks(ctx, 0) {
 		if err != nil {
-			return fmt.Errorf("block %d transactions: %w", p.Number, err)
-		}
-		path := fmt.Sprintf("blocks/%06d.pb", p.Number)
-		if err := writePublicFile(filepath.Join(e.dir, path), raw); err != nil {
 			return err
 		}
-		if err := enc.Encode(map[string]any{"point": p, "parentHash": parent, "raw": path, "transactions": txs}); err != nil {
+		block := applied.Block
+		txs, err := blockTransactions(block)
+		if err != nil {
+			return fmt.Errorf("block %d transactions: %w", block.Number, err)
+		}
+		path := fmt.Sprintf("blocks/%06d.pb", block.Number)
+		if err := writePublicFile(filepath.Join(e.dir, path), applied.Raw); err != nil {
+			return err
+		}
+		if err := enc.Encode(map[string]any{"point": block.Point, "parentHash": block.Parent, "raw": path, "transactions": txs}); err != nil {
 			return err
 		}
 	}
-	return rows.Err()
+	return nil
 }
 
-func blockTransactions(block *cb.Block) ([]map[string]any, error) {
-	var result []map[string]any
-	if block.Data == nil {
-		return result, nil
-	}
-	var codes []byte
-	if metadata := block.Metadata.GetMetadata(); len(metadata) > int(cb.BlockMetadataIndex_TRANSACTIONS_FILTER) {
-		codes = metadata[cb.BlockMetadataIndex_TRANSACTIONS_FILTER]
-	}
-	for i, data := range block.Data.Data {
-		var envelope cb.Envelope
-		var payload cb.Payload
-		var header cb.ChannelHeader
-		if err := proto.Unmarshal(data, &envelope); err != nil {
-			return nil, err
-		}
-		if err := proto.Unmarshal(envelope.Payload, &payload); err != nil {
-			return nil, err
-		}
-		if err := proto.Unmarshal(payload.Header.GetChannelHeader(), &header); err != nil {
-			return nil, err
-		}
-		if header.TxId == "" {
+type blockTransactionEvidence struct {
+	Index          int      `json:"index"`
+	TxID           string   `json:"txId"`
+	ValidationCode string   `json:"validationCode"`
+	WriteKeys      []string `json:"writeKeys"`
+}
+
+func blockTransactions(block *fabric.Block) ([]blockTransactionEvidence, error) {
+	var transactions []blockTransactionEvidence
+	for _, tx := range block.Transactions {
+		if tx.ID == "" {
 			continue
 		}
-		if i >= len(codes) {
-			return nil, fmt.Errorf("missing validation code at index %d", i)
+		writes, err := tx.ProposedRegistryWrites()
+		if err != nil {
+			return nil, err
 		}
 		var keys []string
-		if cb.HeaderType(header.Type) == cb.HeaderType_ENDORSER_TRANSACTION {
-			var err error
-			keys, err = registryWriteKeys(payload.Data)
-			if err != nil {
-				return nil, err
-			}
+		for _, write := range writes {
+			keys = append(keys, write.Key)
 		}
-		result = append(result, map[string]any{"index": i, "txId": header.TxId, "validationCode": pb.TxValidationCode(codes[i]).String(), "writeKeys": keys})
+		transactions = append(transactions, blockTransactionEvidence{
+			Index: tx.Index, TxID: tx.ID, ValidationCode: tx.ValidationCode, WriteKeys: keys,
+		})
 	}
-	return result, nil
-}
-
-func registryWriteKeys(data []byte) ([]string, error) {
-	var tx pb.Transaction
-	if err := proto.Unmarshal(data, &tx); err != nil {
-		return nil, err
-	}
-	var keys []string
-	for _, entry := range tx.Actions {
-		var action pb.ChaincodeActionPayload
-		var proposal pb.ProposalResponsePayload
-		var chain pb.ChaincodeAction
-		var result rwset.TxReadWriteSet
-		if err := proto.Unmarshal(entry.Payload, &action); err != nil {
-			return nil, err
-		}
-		if err := proto.Unmarshal(action.Action.GetProposalResponsePayload(), &proposal); err != nil {
-			return nil, err
-		}
-		if err := proto.Unmarshal(proposal.Extension, &chain); err != nil {
-			return nil, err
-		}
-		if err := proto.Unmarshal(chain.Results, &result); err != nil {
-			return nil, err
-		}
-		for _, ns := range result.NsRwset {
-			if ns.Namespace != "authregistry" {
-				continue
-			}
-			var kv kvrwset.KVRWSet
-			if err := proto.Unmarshal(ns.Rwset, &kv); err != nil {
-				return nil, err
-			}
-			for _, write := range kv.Writes {
-				keys = append(keys, write.Key)
-			}
-		}
-	}
-	return keys, nil
+	return transactions, nil
 }

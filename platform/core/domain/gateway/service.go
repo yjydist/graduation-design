@@ -198,7 +198,7 @@ func NewService(cfg Config) (*Service, error) {
 	if cfg.DIDs == nil {
 		return nil, fmt.Errorf("gateway did resolver is required")
 	}
-	if cfg.Policy == nil {
+	if cfg.Policy == nil || cfg.Policy.Digest() == "" {
 		return nil, fmt.Errorf("gateway policy bundle is required")
 	}
 	if cfg.DeploymentID == "" || cfg.ServiceDID == "" || cfg.Audience == "" {
@@ -273,6 +273,9 @@ func (s *Service) CheckReady(ctx context.Context) (*ReadyStatus, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := s.cfg.Policy.ValidateBinding(s.cfg.DeploymentID, s.cfg.ServiceDID, view.Snapshot.Root); err != nil {
+		return nil, err
+	}
 	fresh, err := s.cfg.State.CheckFresh(ctx, view)
 	if err != nil {
 		return nil, err
@@ -304,7 +307,7 @@ func (s *Service) CheckReady(ctx context.Context) (*ReadyStatus, error) {
 		Status:       "READY",
 		DeploymentID: s.cfg.DeploymentID,
 		ServiceDID:   s.cfg.ServiceDID,
-		PolicyDigest: s.cfg.Policy.PolicyDigest,
+		PolicyDigest: s.cfg.Policy.Digest(),
 		StateSource:  view.StateSource,
 		Revision:     centralRevision(view),
 		StateReadAt:  centralReadAt(view),

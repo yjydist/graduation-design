@@ -430,10 +430,10 @@ func (r *baselineRun) configuration(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	if old := r.evidence.Manifest["policy_digest"]; old != nil && old != bundle.PolicyDigest {
+	if old := r.evidence.Manifest["policy_digest"]; old != nil && old != bundle.Digest() {
 		return fmt.Errorf("policy digest differs across groups")
 	}
-	r.evidence.Manifest["policy_digest"] = bundle.PolicyDigest
+	r.evidence.Manifest["policy_digest"] = bundle.Digest()
 
 	cache := profile.NewSignatureCache()
 	gwSvc, err := domgw.NewService(domgw.Config{

@@ -66,10 +66,10 @@ func TestProcurementTextLimits(t *testing.T) {
 	db := testutil.OpenMigratedPool(t)
 	buyer := testAccount(domain, "buyer", auth.RoleBuyer, "a")
 	svc, err := NewService(ServiceConfig{
-		Store:       dao.NewProcurementStore(db, deploy, domain),
-		Deployment:  &fabric.Deployment{DeploymentID: deploy},
-		DomainID:    domain,
-		DelegateDID: delegate,
+		Store:        dao.NewProcurementStore(db, deploy, domain),
+		DeploymentID: deploy,
+		DomainID:     domain,
+		DelegateDID:  delegate,
 		Advisor: stubAdvisor{draft: Draft{
 			ProductID:      "urn:grad:product:P1",
 			Quantity:       1,
@@ -136,15 +136,15 @@ func TestProcurementConfirmAndRestartPreserveRunAndOriginalOperation(t *testing.
 
 	newSvc := func(regSvc *domreg.Service) *Service {
 		svc, err := NewService(ServiceConfig{
-			Store:       dao.NewProcurementStore(db, deploy, domain),
-			Deployment:  &fabric.Deployment{DeploymentID: deploy},
-			DomainID:    domain,
-			DelegateDID: delegate,
-			Management:  regSvc,
-			Grants:      grants,
-			Actors:      map[string]GrantActor{"U": {Signer: wallet.Signer{DID: buyer.SubjectID}, Management: buyer.Management}},
-			Advisor:     stubAdvisor{draft: initDraft},
-			Peers:       peers,
+			Store:        dao.NewProcurementStore(db, deploy, domain),
+			DeploymentID: deploy,
+			DomainID:     domain,
+			DelegateDID:  delegate,
+			Management:   regSvc,
+			Grants:       grants,
+			Actors:       map[string]GrantActor{"U": {Signer: wallet.Signer{DID: buyer.SubjectID}, Management: buyer.Management}},
+			Advisor:      stubAdvisor{draft: initDraft},
+			Peers:        peers,
 		})
 		require.NoError(t, err)
 
@@ -312,19 +312,14 @@ func TestProcurementGrantControlsSuspendAndResume(t *testing.T) {
 	buyer := testAccount(domain, "buyer", auth.RoleBuyer, "a")
 
 	regSvc := domreg.NewService(dao.NewRegistryStore(db), deploy, preg.Management{}, nil)
-	dep := &fabric.Deployment{
-		DeploymentID: deploy,
-		Bootstrap: preg.Bootstrap{
-			TaskCreator: preg.TaskAuthority{Domain: domain, Subject: buyer.SubjectID, Management: buyer.Management},
-		},
-	}
 	var g1 preg.Grant
 	svc, err := NewService(ServiceConfig{
-		Store:       dao.NewProcurementStore(db, dep.DeploymentID, domain),
-		Deployment:  dep,
-		DomainID:    domain,
-		DelegateDID: delegate,
-		Management:  regSvc,
+		Store:          dao.NewProcurementStore(db, deploy, domain),
+		DeploymentID:   deploy,
+		TaskCreatorDID: buyer.SubjectID,
+		DomainID:       domain,
+		DelegateDID:    delegate,
+		Management:     regSvc,
 		ReadGrant: func(_ context.Context, id string) (preg.Grant, error) {
 			if id != g1.ID {
 				return preg.Grant{}, ErrNotFound
@@ -434,9 +429,9 @@ func TestProcurementPendingRunsRotateAcrossRestart(t *testing.T) {
 	var attempted []string
 	newSvc := func() *Service {
 		svc, err := NewService(ServiceConfig{
-			Store:      recordingRunStore{RunStore: dao.NewProcurementStore(db, deployment, domain), attempts: &attempted},
-			Deployment: &fabric.Deployment{DeploymentID: deployment},
-			DomainID:   domain,
+			Store:        recordingRunStore{RunStore: dao.NewProcurementStore(db, deployment, domain), attempts: &attempted},
+			DeploymentID: deployment,
+			DomainID:     domain,
 		})
 		require.NoError(t, err)
 

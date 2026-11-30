@@ -168,8 +168,8 @@ func (o *BoundOperations) DelegateGrant(ctx context.Context, in DelegateGrantInp
 		!matchesBinding(in.GrantID, b.ChildGrantID) {
 		return DelegateGrantOutput{}, executionMismatch("delegation differs from run binding")
 	}
-	if in.MaxAmountMinor <= 0 || in.RemainingDepth < 0 || in.ExpiresInSeconds < 0 {
-		return DelegateGrantOutput{}, registry.NewError(protocol.ErrCodeInvalidSchema, "invalid delegation amount, depth or duration")
+	if err := validateGrantTerms(in.MaxAmountMinor, in.RemainingDepth, in.ExpiresInSeconds); err != nil {
+		return DelegateGrantOutput{}, err
 	}
 	if err := o.verify(ctx); err != nil {
 		return DelegateGrantOutput{}, err

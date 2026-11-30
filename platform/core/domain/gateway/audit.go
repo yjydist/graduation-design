@@ -651,11 +651,14 @@ func (s *Service) auditHistoricalCreation(ctx context.Context, ord OrderPayload,
 			polBundle = b
 		}
 	}
-	if polBundle == nil && s.cfg.Policy != nil && s.cfg.Policy.PolicyDigest == d1.PolicyDigest {
+	if polBundle == nil && s.cfg.Policy != nil && s.cfg.Policy.Digest() == d1.PolicyDigest {
 		polBundle = s.cfg.Policy
 	}
-	if polBundle == nil {
+	if polBundle == nil || polBundle.Digest() != d1.PolicyDigest {
 		return report("INCOMPLETE", fmt.Sprintf("policy bundle %q unavailable for historical replay", d1.PolicyDigest))
+	}
+	if err := polBundle.ValidateBinding(s.cfg.DeploymentID, s.cfg.ServiceDID, snap.Root); err != nil {
+		return report("INCOMPLETE", "historical policy bundle binding mismatch")
 	}
 
 	mode, buyerDomain := pkg.Request.AuthorizationMode, pkg.Request.PrincipalDomain

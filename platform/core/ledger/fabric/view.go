@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"sync"
 	"time"
@@ -395,12 +396,13 @@ type Online struct {
 	TimeLimit time.Duration
 	Observe   func(string, any)
 
-	started   time.Time
-	mu        sync.Mutex
-	ready     bool
-	hardError error
-	epoch     uint64
-	attempts  map[string]time.Time
+	started       time.Time
+	probeIdentity registry.Management
+	mu            sync.Mutex
+	ready         bool
+	hardError     error
+	epoch         uint64
+	attempts      map[string]time.Time
 }
 
 func (v *Online) emit(kind string, fields any) {
@@ -409,14 +411,32 @@ func (v *Online) emit(kind string, fields any) {
 	}
 }
 
-func (v *Online) inhibit(err error) {
+// emitFailure records errors even when the event observer is unused. A known
+// protocol or transport code preserves diagnostic context without logging Peer
+// or database error strings, which can contain remote request data.
+func (v *Online) emitFailure(ctx context.Context, kind string, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+	code := registry.CodeOf(err)
+	if !registry.IsKnownCode(code) {
+		code = registry.ErrCodeStateUnavailable
+		if transportCode := status.Code(err); transportCode != codes.Unknown {
+			code = transportCode.String()
+		}
+	}
+	slog.WarnContext(ctx, "Fabric state provider failure", "event", kind, "deploymentId", v.Deployment.DeploymentID, "probeRole", v.Role, "code", code)
+	v.emit(kind, code)
+}
+
+func (v *Online) inhibit(ctx context.Context, err error) {
 	v.mu.Lock()
 	v.ready = false
 	v.hardError = err
 	v.epoch++
 	clear(v.attempts)
 	v.mu.Unlock()
-	v.emit("view_rejected", err.Error())
+	v.emitFailure(ctx, "view_rejected", err)
 }
 
 func (v *Online) resume() {
@@ -429,8 +449,8 @@ func (v *Online) resume() {
 func (v *Online) follow(ctx context.Context, peer *PeerClient) {
 	for ctx.Err() == nil {
 		err := v.followOnce(ctx, peer)
-		if err != nil && ctx.Err() == nil {
-			v.emit("delivery_interrupted", err.Error())
+		if err != nil {
+			v.emitFailure(ctx, "delivery_interrupted", err)
 		}
 		select {
 		case <-ctx.Done():
@@ -444,7 +464,7 @@ func (v *Online) followOnce(ctx context.Context, peer *PeerClient) error {
 	// concurrent progress cannot be compared against an older height response.
 	last, err := v.Head(ctx, v.DB, false)
 	if err != nil {
-		v.inhibit(err)
+		v.inhibit(ctx, err)
 		return err
 	}
 	height, err := peer.Height(ctx)
@@ -452,13 +472,13 @@ func (v *Online) followOnce(ctx context.Context, peer *PeerClient) error {
 		return err
 	}
 	if err := checkSourceHeight(height, last); err != nil {
-		v.inhibit(err)
+		v.inhibit(ctx, err)
 		return err
 	}
 	if err := v.Deployment.ValidatePeer(ctx, peer); err != nil {
 		// Retry unavailable queries. A mismatch in the retrieved evidence blocks reads.
 		if errors.Is(err, ledger.ErrDeploymentMismatch) {
-			v.inhibit(err)
+			v.inhibit(ctx, err)
 		}
 		return err
 	}
@@ -470,17 +490,17 @@ func (v *Online) followOnce(ctx context.Context, peer *PeerClient) error {
 			case codes.Canceled, codes.DeadlineExceeded, codes.Unavailable:
 				// A transport interruption leaves existing probes bound to their original deadlines.
 			default:
-				v.inhibit(err)
+				v.inhibit(ctx, err)
 			}
 			return err
 		}
 		if observed.Hash != last.Hash {
 			err := fmt.Errorf("checkpoint %d conflicts with the pinned Peer", last.Number)
-			v.inhibit(err)
+			v.inhibit(ctx, err)
 			return err
 		}
 		if err := v.Apply(ctx, observed, nil); err != nil {
-			v.inhibit(err)
+			v.inhibit(ctx, err)
 			return err
 		}
 		next = last.Number + 1
@@ -499,7 +519,7 @@ func (v *Online) followOnce(ctx context.Context, peer *PeerClient) error {
 		}
 		if resp.GetBlock() == nil {
 			err := fmt.Errorf("Peer Deliver status %s", resp.GetStatus())
-			v.inhibit(err)
+			v.inhibit(ctx, err)
 			return err
 		}
 		b, err := parseBlock(resp.GetBlock())
@@ -508,7 +528,7 @@ func (v *Online) followOnce(ctx context.Context, peer *PeerClient) error {
 		}
 		if err != nil {
 			if ctx.Err() == nil {
-				v.inhibit(err)
+				v.inhibit(ctx, err)
 			}
 			return err
 		}
@@ -580,14 +600,6 @@ type AdoptEvent struct {
 	SentMonoNs     int64     `json:"sentMonoNs"`
 	DeadlineMonoNs int64     `json:"deadlineMonoNs"`
 	AdoptedMonoNs  int64     `json:"adoptedMonoNs"`
-}
-
-// RegistryReadback returns raw persisted registry values alongside their consistent block checkpoint.
-type RegistryReadback struct {
-	Number  uint64
-	Hash    string
-	Root    registry.RootRecord
-	Records map[string]json.RawMessage
 }
 
 // ConsistentProtocolView holds all protocol records, checkpoint metadata, and optional original
@@ -774,8 +786,8 @@ func (i *Instance) SyncCommittedRegistry(ctx context.Context, db *pgxpool.Pool, 
 }
 
 // ReadAppliedRegistry returns the requested ledger records and their checkpoint in one REPEATABLE READ transaction.
-func ReadAppliedRegistry(ctx context.Context, db *pgxpool.Pool, d *Deployment, keys []string) (*RegistryReadback, error) {
-	var out *RegistryReadback
+func ReadAppliedRegistry(ctx context.Context, db *pgxpool.Pool, d *Deployment, keys []string) (*ledger.RegistryReadback, error) {
+	var out *ledger.RegistryReadback
 	err := dao.RunRepeatableReadTx(ctx, db, func(tx dao.Tx) error {
 		v := View{DB: db, Deployment: d}
 		head, err := v.Head(ctx, tx, false)
@@ -809,7 +821,7 @@ func ReadAppliedRegistry(ctx context.Context, db *pgxpool.Pool, d *Deployment, k
 			}
 			records[key] = json.RawMessage(raw)
 		}
-		out = &RegistryReadback{Number: head.Number, Hash: head.Hash, Root: boot.Root, Records: records}
+		out = &ledger.RegistryReadback{Number: head.Number, Hash: head.Hash, Root: boot.Root, Records: records}
 		return nil
 	})
 	if err != nil {

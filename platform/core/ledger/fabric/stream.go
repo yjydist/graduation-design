@@ -1,6 +1,7 @@
 package fabric
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/asn1"
@@ -21,6 +22,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"grad/platform/core/ledger"
 	"grad/protocol/registry"
 )
 
@@ -28,10 +30,7 @@ import (
 var ErrInvalidPeerBlock = errors.New("invalid block from Peer")
 
 // Point identifies a Fabric block by height and ASN.1 header hash.
-type Point struct {
-	Number uint64 `json:"blockNumber"`
-	Hash   string `json:"blockHash"`
-}
+type Point = ledger.Point
 
 // Block represents a parsed and integrity-checked Fabric block without exposing protobuf types.
 type Block struct {
@@ -59,6 +58,56 @@ type BlockTx struct {
 
 // WriteCount returns the number of registry KV writes recorded in this transaction.
 func (t BlockTx) WriteCount() int { return len(t.writes) }
+
+// RegistryWrite records a registry key written or deleted by a transaction.
+type RegistryWrite struct {
+	Key     string
+	Value   []byte
+	Deleted bool
+}
+
+// ProposedRegistryWrites returns copies of the registry writes in the transaction.
+// Writes from rejected transactions are evidence only. Only VALID transactions
+// contribute writes to the applied version history.
+func (t BlockTx) ProposedRegistryWrites() ([]RegistryWrite, error) {
+	writes := t.writes
+	if t.code != pb.TxValidationCode_VALID && t.envelope != nil {
+		payload, header, err := envelopeHeader(t.envelope)
+		if err != nil {
+			return nil, err
+		}
+		if cb.HeaderType(header.Type) == cb.HeaderType_ENDORSER_TRANSACTION {
+			transaction, err := decodeProto(payload.Data, &pb.Transaction{})
+			if err != nil {
+				return nil, err
+			}
+			for _, action := range transaction.Actions {
+				chaincodeAction, err := decodeChaincodeAction(action.GetPayload())
+				if err != nil {
+					return nil, err
+				}
+				set, err := decodeWriteSet(chaincodeAction.Results, t.ID)
+				if err != nil {
+					return nil, err
+				}
+				for _, ns := range set.NsRwset {
+					if ns.Namespace == registry.Registry {
+						kv, err := decodeProto(ns.Rwset, &kvrwset.KVRWSet{})
+						if err != nil {
+							return nil, err
+						}
+						writes = append(writes, kv.Writes...)
+					}
+				}
+			}
+		}
+	}
+	var out []RegistryWrite
+	for _, write := range writes {
+		out = append(out, RegistryWrite{Key: write.Key, Value: bytes.Clone(write.Value), Deleted: write.IsDelete})
+	}
+	return out, nil
+}
 
 func digestBytes(b []byte) []byte {
 	d := sha256.Sum256(b)
@@ -233,21 +282,13 @@ func parseWrites(data []byte, t *BlockTx) error {
 	if err != nil || len(tx.Actions) != 1 {
 		return fmt.Errorf("transaction %s invalid actions: %v", t.ID, err)
 	}
-	action, err := decodeProto(tx.Actions[0].Payload, &pb.ChaincodeActionPayload{})
-	if err != nil {
-		return err
-	}
-	response, err := decodeProto(action.GetAction().GetProposalResponsePayload(), &pb.ProposalResponsePayload{})
-	if err != nil {
-		return err
-	}
-	cc, err := decodeProto(response.Extension, &pb.ChaincodeAction{})
+	cc, err := decodeChaincodeAction(tx.Actions[0].GetPayload())
 	if err != nil || cc.GetChaincodeId().GetName() != t.Chaincode {
 		return fmt.Errorf("transaction %s has inconsistent chaincode action: %v", t.ID, err)
 	}
-	set, err := decodeProto(cc.Results, &rwset.TxReadWriteSet{})
-	if err != nil || set.DataModel != rwset.TxReadWriteSet_KV {
-		return fmt.Errorf("transaction %s invalid read/write set: %v", t.ID, err)
+	set, err := decodeWriteSet(cc.Results, t.ID)
+	if err != nil {
+		return err
 	}
 	for _, ns := range set.NsRwset {
 		if ns.Namespace != registry.Registry && ns.Namespace != "_lifecycle" {
@@ -272,6 +313,26 @@ func parseWrites(data []byte, t *BlockTx) error {
 		}
 	}
 	return nil
+}
+
+func decodeChaincodeAction(raw []byte) (*pb.ChaincodeAction, error) {
+	action, err := decodeProto(raw, &pb.ChaincodeActionPayload{})
+	if err != nil {
+		return nil, err
+	}
+	response, err := decodeProto(action.GetAction().GetProposalResponsePayload(), &pb.ProposalResponsePayload{})
+	if err != nil {
+		return nil, err
+	}
+	return decodeProto(response.Extension, &pb.ChaincodeAction{})
+}
+
+func decodeWriteSet(raw []byte, txID string) (*rwset.TxReadWriteSet, error) {
+	set, err := decodeProto(raw, &rwset.TxReadWriteSet{})
+	if err != nil || set.DataModel != rwset.TxReadWriteSet_KV {
+		return nil, fmt.Errorf("transaction %s invalid read/write set: %v", txID, err)
+	}
+	return set, nil
 }
 
 // Height queries qscc GetChainInfo directly on the pinned peer.

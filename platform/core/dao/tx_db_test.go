@@ -4,6 +4,7 @@ package dao_test
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -21,6 +22,27 @@ func backendPID(ctx context.Context, q dao.Querier) (int32, error) {
 	var pid int32
 	err := q.QueryRow(ctx, `SELECT pg_backend_pid()`).Scan(&pid)
 	return pid, err
+}
+
+func TestRunTxRollsBackAfterCallerCancellation(t *testing.T) {
+	ctx := t.Context()
+	pool := testutil.OpenMigratedPool(t)
+	_, err := pool.Exec(ctx, `CREATE TABLE rollback_probe (id integer PRIMARY KEY)`)
+	require.NoError(t, err)
+	transactionCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	callbackErr := errors.New("transaction canceled after writing")
+	err = dao.RunInTx(transactionCtx, pool, func(tx dao.Tx) error {
+		if _, err := tx.Exec(transactionCtx, `INSERT INTO rollback_probe VALUES (1)`); err != nil {
+			return err
+		}
+		cancel()
+		return callbackErr
+	})
+	require.ErrorIs(t, err, callbackErr)
+	var count int
+	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM rollback_probe`).Scan(&count))
+	require.Zero(t, count)
 }
 
 func TestSessionAdvisoryLockDiscardsConnOnAcquireTimeout(t *testing.T) {

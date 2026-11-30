@@ -29,3 +29,12 @@
 ## 5. 全平台回归与实机编译验证
 
 - [x] 5.1 适配 `experiments/` 编译入口并运行 `mise run test:arch`, `mise run test:vet`, `mise run test:race`, `mise run test:db`, `mise run experiment:test` 与 `mise run test:fabric:compile` 确认全量测试与架构守卫零失败
+
+## 6. 核验修复
+
+- [x] 6.1 对注入策略包验证实际部署根, 补齐按部署读取已应用区块, 写集和历史版本的公开接口, 复用探针启动时读取的身份
+- [x] 6.2 统一根材料发布失败的 HTTP 错误响应, 保留原操作标识和幂等续交付
+- [x] 6.3 记录后台执行与 Fabric 故障, 限制浏览器控制请求的租约等待, 补充 `ledgerctl` 输出反压和工作台在途请求的停机验证
+- [x] 6.4 修正 MCP 输入与仓储错误分类, 确保改派交付失败时返回可恢复错误且重试复用原交易和签名材料
+- [x] 6.5 将领域对具体 Fabric 实现的依赖移至装配和适配器, 静态拒绝 L4 直接依赖 L3 和出站适配器
+- [x] 6.6 重新运行架构守卫, 竞态, PostgreSQL, 实验和隔离 Fabric 全栈验收, 更新核验报告

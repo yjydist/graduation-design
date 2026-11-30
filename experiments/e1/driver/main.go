@@ -329,7 +329,7 @@ func (e *e1Trial) saveManifest() error {
 		manifest[k] = v
 	}
 	if e.bundle != nil {
-		manifest["policyDigest"] = e.bundle.PolicyDigest
+		manifest["policyDigest"] = e.bundle.Digest()
 	}
 	fixturesPath := filepath.Join(e.instanceDir, "registry", "fixtures.json")
 	if e.inst != nil {

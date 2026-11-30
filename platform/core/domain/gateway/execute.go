@@ -182,6 +182,9 @@ func (s *Service) runPrecheck(
 		return nil, err
 	}
 	snap := view.Snapshot
+	if err := s.cfg.Policy.ValidateBinding(s.cfg.DeploymentID, s.cfg.ServiceDID, snap.Root); err != nil {
+		return nil, err
+	}
 
 	// 3. Require synced DomainAuthorityCertification JWS for active domains in the snapshot.
 	// Inactive (SUSPENDED/REVOKED) domains proceed to step 4 so VerifyAccessEvidencePackageWithCache
@@ -239,9 +242,7 @@ func (s *Service) runPrecheck(
 			minExp = cert.EXP
 		}
 	}
-	if s.cfg.Policy.Resources.PolicyDeadline != nil && *s.cfg.Policy.Resources.PolicyDeadline < minExp {
-		minExp = *s.cfg.Policy.Resources.PolicyDeadline
-	}
+	minExp = s.cfg.Policy.LimitExpiration(minExp)
 
 	dom := snap.Domains[pkg.Request.PrincipalDomain]
 	cert := snap.Certifications[dom.Certification]
@@ -553,7 +554,7 @@ func (s *Service) prepareExecutionDecision(ctx context.Context, reqID string, pr
 			CertificationDigest:   pre.certDigest,
 			DomainRevision:        pre.domainRevision,
 			IdentityIssuer:        pre.identityIssuer,
-			PolicyDigest:          s.cfg.Policy.PolicyDigest,
+			PolicyDigest:          s.cfg.Policy.Digest(),
 			ContextVersion:        rows.trusted.ContextVersion,
 			ContextRiskLevel:      rows.trusted.RiskLevel,
 			ContextObservedAt:     rows.trusted.ObservedAt,

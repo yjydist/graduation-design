@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -16,9 +18,11 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sys/unix"
 
 	"grad/platform/internal/testutil/fabricfixture"
 	platformseed "grad/platform/seed"
+	"grad/protocol/registry"
 )
 
 func TestLedgerctlHelpListsAllSevenSubcommands(t *testing.T) {
@@ -120,6 +124,8 @@ func TestLedgerctlMCPStdioHandshakeInProcessAndCommandTransport(t *testing.T) {
 		"create_order",
 		"reconcile_order",
 	}
+	var pipeSchemas map[string]any
+	var pipeInspection []byte
 
 	t.Run("in-process io.Pipe stdio loop", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -146,8 +152,10 @@ func TestLedgerctlMCPStdioHandshakeInProcessAndCommandTransport(t *testing.T) {
 		toolsResp, err := session.ListTools(ctx, &mcp.ListToolsParams{})
 		require.NoError(t, err)
 		var got []string
+		pipeSchemas = make(map[string]any, len(toolsResp.Tools))
 		for _, tool := range toolsResp.Tools {
 			got = append(got, tool.Name)
+			pipeSchemas[tool.Name] = tool.InputSchema
 		}
 		assert.ElementsMatch(t, expectedTools, got)
 
@@ -160,6 +168,7 @@ func TestLedgerctlMCPStdioHandshakeInProcessAndCommandTransport(t *testing.T) {
 		require.NoError(t, err)
 		assert.Contains(t, string(raw), f.Identities["B1"].ID)
 		assert.NotContains(t, string(raw), "PRIVATE KEY")
+		pipeInspection = raw
 
 		require.NoError(t, session.Close())
 		cancel()
@@ -189,8 +198,27 @@ func TestLedgerctlMCPStdioHandshakeInProcessAndCommandTransport(t *testing.T) {
 		var got []string
 		for _, tool := range toolsResp.Tools {
 			got = append(got, tool.Name)
+			assert.Equal(t, pipeSchemas[tool.Name], tool.InputSchema)
 		}
 		assert.ElementsMatch(t, expectedTools, got)
+		inspection, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "inspect_wallet", Arguments: map[string]any{"actor": "B1"},
+		})
+		require.NoError(t, err)
+		raw, err := json.Marshal(inspection)
+		require.NoError(t, err)
+		assert.JSONEq(t, string(pipeInspection), string(raw))
+		invalid, err := session.CallTool(ctx, &mcp.CallToolParams{
+			Name: "delegate_grant",
+			Arguments: map[string]any{
+				"issuerActor": "A1", "parentGrantId": "G1", "maxAmountMinor": 0, "remainingDepth": 0,
+			},
+		})
+		require.NoError(t, err)
+		require.True(t, invalid.IsError)
+		raw, err = json.Marshal(invalid)
+		require.NoError(t, err)
+		assert.Contains(t, string(raw), registry.ErrCodeInvalidSchema)
 		require.NoError(t, session.Close())
 
 		t.Run("SIGTERM with stdin open", func(t *testing.T) {
@@ -228,5 +256,72 @@ func TestLedgerctlMCPStdioHandshakeInProcessAndCommandTransport(t *testing.T) {
 				t.Fatal("ledgerctl did not shut down while stdin remained open")
 			}
 		})
+		t.Run("SIGTERM while stdout is backpressured", func(t *testing.T) {
+			testMCPSignalWhileOutputBlocked(t, bin, dir)
+		})
 	})
+}
+
+func testMCPSignalWhileOutputBlocked(t *testing.T, bin, dir string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	stdout, writer, err := os.Pipe()
+	require.NoError(t, err)
+	defer stdout.Close()
+	defer writer.Close()
+	fd := writer.Fd()
+	child := exec.CommandContext(ctx, bin, "mcp", "--dir", dir, "--offline")
+	child.Stdout = writer
+	stdin, err := child.StdinPipe()
+	require.NoError(t, err)
+	require.NoError(t, child.Start())
+	done := make(chan struct{})
+	var waitErr error
+	go func() {
+		waitErr = child.Wait()
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	requests := json.NewEncoder(stdin)
+	require.NoError(t, requests.Encode(map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "initialize",
+		"params": map[string]any{
+			"protocolVersion": "2025-06-18", "capabilities": map[string]any{},
+			"clientInfo": map[string]any{"name": "ledgerctl-backpressure-test", "version": "1"},
+		},
+	}))
+	require.NoError(t, stdout.SetReadDeadline(time.Now().Add(5*time.Second)))
+	line, err := bufio.NewReader(stdout).ReadBytes('\n')
+	require.NoError(t, err)
+	var response map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(line, &response))
+	require.NotEmpty(t, response["result"])
+	require.NoError(t, requests.Encode(map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"}))
+
+	// Fill the same OS pipe the child uses and leave its read end open.
+	flags, err := unix.FcntlInt(fd, unix.F_GETFL, 0)
+	require.NoError(t, err)
+	require.NoError(t, unix.SetNonblock(int(fd), true))
+	var fill [512]byte
+	for {
+		if _, err := unix.Write(int(fd), fill[:]); err != nil {
+			require.ErrorIs(t, err, unix.EAGAIN)
+			break
+		}
+	}
+	_, err = unix.FcntlInt(fd, unix.F_SETFL, flags)
+	require.NoError(t, err)
+	require.NoError(t, requests.Encode(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+	time.Sleep(250 * time.Millisecond)
+	require.NoError(t, child.Process.Signal(syscall.SIGTERM))
+	select {
+	case <-done:
+		require.NoError(t, waitErr)
+	case <-time.After(3 * time.Second):
+		t.Fatal("ledgerctl did not shut down while stdout was blocked")
+	}
 }

@@ -153,20 +153,22 @@ type GrantRecipient struct {
 // ReplaceGrantRequest provides inputs from replace_grant when atomically revoking an old child grant
 // and issuing a replacement child grant to a new delegate (such as B2).
 type ReplaceGrantRequest struct {
-	OldGrantID       string
-	OldGrantRevision uint64
-	OldGrantDigest   string
-	NewClaims        protocol.GrantClaims
-	NewRawGrantJWS   string
-	NewGrantDigest   string
-	IssuerActor      string
-	NewGranteeDID    string
-	Reason           string
+	OldGrantID               string
+	OldGrantRevision         uint64
+	OldGrantDigest           string
+	NewClaims                protocol.GrantClaims
+	NewRawGrantJWS           string
+	NewGrantDigest           string
+	IssuerActor              string
+	NewGranteeDID            string
+	RequestedLifetimeSeconds int64
+	Reason                   string
 }
 
 // ReplaceGrantResult returns the anchored trust paths and materials delivered to the new delegate.
 type ReplaceGrantResult struct {
 	Anchored            bool
+	Replacement         *protocol.ParsedGrant
 	TrustPaths          []protocol.TrustPathEntry
 	AncestorCredentials []protocol.AncestorCredential
 }

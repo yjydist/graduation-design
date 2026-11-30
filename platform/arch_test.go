@@ -208,7 +208,7 @@ func checkFileArchitecture(f archFileSpec) []string {
 			if !f.IsTest && (hasAnyPrefix(imp, pgxPrefixes...) || hasAnyPrefix(imp,
 				"net/http", "os", platformModule+"/internal/httpx",
 				platformModule+"/core/dao", platformModule+"/adapter",
-			)) {
+			) || strings.HasPrefix(imp, platformModule+"/core/ledger/")) {
 				addViolation("L2 core/domain production code must use a domain port instead of " + imp)
 			}
 			if hasAnyPrefix(imp,
@@ -301,7 +301,8 @@ func checkFileArchitecture(f archFileSpec) []string {
 		case layerAgent:
 			if hasAnyPrefix(imp,
 				platformModule+"/core",
-				platformModule+"/service/api",
+				platformModule+"/service",
+				platformModule+"/adapter",
 				platformModule+"/bootstrap",
 				platformModule+"/cmd",
 				platformModule+"/internal/testutil",
@@ -665,7 +666,11 @@ func TestArchRulesEngine(t *testing.T) {
 		{"core/domain/registry", "os"},
 		{"core/domain/auth", "grad/platform/core/dao"},
 		{"core/domain/wallet", "grad/platform/adapter/gatewayclient"},
+		{"core/domain/procurement", "grad/platform/core/ledger/fabric"},
+		{"core/domain/gateway", "grad/platform/core/ledger/central"},
 		{"service/api/interdomain", "grad/platform/service/api/gateway"},
+		{"agent/orchestrator", "grad/platform/service/mcp"},
+		{"agent/orchestrator", "grad/platform/adapter/gatewayclient"},
 		{"bootstrap", "grad/platform/internal/testutil"},
 		{"bootstrap", "grad/platform/internal/testutil/fabricfixture"},
 		{"cmd/ledgerctl", "grad/platform/core/ledger/fabric"},

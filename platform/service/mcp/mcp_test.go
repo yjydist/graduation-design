@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -375,6 +376,11 @@ type testFixture struct {
 
 func newTestFixture(t *testing.T) *testFixture {
 	t.Helper()
+	return newFixtureWithActionRepository(t, nil)
+}
+
+func newFixtureWithActionRepository(t *testing.T, repo walletmodel.ActionRepository) *testFixture {
+	t.Helper()
 	now := time.Now().UTC().Truncate(time.Second)
 	depID := protocol.DigestBytes([]byte("mcp-dep-" + t.Name()))
 	taskID := protocol.DigestBytes([]byte("mcp-task-" + t.Name()))
@@ -487,6 +493,9 @@ func newTestFixture(t *testing.T) *testFixture {
 
 	gw := newStubGateway(depID, audience, supplierID, func() time.Time { return now })
 	gwHandler := gw.handler()
+	if repo == nil {
+		repo = dao.NewMemoryActionRepository(depID, func() time.Time { return now })
+	}
 
 	var w *wallet.WalletContext
 	cfg := wallet.WalletConfig{
@@ -495,7 +504,7 @@ func newTestFixture(t *testing.T) *testFixture {
 		SupplierID:      supplierID,
 		DefaultTaskSpec: spec,
 		Currency:        "CNY",
-		ActionRepo:      dao.NewMemoryActionRepository(depID, func() time.Time { return now }),
+		ActionRepo:      repo,
 		Gateway: gatewayclient.New(gatewayclient.Config{
 			Handler:        gwHandler,
 			RecoveryClient: mtls.NewLocalClient(gwHandler, mtls.Identity{Role: "B_RECOVERY", DID: "did:web:a.local:services:recovery"}),
@@ -1044,6 +1053,42 @@ func TestNewBoundMCPServerStageRestrictionsAndSanitizedErrors(t *testing.T) {
 			require.NoError(t, json.Unmarshal(raw, &viaMCP))
 			assert.Equal(t, direct, viaMCP)
 		})
+	}
+}
+
+type unavailableIntentRead struct {
+	walletmodel.ActionRepository
+}
+
+func (unavailableIntentRead) ListClientActions(context.Context, string, string) ([]walletmodel.ClientAction, error) {
+	return nil, errors.New("test intent repository connection lost")
+}
+
+func TestMCPWalletErrorsMatchAcrossScopes(t *testing.T) {
+	fx := newFixtureWithActionRepository(t, unavailableIntentRead{})
+	full, err := svcmcp.NewMCPServer(fx.wallet)
+	require.NoError(t, err)
+	childID := protocol.DigestBytes([]byte(t.Name()))
+	ops, err := wallet.NewBoundOperations(fx.wallet, wallet.ExecutionBinding{
+		DeploymentID: fx.depID, DomainID: "A", Actor: "A1", DID: fx.didA1, TaskID: fx.taskID,
+		Mode: protocol.ModeBuyerMandate, GrantID: fx.g1ID, Stage: wallet.StageDelegate, RunID: "run",
+		SubjectDID: fx.didB1, SubjectActor: "B1", ChildGrantID: childID,
+	})
+	require.NoError(t, err)
+	bound, err := svcmcp.NewBoundMCPServer(ops)
+	require.NoError(t, err)
+	for _, srv := range []*sdkmcp.Server{full, bound} {
+		session := connectInMemory(t, srv)
+		invalid, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "delegate_grant", Arguments: wallet.DelegateGrantInput{
+			IssuerActor: "A1", ParentGrantID: fx.g1ID, SubjectActor: "B1", GrantID: childID, MaxAmountMinor: 0,
+		}})
+		require.NoError(t, err)
+		assertSanitizedErrorEnvelope(t, invalid, protocol.ErrCodeInvalidSchema, fx.secrets)
+		unavailable, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{
+			Name: "inspect_wallet", Arguments: map[string]any{"actor": "A1"},
+		})
+		require.NoError(t, err)
+		assertSanitizedErrorEnvelope(t, unavailable, protocol.ErrCodeStateUnavailable, []string{"test intent repository connection lost"})
 	}
 }
 

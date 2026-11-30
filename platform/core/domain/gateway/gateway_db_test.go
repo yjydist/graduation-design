@@ -720,6 +720,34 @@ func (f *gatewayFixture) assertChallengeConsumed(t *testing.T, challengeID strin
 	assert.NotNil(t, consumedAt, "challenge %s should be consumed", challengeID)
 }
 
+func TestGatewayPreflightAndExecutionRejectPolicyBoundToAnotherRoot(t *testing.T) {
+	f := newGatewayFixture(t)
+	ctx := t.Context()
+	otherRoot := f.rootRec
+	otherRoot.DID = "did:web:other.example"
+	files, digest, err := policy.BuildDefaultBundle(f.depID, f.serviceDID, policy.DefaultPolicyVersion, otherRoot, &f.policyDeadline)
+	require.NoError(t, err)
+	bundle, err := policy.VerifyAndLoadBundle(ctx, files, f.depID, f.serviceDID, otherRoot, digest)
+	require.NoError(t, err)
+	svc := f.newService(t, func(cfg *gateway.Config) { cfg.Policy = bundle })
+
+	_, err = svc.CheckReady(ctx)
+	require.Error(t, err)
+	assert.Equal(t, protocol.ErrCodeRootAuthorityInvalid, registry.CodeOf(err))
+
+	f.updateContext(t, svc, f.directU.taskID, 0, policy.RiskNormal, f.fixedNow.Unix()+3600)
+	req := f.buildRequest(f.didU, f.directU, protocol.ActionQuoteRead, protocol.ResourceQuotes, gateway.DefaultProductID, 1, nil, 0, "wrong-policy-root")
+	reqHash, err := req.Hash(false)
+	require.NoError(t, err)
+	challenge := f.requestChallenge(t, svc, f.didU, f.directU.taskID, reqHash)
+	pkg := f.assemblePackage(t, req, f.directU, challenge, f.uPresPrefix, f.uKeyID, f.privU, f.fixedNow.Unix())
+	resp, err := f.executePkg(t, svc, pkg)
+	require.Error(t, err)
+	assert.Equal(t, protocol.ErrCodeRootAuthorityInvalid, registry.CodeOf(err))
+	assert.Nil(t, resp)
+	f.assertChallengeUnconsumed(t, challenge.ChallengeID)
+}
+
 func TestDirectQuoteIdempotencyConflictWrongKeyAndLegacyResourceRejection(t *testing.T) {
 	f := newGatewayFixture(t)
 	svc := f.newService(t, nil)

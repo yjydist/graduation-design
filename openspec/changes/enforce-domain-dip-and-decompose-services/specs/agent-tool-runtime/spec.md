@@ -10,6 +10,7 @@ L3 所有 HTTP 服务 (`gateway`, `registry`, `workbench`, `interdomain`) SHALL 
 
 - **WHEN** `gateway`, `registry`, `workbench` 与 `interdomain` 分别遇到相同规范协议错误码 (如 `SIGNATURE_INVALID`, `CHALLENGE_REPLAY`, `BINDING_MISMATCH`), 非法 `Content-Type`, 超 256 KiB 载荷或未编码数据库连接故障
 - **THEN** 全部服务经唯一全局映射器返回一致的 HTTP 状态码与 `ErrorEnvelope`, 未编码故障返回 `500`/`503` 而非 `400`/`409`, 未知路由与非法方法统一返回 JSON 错误信封
+- **AND** C 在已有登记操作后发布根材料失败时仍返回统一错误信封, 用 `X-Original-Operation-Id` 关联原操作并允许按原请求继续交付
 
 #### Scenario: 真实 mTLS 证书缺失身份字段或含重复 MSP SAN 时被拒绝
 
@@ -25,6 +26,7 @@ L3 所有 HTTP 服务 (`gateway`, `registry`, `workbench`, `interdomain`) SHALL 
 - **WHEN** 管理受理, 账号登录, 采购运行或派单执行触发 Fabric gRPC, bcrypt 或 LLM 推理循环, 或向运行中的 `ledgerctl mcp` / `workbench` 发送 `SIGTERM`
 - **THEN** 外部调用前释放 PostgreSQL 事务与会话咨询锁 (以持久化状态租约防止重复执行), 后台循环错误写入结构化日志而非静默丢弃
 - **AND** 收到 `SIGTERM` 后进程取消上下文, 排空在途工作与连接池后干净退出
+- **AND** `ledgerctl mcp` 限时排空受阻的 stdout. 工作台控制请求遇到已占用的运行租约时返回 `409 STATE_CHANGED`, 允许按相同键重试
 
 ## MODIFIED Requirements
 
@@ -37,6 +39,7 @@ L3 所有 HTTP 服务 (`gateway`, `registry`, `workbench`, `interdomain`) SHALL 
 - **WHEN** 上层通过 MCP `tools/call` 调用 `inspect_wallet`, `delegate_grant`, `replace_grant`, `request_quote`, `create_order` 或 `reconcile_order`
 - **THEN** 工具输出仅包含业务摘要, 委托约束, 报价, 订单或核账结果, 不得包含应用私钥字节或原始披露盐值
 - **AND** `create_order` 在请求 C 网关前必先经 L2 持久化接口写入 `client_actions` 意图行 (`OUTCOME_UNKNOWN`, `actionId`, `requestHash`, `idempotencyKey`, `sendRevision`), 挑战 `nonce` 原样绑定与 `KB-JWT` 签名均由 L2 确定性核完成
+- **AND** `inspect_wallet` 读取意图仓储失败时返回 `STATE_UNAVAILABLE`, 两种 MCP 入口均以 `INVALID_SCHEMA` 拒绝 `delegate_grant` 的非正额度
 
 #### Scenario: 进程内与 stdio 标准 MCP 传输一致工作
 
@@ -47,6 +50,7 @@ L3 所有 HTTP 服务 (`gateway`, `registry`, `workbench`, `interdomain`) SHALL 
 
 - **WHEN** 上层分别向 `replace_grant` 提交非正额度或合法改派 `B2`, 以及在 `create_order` 响应截断且上级撤销后调用 `reconcile_order` 停发并提交核账单
 - **THEN** `maxAmountMinor <= 0` 的 `replace_grant` 立即返回规范 schema 拒绝码; 合法 `replace_grant` 校验 `A1` 权限与约束收缩后执行链上 `ReplaceGrant` 并完成对 `B2` 的新材料逐跳交付
+- **AND** 已提交但缺少签发域认证材料时返回 `MATERIAL_NOT_SYNCED`, 精确重试沿用原签名和原交易完成交付, 同键异参拒绝
 - **AND** `reconcile_order` 递增 `sendRevision` 锁定原意图拒绝延迟重发, 经出站端口提交核账单并取回 `CREATED`/`NOT_CREATED`/`UNKNOWN` 回执后脱敏返回恢复结果
 
 ### Requirement: 五层单向依赖与智能体协议隔离边界
@@ -58,6 +62,7 @@ L3 所有 HTTP 服务 (`gateway`, `registry`, `workbench`, `interdomain`) SHALL 
 - **WHEN** 运行平台单元测试 (含 `arch_test.go`) 静态扫描 `grad/platform/...` 全部生产与测试包的导入图
 - **THEN** `platform/core/domain/...` 生产代码不含 `pgx`, `pgxpool`, `net/http`, `internal/httpx`, 磁盘 `os` 读取或上层包; `platform/service/api/*` 零横向互导且不含 `pgx`/`fabric`/`agent`
 - **AND** `platform/agent/...` 不含 `core/...`, `service/api/...`, `pgx` 或 `fabric-gateway`; 生产代码不含 `internal/testutil`; `platform/cmd/...` 不含 `core/...`
+- **AND** L4 禁止直接导入 L3 实现和出站适配器, L2 领域生产代码通过 `core/ledger` 根包使用账本契约
 - **AND** 任何新增越层或机制污染导入都会立即导致架构校验测试失败
 
 #### Scenario: 单域二进制通过标准 MCP 协议隔离 L4 与 L3

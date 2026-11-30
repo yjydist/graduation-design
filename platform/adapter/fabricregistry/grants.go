@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"grad/platform/core/ledger"
 	"grad/platform/core/ledger/fabric"
 	"grad/protocol"
 	preg "grad/protocol/registry"
@@ -28,7 +29,7 @@ func NewGrantLedger(db *pgxpool.Pool, deployment *fabric.Deployment) *GrantLedge
 	}
 }
 
-func (g *GrantLedger) ReadRecords(ctx context.Context, keys []string) (*fabric.RegistryReadback, error) {
+func (g *GrantLedger) ReadRecords(ctx context.Context, keys []string) (*ledger.RegistryReadback, error) {
 	return fabric.ReadAppliedRegistry(ctx, g.db, g.deployment, keys)
 }
 

@@ -12,7 +12,7 @@ import (
 	"sync"
 	"time"
 
-	"grad/platform/core/ledger/fabric"
+	"grad/platform/core/ledger"
 	"grad/platform/internal/registrymodel"
 	"grad/protocol"
 	preg "grad/protocol/registry"
@@ -23,7 +23,7 @@ var errOperationQueryForbidden = errors.New("operation query forbidden")
 type OperationView = registrymodel.OperationView
 
 // OutcomeHandler persists the latest journal observation for an accepted operation.
-type OutcomeHandler func(stage, status, txID string, commit *fabric.Outcome, failure *string, delivered bool) error
+type OutcomeHandler func(stage, status, txID string, commit *ledger.CommitEvidence, failure *string, delivered bool) error
 
 // OperationSubmitBackend executes pre-acceptance revision lookup and asynchronous
 // endorse/broadcast/commit recovery steps on behalf of Service.
@@ -361,7 +361,7 @@ func (s *Service) preflight(ctx context.Context, req registrymodel.OperationRequ
 	return validator.AuthorizeRecovery(ctx, req.Caller, recovery)
 }
 
-func hasValidCommit(txID string, commit *fabric.Outcome) bool {
+func hasValidCommit(txID string, commit *ledger.CommitEvidence) bool {
 	return txID != "" && commit != nil && commit.Code == "VALID" && commit.Hash != "" && commit.ObservedPeer != ""
 }
 
@@ -370,7 +370,7 @@ func hasValidCommit(txID string, commit *fabric.Outcome) bool {
 func (s *Service) RecordOutcome(
 	ctx context.Context,
 	opID, stage, statusStr, txID string,
-	commit *fabric.Outcome,
+	commit *ledger.CommitEvidence,
 	failCode *string,
 	delivered bool,
 ) error {
@@ -467,7 +467,7 @@ func (s *Service) submitPending(ctx context.Context, key, id string, caller preg
 			return
 		}
 	}
-	s.backend.SubmitAsync(ctx, key, id, caller, method, input, func(stage, status, txID string, commit *fabric.Outcome, fail *string, delivered bool) error {
+	s.backend.SubmitAsync(ctx, key, id, caller, method, input, func(stage, status, txID string, commit *ledger.CommitEvidence, fail *string, delivered bool) error {
 		err := s.RecordOutcome(ctx, id, stage, status, txID, commit, fail, delivered)
 		if err != nil && ctx.Err() == nil {
 			slog.ErrorContext(ctx, "record management outcome", "operationId", id, "error", err)

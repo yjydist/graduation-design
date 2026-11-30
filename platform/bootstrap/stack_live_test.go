@@ -310,7 +310,7 @@ func TestFabricLiveFullStackAcceptance(t *testing.T) {
 	}))
 
 	replaceNewID := registry.Digest([]byte("live-replace-new-" + runSuffix))
-	repOut, err := stack.Wallet.ReplaceGrant(ctx, wallet.ReplaceGrantInput{
+	replacement := wallet.ReplaceGrantInput{
 		IssuerActor:     "A1",
 		OldGrantID:      replaceOldID,
 		NewSubjectActor: "B2",
@@ -318,8 +318,53 @@ func TestFabricLiveFullStackAcceptance(t *testing.T) {
 		MaxAmountMinor:  85000,
 		RemainingDepth:  0,
 		Reason:          "live failover from B1 to B2",
-	})
+	}
+	// Simulate certification material arriving after the original ReplaceGrant commits.
+	certification := f.Certifications["A"].Certification.ID
+	var certificationJWS string
+	require.NoError(t, db.QueryRow(ctx, `SELECT cert_jws FROM certification_receipts
+		WHERE deployment_id=$1 AND domain_id='A' AND certification_id=$2 LIMIT 1`, dep.DeploymentID, certification).Scan(&certificationJWS))
+	setCertificationJWS := func(callCtx context.Context, value string) error {
+		return dao.RunInTx(callCtx, db, func(tx dao.Tx) error {
+			if _, err := tx.Exec(callCtx, `UPDATE certification_receipts SET cert_jws=$3
+				WHERE deployment_id=$1 AND domain_id='A' AND certification_id=$2`, dep.DeploymentID, certification, value); err != nil {
+				return err
+			}
+			_, err := tx.Exec(callCtx, `UPDATE certification_outbox SET cert_jws=$3
+				WHERE deployment_id=$1 AND domain_id='A' AND certification_id=$2`, dep.DeploymentID, certification, value)
+			return err
+		})
+	}
+	require.NoError(t, setCertificationJWS(ctx, ""))
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer stop()
+		assert.NoError(t, setCertificationJWS(cleanup, certificationJWS))
+	}()
+	_, err = stack.Wallet.ReplaceGrant(ctx, replacement)
+	require.True(t, registry.HasCode(err, protocol.ErrCodeMaterialNotSynced), "unsynced replacement delivered or misclassified: %v", err)
+	replaceOperationKey := "mcp-replace/" + registry.Digest([]byte(replaceOldID + "/" + replaceNewID))[:24]
+	originalReplacement, err := journal.Load(ctx, replaceOperationKey)
 	require.NoError(t, err)
+	require.NotNil(t, originalReplacement)
+	require.Equal(t, "CONFIRMED", originalReplacement.Status)
+	var repReceiptCount int
+	require.NoError(t, db.QueryRow(ctx,
+		`SELECT count(*) FROM wallet_receipts WHERE deployment_id=$1 AND recipient=$2 AND grant_id=$3`,
+		dep.DeploymentID, f.Identities["B2"].ID, replaceNewID,
+	).Scan(&repReceiptCount))
+	require.Zero(t, repReceiptCount)
+	require.NoError(t, setCertificationJWS(ctx, certificationJWS))
+	changed := replacement
+	changed.MaxAmountMinor--
+	_, err = stack.Wallet.ReplaceGrant(ctx, changed)
+	require.True(t, registry.HasCode(err, protocol.ErrCodeIdempotencyConflict), "changed replacement not rejected: %v", err)
+	repOut, err := stack.Wallet.ReplaceGrant(ctx, replacement)
+	require.NoError(t, err)
+	replayed, err := journal.Load(ctx, replaceOperationKey)
+	require.NoError(t, err)
+	require.NotNil(t, replayed)
+	assert.Equal(t, originalReplacement.TxID, replayed.TxID)
 	assert.True(t, repOut.Anchored)
 	assert.Equal(t, replaceOldID, repOut.RevokedGrantID)
 	assert.Equal(t, replaceNewID, repOut.ReplacementGrant.GrantID)
@@ -330,7 +375,6 @@ func TestFabricLiveFullStackAcceptance(t *testing.T) {
 		return sErr == nil, nil
 	}))
 
-	var repReceiptCount int
 	require.NoError(t, db.QueryRow(ctx,
 		`SELECT count(*) FROM wallet_receipts WHERE deployment_id=$1 AND recipient=$2 AND grant_id=$3`,
 		dep.DeploymentID, f.Identities["B2"].ID, replaceNewID,

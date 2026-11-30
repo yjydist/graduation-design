@@ -250,6 +250,7 @@
       "post": {
         "operationId": "suspendRunGrant",
         "summary": "提交暂停本运行 G1 的操作",
+        "description": "运行租约正被占用时返回 409 STATE_CHANGED, 可使用相同 Idempotency-Key 重试.",
         "parameters": [
           {"name":"runId","in":"path","required":true,"schema":{"type":"string","minLength":1}},
           {"$ref":"#/components/parameters/CsrfToken"},
@@ -274,6 +275,7 @@
       "post": {
         "operationId": "resumeRunGrant",
         "summary": "提交恢复本运行 G1 的操作",
+        "description": "运行租约正被占用时返回 409 STATE_CHANGED, 可使用相同 Idempotency-Key 重试.",
         "parameters": [
           {"name":"runId","in":"path","required":true,"schema":{"type":"string","minLength":1}},
           {"$ref":"#/components/parameters/CsrfToken"},

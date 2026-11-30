@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"grad/platform/core/domain/wallet"
-	"grad/platform/core/ledger/fabric"
+	"grad/platform/core/ledger"
 	"grad/platform/internal/registrymodel"
 	"grad/protocol"
 	preg "grad/protocol/registry"
@@ -20,7 +20,8 @@ import (
 
 // GrantOperationsConfig configures GrantOperations for one domain deployment.
 type GrantOperationsConfig struct {
-	Deployment     *fabric.Deployment
+	DeploymentID   string
+	Bootstrap      preg.Bootstrap
 	DomainID       string
 	Store          IssuanceStore
 	Ledger         GrantLedger
@@ -42,7 +43,7 @@ type GrantOperations struct {
 
 // NewGrantOperations validates cfg and constructs a GrantOperations instance.
 func NewGrantOperations(cfg GrantOperationsConfig) (*GrantOperations, error) {
-	if cfg.Deployment == nil || cfg.Deployment.DeploymentID == "" || cfg.Store == nil || cfg.Ledger == nil || cfg.Delivery == nil || cfg.Management == nil ||
+	if cfg.DeploymentID == "" || cfg.Store == nil || cfg.Ledger == nil || cfg.Delivery == nil || cfg.Management == nil ||
 		(cfg.DomainID != "A" && cfg.DomainID != "B" && cfg.DomainID != "C") {
 		return nil, errors.New("grant operations require a deployment, domain, database and management service")
 	}
@@ -58,7 +59,7 @@ func NewGrantOperations(cfg GrantOperationsConfig) (*GrantOperations, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	root, err := protocol.ParseAppPublicKey(cfg.Deployment.Bootstrap.Root.PublicKey)
+	root, err := protocol.ParseAppPublicKey(cfg.Bootstrap.Root.PublicKey)
 	if err != nil {
 		return nil, err
 	}
@@ -105,13 +106,13 @@ func recipientKeys(r GrantRecipient) []string {
 	return []string{preg.Key(preg.KeyKindIdentity, r.DID), preg.Key(preg.KeyKindCredential, r.CredentialID)}
 }
 
-func grantRecord[T any](read *fabric.RegistryReadback, kind, id string) (T, error) {
+func grantRecord[T any](read *ledger.RegistryReadback, kind, id string) (T, error) {
 	var rec T
 	err := protocol.DecodeStrictJSON(read.Records[preg.Key(kind, id)], &rec)
 	return rec, err
 }
 
-func (g *GrantOperations) participant(read *fabric.RegistryReadback, recipient GrantRecipient, now time.Time) (preg.Identity, preg.Credential, error) {
+func (g *GrantOperations) participant(read *ledger.RegistryReadback, recipient GrantRecipient, now time.Time) (preg.Identity, preg.Credential, error) {
 	id, err := grantRecord[preg.Identity](read, preg.KeyKindIdentity, recipient.DID)
 	if err != nil {
 		return id, preg.Credential{}, err
@@ -120,7 +121,7 @@ func (g *GrantOperations) participant(read *fabric.RegistryReadback, recipient G
 	if err != nil {
 		return id, cred, err
 	}
-	if id.DeploymentID != g.cfg.Deployment.DeploymentID || cred.DeploymentID != id.DeploymentID ||
+	if id.DeploymentID != g.cfg.DeploymentID || cred.DeploymentID != id.DeploymentID ||
 		id.Status != preg.Active || cred.Status != preg.Active || !cred.Interval.Current(now, 0) ||
 		cred.Subject != id.ID || cred.SubjectKeyVersion != id.KeyVersion {
 		return id, cred, preg.NewError(preg.ErrCodeCredentialStatusInvalid, "participant lacks a current credential")
@@ -150,8 +151,8 @@ func (g *GrantOperations) IssueRoot(ctx context.Context, actor, key string, req 
 		return nil, nil, err
 	}
 	now := g.Now().UTC()
-	dep := g.cfg.Deployment
-	keys := []string{preg.Key(preg.KeyKindTask, req.TaskID), preg.Key(preg.KeyKindDomain, dep.Bootstrap.TaskCreator.Domain)}
+	boot := g.cfg.Bootstrap
+	keys := []string{preg.Key(preg.KeyKindTask, req.TaskID), preg.Key(preg.KeyKindDomain, boot.TaskCreator.Domain)}
 	keys = append(keys, recipientKeys(req.Recipient)...)
 	keys = append(keys, recipientKeys(GrantRecipient{DID: issuer.Signer.DID, CredentialID: issuer.Signer.CredentialID})...)
 	read, err := g.cfg.Ledger.ReadRecords(ctx, keys)
@@ -162,7 +163,7 @@ func (g *GrantOperations) IssueRoot(ctx context.Context, actor, key string, req 
 	if err != nil {
 		return nil, nil, err
 	}
-	ownerDomain, err := grantRecord[preg.Domain](read, "domain", dep.Bootstrap.TaskCreator.Domain)
+	ownerDomain, err := grantRecord[preg.Domain](read, "domain", boot.TaskCreator.Domain)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -174,7 +175,7 @@ func (g *GrantOperations) IssueRoot(ctx context.Context, actor, key string, req 
 		return nil, nil, preg.NewError(preg.ErrCodeTaskInactive, "confirmed task is inactive or expired")
 	}
 	if task.Creator != req.Recipient.DID || task.CreatorCredential != req.Recipient.CredentialID ||
-		task.Digest != digest || task.Domain != ownerDomain.ID || task.Resource != dep.Bootstrap.ResourceID {
+		task.Digest != digest || task.Domain != ownerDomain.ID || task.Resource != boot.ResourceID {
 		return nil, nil, preg.NewError(preg.ErrCodeBindingMismatch, "root grant scope differs from confirmed task")
 	}
 	issuerID, issuerCred, err := g.participant(read, GrantRecipient{DID: issuer.Signer.DID, CredentialID: issuer.Signer.CredentialID}, now)
@@ -191,7 +192,7 @@ func (g *GrantOperations) IssueRoot(ctx context.Context, actor, key string, req 
 	switch task.Mode {
 	case preg.RP:
 		if issuerID.Domain != "C" || issuerID.Kind != preg.EntityService ||
-			issuerID.ID != dep.Bootstrap.ResourceOwner || issuer.Management != dep.Bootstrap.ResourceManagement {
+			issuerID.ID != boot.ResourceOwner || issuer.Management != boot.ResourceManagement {
 			return nil, nil, preg.NewError(preg.ErrCodeRootAuthorityInvalid, "RP root issuer must be the resource service")
 		}
 	case preg.BM:
@@ -211,7 +212,7 @@ func (g *GrantOperations) IssueRoot(ctx context.Context, actor, key string, req 
 	claims := protocol.GrantClaims{
 		ID:                  req.GrantID,
 		SchemaVersion:       protocol.SchemaVersion,
-		DeploymentID:        dep.DeploymentID,
+		DeploymentID:        g.cfg.DeploymentID,
 		RootID:              req.GrantID,
 		TaskID:              task.ID,
 		AuthorizationMode:   task.Mode,
@@ -269,7 +270,7 @@ func requestHash(v any) (string, error) {
 func (g *GrantOperations) PublishChild(ctx context.Context, req wallet.AnchorChildGrantRequest) (*OperationView, *GrantDelivery, error) {
 	c := req.Claims
 	if !preg.IsDigest(c.ID) || c.ParentID == nil || *c.ParentID != req.ParentID || c.Grantee != req.GranteeDID ||
-		c.DeploymentID != g.cfg.Deployment.DeploymentID || preg.Digest([]byte(req.RawGrantJWS)) != req.GrantDigest {
+		c.DeploymentID != g.cfg.DeploymentID || preg.Digest([]byte(req.RawGrantJWS)) != req.GrantDigest {
 		return nil, nil, preg.NewError(preg.ErrCodeBindingMismatch, "child grant differs from wallet request")
 	}
 	issuer, err := g.actor(req.IssuerActor)
@@ -392,17 +393,11 @@ func (g *GrantOperations) AnchorChild(ctx context.Context, req wallet.AnchorChil
 }
 
 func (g *GrantOperations) issue(ctx context.Context, issuer GrantActor, key, requestDigest, grantID, raw string, spec protocol.TaskSpec, ancestorGrants []string, ancestorCredentials []protocol.AncestorCredential) (*OperationView, *GrantDelivery, error) {
-	dep := g.cfg.Deployment.DeploymentID
+	dep := g.cfg.DeploymentID
 	issue := registrymodel.GrantIssuance{ID: grantID, Issuer: issuer.Signer.DID, Key: key, RequestDigest: requestDigest, JWS: raw}
-	if err := g.cfg.Store.SaveIssuance(ctx, issue); err != nil {
-		return nil, nil, err
-	}
-	stored, err := g.cfg.Store.Issuance(ctx, grantID)
+	stored, err := retainGrantIssuance(ctx, g.cfg.Store, issue)
 	if err != nil {
 		return nil, nil, err
-	}
-	if stored == nil || stored.Key != key || stored.Issuer != issue.Issuer || stored.RequestDigest != requestDigest {
-		return nil, nil, preg.NewError(preg.ErrCodeIdempotencyConflict, "grant ID or operation key has another issuance request")
 	}
 	p, err := protocol.ParseAndVerifyGrant(stored.JWS, &issuer.Signer.PrivateKey.PublicKey, issuer.Signer.KeyID)
 	if err != nil {
@@ -426,18 +421,36 @@ func (g *GrantOperations) issue(ctx context.Context, issuer GrantActor, key, req
 	return g.publish(ctx, op, pkg)
 }
 
+// retainGrantIssuance returns the first signed material saved for the logical
+// issuance. The store inserts once for a grant ID and operation key, including
+// when two workers sign at the same time.
+func retainGrantIssuance(ctx context.Context, store IssuanceStore, proposed registrymodel.GrantIssuance) (*registrymodel.GrantIssuance, error) {
+	if err := store.SaveIssuance(ctx, proposed); err != nil {
+		return nil, err
+	}
+	stored, err := store.Issuance(ctx, proposed.ID)
+	if err != nil {
+		return nil, err
+	}
+	if stored == nil || stored.Key != proposed.Key || stored.Issuer != proposed.Issuer || stored.RequestDigest != proposed.RequestDigest {
+		return nil, preg.NewError(preg.ErrCodeIdempotencyConflict, "grant ID or operation key has another issuance request")
+	}
+	return stored, nil
+}
+
 // SyncCertifications publishes and receipts domain certification JWS documents for A, B, and C
-// against the locally applied registry view using fabric.View.FirstVersionCommit.
+// against the locally applied registry view and its original commit evidence.
 func SyncCertifications(
 	ctx context.Context,
 	reader GrantLedger,
 	ds *DeliveryService,
-	dep *fabric.Deployment,
+	deploymentID string,
+	pinnedRoot preg.RootRecord,
 	localDomainID string,
 	rawCerts map[string]string,
 	now time.Time,
 ) (map[string]string, error) {
-	if reader == nil || ds == nil || dep == nil {
+	if reader == nil || ds == nil || deploymentID == "" {
 		return nil, preg.NewError(preg.ErrCodeStateUnavailable, "database and deployment required for certification sync")
 	}
 	if now.IsZero() {
@@ -449,7 +462,7 @@ func SyncCertifications(
 		return nil, err
 	}
 	snap := &protocol.SnapshotView{
-		DeploymentID:   dep.DeploymentID,
+		DeploymentID:   deploymentID,
 		Root:           read.Root,
 		Height:         read.Number,
 		Now:            now,
@@ -495,7 +508,7 @@ func SyncCertifications(
 		}
 		snap.Identities[issuer.ID] = issuer
 	}
-	root, err := protocol.ParseAppPublicKey(dep.Bootstrap.Root.PublicKey)
+	root, err := protocol.ParseAppPublicKey(pinnedRoot.PublicKey)
 	if err != nil {
 		return nil, err
 	}
@@ -528,6 +541,6 @@ func SyncCertifications(
 
 // SyncCertifications syncs the configured domain certification JWS documents for this GrantOperations instance.
 func (g *GrantOperations) SyncCertifications(ctx context.Context) error {
-	_, err := SyncCertifications(ctx, g.cfg.Ledger, g.delivery, g.cfg.Deployment, g.cfg.DomainID, g.cfg.Certifications, g.Now())
+	_, err := SyncCertifications(ctx, g.cfg.Ledger, g.delivery, g.cfg.DeploymentID, g.cfg.Bootstrap.Root, g.cfg.DomainID, g.cfg.Certifications, g.Now())
 	return err
 }

@@ -85,11 +85,23 @@ func RunTx(ctx context.Context, pool *pgxpool.Pool, opts pgx.TxOptions, fn func(
 	if err != nil {
 		return err
 	}
-	defer raw.Rollback(context.Background())
+	finished := false
+	defer func() {
+		if finished {
+			return
+		}
+		// An expired operation still needs a rollback, but an unavailable
+		// PostgreSQL session must not hold the pool open indefinitely.
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		_ = raw.Rollback(cleanup)
+	}()
 	if err := fn(Tx{Tx: raw}); err != nil {
 		return err
 	}
-	return raw.Commit(ctx)
+	err = raw.Commit(ctx)
+	finished = true
+	return err
 }
 
 // WithSessionAdvisoryLock acquires a PostgreSQL session-scoped advisory lock on a

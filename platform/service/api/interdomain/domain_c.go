@@ -9,7 +9,6 @@ import (
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/internal/httpx"
 	"grad/platform/internal/mtls"
-	"grad/protocol/registry"
 )
 
 type supplierOperations interface {
@@ -66,18 +65,14 @@ func (s *DomainCServer) issueRoot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	delivery, op, err := s.supplier.IssueRemoteRoot(r.Context(), input)
-	out := domreg.RootGrantResponse{Operation: op, Delivery: delivery}
 	if err != nil {
-		if op == nil {
-			httpx.WriteDomainError(w, r, err)
-			return
+		if op != nil && op.OperationID != "" {
+			w.Header().Set(headerOriginalOperationID, op.OperationID)
 		}
-		out.Code = registry.CodeOf(err)
-		if out.Code == "" {
-			out.Code = registry.ErrCodeStateUnavailable
-		}
+		httpx.WriteDomainError(w, r, err)
+		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, out)
+	httpx.WriteJSON(w, http.StatusOK, domreg.RootGrantResponse{Operation: op, Delivery: delivery})
 }
 
 func (s *DomainCServer) rootReceipt(w http.ResponseWriter, r *http.Request) {

@@ -13,8 +13,8 @@
 | `internal/mtls/` | 模块私有: 内部服务 mTLS 身份解析与本地测试信道, 忽略调用方自报头. |
 | `internal/testutil/` | 模块私有: 隔离 PostgreSQL 测试库, 离线 Fabric 夹具与公开材料扫描. 支持 `TEST_POSTGRES_DSN` 覆盖. |
 | `core/dao/` | L2 数据访问与迁移: 嵌入式 PostgreSQL 迁移 (`001_fabric.sql` 至 `017_wallet_action_failure_code.sql`, `dao.Up`), 事务 (`Tx`), 领域仓储, 发送意图与回执存储, 原交易及工作台租约. |
-| `core/ledger/` | L2 状态源抽象契约: 后端无关的 `StateSource`, `HistoricalStateSource`, `StateSnapshot`, `FreshnessCheck`, `ProbeLease` 与单一共享依赖闭包装配器 `AssembleDependencyClosure` (零 Fabric SDK 与零 `pgx` 依赖). |
-| `core/ledger/fabric/` | L2 Fabric 运行时客户端: 封装 Fabric SDK 与 gRPC 的 `Instance`, `Deployment`, `PeerClient`, 完整块 Deliver 连续重放, PostgreSQL 固定高度 `View`/`StateProvider`, 单调时钟原探针租约与原交易日志 (`Journal`, `fabric_operation`). |
+| `core/ledger/` | L2 状态源抽象契约: 后端无关的 `StateSource`, `HistoricalStateSource`, `StateSnapshot`, `FreshnessCheck`, `ProbeLease`, `CommitEvidence`, `OperationReceipt`, `RegistryReadback` 与共享依赖闭包装配器 `AssembleDependencyClosure` (零 Fabric SDK 与零 `pgx` 依赖). |
+| `core/ledger/fabric/` | L2 Fabric 运行时客户端: 封装 Fabric SDK 与 gRPC 的 `Instance`, `Deployment`, `PeerClient`, 完整块 Deliver 连续重放, PostgreSQL 固定高度 `View`/`StateProvider`, 已应用区块/版本观测, 单调时钟原探针租约与原交易日志 (`Journal`, `fabric_operation`). |
 | `core/ledger/central/` | L2 集中式状态源: 业务主库集中登记状态源 (`centralized_registry`), 与 `core/ledger/fabric` 并列实现 `ledger.StateSource`, 复用 `ledger.AssembleDependencyClosure` 并提供 `REPEATABLE READ` 快照与 `FOR SHARE` 锁重检. |
 | `core/ledger/provision/` | L2 链码构建与网络部署编排: `Deploy`, 链码编译与 CCaaS 打包 (`ChaincodeBuild`, `BuildChaincodePackage`, `RegistrySourceDigest`), `network.sh` 调用及 DID/TLS 夹具材料初始化 (通过 `seed` 和 `bootstrap` 装配, 禁止领域层及 CLI 直接导入). |
 | `core/domain/policy/` | L2 策略领域: 确定性 OPA Rego v1 策略包构建, 清单与文件 SHA-256 校验, 固定 T 根检查, 禁用非确定性内置函数扫描与求值. |
@@ -25,7 +25,7 @@
 | `core/domain/procurement/` | L2 A 域采购草稿, 用户确认与运行状态机, 管理操作和委托派发. |
 | `core/domain/dispatch/` | L2 B 域派单状态机, 执行租约, 询价下单与订单核账. |
 | `core/domain/evidence/` | L2 证据投影领域: 面向工作台的运行证据, 委托树与脱敏轨迹投影服务. |
-| `adapter/` | 出站实现, 包括供应商网关及回执客户端, Fabric 委托登记读取, bcrypt 密码校验. |
+| `adapter/` | 出站实现, 包括供应商网关及回执客户端, 从固定 Fabric Peer 读取浏览器授权及委托事实, bcrypt 密码校验. |
 | `service/api/gateway/` | L3 入站网关 HTTP API: 供应商 C 资源网关端点 (`challenges`, `contexts`, `execute`, `decisions`, `health/ready`, `order-outcome-cases`, `audit/order-outcomes`). |
 | `service/api/registry/` | L3 入站管理 HTTP API: 管理操作受理与状态查询 (`POST /v1/management/{method}`, `GET /v1/operations/{operationId}`). |
 | `service/api/workbench/` | L3 入站浏览器工作台 API: 同源 `/api/v1` 会话, 管理, 采购运行与证据接口, 嵌入 `openapi.json`. |
@@ -83,7 +83,6 @@ flowchart TB
     L4 -->|"标准 MCP 协议"| L3M
     L3A --> L2D
     L3M --> L2D
-    L2D --> L2LF
     L2D --> L2L
     L2LP --> L2LF
     L2LP --> L2L
@@ -108,9 +107,9 @@ flowchart TB
 
 使用 `arch_test.go` 校验以下依赖边界.
 
-- **L4 Agent 严格隔离**. `agent/` 经标准 MCP 协议调用 L3 工具, 生产代码禁止导入 `core/`, `service/api/`, `bootstrap/`, `cmd/` 或 PostgreSQL, Fabric 与 OPA SDK.
+- **L4 Agent 严格隔离**. `agent/` 经标准 MCP 协议调用 L3 工具, 禁止导入 `core/`, `service/`, `adapter/`, `bootstrap/`, `cmd/` 或 PostgreSQL, Fabric 与 OPA SDK.
 - **L3 入站接口**. `service/api/` 的各 API 包独立依赖领域服务和 `internal/httpx`, 禁止横向互导. `service/mcp/` 仅依赖钱包领域端口. 入站服务的生产代码禁止直连 `core/dao`, `core/ledger` 或数据库驱动, 也禁止反向导入 Agent 和装配层.
-- **L2 领域端口**. `core/domain/` 通过自身仓储和出站端口接收依赖. 生产代码禁止导入 `pgx`, `pgxpool`, `net/http`, `internal/httpx`, `os`, `core/dao` 或 `adapter/`. 领域层禁止引用上层服务, Fabric/LLM/MCP SDK 或部署编排. 网关和钱包之间通过协议值与各自端口交互.
+- **L2 领域端口**. `core/domain/` 通过自身仓储和出站端口接收依赖. 生产代码禁止导入 `pgx`, `pgxpool`, `net/http`, `internal/httpx`, `os`, `core/dao`, `adapter/` 或 `core/ledger` 的实现子包. 领域层通过 `core/ledger` 根包使用账本状态, 原提交证据和登记读回值. 网关和钱包之间通过协议值与各自端口交互.
 - **L2 数据与账本**. `core/dao` 位于账本实现之下. `core/ledger` 根包承载状态源契约, `fabric` 与 `central` 并列实现该契约. 账本与仓储不导入领域和上层包, Fabric SDK 由 `core/ledger/fabric` 封装.
 - **装配与进程入口**. `cmd/` 经 `bootstrap/` 装配, 禁止导入 `core/`. 制备和协议种子包独立于运行时组合根. 生产代码禁止导入 `internal/testutil` 及其子包. `experiments/` 使用 `grad/platform` 的公开 API, 平台禁止反向依赖实验模块.
 - **业务与协议约定**: 浏览器经 `service/api/workbench` 与 `core/domain/procurement`/`core/domain/registry` 使用管理操作与原交易查询. 工作台 MCP 与确定性业务调用经 `core/domain/wallet` 的 `BoundOperations` 复用任务绑定, 钱包和网关幂等语义. 公开协议与夹具不包含历史兼容字段 (无 `synthetic`, 无 `m2TaskSpec`, 统一为 `procurementTaskSpec`, C 服务凭证键统一为 `"C"`, 资源 URI 严格使用 `urn:grad:resource:C:quotes` 与 `urn:grad:resource:C:orders`).

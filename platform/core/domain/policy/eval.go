@@ -96,7 +96,7 @@ func (b *VerifiedBundle) ComputeSupplierAcceptance(f SupplierFacts) (bool, strin
 	if !slices.Contains(b.roles.AcceptedBuyerDomains, f.BuyerDomain) {
 		return false, protocol.ErrCodeSupplierPolicyDenied
 	}
-	if f.ServiceDID != b.Manifest.ServiceDID || !slices.Contains(b.roles.AcceptedServiceRoles, f.ServiceRole) {
+	if f.ServiceDID != b.manifest.ServiceDID || !slices.Contains(b.roles.AcceptedServiceRoles, f.ServiceRole) {
 		return false, protocol.ErrCodeSupplierPolicyDenied
 	}
 	if f.AuthorizationMode == protocol.ModeBuyerMandate && !slices.Contains(b.roles.AcceptedAuthorityRoles, f.AuthorityRole) {
@@ -106,10 +106,10 @@ func (b *VerifiedBundle) ComputeSupplierAcceptance(f SupplierFacts) (bool, strin
 	if err != nil {
 		return false, protocol.ErrCodeSupplierPolicyDenied
 	}
-	if !slices.Contains(b.Resources.AllowedActions, f.Action) || !slices.Contains(b.Resources.AllowedResources, resource) {
+	if !slices.Contains(b.resources.AllowedActions, f.Action) || !slices.Contains(b.resources.AllowedResources, resource) {
 		return false, protocol.ErrCodeSupplierPolicyDenied
 	}
-	if !slices.Contains(b.Resources.AllowedProductIDs, f.ProductID) || f.Quantity <= 0 || f.Quantity > b.Resources.MaxQuantity {
+	if !slices.Contains(b.resources.AllowedProductIDs, f.ProductID) || f.Quantity <= 0 || f.Quantity > b.resources.MaxQuantity {
 		return false, protocol.ErrCodeSupplierPolicyDenied
 	}
 	return true, ""
@@ -129,7 +129,7 @@ func (b *VerifiedBundle) BuildInput(f SupplierFacts) (OPAInput, error) {
 	}
 
 	beforePolicyDeadline := f.WithinTimeAndBounds
-	if b.Resources.PolicyDeadline != nil && f.NowUnix >= *b.Resources.PolicyDeadline {
+	if b.resources.PolicyDeadline != nil && f.NowUnix >= *b.resources.PolicyDeadline {
 		beforePolicyDeadline = false
 	}
 
@@ -183,7 +183,7 @@ func (b *VerifiedBundle) EvaluateFacts(ctx context.Context, f SupplierFacts) (De
 		if code == "" {
 			code = protocol.ErrCodePolicyDenied
 		}
-		return Decision{Allow: false, Code: code, PolicyDigest: b.PolicyDigest, Reason: err.Error()}, err
+		return Decision{Allow: false, Code: code, PolicyDigest: b.digest, Reason: err.Error()}, err
 	}
 	return b.EvaluateRawInput(ctx, in)
 }
@@ -195,7 +195,7 @@ func (b *VerifiedBundle) EvaluateRawInput(ctx context.Context, in OPAInput) (Dec
 		return Decision{Allow: false, Code: protocol.ErrCodePolicyDenied, Reason: "policy bundle missing", Input: in},
 			registry.NewError(protocol.ErrCodePolicyDenied, "policy bundle missing")
 	}
-	dec := Decision{Allow: false, Code: protocol.ErrCodePolicyDenied, PolicyDigest: b.PolicyDigest, Input: in}
+	dec := Decision{Allow: false, Code: protocol.ErrCodePolicyDenied, PolicyDigest: b.digest, Input: in}
 	if err := ValidateInput(in); err != nil {
 		dec.Code = protocol.ErrCodeInvalidSchema
 		dec.Reason = err.Error()

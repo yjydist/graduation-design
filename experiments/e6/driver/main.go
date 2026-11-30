@@ -21,7 +21,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"grad/experiments/harness"
@@ -441,7 +440,7 @@ func runE6(ctx context.Context, cfg e6Config) (retErr error) {
 			"chaincodeSourceSha256": d.SourceDigest,
 			"chaincodeBuildSha256":  d.BuildDigest,
 		},
-		"policyDigest":      bundle.PolicyDigest,
+		"policyDigest":      bundle.Digest(),
 		"fixtureDigest":     fixtureDigest,
 		"clockTimebase":     clockTimebaseHostUTC,
 		"clockResolutionNs": clockResNs,
@@ -637,10 +636,10 @@ func runE6(ctx context.Context, cfg e6Config) (retErr error) {
 		tApplyNs = &v
 	}
 
-	// Enrich every probe record from PostgreSQL decisions & fabric_version G1 status.
+	// Enrich every probe record with its decision and the G1 version at that block.
 	enrichCtx, enrichCancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer enrichCancel()
-	if err := enrichProbeRecords(enrichCtx, db, d.DeploymentID, g1.ID, records); err != nil {
+	if err := enrichProbeRecords(enrichCtx, db, d, g1.ID, records); err != nil {
 		return fmt.Errorf("enrich probe records from DB: %w", err)
 	}
 
@@ -975,27 +974,29 @@ func executeOrderProbe(parentCtx context.Context, tr *instanceTracker, mat *prob
 	return rec
 }
 
-func enrichProbeRecords(ctx context.Context, db *pgxpool.Pool, deploymentID, g1ID string, records []probeSlotRecord) error {
-	// Lookup G1 status per block number from fabric_version.
+func enrichProbeRecords(ctx context.Context, db *pgxpool.Pool, deployment *fabric.Deployment, g1ID string, records []probeSlotRecord) error {
+	view := fabric.View{DB: db, Deployment: deployment}
+	grantKey := registry.Key("grant", g1ID)
 	g1Cache := map[int64]string{}
 	g1StatusAt := func(blockNo int64) (string, error) {
 		if st, ok := g1Cache[blockNo]; ok {
 			return st, nil
 		}
-		var raw []byte
-		err := db.QueryRow(ctx, `SELECT value FROM fabric_version WHERE deployment=$1 AND key=$2 AND block_no <= $3 ORDER BY block_no DESC, tx_index DESC LIMIT 1`,
-			deploymentID, registry.Key("grant", g1ID), blockNo).Scan(&raw)
-		if errors.Is(err, pgx.ErrNoRows) {
-			g1Cache[blockNo] = "ABSENT"
+		if blockNo < 0 {
 			return "ABSENT", nil
 		}
+		version, err := view.ReadAppliedVersion(ctx, grantKey, uint64(blockNo))
 		if err != nil {
 			return "", err
+		}
+		if version == nil || version.Deleted {
+			g1Cache[blockNo] = "ABSENT"
+			return "ABSENT", nil
 		}
 		var g struct {
 			Status string `json:"status"`
 		}
-		if err := json.Unmarshal(raw, &g); err != nil {
+		if err := json.Unmarshal(version.Value, &g); err != nil {
 			return "", err
 		}
 		g1Cache[blockNo] = g.Status
@@ -1010,7 +1011,7 @@ func enrichProbeRecords(ctx context.Context, db *pgxpool.Pool, deploymentID, g1I
 			var dNs, psNs, pdNs, psMono, pcMono, pdMono *int64
 			err := db.QueryRow(ctx, `SELECT block_number, block_hash, probe_tx_id, probe_block, decision_at, decision_at_ns,
 				probe_sent_at_ns, probe_deadline_ns, probe_sent_mono_ns, probe_checked_mono_ns, probe_deadline_mono_ns
-				FROM decisions WHERE deployment_id=$1 AND decision_id=$2`, deploymentID, r.DecisionID).Scan(
+				FROM decisions WHERE deployment_id=$1 AND decision_id=$2`, deployment.DeploymentID, r.DecisionID).Scan(
 				&bn, &bHash, &pTx, &pb, &dSec, &dNs, &psNs, &pdNs, &psMono, &pcMono, &pdMono,
 			)
 			if err == nil {
@@ -1199,12 +1200,13 @@ func revokeGrantOnFabric(ctx context.Context, inst *fabric.Instance, db *pgxpool
 	if inst == nil || db == nil || d == nil {
 		return nil, fmt.Errorf("instance, db, and deployment are required")
 	}
-	var raw []byte
-	if err := db.QueryRow(ctx, `SELECT value FROM fabric_current WHERE deployment=$1 AND key=$2`, d.DeploymentID, registry.Key("grant", grantID)).Scan(&raw); err != nil {
+	grantKey := registry.Key(registry.KeyKindGrant, grantID)
+	readback, err := fabric.ReadAppliedRegistry(ctx, db, d, []string{grantKey})
+	if err != nil {
 		return nil, fmt.Errorf("read current grant %s: %w", grantID, err)
 	}
 	var cur registry.Grant
-	if err := json.Unmarshal(raw, &cur); err != nil {
+	if err := json.Unmarshal(readback.Records[grantKey], &cur); err != nil {
 		return nil, fmt.Errorf("decode current grant %s: %w", grantID, err)
 	}
 	reqBytes, err := json.Marshal(registry.Mutation{

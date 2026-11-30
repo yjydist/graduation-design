@@ -108,9 +108,9 @@ func TestPolicyBundleVerificationAndTamperRejection(t *testing.T) {
 
 	bundle, err := VerifyAndLoadBundle(t.Context(), files, depID, serviceDID, root, digest)
 	require.NoError(t, err)
-	assert.Equal(t, digest, bundle.PolicyDigest)
-	assert.Equal(t, []string{protocol.ResourceQuotes, protocol.ResourceOrders}, bundle.Resources.AllowedResources)
-	assert.Equal(t, []string{protocol.ActionQuoteRead, protocol.ActionOrderCreate}, bundle.Resources.AllowedActions)
+	assert.Equal(t, digest, bundle.Digest())
+	assert.Equal(t, []string{protocol.ResourceQuotes, protocol.ResourceOrders}, bundle.resources.AllowedResources)
+	assert.Equal(t, []string{protocol.ActionQuoteRead, protocol.ActionOrderCreate}, bundle.resources.AllowedActions)
 
 	t.Run("tampered procurement.rego fails digest check", func(t *testing.T) {
 		tampered := cloneFiles(files)

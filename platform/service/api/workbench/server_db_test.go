@@ -210,10 +210,10 @@ func TestProcurementTextLimitsMatchOpenAPI(t *testing.T) {
 	api, sess, _ := testServer(t, db, nil, deploy, domain)
 	require.NoError(t, sess.SeedAccounts(ctx, []auth.AccountSeed{buyer}))
 	procSvc, err := procurement.NewService(procurement.ServiceConfig{
-		Store:       dao.NewProcurementStore(db, deploy, domain),
-		Deployment:  &fabric.Deployment{DeploymentID: deploy},
-		DomainID:    domain,
-		DelegateDID: delegate,
+		Store:        dao.NewProcurementStore(db, deploy, domain),
+		DeploymentID: deploy,
+		DomainID:     domain,
+		DelegateDID:  delegate,
 		Advisor: stubAdvisor{draft: procurement.Draft{
 			ProductID:      "urn:grad:product:P1",
 			Quantity:       1,
@@ -302,12 +302,12 @@ func TestProcurementAndEvidenceEndpoints(t *testing.T) {
 	}
 
 	procSvc, err := procurement.NewService(procurement.ServiceConfig{
-		Store:       dao.NewProcurementStore(db, deploy, domain),
-		Deployment:  &fabric.Deployment{DeploymentID: deploy},
-		DomainID:    domain,
-		DelegateDID: delegate,
-		Advisor:     stubAdvisor{draft: initDraft},
-		Peers:       peers,
+		Store:        dao.NewProcurementStore(db, deploy, domain),
+		DeploymentID: deploy,
+		DomainID:     domain,
+		DelegateDID:  delegate,
+		Advisor:      stubAdvisor{draft: initDraft},
+		Peers:        peers,
 	})
 	require.NoError(t, err)
 
@@ -428,6 +428,26 @@ func TestProcurementAndEvidenceEndpoints(t *testing.T) {
 	assertError(t, browserRequest(h, http.MethodPost, runPath+"/resume", "", token, ""), http.StatusBadRequest, preg.ErrCodeInvalidSchema)
 	assertError(t, browserRequest(h, http.MethodPost, "/runs/missing-run/suspend", "", token, "k1"), http.StatusNotFound, "NOT_FOUND")
 	assertError(t, browserRequest(h, http.MethodPost, "/runs/missing-run/resume", "", token, "k2"), http.StatusNotFound, "NOT_FOUND")
+
+	// Hold the same durable lease a background attempt uses. A browser control
+	// should return a conflict without waiting for the lease or queuing a write.
+	leaseStore := dao.NewProcurementStore(db, deploy, domain)
+	_, lease, err := leaseStore.ClaimRun(ctx, buyer.SubjectID, run.RunID, false, 5*time.Minute)
+	require.NoError(t, err)
+	require.NotEmpty(t, lease)
+	requestCtx, cancelRequest := context.WithTimeout(ctx, 2*time.Second)
+	defer cancelRequest()
+	boundedHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.ServeHTTP(w, r.WithContext(requestCtx))
+	})
+	for _, action := range []string{"suspend", "resume"} {
+		busy := browserRequest(boundedHandler, http.MethodPost, runPath+"/"+action, "", token, "busy-"+action)
+		assertError(t, busy, http.StatusConflict, preg.ErrCodeStateChanged)
+	}
+	controls, err := leaseStore.PendingControls(ctx)
+	require.NoError(t, err)
+	require.Empty(t, controls)
+	require.NoError(t, leaseStore.ReleaseRun(ctx, buyer.SubjectID, run.RunID, lease))
 
 	// GET /runs/{runId}/evidence -> 200 matching OpenAPI RunEvidence schema, 404 for foreign owner
 	resp = browserRequest(h, http.MethodGet, runPath+"/evidence", "", token, "")

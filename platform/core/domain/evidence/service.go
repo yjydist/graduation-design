@@ -7,17 +7,16 @@ import (
 	"errors"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-
+	"grad/platform/core/domain/auth"
 	domgw "grad/platform/core/domain/gateway"
 	"grad/platform/core/domain/procurement"
-	"grad/platform/core/ledger/fabric"
+	domreg "grad/platform/core/domain/registry"
 	"grad/protocol"
 	preg "grad/protocol/registry"
 )
 
 // ErrNotFound reports a missing run, root amount, task evidence, or decision record.
-var ErrNotFound = errors.New("evidence not found")
+var ErrNotFound = preg.NewError("NOT_FOUND", "evidence not found")
 
 // PurchaseEvidence projects quote and order artifacts bound to a procurement run.
 type PurchaseEvidence struct {
@@ -36,11 +35,7 @@ type WorkbenchEvidence struct {
 	Decisions []domgw.DecisionSummary `json:"decisions"`
 }
 
-// RootGrantAmount carries the authenticated RP root grant digest and max amount from Domain C.
-type RootGrantAmount struct {
-	Digest         string `json:"digest"`
-	MaxAmountMinor int64  `json:"maxAmountMinor"`
-}
+type RootGrantAmount = domgw.RootGrantAmount
 
 // PeerEvidenceClient fetches Domain C evidence and RP root amounts over the authenticated peer channel.
 type PeerEvidenceClient interface {
@@ -53,20 +48,14 @@ type GrantReader func(ctx context.Context, grantID string) (preg.Grant, error)
 
 // Config configures the L2 evidence projection Service.
 type Config struct {
-	DB          *pgxpool.Pool
-	Deployment  *fabric.Deployment
-	Instance    *fabric.Instance
 	Procurement *procurement.Service
-	Grants      *procurement.GrantOperations
+	Grants      *domreg.GrantOperations
 	Gateway     *domgw.Service
 	Peers       PeerEvidenceClient
-	ActorB1DID  string
-	// ReadGrant overrides Fabric peer grant lookup for unit tests.
-	ReadGrant GrantReader
+	ReadGrant   GrantReader
 }
 
-// Service projects five-category run evidence (Domain A), remote root amount and task evidence
-// (Domain C inter-domain), and role-scoped decision records (Domain C browser).
+// Service projects run evidence for buyers and role-scoped browser decision records.
 type Service struct {
 	cfg Config
 }
@@ -77,7 +66,7 @@ func NewService(cfg Config) *Service {
 }
 
 // ProjectRunEvidence loads the buyer's confirmed run and projects all five evidence categories.
-func (s *Service) ProjectRunEvidence(ctx context.Context, principal procurement.Principal, runID string) (*WorkbenchEvidence, error) {
+func (s *Service) ProjectRunEvidence(ctx context.Context, principal auth.Principal, runID string) (*WorkbenchEvidence, error) {
 	if s == nil || s.cfg.Procurement == nil {
 		return nil, preg.NewError(preg.ErrCodeStateUnavailable, "procurement evidence unavailable in this domain")
 	}
@@ -120,22 +109,11 @@ func (s *Service) ProjectRun(ctx context.Context, run procurement.Run) (*Workben
 		source.Orders = []domgw.OrderPayload{}
 	}
 
-	readGrant := s.cfg.ReadGrant
-	if readGrant == nil {
-		if s.cfg.Instance == nil {
-			return nil, preg.NewError(preg.ErrCodeStateUnavailable, "ledger instance unavailable")
-		}
-		peer, err := s.cfg.Instance.ReadPeer()
-		if err != nil {
-			return nil, err
-		}
-		defer peer.Close()
-		readGrant = func(ctx context.Context, id string) (preg.Grant, error) {
-			return fabric.ReadLedgerRecord[preg.Grant](ctx, peer, preg.KeyKindGrant, id)
-		}
+	if s.cfg.ReadGrant == nil {
+		return nil, preg.NewError(preg.ErrCodeStateUnavailable, "ledger grant reader unavailable")
 	}
 
-	delegations, err := s.projectDelegations(ctx, run, source.Delegations, readGrant)
+	delegations, err := s.projectDelegations(ctx, run, source.Delegations, s.cfg.ReadGrant)
 	if err != nil {
 		return nil, err
 	}
@@ -164,7 +142,7 @@ func (s *Service) projectDelegations(ctx context.Context, run procurement.Run, p
 	delegations := []domgw.DelegationEvidence{}
 	for _, hop := range []string{"G0", "G1", "G2"} {
 		anchor, err := read(ctx, run.GrantID(hop))
-		if fabric.IsMissingRecord(err) || errors.Is(err, ErrNotFound) {
+		if errors.Is(err, procurement.ErrNotFound) || errors.Is(err, ErrNotFound) {
 			continue
 		}
 		if err != nil {
@@ -184,6 +162,9 @@ func (s *Service) projectDelegations(ctx context.Context, run procurement.Run, p
 				rootCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 				root, err := s.cfg.Peers.FetchRootAmount(rootCtx, run.TaskID)
 				cancel()
+				if err != nil && !errors.Is(err, ErrNotFound) && !preg.HasCode(err, "NOT_FOUND") {
+					return nil, err
+				}
 				if err == nil {
 					if root.Digest != anchor.Digest || root.MaxAmountMinor <= 0 || root.MaxAmountMinor > protocol.MaxSafeInt {
 						return nil, preg.NewError(preg.ErrCodeBindingMismatch, "root amount differs from the grant anchor")
@@ -197,63 +178,13 @@ func (s *Service) projectDelegations(ctx context.Context, run procurement.Run, p
 	return delegations, nil
 }
 
-// ReadRemoteRootAmount verifies a Domain A RP root grant in Domain C's applied ledger view
-// and returns its digest-authenticated maxAmountMinor.
-func (s *Service) ReadRemoteRootAmount(ctx context.Context, taskID string) (RootGrantAmount, error) {
-	if !preg.IsDigest(taskID) {
-		return RootGrantAmount{}, preg.NewError(preg.ErrCodeInvalidSchema, "invalid workbench task ID")
-	}
-	if s == nil || s.cfg.DB == nil || s.cfg.Deployment == nil || s.cfg.Grants == nil {
-		return RootGrantAmount{}, preg.NewError(preg.ErrCodeStateUnavailable, "root amount service unavailable")
-	}
-	run := procurement.Run{TaskID: taskID}
-	rootID := run.GrantID("G0")
-	if err := s.cfg.Grants.Sync(ctx); err != nil {
-		return RootGrantAmount{}, err
-	}
-	view, err := fabric.ReadAppliedRegistry(ctx, s.cfg.DB, s.cfg.Deployment, []string{preg.Key(preg.KeyKindTask, taskID), preg.Key(preg.KeyKindGrant, rootID)})
-	if err != nil {
-		return RootGrantAmount{}, err
-	}
-	var task preg.Task
-	var root preg.Grant
-	taskErr := protocol.DecodeStrictJSON(view.Records[preg.Key(preg.KeyKindTask, taskID)], &task)
-	rootErr := protocol.DecodeStrictJSON(view.Records[preg.Key(preg.KeyKindGrant, rootID)], &root)
-	dep := s.cfg.Deployment
-	if taskErr != nil || rootErr != nil || task.Creator != dep.Bootstrap.TaskCreator.Subject || task.Domain != "A" ||
-		task.DeploymentID != dep.DeploymentID || task.Mode != preg.RP || root.Mode != preg.RP ||
-		root.Task != taskID || root.ID != rootID || root.Root != rootID || root.Parent != "" ||
-		root.Issuer != dep.Bootstrap.ResourceOwner || root.Grantee != task.Creator {
-		return RootGrantAmount{}, ErrNotFound
-	}
-	amount, err := s.cfg.Grants.AnchoredAmount(ctx, root)
-	if err != nil {
-		return RootGrantAmount{}, err
-	}
-	if amount == 0 {
-		return RootGrantAmount{}, ErrNotFound
-	}
-	return RootGrantAmount{Digest: root.Digest, MaxAmountMinor: amount}, nil
-}
-
-// ReadRemoteTaskEvidence verifies the workbench task in Domain C and reads its gateway evidence projection.
-func (s *Service) ReadRemoteTaskEvidence(ctx context.Context, taskID string) (*domgw.TaskEvidence, error) {
-	if s == nil || s.cfg.Procurement == nil || s.cfg.Gateway == nil {
-		return nil, preg.NewError(preg.ErrCodeStateUnavailable, "task evidence service unavailable")
-	}
-	if _, err := s.cfg.Procurement.ReadWorkbenchTask(ctx, taskID); err != nil {
-		return nil, ErrNotFound
-	}
-	return s.cfg.Gateway.ReadTaskEvidence(ctx, s.cfg.ActorB1DID, taskID)
-}
-
 // ReadDecision returns a role-scoped gateway decision record for a browser principal.
-func (s *Service) ReadDecision(ctx context.Context, principal procurement.Principal, decisionID string) (*domgw.DecisionRecord, error) {
+func (s *Service) ReadDecision(ctx context.Context, principal auth.Principal, decisionID string) (*domgw.DecisionRecord, error) {
 	if s == nil || s.cfg.Gateway == nil {
-		return nil, ErrNotFound
+		return nil, preg.NewError(preg.ErrCodeStateUnavailable, "gateway evidence unavailable")
 	}
 	rec, err := s.cfg.Gateway.ReadDecision(ctx, decisionID, principal.SubjectID,
-		principal.DomainID == "C" && principal.Role == procurement.RoleAuditor)
+		principal.DomainID == "C" && principal.Role == auth.RoleAuditor)
 	if errors.Is(err, domgw.ErrDecisionNotFound) {
 		return nil, ErrNotFound
 	}

@@ -4,7 +4,7 @@ import (
 	"net/http"
 	"strings"
 
-	"grad/platform/core/domain/procurement"
+	"grad/platform/core/domain/auth"
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/internal/httpx"
 	"grad/protocol"
@@ -30,67 +30,51 @@ func operationResponse(view *domreg.OperationView) browserOperation {
 	return out
 }
 
-func (s *Server) purchasingAuthority(w http.ResponseWriter, r *http.Request, principal procurement.Principal) {
+func (s *Server) purchasingAuthority(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	view, err := s.cfg.Authority.ReadPurchasingAuthority(r.Context(), principal)
 	if err != nil {
-		writeManagementError(w, r, err)
+		httpx.WriteDomainError(w, r, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, view)
 }
 
-func (s *Server) setPurchasingAuthority(w http.ResponseWriter, r *http.Request, principal procurement.Principal) {
+func (s *Server) setPurchasingAuthority(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	var input struct {
 		ExpectedRevision    uint64  `json:"expectedRevision"`
 		PurchasingAuthority *string `json:"purchasingAuthority"`
 	}
-	if !ReadJSON(w, r, &input) {
+	if !httpx.DecodeRequest(w, r, &input) {
 		return
 	}
 	authority := input.PurchasingAuthority
 	if input.ExpectedRevision == 0 || input.ExpectedRevision > uint64(protocol.MaxSafeInt) ||
 		(authority != nil && (!strings.HasPrefix(*authority, "did:web:") || len(*authority) <= len("did:web:"))) {
-		WriteError(w, r, http.StatusBadRequest, preg.ErrCodeInvalidSchema, "positive expectedRevision and service DID or null required")
+		writeError(w, r, preg.ErrCodeInvalidSchema, "positive expectedRevision and service DID or null required")
 		return
 	}
-	key, ok := IdempotencyKey(w, r)
+	key, ok := httpx.RequestKey(w, r)
 	if !ok {
 		return
 	}
 	view, err := s.cfg.Authority.SetPurchasingAuthority(r.Context(), principal, key, input.ExpectedRevision, authority)
 	if err != nil {
-		writeManagementError(w, r, err)
+		httpx.WriteDomainError(w, r, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusAccepted, operationResponse(view))
 }
 
-func (s *Server) operation(w http.ResponseWriter, r *http.Request, principal procurement.Principal) {
+func (s *Server) operation(w http.ResponseWriter, r *http.Request, principal auth.Principal) {
 	opID := r.PathValue("operationId")
 	view, err := s.cfg.Authority.GetOperation(r.Context(), principal, opID)
 	if err != nil {
 		if preg.HasCode(err, preg.ErrCodeIdentityManagementForbidden) || preg.HasCode(err, preg.ErrCodeOperationUnknown) {
-			WriteError(w, r, http.StatusNotFound, preg.ErrCodeOperationUnknown, "unknown operation")
+			writeError(w, r, preg.ErrCodeOperationUnknown, "unknown operation")
 			return
 		}
-		writeManagementError(w, r, err)
+		httpx.WriteDomainError(w, r, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, operationResponse(view))
-}
-
-func writeManagementError(w http.ResponseWriter, r *http.Request, err error) {
-	code := preg.CodeOf(err)
-	switch code {
-	case preg.ErrCodeIdentityManagementForbidden:
-		WriteError(w, r, http.StatusForbidden, code, "local domain administrator required")
-	case preg.ErrCodePurchasingAuthorityInvalid:
-		WriteError(w, r, http.StatusForbidden, code, "active service in the local domain required")
-	case preg.ErrCodeIdempotencyConflict, preg.ErrCodeStateChanged:
-		WriteError(w, r, http.StatusConflict, code, err.Error())
-	case preg.ErrCodeInvalidSchema:
-		WriteError(w, r, http.StatusBadRequest, code, "invalid management input")
-	default:
-		WriteError(w, r, http.StatusServiceUnavailable, preg.ErrCodeStateUnavailable, "management operation unavailable")
-	}
 }

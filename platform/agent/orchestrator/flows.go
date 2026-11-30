@@ -2,10 +2,9 @@ package orchestrator
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
-
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"grad/platform/agent/llm"
 	"grad/protocol"
@@ -20,7 +19,7 @@ const (
 	ExecuteSystemPrompt = "You are B1. Use the bound MCP tools to request one quote, then place one order only if it fits the confirmed cap. Use reconcile_order for an unknown order. Use amountMinor exactly as returned by the quote. No alternative item, quantity or grant."
 )
 
-// DraftSuggestion captures the validated strict-JSON procurement draft proposal produced by A1.
+// DraftSuggestion captures the decoded strict-JSON procurement draft proposal produced by A1.
 type DraftSuggestion struct {
 	ProductID       string `json:"productId"`
 	Quantity        int64  `json:"quantity"`
@@ -31,82 +30,82 @@ type DraftSuggestion struct {
 	Reply           string `json:"reply"`
 }
 
+// DraftCatalogItem describes one offered product and its indicative price in minor units.
+type DraftCatalogItem struct {
+	ProductID      string `json:"productId"`
+	UnitPriceMinor int64  `json:"unitPriceMinor"`
+}
+
+// DraftPromptSpec supplies the domain's catalog, defaults, and expiration limit to the dialogue.
+type DraftPromptSpec struct {
+	SupplierID         string
+	Currency           string
+	Catalog            []DraftCatalogItem
+	DefaultProductID   string
+	DefaultQuantity    int64
+	DefaultMode        string
+	DefaultAmountMinor int64
+	DefaultMinutes     int64
+	MaxMinutes         int64
+}
+
 // BuildDraftPrompt constructs the system and user prompts for the A1 procurement draft dialogue.
-func BuildDraftPrompt(message, previousDraftJSON, supplierID, productID, currency string) (string, string) {
-	supplier := strings.TrimSpace(supplierID)
-	if supplier == "" {
-		supplier = "urn:grad:supplier:C"
-	}
-	defaultProduct := strings.TrimSpace(productID)
-	if defaultProduct == "" {
-		defaultProduct = "urn:grad:product:P1"
-	}
-	curr := strings.TrimSpace(currency)
-	if curr == "" {
-		curr = "CNY"
-	}
+func BuildDraftPrompt(message, previousDraftJSON string, spec DraftPromptSpec) (string, string) {
 	prior := strings.TrimSpace(previousDraftJSON)
 	if prior == "" {
 		prior = "null"
 	}
-
+	catalog, _ := json.Marshal(spec.Catalog)
 	systemPrompt := fmt.Sprintf(
 		"You are A1, a procurement draft assistant for supplier %s. Respond only with one JSON object with fields "+
-			"productId, quantity, mode, maxAmountMinor, durationMinutes, description, reply. Use urn:grad:product:P1 (800 yuan) "+
-			"or urn:grad:product:P2 (1200 yuan), positive integer quantity, mode RP or BM, and integer amount in minor units (%s). "+
-			"Use up to 600 minutes. If omitted default to %s, 1, RP, 100000 and 60 minutes. Keep previous fields that the "+
-			"buyer did not ask to change. Write the description and brief reply in the buyer's language. Send a draft for "+
-			"confirmation only. You have no authority to register, delegate or place orders.",
-		supplier, curr, defaultProduct,
+			"productId, quantity, mode, maxAmountMinor, durationMinutes, description, reply. Choose a product from %s, "+
+			"use positive integer quantity, mode RP or BM, and integer amount in minor units (%s). "+
+			"Use a positive duration up to %d minutes. If omitted default to %s, %d, %s, %d and %d minutes. "+
+			"Keep previous fields that the buyer did not ask to change. Write the description and brief reply in the buyer's language. "+
+			"Send a draft for confirmation only. You have no authority to register, delegate or place orders.",
+		spec.SupplierID, catalog, spec.Currency, spec.MaxMinutes, spec.DefaultProductID, spec.DefaultQuantity,
+		spec.DefaultMode, spec.DefaultAmountMinor, spec.DefaultMinutes,
 	)
 	userPrompt := "Previous draft: " + prior + "\nBuyer message: " + message
 	return systemPrompt, userPrompt
 }
 
-// SuggestDraft runs the A1 draft dialogue and strictly validates the returned JSON proposal.
+// SuggestDraft runs the A1 dialogue and decodes the response. The caller validates the draft terms.
 func SuggestDraft(
 	ctx context.Context,
 	cfg llm.RunnerConfig,
 	message string,
 	previousDraftJSON string,
-	supplierID string,
-	productID string,
-	currency string,
+	spec DraftPromptSpec,
 ) (DraftSuggestion, error) {
 	if strings.TrimSpace(message) == "" {
 		return DraftSuggestion{}, registry.NewError(protocol.ErrCodeInvalidSchema, "buyer message is required")
 	}
 
-	systemPrompt, userPrompt := BuildDraftPrompt(message, previousDraftJSON, supplierID, productID, currency)
+	systemPrompt, userPrompt := BuildDraftPrompt(message, previousDraftJSON, spec)
 	if strings.TrimSpace(cfg.SystemPrompt) != "" {
 		systemPrompt = cfg.SystemPrompt
 	}
 
-	raw, err := RunDraftDialogue(ctx, cfg, systemPrompt, userPrompt)
+	reply, err := llm.RunDialogue(ctx, cfg, systemPrompt, userPrompt)
 	if err != nil {
 		return DraftSuggestion{}, err
 	}
 
-	cleaned := stripJSONFence(raw)
+	cleaned := stripJSONFence(reply.FinalText)
 	var out DraftSuggestion
 	if err := protocol.DecodeStrictJSON([]byte(cleaned), &out); err != nil {
 		return DraftSuggestion{}, registry.NewError(protocol.ErrCodeInvalidSchema, "invalid draft proposal")
 	}
-	if strings.TrimSpace(out.ProductID) == "" ||
-		out.Quantity < 1 ||
-		out.MaxAmountMinor < 1 ||
-		out.DurationMinutes < 1 || out.DurationMinutes > 600 ||
-		strings.TrimSpace(out.Reply) == "" || len(out.Reply) > 1200 {
-		return DraftSuggestion{}, registry.NewError(protocol.ErrCodeInvalidSchema, "invalid draft proposal")
+	if strings.TrimSpace(out.Reply) == "" || len(out.Reply) > 1200 {
+		return DraftSuggestion{}, registry.NewError(protocol.ErrCodeInvalidSchema, "invalid draft reply")
 	}
-
-	switch strings.ToUpper(strings.TrimSpace(out.Mode)) {
-	case "RP", protocol.ModeResourcePreauthorized:
+	out.Mode = strings.ToUpper(strings.TrimSpace(out.Mode))
+	switch out.Mode {
+	case "RP":
 		out.Mode = protocol.ModeResourcePreauthorized
-	case "BM", protocol.ModeBuyerMandate:
+	case "BM":
 		out.Mode = protocol.ModeBuyerMandate
-	default:
-		return DraftSuggestion{}, registry.NewError(protocol.ErrCodeInvalidSchema, "invalid draft proposal")
 	}
 	return out, nil
 }
@@ -166,10 +165,10 @@ func BuildDelegatePrompt(params DelegateTaskParams) (string, string, error) {
 	return DelegateSystemPrompt, userPrompt, nil
 }
 
-// RunDelegateTask runs A1 grant delegation strictly through mcpServer.
+// RunDelegateTask runs A1 grant delegation through the selected MCP connection.
 func RunDelegateTask(
 	ctx context.Context,
-	mcpServer *mcp.Server,
+	mcpConnection MCPConnection,
 	cfg llm.RunnerConfig,
 	params DelegateTaskParams,
 ) (*llm.RunResult, error) {
@@ -180,7 +179,7 @@ func RunDelegateTask(
 	if strings.TrimSpace(cfg.SystemPrompt) == "" {
 		cfg.SystemPrompt = systemPrompt
 	}
-	return RunAgentTask(ctx, mcpServer, cfg, userPrompt)
+	return mcpConnection.run(ctx, cfg, userPrompt)
 }
 
 // ExecuteTaskParams holds the domain-agnostic parameters for B1 quote/order/reconcile execution via MCP.
@@ -244,10 +243,10 @@ func BuildExecutePrompt(params ExecuteTaskParams) (string, string, error) {
 	return ExecuteSystemPrompt, userPrompt, nil
 }
 
-// RunExecuteTask runs B1 quote/order/reconcile execution strictly through mcpServer.
+// RunExecuteTask runs B1 quote/order/reconcile execution through the selected MCP connection.
 func RunExecuteTask(
 	ctx context.Context,
-	mcpServer *mcp.Server,
+	mcpConnection MCPConnection,
 	cfg llm.RunnerConfig,
 	params ExecuteTaskParams,
 ) (*llm.RunResult, error) {
@@ -258,7 +257,7 @@ func RunExecuteTask(
 	if strings.TrimSpace(cfg.SystemPrompt) == "" {
 		cfg.SystemPrompt = systemPrompt
 	}
-	return RunAgentTask(ctx, mcpServer, cfg, userPrompt)
+	return mcpConnection.run(ctx, cfg, userPrompt)
 }
 
 func stripJSONFence(raw string) string {

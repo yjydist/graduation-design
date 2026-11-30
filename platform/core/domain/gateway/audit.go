@@ -213,6 +213,38 @@ func (s *Service) AuditOrderOutcome(
 		return nil, err
 	}
 
+	return s.auditOrderOutcome(ctx, verifierID, req)
+}
+
+// DefaultAuditorDID is the supplier's standard audit verifier identity.
+const DefaultAuditorDID = "did:web:c.local:auditors:c1"
+
+// AuditOrderOutcomeForPeer permits the authenticated recovery peer to audit its
+// own previously registered B1 case. The audit record identifies C's verifier.
+func (s *Service) AuditOrderOutcomeForPeer(ctx context.Context, caller CallerIdentity, brokerDID string, req AuditOrderOutcomeRequest) (*AuditOrderOutcomeResponse, error) {
+	if req.Request == nil || brokerDID == "" || req.Request.Actor != brokerDID || req.CaseID == "" ||
+		req.DeploymentID != s.cfg.DeploymentID || req.Request.DeploymentID != s.cfg.DeploymentID {
+		return nil, registry.NewError(protocol.ErrCodeBindingMismatch, "original B1 case required")
+	}
+	if err := authorizeRecoveryCaller(caller, brokerDID); err != nil {
+		return nil, err
+	}
+	exists, err := s.HasOrderOutcomeCase(ctx, req.CaseID, brokerDID, req.Request.TaskID, req.RequestHash)
+	if err != nil {
+		return nil, auditStorageError("read original B1 case", err)
+	}
+	if !exists {
+		return nil, registry.NewError(protocol.ErrCodeBindingMismatch, "original B1 case required")
+	}
+	verifierID := s.cfg.VerifierID
+	if verifierID == "" {
+		verifierID = DefaultAuditorDID
+	}
+	return s.auditOrderOutcome(ctx, verifierID, req)
+}
+
+func (s *Service) auditOrderOutcome(ctx context.Context, verifierID string, req AuditOrderOutcomeRequest) (*AuditOrderOutcomeResponse, error) {
+
 	if req.DeploymentID != "" && req.DeploymentID != s.cfg.DeploymentID {
 		return nil, registry.NewError(protocol.ErrCodeBindingMismatch, "deploymentId mismatch")
 	}
@@ -249,7 +281,7 @@ func (s *Service) AuditOrderOutcome(
 		requestHash: reqHash,
 	}
 	var review assessedOrderOutcome
-	err = s.store.Write(ctx, func(ctx context.Context) error {
+	err := s.store.Write(ctx, func(ctx context.Context) error {
 		resolved, err := s.resolveAuditCase(ctx, strings.TrimSpace(req.CaseID), binding)
 		if err != nil {
 			return err

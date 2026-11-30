@@ -12,13 +12,15 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"grad/platform/adapter/gatewayclient"
 	"grad/platform/core/dao"
 	domgw "grad/platform/core/domain/gateway"
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/domain/wallet"
 	"grad/platform/core/ledger/fabric"
 	"grad/platform/core/ledger/provision"
-	apigw "grad/platform/service/api/gateway"
+	"grad/platform/internal/mtls"
+	"grad/platform/seed"
 	"grad/platform/service/api/interdomain"
 	"grad/protocol"
 	"grad/protocol/registry"
@@ -80,7 +82,7 @@ func BuildWallet(
 	ctx context.Context,
 	inst *fabric.Instance,
 	d *fabric.Deployment,
-	f *Fixtures,
+	f *seed.Fixtures,
 	db *pgxpool.Pool,
 	handler http.Handler,
 	opts ...WalletOption,
@@ -96,7 +98,7 @@ func BuildWallet(
 	}
 	if f == nil {
 		var err error
-		f, err = LoadFixtures(inst)
+		f, err = seed.LoadFixtures(inst)
 		if err != nil {
 			return nil, err
 		}
@@ -167,25 +169,30 @@ func BuildWallet(
 	if db != nil && handler != nil && receiptClient == nil {
 		delivery := domgw.NewReceiptDelivery(dao.NewGatewayReceipts(db), d.DeploymentID)
 		receiptDelivery = buildLocalReceiptDelivery(delivery, func() *wallet.WalletContext { return w })
+	} else if receiptClient != nil {
+		receiptURL := cfg.receiptURL
+		if receiptURL == "" {
+			receiptURL = cfg.gatewayURL
+		}
+		receiptDelivery = gatewayclient.ReceiptDelivery(receiptClient, receiptURL)
 	}
 
 	w, err = wallet.NewWalletContext(wallet.WalletConfig{
-		DeploymentID:     d.DeploymentID,
-		GatewayURL:       cfg.gatewayURL,
-		ReceiptURL:       cfg.receiptURL,
-		Audience:         defaultAudience,
-		SupplierID:       defaultSupplierID,
-		SupplierDID:      f.Identities["C"].ID,
-		DefaultTaskSpec:  f.ProcurementTaskSpec,
-		Currency:         defaultCurrency,
-		AuditorDID:       defaultAuditorDID,
-		RecoveryDID:      defaultRecoveryDID,
-		DB:               db,
-		HTTPClient:       cfg.httpClient,
-		HTTPHandler:      handler,
-		RecoveryClient:   recoveryClient,
-		AuditClient:      auditClient,
-		ReceiptClient:    receiptClient,
+		DeploymentID: d.DeploymentID,
+
+		Audience:        defaultAudience,
+		SupplierID:      defaultSupplierID,
+		SupplierDID:     f.Identities["C"].ID,
+		DefaultTaskSpec: f.ProcurementTaskSpec,
+		Currency:        defaultCurrency,
+		AuditorDID:      defaultAuditorDID,
+		RecoveryDID:     defaultRecoveryDID,
+
+		ActionRepo: dao.NewActionRepository(db, d.DeploymentID, cfg.nowFn),
+		Gateway: gatewayclient.New(gatewayclient.Config{
+			BaseURL: cfg.gatewayURL, Handler: handler, HTTPClient: cfg.httpClient,
+			RecoveryClient: recoveryClient, AuditClient: auditClient,
+		}),
 		ReceiptDelivery:  receiptDelivery,
 		Now:              cfg.nowFn,
 		AnchorChildFunc:  anchorFn,
@@ -225,7 +232,7 @@ func (m *walletMaterials) trustPathsForMode(mode string) []protocol.TrustPathEnt
 	return m.tpAB
 }
 
-func loadWalletMaterials(inst *fabric.Instance, f *Fixtures) (*walletMaterials, error) {
+func loadWalletMaterials(inst *fabric.Instance, f *seed.Fixtures) (*walletMaterials, error) {
 	read := func(parts ...string) (string, error) {
 		raw, err := os.ReadFile(inst.RegistryPath(parts...))
 		if err != nil {
@@ -289,19 +296,26 @@ func loadWalletMaterials(inst *fabric.Instance, f *Fixtures) (*walletMaterials, 
 func newWalletGrantAnchorer(
 	inst *fabric.Instance,
 	dep *fabric.Deployment,
-	fx *Fixtures,
+	fx *seed.Fixtures,
 	mat *walletMaterials,
 	db *pgxpool.Pool,
 	nowFn func() time.Time,
 ) (*domreg.GrantAnchorService, error) {
+	root, err := protocol.ParseAppPublicKey(dep.Bootstrap.Root.PublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("parse grant delivery root key: %w", err)
+	}
+	journal := fabric.NewJournal(inst, db, dep.DeploymentID)
 	return domreg.NewGrantAnchorService(domreg.GrantAnchorConfig{
-		Instance:   inst,
-		DB:         db,
-		Deployment: dep,
-		TaskSpec:   fx.ProcurementTaskSpec,
-		Now:        nowFn,
+		DeploymentID:   dep.DeploymentID,
+		RootPublicKey:  root,
+		WriteOperation: journal.Write,
+		AwaitEndorsers: inst.AwaitEndorsers,
+		Delivery:       domreg.NewDeliveryService(dao.NewRegistryStore(db), dep.DeploymentID),
+		TaskSpec:       fx.ProcurementTaskSpec,
+		Now:            nowFn,
 		SnapshotBuilder: func(at time.Time) *protocol.SnapshotView {
-			return BuildFixtureSnapshot(dep, fx, at)
+			return seed.BuildFixtureSnapshot(dep, fx, at)
 		},
 		ResolveIssuer: func(actor string) (domreg.IssuerDeliveryMaterial, bool, error) {
 			issuerRec, ok := fx.Identities[actor]
@@ -339,10 +353,10 @@ func resolveWalletMTLSClients(handler http.Handler, cfg walletOptions) (recovery
 	recovery, audit, receipt = cfg.recoveryClient, cfg.auditClient, cfg.receiptClient
 	if handler != nil {
 		if recovery == nil {
-			recovery = NewLocalMTLSClient(handler, defaultRecoveryDID, "B_RECOVERY", "BMsp")
+			recovery = localMTLSClient(handler, defaultRecoveryDID, "B_RECOVERY", "BMsp")
 		}
 		if audit == nil {
-			audit = NewLocalMTLSClient(handler, defaultAuditorDID, "C_AUDITOR", "CMsp")
+			audit = localMTLSClient(handler, defaultAuditorDID, "C_AUDITOR", "CMsp")
 		}
 		return recovery, audit, receipt, nil
 	}
@@ -351,7 +365,7 @@ func resolveWalletMTLSClients(handler http.Handler, cfg walletOptions) (recovery
 		if cert == "" && key == "" && ca == "" {
 			return nil, nil
 		}
-		return NewMTLSClient(cert, key, ca)
+		return mtls.NewMTLSClient(cert, key, ca)
 	}
 	if recovery == nil {
 		if recovery, err = loadEnv("RECOVERY"); err != nil {
@@ -376,10 +390,10 @@ func buildLocalReceiptDelivery(
 	walletRef func() *wallet.WalletContext,
 ) func(context.Context, protocol.OrderOutcomeReceipt) (*protocol.OrderOutcomeReceiptResponse, error) {
 	return func(ctx context.Context, r protocol.OrderOutcomeReceipt) (*protocol.OrderOutcomeReceiptResponse, error) {
-		localClient := NewLocalMTLSClient(interdomain.NewWalletReceiptHandler(walletRef()), defaultAuditSvcDID, "C_AUDIT_SERVICE", "CMsp")
+		localClient := localMTLSClient(interdomain.NewWalletReceiptHandler(walletRef()), defaultAuditSvcDID, "C_AUDIT_SERVICE", "CMsp")
 		var ack *protocol.OrderOutcomeReceiptResponse
 		sender := func(sendCtx context.Context, persisted protocol.OrderOutcomeReceipt) error {
-			decoded, err := apigw.SendHTTPReceipt(sendCtx, localClient, receiptEndpointPath, persisted)
+			decoded, err := gatewayclient.SendHTTPReceipt(sendCtx, localClient, receiptEndpointPath, persisted)
 			if err != nil {
 				return err
 			}
@@ -394,7 +408,7 @@ func buildLocalReceiptDelivery(
 	}
 }
 
-func registerFixtureActors(w *wallet.WalletContext, inst *fabric.Instance, f *Fixtures) error {
+func registerFixtureActors(w *wallet.WalletContext, inst *fabric.Instance, f *seed.Fixtures) error {
 	for _, role := range []string{"U", "A1", "B1", "B2", "U-in-B", "PA"} {
 		id, ok := f.Identities[role]
 		if !ok {
@@ -430,7 +444,7 @@ func registerFixtureActors(w *wallet.WalletContext, inst *fabric.Instance, f *Fi
 	return nil
 }
 
-func loadFixtureGrantChains(w *wallet.WalletContext, inst *fabric.Instance, f *Fixtures, mat *walletMaterials) error {
+func loadFixtureGrantChains(w *wallet.WalletContext, inst *fabric.Instance, f *seed.Fixtures, mat *walletMaterials) error {
 	uCredID := f.Credentials["U"].ID
 	a1CredID := f.Credentials["A1"].ID
 

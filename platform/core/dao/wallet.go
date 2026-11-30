@@ -12,109 +12,14 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"grad/platform/internal/walletmodel"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
 
-// ErrNotFound indicates a requested persisted record does not exist.
-// Both PostgresActionRepository and MemoryActionRepository return ErrNotFound
-// instead of leaking driver-specific sentinel errors such as pgx.ErrNoRows.
-var ErrNotFound = errors.New("dao: record not found")
-
-const (
-	// ActionStatusPending marks an action row prior to network dispatch.
-	ActionStatusPending = "PENDING"
-	// ActionStatusOutcomeUnknown marks a persisted order intent whose gateway outcome is not yet known.
-	ActionStatusOutcomeUnknown = "OUTCOME_UNKNOWN"
-	// ActionStatusSubmitted marks an action explicitly recorded as submitted.
-	ActionStatusSubmitted = "SUBMITTED"
-	// ActionStatusCompleted marks an order intent confirmed directly by a 200 OK gateway response.
-	ActionStatusCompleted = "COMPLETED"
-	// ActionStatusReconciled marks an order intent finalized via C audit receipt (CREATED or NOT_CREATED).
-	ActionStatusReconciled = "RECONCILED"
-	// ActionStatusFailed marks an order intent definitively rejected by a 4xx gateway response.
-	ActionStatusFailed = "FAILED"
-)
-
-// ClientAction models a durable client_actions intent lock row from 005_agent.sql.
-type ClientAction struct {
-	DeploymentID   string   `db:"deployment_id" json:"deploymentId"`
-	ActionID       string   `db:"action_id" json:"actionId"`
-	Actor          string   `db:"actor" json:"actor"`
-	TaskID         string   `db:"task_id" json:"taskId"`
-	Action         string   `db:"action" json:"action"`
-	IdempotencyKey string   `db:"idempotency_key" json:"idempotencyKey"`
-	RequestHash    string   `db:"request_hash" json:"requestHash"`
-	RequestJSON    string   `db:"request_json" json:"-"`
-	SendRevision   int64    `db:"send_revision" json:"sendRevision"`
-	ChallengeID    string   `db:"challenge_id" json:"challengeId,omitempty"`
-	ChallengeIDs   []string `db:"challenge_ids" json:"challengeIds,omitempty"`
-	QuoteID        string   `db:"quote_id" json:"quoteId,omitempty"`
-	OrderID        string   `db:"order_id" json:"orderId,omitempty"`
-	DecisionID     string   `db:"decision_id" json:"decisionId,omitempty"`
-	CaseID         string   `db:"case_id" json:"caseId,omitempty"`
-	Outcome        string   `db:"outcome" json:"outcome,omitempty"`
-	Status         string   `db:"status" json:"status"`
-	CreatedAt      int64    `db:"created_at" json:"createdAt"`
-	UpdatedAt      int64    `db:"updated_at" json:"updatedAt"`
-}
-
-// BoundQuote models a row in wallet_bound_quotes (012_bound_quotes.sql).
-type BoundQuote struct {
-	DeploymentID     string
-	Actor            string
-	TaskID           string
-	QuoteKey         string
-	QuoteID          string
-	Currency         string
-	TotalAmountMinor int64
-}
-
-// ReceiptMutation specifies the atomic client_actions state transition decided by
-// the wallet domain layer inside ApplyOrderOutcomeReceipt.
-type ReceiptMutation struct {
-	ResponseStatus string
-	UpdateAction   bool
-	NewStatus      string
-	NewOutcome     string
-	OrderID        string
-	DecisionID     string
-	CaseID         string
-}
-
-// ReceiptApplication reports the persisted reconciliation status produced by
-// ApplyOrderOutcomeReceipt without coupling the DAO layer to HTTP response DTOs.
-type ReceiptApplication struct {
-	Status             string
-	ClientActionStatus string
-}
-
-// ActionRepository is the pure persistence contract for client_actions,
-// order_outcome_receipts (005_agent.sql), and wallet_bound_quotes (012_bound_quotes.sql).
-//
-// PostgresActionRepository and MemoryActionRepository provide semantically equivalent
-// implementations:
-//   - Missing lookups/targets return ErrNotFound (never pgx.ErrNoRows).
-//   - Revision/state conflicts return typed protocol error codes (STATE_CHANGED,
-//     IDEMPOTENCY_CONFLICT, INVALID_SCHEMA).
-//   - VerifyDispatchAllowed runs in a short transaction that releases its DB connection
-//     before returning, so callers never hold row locks across remote network I/O.
-type ActionRepository interface {
-	BeginClientAction(ctx context.Context, actor, taskID, action, idempotencyKey, requestHash, requestJSON string) (*ClientAction, error)
-	GetClientActionByKey(ctx context.Context, actor, taskID, action, idempotencyKey string) (*ClientAction, error)
-	ListClientActions(ctx context.Context, actor, taskID string) ([]ClientAction, error)
-	RecordClientActionChallenge(ctx context.Context, actionID string, expectedSendRevision int64, challengeID, requestJSON string) (*ClientAction, error)
-	VerifyDispatchAllowed(ctx context.Context, actionID string, expectedSendRevision int64) error
-	StopClientActionSend(ctx context.Context, actor, taskID, action, idempotencyKey, caseID, requestJSON string) (*ClientAction, error)
-	UpdateClientAction(ctx context.Context, actionID, status, challengeID, quoteID, orderID, decisionID string) error
-	SaveBoundQuote(ctx context.Context, q BoundQuote) (bool, error)
-	GetBoundQuote(ctx context.Context, deploymentID, actor, taskID, quoteKey string) (BoundQuote, error)
-	ApplyOrderOutcomeReceipt(ctx context.Context, rec protocol.OrderOutcomeReceipt, decide func(matched *ClientAction) (ReceiptMutation, error)) (ReceiptApplication, error)
-}
-
 // NewActionRepository returns a PostgresActionRepository when db is non-nil,
 // or an equivalent concurrency-safe MemoryActionRepository when db is nil.
-func NewActionRepository(db *pgxpool.Pool, deploymentID string, now func() time.Time) ActionRepository {
+func NewActionRepository(db *pgxpool.Pool, deploymentID string, now func() time.Time) walletmodel.ActionRepository {
 	if db != nil {
 		return NewPostgresActionRepository(db, deploymentID, now)
 	}
@@ -127,7 +32,7 @@ const clientActionSelectCols = `
 	COALESCE(challenge_id, '') AS challenge_id, challenge_ids,
 	COALESCE(quote_id, '') AS quote_id, COALESCE(order_id, '') AS order_id,
 	COALESCE(decision_id, '') AS decision_id, COALESCE(case_id, '') AS case_id,
-	COALESCE(outcome, '') AS outcome, status, created_at, updated_at`
+	COALESCE(outcome, '') AS outcome, status, failure_code, created_at, updated_at`
 
 type storedReceiptRow struct {
 	DeploymentID       string  `db:"deployment_id"`
@@ -177,7 +82,7 @@ func (r *PostgresActionRepository) requirePool() error {
 func (r *PostgresActionRepository) BeginClientAction(
 	ctx context.Context,
 	actor, taskID, action, idempotencyKey, requestHash, requestJSON string,
-) (*ClientAction, error) {
+) (*walletmodel.ClientAction, error) {
 	if err := validateBeginClientAction(actor, taskID, action, idempotencyKey, requestHash); err != nil {
 		return nil, err
 	}
@@ -192,7 +97,7 @@ func (r *PostgresActionRepository) BeginClientAction(
 		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,1,$9,$10,$10)
 		ON CONFLICT (deployment_id, actor, task_id, action, idempotency_key) DO NOTHING`,
 		r.deploymentID, actionID, actor, taskID, action, idempotencyKey,
-		requestHash, requestJSON, ActionStatusOutcomeUnknown, nowSec,
+		requestHash, requestJSON, walletmodel.ActionStatusOutcomeUnknown, nowSec,
 	); err != nil {
 		return nil, registry.WrapError(protocol.ErrCodeStateUnavailable, "insert client_actions row", err)
 	}
@@ -211,7 +116,7 @@ func (r *PostgresActionRepository) BeginClientAction(
 func (r *PostgresActionRepository) GetClientActionByKey(
 	ctx context.Context,
 	actor, taskID, action, idempotencyKey string,
-) (*ClientAction, error) {
+) (*walletmodel.ClientAction, error) {
 	if err := r.requirePool(); err != nil {
 		return nil, err
 	}
@@ -223,9 +128,9 @@ func (r *PostgresActionRepository) GetClientActionByKey(
 	if err != nil {
 		return nil, registry.WrapError(protocol.ErrCodeStateUnavailable, "query client_actions", err)
 	}
-	rec, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[ClientAction])
+	rec, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[walletmodel.ClientAction])
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrNotFound
+		return nil, walletmodel.ErrNotFound
 	}
 	if err != nil {
 		return nil, registry.WrapError(protocol.ErrCodeStateUnavailable, "scan client_actions", err)
@@ -235,7 +140,7 @@ func (r *PostgresActionRepository) GetClientActionByKey(
 }
 
 // ListClientActions returns persisted client_actions rows filtered by optional actor and taskID.
-func (r *PostgresActionRepository) ListClientActions(ctx context.Context, actor, taskID string) ([]ClientAction, error) {
+func (r *PostgresActionRepository) ListClientActions(ctx context.Context, actor, taskID string) ([]walletmodel.ClientAction, error) {
 	if err := r.requirePool(); err != nil {
 		return nil, err
 	}
@@ -250,7 +155,7 @@ func (r *PostgresActionRepository) ListClientActions(ctx context.Context, actor,
 	if err != nil {
 		return nil, registry.WrapError(protocol.ErrCodeStateUnavailable, "list client_actions", err)
 	}
-	list, err := pgx.CollectRows(rows, pgx.RowToStructByName[ClientAction])
+	list, err := pgx.CollectRows(rows, pgx.RowToStructByName[walletmodel.ClientAction])
 	if err != nil {
 		return nil, registry.WrapError(protocol.ErrCodeStateUnavailable, "collect client_actions", err)
 	}
@@ -267,12 +172,12 @@ func (r *PostgresActionRepository) RecordClientActionChallenge(
 	actionID string,
 	expectedSendRevision int64,
 	challengeID, requestJSON string,
-) (*ClientAction, error) {
+) (*walletmodel.ClientAction, error) {
 	if err := r.requirePool(); err != nil {
 		return nil, err
 	}
 	nowSec := r.now().UTC().Unix()
-	var out ClientAction
+	var out walletmodel.ClientAction
 	err := RunInTx(ctx, r.db, func(tx Tx) error {
 		rows, err := tx.Query(ctx, `SELECT `+clientActionSelectCols+`
 			FROM client_actions
@@ -283,9 +188,9 @@ func (r *PostgresActionRepository) RecordClientActionChallenge(
 		if err != nil {
 			return registry.WrapError(protocol.ErrCodeStateUnavailable, "lock client_actions for challenge", err)
 		}
-		existing, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[ClientAction])
+		existing, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[walletmodel.ClientAction])
 		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
+			return walletmodel.ErrNotFound
 		}
 		if err != nil {
 			return registry.WrapError(protocol.ErrCodeStateUnavailable, "scan client_actions for challenge", err)
@@ -296,18 +201,18 @@ func (r *PostgresActionRepository) RecordClientActionChallenge(
 
 		uRows, err := tx.Query(ctx, `UPDATE client_actions
 			SET status=$1,
-			    challenge_id=COALESCE(NULLIF($2,''), challenge_id),
+		    challenge_id=COALESCE(NULLIF($2,''), challenge_id),
 			    challenge_ids=CASE WHEN $2 <> '' AND NOT ($2 = ANY(challenge_ids)) THEN array_append(challenge_ids, $2) ELSE challenge_ids END,
 			    request_json=COALESCE(NULLIF(request_json,''), NULLIF($3,''), ''),
 			    updated_at=$4
 			WHERE deployment_id=$5 AND action_id=$6
 			RETURNING `+clientActionSelectCols,
-			ActionStatusOutcomeUnknown, challengeID, requestJSON, nowSec, r.deploymentID, actionID,
+			walletmodel.ActionStatusOutcomeUnknown, challengeID, requestJSON, nowSec, r.deploymentID, actionID,
 		)
 		if err != nil {
 			return registry.WrapError(protocol.ErrCodeStateUnavailable, "record client action challenge", err)
 		}
-		updated, err := pgx.CollectOneRow(uRows, pgx.RowToStructByName[ClientAction])
+		updated, err := pgx.CollectOneRow(uRows, pgx.RowToStructByName[walletmodel.ClientAction])
 		if err != nil {
 			return registry.WrapError(protocol.ErrCodeStateUnavailable, "scan updated client action challenge", err)
 		}
@@ -342,7 +247,7 @@ func (r *PostgresActionRepository) VerifyDispatchAllowed(
 			r.deploymentID, actionID,
 		).Scan(&current, &status, &caseID)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
+			return walletmodel.ErrNotFound
 		}
 		if err != nil {
 			return registry.WrapError(protocol.ErrCodeStateUnavailable, "verify client action for dispatch", err)
@@ -360,7 +265,7 @@ func (r *PostgresActionRepository) VerifyDispatchAllowed(
 func (r *PostgresActionRepository) StopClientActionSend(
 	ctx context.Context,
 	actor, taskID, action, idempotencyKey, caseID, requestJSON string,
-) (*ClientAction, error) {
+) (*walletmodel.ClientAction, error) {
 	if err := r.requirePool(); err != nil {
 		return nil, err
 	}
@@ -371,7 +276,7 @@ func (r *PostgresActionRepository) StopClientActionSend(
 		effectiveCaseID = "urn:grad:case:" + protocol.NewUUID()
 	}
 
-	var out ClientAction
+	var out walletmodel.ClientAction
 	err := RunInTx(ctx, r.db, func(tx Tx) error {
 		rows, err := tx.Query(ctx, `SELECT `+clientActionSelectCols+`
 			FROM client_actions
@@ -382,9 +287,9 @@ func (r *PostgresActionRepository) StopClientActionSend(
 		if err != nil {
 			return registry.WrapError(protocol.ErrCodeStateUnavailable, "lock client_actions on stop send", err)
 		}
-		existing, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[ClientAction])
+		existing, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[walletmodel.ClientAction])
 		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
+			return walletmodel.ErrNotFound
 		}
 		if err != nil {
 			return registry.WrapError(protocol.ErrCodeStateUnavailable, "scan client_actions on stop send", err)
@@ -404,13 +309,13 @@ func (r *PostgresActionRepository) StopClientActionSend(
 			    updated_at = $4
 			WHERE deployment_id=$5 AND action_id=$6
 			RETURNING `+clientActionSelectCols,
-			ActionStatusOutcomeUnknown, effectiveCaseID, requestJSON, nowSec,
+			walletmodel.ActionStatusOutcomeUnknown, effectiveCaseID, requestJSON, nowSec,
 			r.deploymentID, existing.ActionID,
 		)
 		if err != nil {
 			return registry.WrapError(protocol.ErrCodeStateUnavailable, "stop client action send", err)
 		}
-		updated, err := pgx.CollectOneRow(uRows, pgx.RowToStructByName[ClientAction])
+		updated, err := pgx.CollectOneRow(uRows, pgx.RowToStructByName[walletmodel.ClientAction])
 		if err != nil {
 			return registry.WrapError(protocol.ErrCodeStateUnavailable, "scan stopped client action", err)
 		}
@@ -428,7 +333,7 @@ func (r *PostgresActionRepository) StopClientActionSend(
 // without ever downgrading a terminal RECONCILED row (or downgrading COMPLETED to FAILED).
 func (r *PostgresActionRepository) UpdateClientAction(
 	ctx context.Context,
-	actionID, status, challengeID, quoteID, orderID, decisionID string,
+	actionID string, update walletmodel.ActionUpdate,
 ) error {
 	if err := r.requirePool(); err != nil {
 		return err
@@ -440,6 +345,10 @@ func (r *PostgresActionRepository) UpdateClientAction(
 		        WHEN status = 'COMPLETED' AND $1 <> 'RECONCILED' THEN status
 		        ELSE $1
 		    END,
+			    failure_code=CASE
+		        WHEN status IN ('COMPLETED','RECONCILED') THEN failure_code
+		        WHEN $1='FAILED' THEN $9 ELSE ''
+		    END,
 		    challenge_id=COALESCE(NULLIF($2,''), challenge_id),
 		    challenge_ids=CASE WHEN $2 <> '' AND NOT ($2 = ANY(challenge_ids)) THEN array_append(challenge_ids, $2) ELSE challenge_ids END,
 		    quote_id=COALESCE(NULLIF($3,''), quote_id),
@@ -447,20 +356,20 @@ func (r *PostgresActionRepository) UpdateClientAction(
 		    decision_id=COALESCE(NULLIF($5,''), decision_id),
 		    updated_at=$6
 		WHERE deployment_id=$7 AND action_id=$8`,
-		status, challengeID, quoteID, orderID, decisionID, nowSec, r.deploymentID, actionID,
+		update.Status, update.ChallengeID, update.QuoteID, update.OrderID, update.DecisionID, nowSec, r.deploymentID, actionID, update.FailureCode,
 	)
 	if err != nil {
 		return registry.WrapError(protocol.ErrCodeStateUnavailable, "update client_actions", err)
 	}
 	if tag.RowsAffected() == 0 {
-		return ErrNotFound
+		return walletmodel.ErrNotFound
 	}
 	return nil
 }
 
 // SaveBoundQuote idempotently stores immutable quote terms for a confirmed run.
 // Returns matched=false when an existing row has conflicting terms.
-func (r *PostgresActionRepository) SaveBoundQuote(ctx context.Context, q BoundQuote) (bool, error) {
+func (r *PostgresActionRepository) SaveBoundQuote(ctx context.Context, q walletmodel.BoundQuote) (bool, error) {
 	if err := validateBoundQuote(q); err != nil {
 		return false, err
 	}
@@ -482,11 +391,11 @@ func (r *PostgresActionRepository) SaveBoundQuote(ctx context.Context, q BoundQu
 
 // GetBoundQuote loads the persisted bound quote for (deploymentID, actor, taskID, quoteKey).
 // Returns ErrNotFound if absent.
-func (r *PostgresActionRepository) GetBoundQuote(ctx context.Context, deploymentID, actor, taskID, quoteKey string) (BoundQuote, error) {
+func (r *PostgresActionRepository) GetBoundQuote(ctx context.Context, deploymentID, actor, taskID, quoteKey string) (walletmodel.BoundQuote, error) {
 	if err := r.requirePool(); err != nil {
-		return BoundQuote{}, err
+		return walletmodel.BoundQuote{}, err
 	}
-	out := BoundQuote{
+	out := walletmodel.BoundQuote{
 		DeploymentID: deploymentID,
 		Actor:        actor,
 		TaskID:       taskID,
@@ -496,10 +405,10 @@ func (r *PostgresActionRepository) GetBoundQuote(ctx context.Context, deployment
 		WHERE deployment_id=$1 AND actor=$2 AND task_id=$3 AND quote_key=$4`,
 		deploymentID, actor, taskID, quoteKey).Scan(&out.QuoteID, &out.Currency, &out.TotalAmountMinor)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return BoundQuote{}, ErrNotFound
+		return walletmodel.BoundQuote{}, walletmodel.ErrNotFound
 	}
 	if err != nil {
-		return BoundQuote{}, registry.WrapError(protocol.ErrCodeStateUnavailable, "get wallet_bound_quotes", err)
+		return walletmodel.BoundQuote{}, registry.WrapError(protocol.ErrCodeStateUnavailable, "get wallet_bound_quotes", err)
 	}
 	return out, nil
 }
@@ -510,16 +419,16 @@ func (r *PostgresActionRepository) GetBoundQuote(ctx context.Context, deployment
 func (r *PostgresActionRepository) ApplyOrderOutcomeReceipt(
 	ctx context.Context,
 	rec protocol.OrderOutcomeReceipt,
-	decide func(matched *ClientAction) (ReceiptMutation, error),
-) (ReceiptApplication, error) {
+	decide func(matched *walletmodel.ClientAction) (walletmodel.ReceiptMutation, error),
+) (walletmodel.ReceiptApplication, error) {
 	if decide == nil {
-		return ReceiptApplication{}, registry.NewError(protocol.ErrCodeInvalidSchema, "receipt transition callback is required")
+		return walletmodel.ReceiptApplication{}, registry.NewError(protocol.ErrCodeInvalidSchema, "receipt transition callback is required")
 	}
 	if err := r.requirePool(); err != nil {
-		return ReceiptApplication{}, err
+		return walletmodel.ReceiptApplication{}, err
 	}
 	nowSec := r.now().UTC().Unix()
-	var app ReceiptApplication
+	var app walletmodel.ReceiptApplication
 	err := RunInTx(ctx, r.db, func(tx Tx) error {
 		// 0. Serialize concurrent deliveries of the same receipt key so the second
 		// arrival observes the committed row and returns IDEMPOTENT_REPLAY instead of 23505.
@@ -553,7 +462,7 @@ func (r *PostgresActionRepository) ApplyOrderOutcomeReceipt(
 			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return registry.WrapError(protocol.ErrCodeStateUnavailable, "query client_actions status on receipt replay", err)
 			}
-			app = ReceiptApplication{
+			app = walletmodel.ReceiptApplication{
 				Status:             "IDEMPOTENT_REPLAY",
 				ClientActionStatus: actStatus,
 			}
@@ -574,8 +483,8 @@ func (r *PostgresActionRepository) ApplyOrderOutcomeReceipt(
 		if err != nil {
 			return registry.WrapError(protocol.ErrCodeStateUnavailable, "query client_actions for receipt", err)
 		}
-		var matched *ClientAction
-		act, actErr := pgx.CollectOneRow(actRows, pgx.RowToStructByName[ClientAction])
+		var matched *walletmodel.ClientAction
+		act, actErr := pgx.CollectOneRow(actRows, pgx.RowToStructByName[walletmodel.ClientAction])
 		if actErr == nil {
 			normalizeClientAction(&act)
 			matched = &act
@@ -624,14 +533,14 @@ func (r *PostgresActionRepository) ApplyOrderOutcomeReceipt(
 			}
 		}
 
-		app = ReceiptApplication{
+		app = walletmodel.ReceiptApplication{
 			Status:             mut.ResponseStatus,
 			ClientActionStatus: finalActStatus,
 		}
 		return nil
 	})
 	if err != nil {
-		return ReceiptApplication{}, err
+		return walletmodel.ReceiptApplication{}, err
 	}
 	return app, nil
 }
@@ -665,9 +574,9 @@ type MemoryActionRepository struct {
 	now          func() time.Time
 
 	mu          sync.Mutex
-	actions     map[string]*ClientAction
+	actions     map[string]*walletmodel.ClientAction
 	byBizKey    map[actionBizKey]string
-	boundQuotes map[boundQuoteKey]BoundQuote
+	boundQuotes map[boundQuoteKey]walletmodel.BoundQuote
 	receipts    map[receiptKey]protocol.OrderOutcomeReceipt
 }
 
@@ -679,9 +588,9 @@ func NewMemoryActionRepository(deploymentID string, now func() time.Time) *Memor
 	return &MemoryActionRepository{
 		deploymentID: deploymentID,
 		now:          now,
-		actions:      make(map[string]*ClientAction),
+		actions:      make(map[string]*walletmodel.ClientAction),
 		byBizKey:     make(map[actionBizKey]string),
-		boundQuotes:  make(map[boundQuoteKey]BoundQuote),
+		boundQuotes:  make(map[boundQuoteKey]walletmodel.BoundQuote),
 		receipts:     make(map[receiptKey]protocol.OrderOutcomeReceipt),
 	}
 }
@@ -690,7 +599,7 @@ func NewMemoryActionRepository(deploymentID string, now func() time.Time) *Memor
 func (r *MemoryActionRepository) BeginClientAction(
 	_ context.Context,
 	actor, taskID, action, idempotencyKey, requestHash, requestJSON string,
-) (*ClientAction, error) {
+) (*walletmodel.ClientAction, error) {
 	if err := validateBeginClientAction(actor, taskID, action, idempotencyKey, requestHash); err != nil {
 		return nil, err
 	}
@@ -706,7 +615,7 @@ func (r *MemoryActionRepository) BeginClientAction(
 		}
 		return cloneClientAction(existing), nil
 	}
-	rec := &ClientAction{
+	rec := &walletmodel.ClientAction{
 		DeploymentID:   r.deploymentID,
 		ActionID:       "urn:grad:action:" + protocol.NewUUID(),
 		Actor:          actor,
@@ -717,7 +626,7 @@ func (r *MemoryActionRepository) BeginClientAction(
 		RequestJSON:    requestJSON,
 		SendRevision:   1,
 		ChallengeIDs:   []string{},
-		Status:         ActionStatusOutcomeUnknown,
+		Status:         walletmodel.ActionStatusOutcomeUnknown,
 		CreatedAt:      nowSec,
 		UpdatedAt:      nowSec,
 	}
@@ -730,23 +639,23 @@ func (r *MemoryActionRepository) BeginClientAction(
 func (r *MemoryActionRepository) GetClientActionByKey(
 	_ context.Context,
 	actor, taskID, action, idempotencyKey string,
-) (*ClientAction, error) {
+) (*walletmodel.ClientAction, error) {
 	key := actionBizKey{actor: actor, taskID: taskID, action: action, idempotencyKey: idempotencyKey}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	id, ok := r.byBizKey[key]
 	if !ok {
-		return nil, ErrNotFound
+		return nil, walletmodel.ErrNotFound
 	}
 	return cloneClientAction(r.actions[id]), nil
 }
 
 // ListClientActions returns actions filtered by optional actor and taskID, sorted by (created_at, action_id).
-func (r *MemoryActionRepository) ListClientActions(_ context.Context, actor, taskID string) ([]ClientAction, error) {
+func (r *MemoryActionRepository) ListClientActions(_ context.Context, actor, taskID string) ([]walletmodel.ClientAction, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := make([]ClientAction, 0, len(r.actions))
+	out := make([]walletmodel.ClientAction, 0, len(r.actions))
 	for _, rec := range r.actions {
 		if actor != "" && rec.Actor != actor {
 			continue
@@ -756,7 +665,7 @@ func (r *MemoryActionRepository) ListClientActions(_ context.Context, actor, tas
 		}
 		out = append(out, *cloneClientAction(rec))
 	}
-	slices.SortFunc(out, func(a, b ClientAction) int {
+	slices.SortFunc(out, func(a, b walletmodel.ClientAction) int {
 		if a.CreatedAt != b.CreatedAt {
 			if a.CreatedAt < b.CreatedAt {
 				return -1
@@ -774,19 +683,19 @@ func (r *MemoryActionRepository) RecordClientActionChallenge(
 	actionID string,
 	expectedSendRevision int64,
 	challengeID, requestJSON string,
-) (*ClientAction, error) {
+) (*walletmodel.ClientAction, error) {
 	nowSec := r.now().UTC().Unix()
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	rec, ok := r.actions[actionID]
 	if !ok {
-		return nil, ErrNotFound
+		return nil, walletmodel.ErrNotFound
 	}
 	if rec.CaseID != "" || rec.SendRevision != expectedSendRevision || !isRetryableActionStatus(rec.Status) {
 		return nil, registry.NewError(protocol.ErrCodeStateChanged, "client action send_revision mismatch or already stopped/finalized")
 	}
-	rec.Status = ActionStatusOutcomeUnknown
+	rec.Status = walletmodel.ActionStatusOutcomeUnknown
 	if challengeID != "" {
 		rec.ChallengeID = challengeID
 		if !slices.Contains(rec.ChallengeIDs, challengeID) {
@@ -810,7 +719,7 @@ func (r *MemoryActionRepository) VerifyDispatchAllowed(
 	defer r.mu.Unlock()
 	rec, ok := r.actions[actionID]
 	if !ok {
-		return ErrNotFound
+		return walletmodel.ErrNotFound
 	}
 	if rec.SendRevision != expectedSendRevision || rec.CaseID != "" || !isRetryableActionStatus(rec.Status) {
 		return registry.NewError(protocol.ErrCodeStateChanged, "client action is stopped, stale, or finalized")
@@ -822,7 +731,7 @@ func (r *MemoryActionRepository) VerifyDispatchAllowed(
 func (r *MemoryActionRepository) StopClientActionSend(
 	_ context.Context,
 	actor, taskID, action, idempotencyKey, caseID, requestJSON string,
-) (*ClientAction, error) {
+) (*walletmodel.ClientAction, error) {
 	nowSec := r.now().UTC().Unix()
 	requestedCaseID := strings.TrimSpace(caseID)
 	effectiveCaseID := requestedCaseID
@@ -835,7 +744,7 @@ func (r *MemoryActionRepository) StopClientActionSend(
 	defer r.mu.Unlock()
 	id, ok := r.byBizKey[key]
 	if !ok {
-		return nil, ErrNotFound
+		return nil, walletmodel.ErrNotFound
 	}
 	rec := r.actions[id]
 	if !isRetryableActionStatus(rec.Status) {
@@ -848,7 +757,7 @@ func (r *MemoryActionRepository) StopClientActionSend(
 		rec.SendRevision++
 		rec.CaseID = effectiveCaseID
 	}
-	rec.Status = ActionStatusOutcomeUnknown
+	rec.Status = walletmodel.ActionStatusOutcomeUnknown
 	if rec.RequestJSON == "" && requestJSON != "" {
 		rec.RequestJSON = requestJSON
 	}
@@ -859,7 +768,7 @@ func (r *MemoryActionRepository) StopClientActionSend(
 // UpdateClientAction updates references and monotonically advances status.
 func (r *MemoryActionRepository) UpdateClientAction(
 	_ context.Context,
-	actionID, status, challengeID, quoteID, orderID, decisionID string,
+	actionID string, update walletmodel.ActionUpdate,
 ) error {
 	nowSec := r.now().UTC().Unix()
 
@@ -867,30 +776,31 @@ func (r *MemoryActionRepository) UpdateClientAction(
 	defer r.mu.Unlock()
 	rec, ok := r.actions[actionID]
 	if !ok {
-		return ErrNotFound
+		return walletmodel.ErrNotFound
 	}
 	switch {
-	case rec.Status == ActionStatusReconciled:
+	case rec.Status == walletmodel.ActionStatusReconciled:
 		// Never downgrade an already-reconciled intent.
-	case rec.Status == ActionStatusCompleted && status != ActionStatusReconciled:
+	case rec.Status == walletmodel.ActionStatusCompleted && update.Status != walletmodel.ActionStatusReconciled:
 		// Never downgrade a completed intent to FAILED or OUTCOME_UNKNOWN.
 	default:
-		rec.Status = status
+		rec.Status = update.Status
+		rec.FailureCode = update.FailureCode
 	}
-	if challengeID != "" {
-		rec.ChallengeID = challengeID
-		if !slices.Contains(rec.ChallengeIDs, challengeID) {
-			rec.ChallengeIDs = append(rec.ChallengeIDs, challengeID)
+	if update.ChallengeID != "" {
+		rec.ChallengeID = update.ChallengeID
+		if !slices.Contains(rec.ChallengeIDs, update.ChallengeID) {
+			rec.ChallengeIDs = append(rec.ChallengeIDs, update.ChallengeID)
 		}
 	}
-	if quoteID != "" {
-		rec.QuoteID = quoteID
+	if update.QuoteID != "" {
+		rec.QuoteID = update.QuoteID
 	}
-	if orderID != "" {
-		rec.OrderID = orderID
+	if update.OrderID != "" {
+		rec.OrderID = update.OrderID
 	}
-	if decisionID != "" {
-		rec.DecisionID = decisionID
+	if update.DecisionID != "" {
+		rec.DecisionID = update.DecisionID
 	}
 	rec.UpdatedAt = nowSec
 	return nil
@@ -898,7 +808,7 @@ func (r *MemoryActionRepository) UpdateClientAction(
 
 // SaveBoundQuote idempotently stores immutable quote terms in memory.
 // Returns matched=false when an existing record has conflicting terms.
-func (r *MemoryActionRepository) SaveBoundQuote(_ context.Context, q BoundQuote) (bool, error) {
+func (r *MemoryActionRepository) SaveBoundQuote(_ context.Context, q walletmodel.BoundQuote) (bool, error) {
 	if err := validateBoundQuote(q); err != nil {
 		return false, err
 	}
@@ -922,7 +832,7 @@ func (r *MemoryActionRepository) SaveBoundQuote(_ context.Context, q BoundQuote)
 }
 
 // GetBoundQuote loads the stored bound quote from memory, or returns ErrNotFound.
-func (r *MemoryActionRepository) GetBoundQuote(_ context.Context, deploymentID, actor, taskID, quoteKey string) (BoundQuote, error) {
+func (r *MemoryActionRepository) GetBoundQuote(_ context.Context, deploymentID, actor, taskID, quoteKey string) (walletmodel.BoundQuote, error) {
 	key := boundQuoteKey{
 		deploymentID: deploymentID,
 		actor:        actor,
@@ -934,7 +844,7 @@ func (r *MemoryActionRepository) GetBoundQuote(_ context.Context, deploymentID, 
 	defer r.mu.Unlock()
 	q, ok := r.boundQuotes[key]
 	if !ok {
-		return BoundQuote{}, ErrNotFound
+		return walletmodel.BoundQuote{}, walletmodel.ErrNotFound
 	}
 	return q, nil
 }
@@ -944,10 +854,10 @@ func (r *MemoryActionRepository) GetBoundQuote(_ context.Context, deploymentID, 
 func (r *MemoryActionRepository) ApplyOrderOutcomeReceipt(
 	_ context.Context,
 	rec protocol.OrderOutcomeReceipt,
-	decide func(matched *ClientAction) (ReceiptMutation, error),
-) (ReceiptApplication, error) {
+	decide func(matched *walletmodel.ClientAction) (walletmodel.ReceiptMutation, error),
+) (walletmodel.ReceiptApplication, error) {
 	if decide == nil {
-		return ReceiptApplication{}, registry.NewError(protocol.ErrCodeInvalidSchema, "receipt transition callback is required")
+		return walletmodel.ReceiptApplication{}, registry.NewError(protocol.ErrCodeInvalidSchema, "receipt transition callback is required")
 	}
 	nowSec := r.now().UTC().Unix()
 	key := receiptKey{
@@ -961,13 +871,13 @@ func (r *MemoryActionRepository) ApplyOrderOutcomeReceipt(
 	defer r.mu.Unlock()
 	if existing, ok := r.receipts[key]; ok {
 		if !receiptsEqual(rec, existing) {
-			return ReceiptApplication{}, registry.NewError(protocol.ErrCodeIdempotencyConflict, "conflicting receipt payload for (caseId, sendRevision, checkNo)")
+			return walletmodel.ReceiptApplication{}, registry.NewError(protocol.ErrCodeIdempotencyConflict, "conflicting receipt payload for (caseId, sendRevision, checkNo)")
 		}
 		var actStatus string
 		if act := r.findActionForReceiptLocked(rec); act != nil {
 			actStatus = act.Status
 		}
-		return ReceiptApplication{
+		return walletmodel.ReceiptApplication{
 			Status:             "IDEMPOTENT_REPLAY",
 			ClientActionStatus: actStatus,
 		}, nil
@@ -976,7 +886,7 @@ func (r *MemoryActionRepository) ApplyOrderOutcomeReceipt(
 	matched := r.findActionForReceiptLocked(rec)
 	mut, err := decide(cloneClientAction(matched))
 	if err != nil {
-		return ReceiptApplication{}, err
+		return walletmodel.ReceiptApplication{}, err
 	}
 
 	r.receipts[key] = cloneReceipt(rec)
@@ -1005,14 +915,14 @@ func (r *MemoryActionRepository) ApplyOrderOutcomeReceipt(
 		}
 	}
 
-	return ReceiptApplication{
+	return walletmodel.ReceiptApplication{
 		Status:             mut.ResponseStatus,
 		ClientActionStatus: finalActStatus,
 	}, nil
 }
 
-func (r *MemoryActionRepository) findActionForReceiptLocked(rec protocol.OrderOutcomeReceipt) *ClientAction {
-	var matched *ClientAction
+func (r *MemoryActionRepository) findActionForReceiptLocked(rec protocol.OrderOutcomeReceipt) *walletmodel.ClientAction {
+	var matched *walletmodel.ClientAction
 	for _, act := range r.actions {
 		if act.CaseID == rec.CaseID ||
 			(act.Actor == rec.Actor && act.TaskID == rec.TaskID && act.Action == protocol.ActionOrderCreate && act.RequestHash == rec.RequestHash) {
@@ -1031,7 +941,7 @@ func validateBeginClientAction(actor, taskID, action, idempotencyKey, requestHas
 	return nil
 }
 
-func validateBoundQuote(q BoundQuote) error {
+func validateBoundQuote(q walletmodel.BoundQuote) error {
 	if q.DeploymentID == "" || q.Actor == "" || q.TaskID == "" || q.QuoteKey == "" ||
 		q.QuoteID == "" || q.Currency == "" || q.TotalAmountMinor <= 0 {
 		return registry.NewError(protocol.ErrCodeInvalidSchema, "bound quote requires non-empty keys, quoteId, currency, and positive totalAmountMinor")
@@ -1040,16 +950,16 @@ func validateBoundQuote(q BoundQuote) error {
 }
 
 func isRetryableActionStatus(status string) bool {
-	return status == ActionStatusPending || status == ActionStatusOutcomeUnknown || status == ActionStatusFailed
+	return status == walletmodel.ActionStatusPending || status == walletmodel.ActionStatusOutcomeUnknown || status == walletmodel.ActionStatusFailed
 }
 
-func normalizeClientAction(a *ClientAction) {
+func normalizeClientAction(a *walletmodel.ClientAction) {
 	if a != nil && a.ChallengeIDs == nil {
 		a.ChallengeIDs = []string{}
 	}
 }
 
-func cloneClientAction(a *ClientAction) *ClientAction {
+func cloneClientAction(a *walletmodel.ClientAction) *walletmodel.ClientAction {
 	if a == nil {
 		return nil
 	}

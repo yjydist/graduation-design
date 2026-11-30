@@ -5,8 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"sync"
 
-	"grad/platform/core/dao"
+	"grad/platform/internal/walletmodel"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
@@ -43,6 +44,9 @@ type ExecutionBinding struct {
 type BoundOperations struct {
 	wallet *WalletContext
 	scope  ExecutionBinding
+
+	mu          sync.Mutex
+	quoteDenial *RequestQuoteOutput
 }
 
 func NewBoundOperations(wallet *WalletContext, b ExecutionBinding) (*BoundOperations, error) {
@@ -189,7 +193,24 @@ func (o *BoundOperations) RequestQuote(ctx context.Context, in RequestQuoteInput
 	in.Actor, in.GrantID, in.TaskID, in.AuthorizationMode = b.Actor, b.GrantID, b.TaskID, b.Mode
 	in.ProductID, in.Quantity, in.IdempotencyKey = b.ProductID, b.Quantity, o.QuoteKey()
 	out, err := o.wallet.requestQuote(ctx, in, true)
+	if err == nil && out.Decision == "DENY" {
+		o.mu.Lock()
+		if o.quoteDenial == nil {
+			o.quoteDenial = &out
+		}
+		o.mu.Unlock()
+	}
 	return out, executionFailure(err)
+}
+
+// QuoteDenial reports the first supplier denial of this bound execution.
+func (o *BoundOperations) QuoteDenial() (RequestQuoteOutput, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if o.quoteDenial == nil {
+		return RequestQuoteOutput{}, false
+	}
+	return *o.quoteDenial, true
 }
 
 func (w *WalletContext) saveBoundQuote(ctx context.Context, req protocol.AccessRequest, quote *protocol.QuotePayload) error {
@@ -199,7 +220,7 @@ func (w *WalletContext) saveBoundQuote(ctx context.Context, req protocol.AccessR
 		return executionMismatch("gateway quote differs from the run request")
 	}
 	// A repeat of the same quote may confirm the stored terms, but may never change them.
-	matched, err := w.repo.SaveBoundQuote(ctx, dao.BoundQuote{
+	matched, err := w.repo.SaveBoundQuote(ctx, walletmodel.BoundQuote{
 		DeploymentID:     req.DeploymentID,
 		Actor:            req.Actor,
 		TaskID:           req.TaskID,
@@ -243,6 +264,19 @@ func (o *BoundOperations) CreateOrder(ctx context.Context, in CreateOrderInput) 
 	return out, executionFailure(err)
 }
 
+// OrderIntent returns the sanitized intent stored for the execution binding.
+func (o *BoundOperations) OrderIntent(ctx context.Context) (ClientActionView, bool, error) {
+	b := o.scope
+	intent, err := o.wallet.repo.GetClientActionByKey(ctx, b.DID, b.TaskID, protocol.ActionOrderCreate, o.OrderKey())
+	if errors.Is(err, walletmodel.ErrNotFound) {
+		return ClientActionView{}, false, nil
+	}
+	if err != nil {
+		return ClientActionView{}, false, err
+	}
+	return clientActionView(*intent), true, nil
+}
+
 func (o *BoundOperations) orderQuoteTerms(ctx context.Context, id string) (string, int64, error) {
 	w, b := o.wallet, o.scope
 	q, err := w.repo.GetBoundQuote(ctx, b.DeploymentID, b.DID, b.TaskID, o.QuoteKey())
@@ -252,13 +286,13 @@ func (o *BoundOperations) orderQuoteTerms(ctx context.Context, id string) (strin
 		}
 		return q.Currency, q.TotalAmountMinor, nil
 	}
-	if !errors.Is(err, dao.ErrNotFound) {
+	if !errors.Is(err, walletmodel.ErrNotFound) {
 		return "", 0, executionFailure(err)
 	}
 
 	// An existing order intent can still supply its original terms after an upgrade.
-	action, err := w.GetClientActionByKey(ctx, b.DID, b.TaskID, protocol.ActionOrderCreate, o.OrderKey())
-	if errors.Is(err, dao.ErrNotFound) {
+	action, err := w.repo.GetClientActionByKey(ctx, b.DID, b.TaskID, protocol.ActionOrderCreate, o.OrderKey())
+	if errors.Is(err, walletmodel.ErrNotFound) {
 		return "", 0, executionMismatch("order must use the confirmed run quote")
 	}
 	if err != nil {

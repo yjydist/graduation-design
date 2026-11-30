@@ -24,8 +24,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"grad/platform/adapter/gatewayclient"
+	"grad/platform/core/dao"
 	"grad/platform/core/domain/wallet"
 	"grad/platform/internal/httpx"
+	"grad/platform/internal/walletmodel"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
@@ -401,7 +404,7 @@ func newTestReceiptHandler(w *wallet.WalletContext) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/internal/order-outcome-receipts", func(rw http.ResponseWriter, r *http.Request) {
 		reqID := httpx.RequestID(r)
-		if err := w.AuthorizeReceiptCaller(r.Header.Get(testHeaderRole), r.Header.Get(testHeaderDID)); err != nil {
+		if err := wallet.AuthorizeReceiptSender(r.Header.Get(testHeaderRole), r.Header.Get(testHeaderDID)); err != nil {
 			httpx.WriteError(rw, http.StatusForbidden, reqID, protocol.ErrCodeAuditForbidden, nil, err.Error())
 			return
 		}
@@ -431,6 +434,7 @@ func newTestReceiptHandler(w *wallet.WalletContext) http.Handler {
 }
 
 type unitFixture struct {
+	repo     walletmodel.ActionRepository
 	depID    string
 	taskID   string
 	audience string
@@ -571,10 +575,13 @@ func newUnitFixture(t *testing.T, walletModifier func(*wallet.WalletConfig)) *un
 		SupplierID:      supplierID,
 		DefaultTaskSpec: spec,
 		Currency:        "CNY",
-		HTTPHandler:     gwHandler,
-		RecoveryClient:  newLocalRoleClient(gwHandler, "B_RECOVERY", "did:web:a.local:services:recovery"),
-		AuditClient:     newLocalRoleClient(gwHandler, "C_AUDITOR", "did:web:c.local:auditors:c1"),
-		Now:             func() time.Time { return now },
+		ActionRepo:      dao.NewMemoryActionRepository(depID, func() time.Time { return now }),
+		Gateway: gatewayclient.New(gatewayclient.Config{
+			Handler:        gwHandler,
+			RecoveryClient: newLocalRoleClient(gwHandler, "B_RECOVERY", "did:web:a.local:services:recovery"),
+			AuditClient:    newLocalRoleClient(gwHandler, "C_AUDITOR", "did:web:c.local:auditors:c1"),
+		}),
+		Now: func() time.Time { return now },
 		AnchorChildFunc: func(_ context.Context, _ wallet.AnchorChildGrantRequest) (*wallet.AnchorChildGrantResult, error) {
 			return &wallet.AnchorChildGrantResult{
 				Anchored:   true,
@@ -595,10 +602,11 @@ func newUnitFixture(t *testing.T, walletModifier func(*wallet.WalletConfig)) *un
 		walletModifier(&cfg)
 	}
 	var w *wallet.WalletContext
-	if cfg.ReceiptClient == nil && cfg.ReceiptDelivery == nil {
-		cfg.ReceiptClient = newLocalRoleClient(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+	if cfg.ReceiptDelivery == nil {
+		receiptClient := newLocalRoleClient(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 			newTestReceiptHandler(w).ServeHTTP(rw, r)
 		}), "C_AUDIT_SERVICE", "did:web:c.local:services:audit")
+		cfg.ReceiptDelivery = gatewayclient.ReceiptDelivery(receiptClient, "")
 	}
 	w, err = wallet.NewWalletContext(cfg)
 	require.NoError(t, err)
@@ -658,7 +666,7 @@ func newUnitFixture(t *testing.T, walletModifier func(*wallet.WalletConfig)) *un
 
 	return &unitFixture{
 		depID: depID, taskID: taskID, audience: audience, now: now,
-		gw: gw, wallet: w, privA1: privA1, pubA1: &privA1.PublicKey,
+		gw: gw, wallet: w, repo: cfg.ActionRepo, privA1: privA1, pubA1: &privA1.PublicKey,
 		didA1: didA1, didB1: didB1, didB2: didB2,
 		g1ID: g1ID, g1Bundle: g1Bundle, secrets: secrets, pemKeys: pemKeys,
 		signers: signers, baseCfg: cfg,
@@ -708,8 +716,6 @@ func TestPrivateKeyAndDisclosureSaltIsolation(t *testing.T) {
 }
 
 func TestAuthorizeReceiptSender(t *testing.T) {
-	fx := newUnitFixture(t, nil)
-
 	cases := []struct {
 		name string
 		role string
@@ -723,11 +729,12 @@ func TestAuthorizeReceiptSender(t *testing.T) {
 		{name: "C_AUDITOR", role: "C_AUDITOR", did: "did:web:c.local:auditors:c1", want: true},
 		{name: "C-AUDITOR", role: "C-AUDITOR", did: "did:web:c.local:auditors:c2", want: true},
 		{name: "c.local with port", role: "C_AUDIT_SERVICE", did: "did:web:c.local%3A8443:services:audit", want: true},
+		{name: "case-insensitive hostname and escaped port", role: "C_AUDIT_SERVICE", did: "did:web:C.Local%3a8443:services:audit", want: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Equal(t, tc.want, wallet.IsAuthorizedReceiptSender(tc.role, tc.did))
-			err := fx.wallet.AuthorizeReceiptCaller(tc.role, tc.did)
+			err := wallet.AuthorizeReceiptSender(tc.role, tc.did)
 			if tc.want {
 				assert.NoError(t, err)
 			} else {
@@ -801,7 +808,7 @@ func TestWalletDelegationReplacementQuoteOrderAndReconcile(t *testing.T) {
 	require.NoError(t, err)
 	checkCleanJSON("CreateOrder B1", ordOK)
 	assert.Equal(t, "ALLOW", ordOK.Decision)
-	assert.Equal(t, wallet.ActionStatusCompleted, ordOK.ActionStatus)
+	assert.Equal(t, walletmodel.ActionStatusCompleted, ordOK.ActionStatus)
 	assert.NotEmpty(t, ordOK.OrderID)
 
 	// Verify canonical resource URIs reached gateway.
@@ -822,7 +829,14 @@ func TestWalletDelegationReplacementQuoteOrderAndReconcile(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "DENY", ordOver.Decision)
 	assert.Equal(t, protocol.ErrCodeAmountLimitExceeded, ordOver.ErrorCode)
-	assert.Equal(t, wallet.ActionStatusFailed, ordOver.ActionStatus)
+	assert.Equal(t, walletmodel.ActionStatusFailed, ordOver.ActionStatus)
+
+	for _, invalidAmount := range []int64{-1, 0} {
+		_, err := fx.wallet.ReplaceGrant(ctx, wallet.ReplaceGrantInput{
+			IssuerActor: "A1", OldGrantID: g2ID, NewSubjectActor: "B2", MaxAmountMinor: invalidAmount,
+		})
+		require.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema))
+	}
 
 	// 6. ReplaceGrant: A1 atomically revokes G2 and delivers G2' to B2.
 	g2PrimeID := protocol.DigestBytes([]byte("unit-g2-b2"))
@@ -876,7 +890,7 @@ func TestWalletDelegationReplacementQuoteOrderAndReconcile(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "UNKNOWN", lostOrd.Decision)
-	assert.Equal(t, wallet.ActionStatusOutcomeUnknown, lostOrd.ActionStatus)
+	assert.Equal(t, walletmodel.ActionStatusOutcomeUnknown, lostOrd.ActionStatus)
 	assert.Equal(t, int64(1), lostOrd.SendRevision)
 
 	recOut, err := fx.wallet.ReconcileOrder(ctx, wallet.ReconcileOrderInput{
@@ -887,7 +901,7 @@ func TestWalletDelegationReplacementQuoteOrderAndReconcile(t *testing.T) {
 	assert.Equal(t, "CREATED", recOut.Outcome)
 	assert.Equal(t, "MATCHED", recOut.HistoricalStatus)
 	assert.Equal(t, int64(2), recOut.SendRevision)
-	assert.Equal(t, wallet.ActionStatusReconciled, recOut.ActionStatus)
+	assert.Equal(t, walletmodel.ActionStatusReconciled, recOut.ActionStatus)
 	assert.NotEmpty(t, recOut.OrderID)
 
 	// InspectWallet for B2 surfaces reconciled client_action cleanly.
@@ -898,7 +912,7 @@ func TestWalletDelegationReplacementQuoteOrderAndReconcile(t *testing.T) {
 	for _, a := range inspB2.ClientActions {
 		if a.IdempotencyKey == "unit-lost-b2" {
 			foundReconciled = true
-			assert.Equal(t, wallet.ActionStatusReconciled, a.Status)
+			assert.Equal(t, walletmodel.ActionStatusReconciled, a.Status)
 			assert.Equal(t, "CREATED", a.Outcome)
 			assert.Equal(t, recOut.OrderID, a.OrderID)
 		}
@@ -943,11 +957,12 @@ func TestGatewayClientNetworkEOFResponseLoss(t *testing.T) {
 		srv = httptest.NewServer(gw.handler())
 		t.Cleanup(srv.Close)
 		rt = &failingRoundTripper{base: http.DefaultTransport, dropKey: "net-eof-drop-1"}
-		cfg.GatewayURL = srv.URL
-		cfg.HTTPHandler = nil
-		cfg.HTTPClient = &http.Client{Transport: rt, Timeout: 5 * time.Second}
-		cfg.RecoveryClient = newLocalRoleClient(gw.handler(), "B_RECOVERY", "did:web:a.local:services:recovery")
-		cfg.AuditClient = newLocalRoleClient(gw.handler(), "C_AUDITOR", "did:web:c.local:auditors:c1")
+		cfg.Gateway = gatewayclient.New(gatewayclient.Config{
+			BaseURL:        srv.URL,
+			HTTPClient:     &http.Client{Transport: rt, Timeout: 5 * time.Second},
+			RecoveryClient: newLocalRoleClient(gw.handler(), "B_RECOVERY", "did:web:a.local:services:recovery"),
+			AuditClient:    newLocalRoleClient(gw.handler(), "C_AUDITOR", "did:web:c.local:auditors:c1"),
+		})
 	})
 	ctx := t.Context()
 
@@ -973,14 +988,14 @@ func TestGatewayClientNetworkEOFResponseLoss(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "UNKNOWN", ord.Decision)
-	assert.Equal(t, wallet.ActionStatusOutcomeUnknown, ord.ActionStatus)
+	assert.Equal(t, walletmodel.ActionStatusOutcomeUnknown, ord.ActionStatus)
 
 	rec, err := fx.wallet.ReconcileOrder(ctx, wallet.ReconcileOrderInput{
 		Actor: "B1", TaskID: fx.taskID, IdempotencyKey: "net-eof-drop-1",
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "CREATED", rec.Outcome)
-	assert.Equal(t, wallet.ActionStatusReconciled, rec.ActionStatus)
+	assert.Equal(t, walletmodel.ActionStatusReconciled, rec.ActionStatus)
 	assert.Equal(t, int64(2), rec.SendRevision)
 	assert.NotEmpty(t, rec.OrderID)
 }

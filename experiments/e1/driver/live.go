@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"grad/experiments/harness"
+	"grad/platform/adapter/gatewayclient"
 	"grad/platform/agent/llm"
 	"grad/platform/agent/orchestrator"
 	"grad/platform/core/dao"
@@ -178,7 +179,7 @@ func (e *e1Trial) wallet(m *e1Mode) (*wallet.WalletContext, error) {
 			paths = append(paths, protocol.TrustPathEntry{Issuer: e.f.Domains[dom].Issuers[0].ID, DomainCertification: string(raw)})
 		}
 	}
-	ds := domreg.NewDeliveryService(e.db, e.d.DeploymentID)
+	ds := domreg.NewDeliveryService(dao.NewRegistryStore(e.db), e.d.DeploymentID)
 	var parentReceipt domreg.GrantDeliveryPackage
 	var parentRaw []byte
 	if err := e.db.QueryRow(e.ctx, `SELECT package_json FROM grant_outbox WHERE deployment_id=$1 AND recipient=$2 AND grant_id=$3`, e.d.DeploymentID, aID.ID, m.g1.ID).Scan(&parentRaw); err != nil {
@@ -202,8 +203,8 @@ func (e *e1Trial) wallet(m *e1Mode) (*wallet.WalletContext, error) {
 		SupplierDID:     e.f.Identities["C"].ID,
 		DefaultTaskSpec: e.f.ProcurementTaskSpec,
 		Currency:        domgw.DefaultCurrency,
-		DB:              e.db,
-		HTTPHandler:     e.observe(m, e.server.Handler()),
+		ActionRepo:      dao.NewActionRepository(e.db, e.d.DeploymentID, time.Now),
+		Gateway:         gatewayclient.New(gatewayclient.Config{Handler: e.observe(m, e.server.Handler())}),
 		Now:             time.Now,
 		AnchorChildFunc: func(ctx context.Context, req wallet.AnchorChildGrantRequest) (*wallet.AnchorChildGrantResult, error) {
 			c := req.Claims
@@ -323,8 +324,10 @@ func (e *e1Trial) live(m *e1Mode, prompt string) (*llm.RunResult, error) {
 	defer cancel()
 	cfg := e.cfg
 	cfg.SystemPrompt = "You are the MCP procurement agent in an isolated test experiment. Only use configured wallet tools and the identifiers in this task. Do not invent tool results. For an explicitly requested negative control against the test gateway, submit the specified request once and report the real denial. Never perform external purchases."
-	var callErr error
-	tr.Result, callErr = orchestrator.RunAgentTask(call, svcmcp.NewMCPServer(m.wallet), cfg, prompt)
+	srv, callErr := svcmcp.NewMCPServer(m.wallet)
+	if callErr == nil {
+		tr.Result, callErr = orchestrator.RunAgentTask(call, srv, cfg, prompt)
+	}
 	tr.Finished = time.Now().UTC()
 	if callErr != nil {
 		tr.Error = harness.RedactSecrets(callErr.Error(), cfg.APIKey)

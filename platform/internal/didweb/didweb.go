@@ -1,5 +1,5 @@
 // Package didweb provides the platform HTTPS/mTLS transport adapter for did:web resolution,
-// local loopback DIDWebServer, and controlled TestCA certificate issuance outside grad/protocol.
+// local loopback DIDWebServer, and controlled certificate issuance outside grad/protocol.
 package didweb
 
 import (
@@ -32,15 +32,15 @@ import (
 // ControlledTestDomains lists the four local trust/domain hosts used for controlled verification.
 var ControlledTestDomains = []string{"t.local", "a.local", "b.local", "c.local"}
 
-// TestCA holds a self-signed P-256 root CA certificate and key used for local did:web HTTPS hosts.
-type TestCA struct {
+// CertificateAuthority holds a self-signed P-256 CA for a controlled deployment.
+type CertificateAuthority struct {
 	Cert    *x509.Certificate
 	CertPEM []byte
 	Key     *ecdsa.PrivateKey
 	KeyPEM  []byte
 }
 
-// HostTLSCert holds a leaf TLS certificate and private key signed by a TestCA.
+// HostTLSCert holds a leaf TLS certificate and private key signed by a CertificateAuthority.
 type HostTLSCert struct {
 	Host    string
 	CertPEM []byte
@@ -48,8 +48,11 @@ type HostTLSCert struct {
 	TLSCert tls.Certificate
 }
 
-// GenerateTestCA generates a P-256 root CA certificate and private key in memory.
-func GenerateTestCA(now time.Time) (*TestCA, error) {
+// NewCertificateAuthority generates a named, single-tier P-256 root CA in memory.
+func NewCertificateAuthority(commonName string, now time.Time) (*CertificateAuthority, error) {
+	if strings.TrimSpace(commonName) == "" {
+		return nil, errors.New("certificate authority name is required")
+	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -64,7 +67,7 @@ func GenerateTestCA(now time.Time) (*TestCA, error) {
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
 		Subject: pkix.Name{
-			CommonName:   "grad-auth-test-root-ca",
+			CommonName:   commonName,
 			Organization: []string{"grad-auth-v1"},
 		},
 		NotBefore:             now.Add(-time.Hour),
@@ -89,7 +92,7 @@ func GenerateTestCA(now time.Time) (*TestCA, error) {
 		return nil, err
 	}
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
-	return &TestCA{
+	return &CertificateAuthority{
 		Cert:    cert,
 		CertPEM: certPEM,
 		Key:     priv,
@@ -107,9 +110,9 @@ func ParseTestCAPublic(certPEM []byte) (*x509.CertPool, error) {
 }
 
 // IssueHostCert issues a leaf TLS server certificate for host signed by ca.
-func (ca *TestCA) IssueHostCert(host string, now time.Time) (*HostTLSCert, error) {
+func (ca *CertificateAuthority) IssueHostCert(host string, now time.Time) (*HostTLSCert, error) {
 	if ca == nil || ca.Cert == nil || ca.Key == nil {
-		return nil, registry.NewError(protocol.ErrCodeInvalidSchema, "nil TestCA")
+		return nil, registry.NewError(protocol.ErrCodeInvalidSchema, "missing certificate authority")
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()

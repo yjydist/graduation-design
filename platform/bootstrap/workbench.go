@@ -3,8 +3,8 @@ package bootstrap
 import (
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -17,9 +17,14 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"grad/platform/adapter/fabricregistry"
+	"grad/platform/adapter/gatewayclient"
+	"grad/platform/adapter/password"
 	"grad/platform/agent/llm"
-	"grad/platform/agent/orchestrator"
+	"grad/platform/bootstrap/prepare"
 	"grad/platform/core/dao"
+	"grad/platform/core/domain/auth"
+	"grad/platform/core/domain/dispatch"
 	"grad/platform/core/domain/evidence"
 	domgw "grad/platform/core/domain/gateway"
 	"grad/platform/core/domain/policy"
@@ -29,10 +34,10 @@ import (
 	"grad/platform/core/ledger"
 	"grad/platform/core/ledger/fabric"
 	"grad/platform/core/ledger/provision"
+	"grad/platform/seed"
 	apigw "grad/platform/service/api/gateway"
 	"grad/platform/service/api/interdomain"
 	apiwb "grad/platform/service/api/workbench"
-	svcmcp "grad/platform/service/mcp"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
@@ -55,11 +60,11 @@ func (w *Workbench) Close() {
 // StartWorkbench composes one domain's L2 domain services, L3 HTTP/MCP servers,
 // and L4 agent adapters from a local workbench config.json file.
 func StartWorkbench(parent context.Context, configPath string) (*Workbench, error) {
-	var cfg workbenchConfig
+	var cfg prepare.Config
 	if err := provision.ReadJSON(configPath, &cfg); err != nil {
 		return nil, fmt.Errorf("read workbench configuration: %w", err)
 	}
-	localRoles := workbenchLocalRoles(cfg.DomainID)
+	localRoles := prepare.LocalRoles(cfg.DomainID)
 	if len(localRoles) == 0 || !registry.IsDigest(cfg.DeploymentID) || cfg.FabricDir == "" || cfg.BrowserAddr == "" || cfg.InternalAddr == "" {
 		return nil, fmt.Errorf("invalid workbench deployment, domain, or listeners")
 	}
@@ -67,7 +72,7 @@ func StartWorkbench(parent context.Context, configPath string) (*Workbench, erro
 		return nil, fmt.Errorf("A, B and C peer bindings are required")
 	}
 	dir := filepath.Dir(configPath)
-	inst, err := OpenInstance(filepath.Join(dir, cfg.FabricDir))
+	inst, err := seed.OpenInstance(filepath.Join(dir, cfg.FabricDir))
 	if err != nil {
 		return nil, err
 	}
@@ -126,7 +131,7 @@ func StartWorkbench(parent context.Context, configPath string) (*Workbench, erro
 		return nil, err
 	}
 
-	mgmt, _, err := domreg.NewFabricServiceForRoles(db, inst, dep, localRoles)
+	mgmt, err := newFabricManagement(db, inst, dep, localRoles)
 	if err != nil {
 		return nil, err
 	}
@@ -138,14 +143,18 @@ func StartWorkbench(parent context.Context, configPath string) (*Workbench, erro
 	if err != nil {
 		return nil, err
 	}
-	certifications, err := procurement.SyncCertifications(setup, db, dep, cfg.DomainID, rawCerts, time.Now())
+	grantLedger := fabricregistry.NewGrantLedger(db, dep)
+	delivery := domreg.NewDeliveryService(dao.NewRegistryStore(db), dep.DeploymentID)
+	certifications, err := domreg.SyncCertifications(setup, grantLedger, delivery, dep, cfg.DomainID, rawCerts, time.Now())
 	if err != nil {
 		return nil, err
 	}
-	grants, err := procurement.NewGrantOperations(procurement.GrantOperationsConfig{
+	grants, err := domreg.NewGrantOperations(domreg.GrantOperationsConfig{
 		Deployment:     dep,
 		DomainID:       cfg.DomainID,
-		DB:             db,
+		Store:          dao.NewGrantStore(db, dep.DeploymentID, cfg.DomainID),
+		Ledger:         grantLedger,
+		Delivery:       delivery,
 		Management:     mgmt,
 		Actors:         actors,
 		Certifications: certifications,
@@ -191,9 +200,9 @@ func StartWorkbench(parent context.Context, configPath string) (*Workbench, erro
 		gwServer    *apigw.Server
 		walletCtx   *wallet.WalletContext
 		runnerCfg   llm.RunnerConfig
-		procSvc     *procurement.Service
+		supplier    *domgw.SupplierWorkbench
 		browserProc *procurement.Service
-		dispatchSvc *procurement.DispatchService
+		dispatchSvc *dispatch.DispatchService
 	)
 
 	if cfg.DomainID == "C" {
@@ -218,10 +227,10 @@ func StartWorkbench(parent context.Context, configPath string) (*Workbench, erro
 	switch cfg.DomainID {
 	case "A":
 		authority.EligibleServiceIDs = []string{cfg.Actors["PA"].DID}
-		procSvc, err = procurement.NewService(procurement.ServiceConfig{
-			DB:          db,
+		browserProc, err = procurement.NewService(procurement.ServiceConfig{
+			Store:       dao.NewProcurementStore(db, dep.DeploymentID, cfg.DomainID),
 			Deployment:  dep,
-			Instance:    inst,
+			ReadGrant:   readWorkbenchRecord[registry.Grant](inst, registry.KeyKindGrant),
 			DomainID:    cfg.DomainID,
 			DelegateDID: cfg.Actors["A1"].DID,
 			Actors:      actors,
@@ -236,11 +245,10 @@ func StartWorkbench(parent context.Context, configPath string) (*Workbench, erro
 		if err != nil {
 			return nil, err
 		}
-		browserProc = procSvc
 	case "B":
-		authority.EligibleServiceIDs = []string{workbenchBService}
-		dispatchSvc, err = procurement.NewDispatchService(procurement.DispatchConfig{
-			DB:          db,
+		authority.EligibleServiceIDs = []string{prepare.BPurchasingAuthorityDID}
+		dispatchSvc, err = dispatch.NewDispatchService(dispatch.DispatchConfig{
+			Store:       dao.NewDispatchStore(db, dep.DeploymentID),
 			Deployment:  dep,
 			DomainID:    cfg.DomainID,
 			DelegateDID: cfg.Actors["A1"].DID,
@@ -255,36 +263,28 @@ func StartWorkbench(parent context.Context, configPath string) (*Workbench, erro
 		}
 	case "C":
 		authority.EligibleServiceIDs = []string{dep.Bootstrap.ResourceOwner}
-		procSvc, err = procurement.NewService(procurement.ServiceConfig{
-			DB:          db,
-			Deployment:  dep,
-			Instance:    inst,
-			DomainID:    cfg.DomainID,
-			DelegateDID: cfg.Actors["A1"].DID,
-			Actors:      actors,
-			Recipients:  recipients,
-			Management:  mgmt,
-			Grants:      grants,
-		})
-		if err != nil {
-			return nil, err
+		supplier = &domgw.SupplierWorkbench{
+			Access:       gwSvc,
+			Tasks:        supplierTaskReader{instance: inst, db: db, deployment: dep},
+			Grants:       grants,
+			DeploymentID: dep.DeploymentID,
+			Buyer:        recipients["U"],
+			OwnerDID:     dep.Bootstrap.ResourceOwner,
+			BrokerDID:    cfg.Actors["B1"].DID,
 		}
 	}
 
 	authSvc := procurement.NewAuthorityService(dep.DeploymentID, authority, mgmt)
-	sessionSvc, err := procurement.NewSessionService(db, dep.DeploymentID, cfg.DomainID, authSvc)
+	sessionSvc, err := auth.NewSessionService(dao.NewSessionStore(db, dep.DeploymentID, cfg.DomainID), cfg.DomainID, authSvc, password.Bcrypt{})
 	if err != nil {
 		return nil, err
 	}
 	evidenceSvc := evidence.NewService(evidence.Config{
-		DB:          db,
-		Deployment:  dep,
-		Instance:    inst,
-		Procurement: procSvc,
+		Procurement: browserProc,
 		Grants:      grants,
 		Gateway:     gwSvc,
 		Peers:       peerClient,
-		ActorB1DID:  cfg.Actors["B1"].DID,
+		ReadGrant:   readWorkbenchRecord[registry.Grant](inst, registry.KeyKindGrant),
 	})
 
 	readyFn := func(callCtx context.Context) error {
@@ -332,63 +332,76 @@ func StartWorkbench(parent context.Context, configPath string) (*Workbench, erro
 	if err != nil {
 		return nil, err
 	}
-	interServer, err := interdomain.NewServer(interdomain.ServerConfig{
-		DeploymentID: dep.DeploymentID,
-		DomainID:     cfg.DomainID,
-		ActorB1DID:   cfg.Actors["B1"].DID,
-		AuditorDID:   defaultAuditorDID,
-		Peers:        cfg.Peers,
-		DIDDocs:      docs,
-		Procurement:  procSvc,
-		Dispatch:     dispatchSvc,
-		Evidence:     evidenceSvc,
-		Gateway:      gwServer,
-		Wallet:       walletCtx,
-	})
-	if err != nil {
-		return nil, err
+	bindings := interdomain.Bindings{Peers: cfg.Peers, DIDDocs: docs}
+	switch cfg.DomainID {
+	case "A":
+		out.Internal, err = interdomain.NewDIDDocHandler("A", bindings)
+	case "B":
+		var server *interdomain.DomainBServer
+		server, err = interdomain.NewDomainBServer(bindings, dispatchSvc, walletCtx)
+		if err == nil {
+			out.Internal = server.Handler()
+		}
+	case "C":
+		var server *interdomain.DomainCServer
+		server, err = interdomain.NewDomainCServer(bindings, supplier, gwSvc, cfg.Actors["B1"].DID, gwServer.Handler())
+		if err == nil {
+			out.Internal = server.Handler()
+		}
 	}
-	out.Internal, err = interServer.Handler()
 	if err != nil {
 		return nil, err
 	}
 
-	workers := []func(context.Context) error{mgmt.RunRecovery}
+	startWorker := func(name string, run func(context.Context) error) {
+		wg.Go(func() {
+			runWorkbenchWorker(ctx, slog.With("domain", cfg.DomainID, "worker", name), run)
+		})
+	}
+	startWorker("management recovery", mgmt.RunRecovery)
 	if browserProc != nil {
-		workers = append(workers, loopWorkbench(browserProc.ProcessPending))
+		startWorker("procurement", browserProc.ProcessPending)
 	}
 	if dispatchSvc != nil {
-		workers = append(workers, loopWorkbench(dispatchSvc.ProcessPending))
+		startWorker("dispatch", dispatchSvc.ProcessPending)
 	}
-	if gwServer != nil {
-		workers = append(workers, loopWorkbench(func(callCtx context.Context) error {
-			_, err := gwServer.DeliverPendingReceipts(callCtx, clients["B"], cfg.Peers["B"].URL+interdomain.PathOrderOutcomeReceipts)
+	if gwSvc != nil {
+		sender := gatewayclient.NewHTTPReceiptSender(clients["B"], cfg.Peers["B"].URL+interdomain.PathOrderOutcomeReceipts)
+		startWorker("order receipts", func(callCtx context.Context) error {
+			_, err := gwSvc.DeliverPendingReceipts(callCtx, sender)
 			return err
-		}))
-	}
-	for _, worker := range workers {
-		wg.Go(func() { _ = worker(ctx) })
+		})
 	}
 	started = true
 	return out, nil
 }
 
-func loopWorkbench(run func(context.Context) error) func(context.Context) error {
-	return func(ctx context.Context) error {
-		tick := time.NewTicker(time.Second)
-		defer tick.Stop()
-		for ctx.Err() == nil {
-			_ = run(ctx)
-			select {
-			case <-ctx.Done():
-			case <-tick.C:
-			}
+// runWorkbenchWorker retries failed iterations with capped exponential backoff.
+func runWorkbenchWorker(ctx context.Context, logger *slog.Logger, run func(context.Context) error) {
+	const interval, maxDelay = time.Second, 30 * time.Second
+	delay := interval
+	for ctx.Err() == nil {
+		err := run(ctx)
+		if ctx.Err() != nil {
+			return
 		}
-		return ctx.Err()
+		if err == nil {
+			delay = interval
+		} else {
+			logger.WarnContext(ctx, "workbench background operation failed", "error", err, "retryIn", delay)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		if err != nil {
+			delay = min(2*delay, maxDelay)
+		}
 	}
 }
 
-func openWorkbenchDB(ctx context.Context, dir string, cfg workbenchConfig) (*pgxpool.Pool, error) {
+func openWorkbenchDB(ctx context.Context, dir string, cfg prepare.Config) (*pgxpool.Pool, error) {
 	pwd, err := os.ReadFile(filepath.Join(dir, "postgres-password"))
 	if err != nil {
 		return nil, err
@@ -435,10 +448,10 @@ func loadRawCertifications(inst *fabric.Instance) (map[string]string, error) {
 	return certs, nil
 }
 
-func accountSeeds(dir string, inst *fabric.Instance, cfg workbenchConfig) ([]procurement.AccountSeed, error) {
-	var out []procurement.AccountSeed
+func accountSeeds(dir string, inst *fabric.Instance, cfg prepare.Config) ([]auth.AccountSeed, error) {
+	var out []auth.AccountSeed
 	for _, acct := range cfg.Accounts {
-		if !slices.Contains(workbenchLocalRoles(cfg.DomainID), acct.FabricRole) ||
+		if !slices.Contains(prepare.LocalRoles(cfg.DomainID), acct.FabricRole) ||
 			acct.PasswordFile == "" || filepath.Base(acct.PasswordFile) != acct.PasswordFile {
 			return nil, fmt.Errorf("invalid local workbench account configuration")
 		}
@@ -450,10 +463,10 @@ func accountSeeds(dir string, inst *fabric.Instance, cfg workbenchConfig) ([]pro
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, procurement.AccountSeed{
+		out = append(out, auth.AccountSeed{
 			Username: acct.Username,
 			Password: strings.TrimSpace(string(pwd)),
-			Principal: procurement.Principal{
+			Principal: auth.Principal{
 				DomainID:   cfg.DomainID,
 				SubjectID:  acct.Subject,
 				Role:       acct.Role,
@@ -464,14 +477,14 @@ func accountSeeds(dir string, inst *fabric.Instance, cfg workbenchConfig) ([]pro
 	return out, nil
 }
 
-func readLocalActors(ctx context.Context, inst *fabric.Instance, cfg workbenchConfig) (map[string]procurement.GrantActor, error) {
+func readLocalActors(ctx context.Context, inst *fabric.Instance, cfg prepare.Config) (map[string]domreg.GrantActor, error) {
 	peer, err := inst.ReadPeer()
 	if err != nil {
 		return nil, err
 	}
 	defer peer.Close()
-	out := make(map[string]procurement.GrantActor)
-	for _, role := range workbenchLocalActors(cfg.DomainID) {
+	out := make(map[string]domreg.GrantActor)
+	for _, role := range prepare.LocalActors(cfg.DomainID) {
 		ref := cfg.Actors[role]
 		identity, err := fabric.ReadLedgerRecord[registry.Identity](ctx, peer, "identity", ref.DID)
 		if err != nil {
@@ -502,7 +515,7 @@ func readLocalActors(ctx context.Context, inst *fabric.Instance, cfg workbenchCo
 		if err != nil {
 			return nil, err
 		}
-		out[role] = procurement.GrantActor{
+		out[role] = domreg.GrantActor{
 			Signer: wallet.Signer{
 				Actor:             role,
 				DID:               identity.ID,
@@ -570,7 +583,7 @@ func startWorkbenchGateway(
 		Policy:                  bundle,
 		DeploymentID:            dep.DeploymentID,
 		ServiceDID:              service,
-		CertChecker:             domreg.NewDeliveryService(db, dep.DeploymentID),
+		CertChecker:             domreg.NewDeliveryService(dao.NewRegistryStore(db), dep.DeploymentID),
 		Audience:                defaultAudience,
 		SupplierID:              defaultSupplierID,
 		AuditorDIDs:             []string{defaultAuditorDID},
@@ -591,24 +604,26 @@ func startWorkbenchGateway(
 
 func newWorkbenchWallet(
 	dep *fabric.Deployment,
-	cfg workbenchConfig,
+	cfg prepare.Config,
 	db *pgxpool.Pool,
 	clientC *http.Client,
-	grants *procurement.GrantOperations,
-	actors map[string]procurement.GrantActor,
+	grants *domreg.GrantOperations,
+	actors map[string]domreg.GrantActor,
 	recipients map[string]procurement.GrantRecipient,
 ) (*wallet.WalletContext, error) {
 	w, err := wallet.NewWalletContext(wallet.WalletConfig{
-		DeploymentID:    dep.DeploymentID,
-		GatewayURL:      cfg.Peers["C"].URL,
-		Audience:        defaultAudience,
-		SupplierID:      defaultSupplierID,
-		SupplierDID:     dep.Bootstrap.ResourceOwner,
-		Currency:        defaultCurrency,
-		DB:              db,
-		HTTPClient:      clientC,
-		RecoveryClient:  clientC,
-		AuditClient:     clientC,
+		DeploymentID: dep.DeploymentID,
+
+		Audience:    defaultAudience,
+		SupplierID:  defaultSupplierID,
+		SupplierDID: dep.Bootstrap.ResourceOwner,
+		Currency:    defaultCurrency,
+
+		ActionRepo: dao.NewActionRepository(db, dep.DeploymentID, nil),
+		Gateway: gatewayclient.New(gatewayclient.Config{
+			BaseURL: cfg.Peers["C"].URL, HTTPClient: clientC,
+			RecoveryClient: clientC, AuditClient: clientC,
+		}),
 		AuditorDID:      defaultAuditorDID,
 		RecoveryDID:     defaultRecoveryDID,
 		AnchorChildFunc: grants.AnchorChild,
@@ -630,109 +645,4 @@ func newWorkbenchWallet(
 		}
 	}
 	return w, nil
-}
-
-// --- Thin DI adapters bridging L4 agent/orchestrator + L3 service/mcp into L2 procurement ports ---
-
-type draftAdvisorAdapter struct {
-	runner      llm.RunnerConfig
-	delegateDID string
-}
-
-func (a *draftAdvisorAdapter) SuggestDraft(ctx context.Context, message string, previous *procurement.Draft) (procurement.Draft, string, error) {
-	prior, err := json.Marshal(previous)
-	if err != nil {
-		return procurement.Draft{}, "", err
-	}
-	callCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
-	suggestion, err := orchestrator.SuggestDraft(callCtx, a.runner, message, string(prior), defaultSupplierID, domgw.DefaultProductID, defaultCurrency)
-	if err != nil {
-		return procurement.Draft{}, "", err
-	}
-	return procurement.Draft{
-		ProductID:      suggestion.ProductID,
-		Quantity:       suggestion.Quantity,
-		Mode:           suggestion.Mode,
-		MaxAmountMinor: suggestion.MaxAmountMinor,
-		ExpiresAt:      time.Now().Add(time.Duration(suggestion.DurationMinutes) * time.Minute).Unix(),
-		DelegateDID:    a.delegateDID,
-		Description:    suggestion.Description,
-	}, suggestion.Reply, nil
-}
-
-type delegateRunnerAdapter struct {
-	runner llm.RunnerConfig
-}
-
-func (a *delegateRunnerAdapter) RunDelegate(ctx context.Context, ops *wallet.BoundOperations, req procurement.DelegateRunInput) (procurement.ModelRunResult, error) {
-	cfg := a.runner
-	if req.OnToolTrace != nil {
-		cfg.OnToolTrace = func(t llm.ToolTrace) { req.OnToolTrace(toProcurementTrace(t)) }
-	}
-	res, err := orchestrator.RunDelegateTask(ctx, svcmcp.NewBoundMCPServer(ops), cfg, orchestrator.DelegateTaskParams{
-		TaskID:            req.TaskID,
-		AuthorizationMode: req.Mode,
-		ParentGrantID:     req.ParentGrantID,
-		ChildGrantID:      req.ChildGrantID,
-		SubjectActor:      "B1",
-		SubjectDID:        req.RecipientDID,
-		MaxAmountMinor:    req.MaxAmountMinor,
-		RemainingDepth:    0,
-	})
-	return toProcurementModelResult(res), err
-}
-
-type executeRunnerAdapter struct {
-	runner llm.RunnerConfig
-}
-
-func (a *executeRunnerAdapter) RunExecute(ctx context.Context, ops *wallet.BoundOperations, req procurement.ExecuteRunInput) (procurement.ModelRunResult, error) {
-	cfg := a.runner
-	if req.OnToolTrace != nil {
-		cfg.OnToolTrace = func(t llm.ToolTrace) { req.OnToolTrace(toProcurementTrace(t)) }
-	}
-	res, err := orchestrator.RunExecuteTask(ctx, svcmcp.NewBoundMCPServer(ops), cfg, orchestrator.ExecuteTaskParams{
-		TaskID:            req.TaskID,
-		AuthorizationMode: req.Mode,
-		Actor:             "B1",
-		GrantID:           req.GrantID,
-		ProductID:         req.ProductID,
-		Quantity:          req.Quantity,
-		MaxAmountMinor:    req.MaxAmountMinor,
-		Currency:          defaultCurrency,
-		IdempotencyKey:    req.OrderKey,
-	})
-	return toProcurementModelResult(res), err
-}
-
-func toProcurementTrace(t llm.ToolTrace) procurement.ToolTrace {
-	return procurement.ToolTrace{
-		Step:       t.Step,
-		ToolName:   t.ToolName,
-		Arguments:  t.Arguments,
-		Output:     t.Output,
-		RawText:    t.RawText,
-		IsError:    t.IsError,
-		DurationMs: t.DurationMs,
-	}
-}
-
-func toProcurementModelResult(res *llm.RunResult) procurement.ModelRunResult {
-	if res == nil {
-		return procurement.ModelRunResult{}
-	}
-	traces := make([]procurement.ToolTrace, len(res.ToolTraces))
-	for i, t := range res.ToolTraces {
-		traces[i] = toProcurementTrace(t)
-	}
-	return procurement.ModelRunResult{
-		Summary:         res.FinalText,
-		Traces:          traces,
-		Provider:        res.Provider,
-		RequestedModel:  res.RequestedModel,
-		ResponseModels:  slices.Clone(res.ResponseModels),
-		Steps:           res.Steps,
-		TotalDurationMs: res.TotalDurationMs,
-	}
 }

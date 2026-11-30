@@ -226,7 +226,7 @@ func EnsureTestCAAndHostCerts(inst *fabric.Instance, now time.Time) (*x509.CertP
 		return LoadTestCAAndHostCerts(inst)
 	}
 
-	ca, err := didweb.GenerateTestCA(now)
+	ca, err := didweb.NewCertificateAuthority("grad-registry-didweb-root", now)
 	if err != nil {
 		return nil, nil, err
 	}

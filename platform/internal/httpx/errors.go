@@ -35,7 +35,7 @@ func MapError(err error) MappedError {
 		if errors.As(err, &coded) && coded.Message != "" {
 			message = coded.Message
 		}
-	} else if status == http.StatusInternalServerError {
+	} else if code == "" {
 		code = "INTERNAL_ERROR"
 	}
 
@@ -60,11 +60,11 @@ func statusForCode(code string) int {
 	case registry.ErrCodeInvalidSchema, registry.ErrCodeInvalidStructure,
 		registry.ErrCodeInvalidDisclosure:
 		return http.StatusBadRequest
-	case registry.ErrCodeSignatureInvalid, registry.ErrCodeHolderMismatch,
+	case "LOGIN_FAILED", "SESSION_REQUIRED", registry.ErrCodeSignatureInvalid, registry.ErrCodeHolderMismatch,
 		registry.ErrCodeDIDDocumentMismatch,
 		registry.ErrCodeChallengeUnknown, registry.ErrCodeChallengeExpired, registry.ErrCodeChallengeMismatch:
 		return http.StatusUnauthorized
-	case registry.ErrCodeBindingMismatch, registry.ErrCodePolicyDenied, registry.ErrCodeSupplierPolicyDenied,
+	case "CSRF_INVALID", registry.ErrCodeBindingMismatch, registry.ErrCodePolicyDenied, registry.ErrCodeSupplierPolicyDenied,
 		registry.ErrCodeRootAuthorityInvalid, registry.ErrCodePurchasingAuthorityInvalid,
 		registry.ErrCodeDelegationExpansion, registry.ErrCodePathInvalid, registry.ErrCodeAuthorizationModeMismatch,
 		registry.ErrCodeAncestorInactive, registry.ErrCodeAmountLimitExceeded, registry.ErrCodeQuoteScopeMismatch,
@@ -77,9 +77,9 @@ func statusForCode(code string) int {
 		registry.ErrCodeLinkProofInvalid, registry.ErrCodeUnauthorized, registry.ErrCodeDIDKeyPurposeInvalid,
 		registry.ErrCodeRegistrationProofInvalid, registry.ErrCodeRecoveryProofInvalid:
 		return http.StatusForbidden
-	case registry.ErrCodeOperationUnknown:
+	case registry.ErrCodeOperationUnknown, "NOT_FOUND":
 		return http.StatusNotFound
-	case registry.ErrCodeChallengeReplay, registry.ErrCodeIdempotencyConflict, registry.ErrCodeStateChanged,
+	case "DRAFT_VERSION_CONFLICT", registry.ErrCodeChallengeReplay, registry.ErrCodeIdempotencyConflict, registry.ErrCodeStateChanged,
 		registry.ErrCodeDeliveryConflict, registry.ErrCodeMaterialInvalid, registry.ErrCodeQuoteExpired, registry.ErrCodeAmountMismatch,
 		registry.ErrCodeLinkStateConflict, registry.ErrCodeIdentityStateConflict, registry.ErrCodeTaskStateConflict,
 		registry.ErrCodeLinkProposalMismatch, registry.ErrCodeGrantStateConflict, registry.ErrCodeInvalidState, registry.ErrCodeIDAlreadyUsed,

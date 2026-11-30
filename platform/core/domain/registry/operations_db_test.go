@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"grad/platform/core/dao"
 	"grad/platform/core/ledger/fabric"
 	"grad/platform/internal/testutil"
 	preg "grad/protocol/registry"
@@ -91,7 +92,7 @@ func TestOperationsAsyncStateMachineAndTypedErrors(t *testing.T) {
 	backend := &stubOpBackend{revision: 2, exists: true}
 	rootMgmt := preg.Management{MSPID: "TMsp", CertificateSHA256: strings.Repeat("f", 64)}
 	caller := preg.Management{MSPID: "AMsp", CertificateSHA256: strings.Repeat("a", 64)}
-	svc := NewService(pool, depID, rootMgmt, backend)
+	svc := NewService(dao.NewRegistryStore(pool), depID, rootMgmt, backend)
 
 	// 0. Missing opKey or method -> INVALID_SCHEMA; malformed JSON -> INVALID_SCHEMA.
 	_, err := svc.Accept(ctx, "", caller, "RotateIdentity", json.RawMessage(`{}`), false)
@@ -135,8 +136,17 @@ func TestOperationsAsyncStateMachineAndTypedErrors(t *testing.T) {
 	_, err = svc.Accept(ctx, "run1/op-conc-1", caller, "RotateIdentity", inB, false)
 	assert.True(t, preg.HasCode(err, preg.ErrCodeIdempotencyConflict))
 
-	// 5. Visibility suppression -> Operation/GetOperation returns PENDING/null until restored.
-	svc.SetVisibilitySuppressed(v1.OperationID, true)
+	// Before an original outcome is recorded, the operation has no commit evidence.
+	pending, err := svc.Operation(ctx, caller, v1.OperationID)
+	require.NoError(t, err)
+	assert.Equal(t, "PENDING", pending.Status)
+	assert.Nil(t, pending.FailureCode)
+	assert.Nil(t, pending.ValidationCode)
+	assert.Nil(t, pending.TransactionIndex)
+	assert.Nil(t, pending.ObservedPeer)
+	assert.Equal(t, int64(0), pending.BlockNumber)
+	assert.False(t, pending.Delivered)
+
 	valCode := "VALID"
 	blkHash := strings.Repeat("9", 64)
 	require.NoError(t, svc.RecordOutcome(ctx, v1.OperationID, "COMMIT", "CONFIRMED", "tx-win-1", testCommit(10, blkHash, valCode), nil, true))
@@ -149,18 +159,7 @@ func TestOperationsAsyncStateMachineAndTypedErrors(t *testing.T) {
 	phantomCode := "PHANTOM_READ_CONFLICT"
 	require.NoError(t, svc.RecordOutcome(ctx, v3.OperationID, "COMMIT", "FAILED", "tx-lose-3", testCommit(12, blkHash, phantomCode), nil, true))
 
-	suppressedView, err := svc.Operation(ctx, caller, v1.OperationID)
-	require.NoError(t, err)
-	assert.Equal(t, "PENDING", suppressedView.Status)
-	assert.Nil(t, suppressedView.FailureCode)
-	assert.Nil(t, suppressedView.ValidationCode)
-	assert.Nil(t, suppressedView.TransactionIndex)
-	assert.Nil(t, suppressedView.ObservedPeer)
-	assert.Equal(t, int64(0), suppressedView.BlockNumber)
-	assert.False(t, suppressedView.Delivered)
-
-	// 6. Restore visibility and verify DUPLICATE_TXID never overwrites CONFIRMED or FAILED outcomes.
-	svc.SetVisibilitySuppressed(v1.OperationID, false)
+	// DUPLICATE_TXID never overwrites CONFIRMED or FAILED outcomes.
 	dupVal := "DUPLICATE_TXID"
 	dupFail := preg.ErrCodeCommitInvalid
 	require.NoError(t, svc.RecordOutcome(ctx, v1.OperationID, "COMMIT", "FAILED", "tx-win-dup", testCommit(99, blkHash, dupVal), &dupFail, false))
@@ -206,7 +205,7 @@ func TestManagementOperationScopeCanonicalRetryAndReplacement(t *testing.T) {
 	ctx := t.Context()
 	db := testutil.OpenMigratedPool(t)
 	backend := &stubOpBackend{revision: 2, exists: true}
-	svc := NewService(db, strings.Repeat("d", 64), preg.Management{}, backend)
+	svc := NewService(dao.NewRegistryStore(db), strings.Repeat("d", 64), preg.Management{}, backend)
 	a := preg.Management{MSPID: "AMsp", CertificateSHA256: strings.Repeat("a", 64)}
 	b := preg.Management{MSPID: "AMsp", CertificateSHA256: strings.Repeat("b", 64)}
 	const key = "procurement/1"
@@ -244,7 +243,7 @@ func TestManagementOperationScopeCanonicalRetryAndReplacement(t *testing.T) {
 func TestOperationsCallerAndAuditorScoping(t *testing.T) {
 	pool := testutil.OpenMigratedPool(t)
 	dep := preg.Digest([]byte(t.Name()))
-	svc := NewService(pool, dep, preg.Management{}, &stubOpBackend{revision: 1, exists: true})
+	svc := NewService(dao.NewRegistryStore(pool), dep, preg.Management{}, &stubOpBackend{revision: 1, exists: true})
 
 	owner := preg.Management{MSPID: "BMsp", CertificateSHA256: strings.Repeat("a", 64)}
 	sameDomainAuditor := preg.Management{MSPID: "BMsp", CertificateSHA256: strings.Repeat("b", 64)}
@@ -301,7 +300,8 @@ func TestOperationsAsyncDispatchCrashResumeAndNonBlocking(t *testing.T) {
 
 	b := &observedManagementBackend{calls: make(chan string, 4)}
 	caller := preg.Management{MSPID: "AMsp", CertificateSHA256: strings.Repeat("a", 64)}
-	svc := NewService(pool, depID, preg.Management{}, b)
+	svc := NewService(dao.NewRegistryStore(pool), depID, preg.Management{}, b)
+	stopRecovery := testutil.RunWorker(t, svc.RunRecovery)
 	raw := []byte(`{"id":"did:web:a.local:u","expectedRevision":2}`)
 
 	// Invalid caller rejected on Submit.
@@ -320,11 +320,13 @@ func TestOperationsAsyncDispatchCrashResumeAndNonBlocking(t *testing.T) {
 		t.Fatal("accepted request was never dispatched asynchronously")
 	}
 
+	stopRecovery()
+
 	// Simulate crash before dispatch, then recover via restarted Service.ResumePending.
 	v, err := svc.Accept(ctx, "restart-queued", caller, "RotateIdentity", raw, false)
 	require.NoError(t, err)
 
-	restarted := NewService(pool, depID, preg.Management{}, b)
+	restarted := NewService(dao.NewRegistryStore(pool), depID, preg.Management{}, b)
 	require.NoError(t, restarted.ResumePending(ctx))
 
 	got, err := restarted.GetOperation(ctx, v.OperationID)
@@ -344,7 +346,7 @@ func TestOperationsAsyncDispatchCrashResumeAndNonBlocking(t *testing.T) {
 		entered:  make(chan struct{}),
 		release:  make(chan struct{}),
 	}
-	svc2 := NewService(pool, depID2, preg.Management{}, blockBackend)
+	svc2 := NewService(dao.NewRegistryStore(pool), depID2, preg.Management{}, blockBackend)
 	for _, key := range []string{"a-invisible", "b-independent"} {
 		_, err := svc2.Accept(ctx, key, caller, "RotateIdentity", json.RawMessage(`{"id":"u","expectedRevision":2}`), false)
 		require.NoError(t, err)

@@ -10,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net"
 	"net/http"
@@ -21,6 +22,8 @@ import (
 	"testing"
 	"time"
 
+	"grad/platform/core/dao"
+	"grad/platform/core/domain/dispatch"
 	"grad/platform/core/domain/evidence"
 	domgw "grad/platform/core/domain/gateway"
 	"grad/platform/core/domain/procurement"
@@ -29,7 +32,7 @@ import (
 	"grad/platform/internal/didweb"
 	"grad/platform/internal/httpx"
 	"grad/platform/internal/mtls"
-	apigw "grad/platform/service/api/gateway"
+	"grad/platform/internal/walletmodel"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
@@ -62,20 +65,12 @@ func TestFromDomainBindingEnforcement(t *testing.T) {
 	didA := "did:web:a.local:users:u1"
 	docA := []byte(`{"id":"did:web:a.local:users:u1"}`)
 
-	srv, err := NewServer(ServerConfig{
-		DomainID: "A",
-		Peers:    peers,
-		DIDDocs: map[string][]byte{
-			didA:                       docA,
-			"did:web:b.local:users:b1": []byte(`{"id":"did:web:b.local:users:b1"}`),
-		},
+	h, err := NewDIDDocHandler("A", Bindings{
+		Peers:   peers,
+		DIDDocs: map[string][]byte{didA: docA, "did:web:b.local:users:b1": []byte(`{"id":"did:web:b.local:users:b1"}`)},
 	})
 	if err != nil {
-		t.Fatalf("NewServer: %v", err)
-	}
-	h, err := srv.Handler()
-	if err != nil {
-		t.Fatalf("Handler: %v", err)
+		t.Fatal(err)
 	}
 
 	roleC, didC := TransportRole("C")
@@ -186,17 +181,20 @@ func TestWalletReceiptHandler(t *testing.T) {
 	orderID := "ord-1001"
 	decID := "dec-1001"
 
+	now := func() time.Time { return time.Unix(1_700_000_000, 0) }
+	repo := dao.NewMemoryActionRepository(depID, now)
 	wctx, err := wallet.NewWalletContext(wallet.WalletConfig{
 		DeploymentID: depID,
-		Now:          func() time.Time { return time.Unix(1_700_000_000, 0) },
+		ActionRepo:   repo,
+		Now:          now,
 	})
 	if err != nil {
 		t.Fatalf("NewWalletContext: %v", err)
 	}
-	if _, err := wctx.BeginClientAction(t.Context(), actorDID, taskID, protocol.ActionOrderCreate, "idem-1", reqHash, `{}`); err != nil {
+	if _, err := repo.BeginClientAction(t.Context(), actorDID, taskID, protocol.ActionOrderCreate, "idem-1", reqHash, `{}`); err != nil {
 		t.Fatalf("BeginClientAction: %v", err)
 	}
-	stopped, err := wctx.StopClientActionSend(t.Context(), actorDID, taskID, protocol.ActionOrderCreate, "idem-1", "case-1", `{}`)
+	stopped, err := repo.StopClientActionSend(t.Context(), actorDID, taskID, protocol.ActionOrderCreate, "idem-1", "case-1", `{}`)
 	if err != nil {
 		t.Fatalf("StopClientActionSend: %v", err)
 	}
@@ -287,7 +285,7 @@ func TestWalletReceiptHandler(t *testing.T) {
 		if out.Receipt.CaseID != "case-1" || out.Receipt.Outcome != "CREATED" {
 			t.Fatalf("unexpected receipt ack: %+v", out)
 		}
-		if out.ClientActionStatus != wallet.ActionStatusReconciled {
+		if out.ClientActionStatus != walletmodel.ActionStatusReconciled {
 			t.Fatalf("expected reconciled client action status, got %+v", out)
 		}
 	})
@@ -304,7 +302,7 @@ func TestPeerClientRoundTrips(t *testing.T) {
 
 	muxB := http.NewServeMux()
 	muxB.HandleFunc("POST "+PathDispatch, func(w http.ResponseWriter, r *http.Request) {
-		var in procurement.DispatchRequest
+		var in dispatch.DispatchRequest
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			t.Errorf("decode SubmitDispatch: %v", err)
 		}
@@ -328,14 +326,14 @@ func TestPeerClientRoundTrips(t *testing.T) {
 		})
 	})
 	muxB.HandleFunc("POST "+PathProbe, func(w http.ResponseWriter, r *http.Request) {
-		var in procurement.ProbeRequest
+		var in dispatch.ProbeRequest
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			t.Errorf("decode RequestDispatchProbe: %v", err)
 		}
 		if in.RunID != runID || in.Key != probeKey || !in.Order {
 			t.Errorf("unexpected ProbeRequest: %+v", in)
 		}
-		httpx.WriteJSON(w, http.StatusOK, procurement.ProbeResponse{
+		httpx.WriteJSON(w, http.StatusOK, dispatch.ProbeResponse{
 			Quote: wallet.RequestQuoteOutput{Decision: "ALLOW", QuoteID: "q-1", TotalAmountMinor: 80000},
 			Order: &wallet.CreateOrderOutput{Decision: "DENY", ErrorCode: protocol.ErrCodeAmountLimitExceeded},
 		})
@@ -424,8 +422,8 @@ func TestPeerClientRoundTrips(t *testing.T) {
 	if err := procClient.EnsureContext(t.Context(), taskID); err != nil {
 		t.Fatalf("EnsureContext: %v", err)
 	}
-	dispResp, err := procClient.SubmitDispatch(t.Context(), procurement.DispatchRequest{
-		Run:      procurement.DispatchRun{RunID: runID, TaskID: taskID},
+	dispResp, err := procClient.SubmitDispatch(t.Context(), dispatch.DispatchRequest{
+		Run:      dispatch.DispatchRun{RunID: runID, TaskID: taskID},
 		Delivery: procurement.GrantDelivery{Digest: digest},
 	})
 	if err != nil || dispResp.Status != procurement.RunPending || dispResp.Receipt != digest {
@@ -435,7 +433,7 @@ func TestPeerClientRoundTrips(t *testing.T) {
 	if err != nil || statusResp.Status != procurement.RunDecided || len(statusResp.Traces) != 1 {
 		t.Fatalf("GetDispatch=(%+v, %v)", statusResp, err)
 	}
-	probeResp, err := procClient.RequestDispatchProbe(t.Context(), procurement.ProbeRequest{
+	probeResp, err := procClient.RequestDispatchProbe(t.Context(), dispatch.ProbeRequest{
 		RunID: runID, Key: probeKey, Order: true,
 	})
 	if err != nil || probeResp.Quote.QuoteID != "q-1" || probeResp.Order == nil || probeResp.Order.ErrorCode != protocol.ErrCodeAmountLimitExceeded {
@@ -458,174 +456,57 @@ func TestPeerClientRoundTrips(t *testing.T) {
 	}
 }
 
-func TestReconcileFromB(t *testing.T) {
-	t.Parallel()
+type testPeerAudit func(context.Context, domgw.CallerIdentity, string, domgw.AuditOrderOutcomeRequest) (*domgw.AuditOrderOutcomeResponse, error)
 
+func (f testPeerAudit) AuditOrderOutcomeForPeer(ctx context.Context, caller domgw.CallerIdentity, broker string, req domgw.AuditOrderOutcomeRequest) (*domgw.AuditOrderOutcomeResponse, error) {
+	return f(ctx, caller, broker, req)
+}
+
+func TestPeerAuditUsesVerifiedBIdentityAndGlobalErrors(t *testing.T) {
 	peers := samplePeers()
-	depID := "dep-reconcile"
-	actorB1 := "did:web:b.local:agents:b1"
-	taskID := testDigest("task-rec")
-	reqHash := testDigest("req-rec")
-	roleB, didB := TransportRole("B")
-
-	// Wrap an unbacked L2 gateway.Service in L3 apigw.Server to prove
-	// HasOrderOutcomeCase is invoked through Gateway.Service() with zero raw SQL.
-	gwSrv, err := apigw.NewServer(&domgw.Service{})
-	if err != nil {
-		t.Fatalf("apigw.NewServer: %v", err)
-	}
-
-	srv, err := NewServer(ServerConfig{
-		DeploymentID: depID,
-		DomainID:     "C",
-		ActorB1DID:   actorB1,
-		Peers:        peers,
-		Gateway:      gwSrv,
+	role, did := TransportRole("B")
+	const broker = "did:web:b.local:agents:b1"
+	var called bool
+	audit := testPeerAudit(func(_ context.Context, caller domgw.CallerIdentity, expectedBroker string, req domgw.AuditOrderOutcomeRequest) (*domgw.AuditOrderOutcomeResponse, error) {
+		called = true
+		if caller.DID != did || caller.Role != role || expectedBroker != broker || req.CaseID != "case-original" {
+			t.Fatalf("unexpected peer audit call: %+v %q %+v", caller, expectedBroker, req)
+		}
+		return nil, errors.New("database connection lost")
 	})
+	srv, err := newDomainCServer(Bindings{Peers: peers}, nil, audit, broker, http.NotFoundHandler())
 	if err != nil {
-		t.Fatalf("NewServer: %v", err)
+		t.Fatal(err)
 	}
-	if srv.cfg.AuditorDID != DefaultAuditorDID {
-		t.Fatalf("default AuditorDID=%q want=%q", srv.cfg.AuditorDID, DefaultAuditorDID)
-	}
-	h, err := srv.Handler()
-	if err != nil {
-		t.Fatalf("Handler: %v", err)
-	}
-
-	asDomainB := func(body []byte) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, "/v1/audit/order-outcomes", bytes.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-		req = req.WithContext(mtls.WithIdentity(req.Context(), mtls.Identity{
-			DID:         didB,
-			Role:        roleB,
-			Fingerprint: peers["B"].Fingerprint,
-		}))
+	for _, tc := range []struct {
+		contentType, body string
+		status            int
+		code              string
+	}{
+		{"text/plain", `{"caseId":"case-original"}`, http.StatusUnsupportedMediaType, registry.ErrCodeUnsupportedMediaType},
+		{"application/json", `{"caseId":"case-original","caseId":"other"}`, http.StatusBadRequest, registry.ErrCodeInvalidSchema},
+		{"application/json", `{"caseId":"case-original","deploymentId":"d","requestHash":"h"}`, http.StatusInternalServerError, "INTERNAL_ERROR"},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/audit/order-outcomes", strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", tc.contentType)
+		req = req.WithContext(mtls.WithIdentity(req.Context(), mtls.Identity{DID: did, Role: role, Fingerprint: peers["B"].Fingerprint}))
 		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		return rec
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != tc.status || decodeEnvelope(t, rec.Body).Code != tc.code {
+			t.Fatalf("status %d body %s, want %d %s", rec.Code, rec.Body, tc.status, tc.code)
+		}
 	}
-
-	t.Run("missing request or wrong actor rejected with 403 BINDING_MISMATCH", func(t *testing.T) {
-		badPayloads := []domgw.AuditOrderOutcomeRequest{
-			{DeploymentID: depID, CaseID: "case-1"}, // nil Request
-			{
-				DeploymentID: depID,
-				CaseID:       "case-1",
-				Request:      &protocol.AccessRequest{DeploymentID: depID, Actor: "did:web:b.local:agents:other", TaskID: taskID},
-				RequestHash:  reqHash,
-			},
-			{
-				DeploymentID: "wrong-dep",
-				CaseID:       "case-1",
-				Request:      &protocol.AccessRequest{DeploymentID: depID, Actor: actorB1, TaskID: taskID},
-				RequestHash:  reqHash,
-			},
-			{
-				DeploymentID: depID,
-				CaseID:       "",
-				Request:      &protocol.AccessRequest{DeploymentID: depID, Actor: actorB1, TaskID: taskID},
-				RequestHash:  reqHash,
-			},
-		}
-		for i, payload := range badPayloads {
-			raw, _ := json.Marshal(payload)
-			rec := asDomainB(raw)
-			if rec.Code != http.StatusForbidden {
-				t.Fatalf("case %d: status=%d want=403 body=%s", i, rec.Code, rec.Body.String())
-			}
-			if env := decodeEnvelope(t, rec.Body); env.Code != registry.ErrCodeBindingMismatch {
-				t.Fatalf("case %d: code=%q want=%q", i, env.Code, registry.ErrCodeBindingMismatch)
-			}
-		}
-	})
-
-	t.Run("missing order_outcome_case rejected with 403 BINDING_MISMATCH", func(t *testing.T) {
-		payload := domgw.AuditOrderOutcomeRequest{
-			DeploymentID: depID,
-			CaseID:       "case-missing",
-			Request:      &protocol.AccessRequest{DeploymentID: depID, Actor: actorB1, TaskID: taskID},
-			RequestHash:  reqHash,
-		}
-		raw, _ := json.Marshal(payload)
-		rec := asDomainB(raw)
-		if rec.Code != http.StatusForbidden {
-			t.Fatalf("status=%d want=403 body=%s", rec.Code, rec.Body.String())
-		}
-		if env := decodeEnvelope(t, rec.Body); env.Code != registry.ErrCodeBindingMismatch {
-			t.Fatalf("code=%q want=%q", env.Code, registry.ErrCodeBindingMismatch)
-		}
-	})
-
-	t.Run("verified case injects C_AUDITOR identity and delegates to gateway", func(t *testing.T) {
-		var capturedIdentity mtls.Identity
-		var capturedOK bool
-		var capturedReq domgw.AuditOrderOutcomeRequest
-		var lookupCalled bool
-
-		customAuditor := "did:web:c.local:auditors:c1"
-		delegatedSrv, err := NewServer(ServerConfig{
-			DeploymentID: depID,
-			DomainID:     "C",
-			ActorB1DID:   actorB1,
-			AuditorDID:   customAuditor,
-			Peers:        peers,
-		})
-		if err != nil {
-			t.Fatalf("NewServer: %v", err)
-		}
-		delegatedSrv.hasOrderOutcomeCase = func(_ context.Context, caseID, actor, gotTaskID, gotHash string) (bool, error) {
-			lookupCalled = true
-			return caseID == "case-ok" && actor == actorB1 && gotTaskID == taskID && gotHash == reqHash, nil
-		}
-		delegatedSrv.gatewayHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			capturedIdentity, capturedOK = mtls.Caller(r)
-			_ = json.NewDecoder(r.Body).Decode(&capturedReq)
-			httpx.WriteJSON(w, http.StatusOK, map[string]string{"outcome": "CREATED"})
-		})
-		dh, err := delegatedSrv.Handler()
-		if err != nil {
-			t.Fatalf("Handler: %v", err)
-		}
-
-		payload := domgw.AuditOrderOutcomeRequest{
-			DeploymentID: depID,
-			CaseID:       "case-ok",
-			Request:      &protocol.AccessRequest{DeploymentID: depID, Actor: actorB1, TaskID: taskID},
-			RequestHash:  reqHash,
-		}
-		raw, _ := json.Marshal(payload)
-		req := httptest.NewRequest(http.MethodPost, "/v1/audit/order-outcomes", bytes.NewReader(raw))
-		req.Header.Set("Content-Type", "application/json")
-		req = req.WithContext(mtls.WithIdentity(req.Context(), mtls.Identity{
-			DID:         didB,
-			Role:        roleB,
-			Fingerprint: peers["B"].Fingerprint,
-		}))
-		rec := httptest.NewRecorder()
-		dh.ServeHTTP(rec, req)
-
-		if rec.Code != http.StatusOK {
-			t.Fatalf("status=%d want=200 body=%s", rec.Code, rec.Body.String())
-		}
-		if !lookupCalled {
-			t.Fatalf("expected case lookup to be called")
-		}
-		if !capturedOK || capturedIdentity.Role != "C_AUDITOR" || capturedIdentity.DID != customAuditor || capturedIdentity.MSPID != "CMsp" {
-			t.Fatalf("unexpected injected identity: ok=%v id=%+v", capturedOK, capturedIdentity)
-		}
-		if capturedReq.CaseID != "case-ok" || capturedReq.RequestHash != reqHash {
-			t.Fatalf("unexpected forwarded request: %+v", capturedReq)
-		}
-	})
+	if !called {
+		t.Fatal("audit use case was not invoked")
+	}
 }
 
 func TestBuildSecureTransport(t *testing.T) {
 	t.Parallel()
 
-	ca, err := didweb.GenerateTestCA(time.Now())
+	ca, err := didweb.NewCertificateAuthority("interdomain-test-root", time.Now())
 	if err != nil {
-		t.Fatalf("GenerateTestCA: %v", err)
+		t.Fatalf("NewCertificateAuthority: %v", err)
 	}
 	dir := t.TempDir()
 	caPath := filepath.Join(dir, "internal-ca.crt")

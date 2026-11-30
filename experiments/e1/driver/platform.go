@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	platformseed "grad/platform/seed"
 	"os"
 	"os/exec"
 	"strings"
@@ -14,7 +15,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	platformrt "grad/platform/bootstrap"
 	"grad/platform/core/ledger"
 	"grad/platform/core/ledger/fabric"
 	"grad/protocol"
@@ -53,7 +53,7 @@ func (e *e1Trial) command(ctx context.Context, output any, command string, extra
 }
 
 func (e *e1Trial) prepareRegistry() error {
-	fx, err := platformrt.PrepareFixtures(e.inst, e.dep, nil)
+	fx, err := platformseed.PrepareFixtures(e.inst, e.dep, nil)
 	if err != nil {
 		return fmt.Errorf("prepare protocol fixtures: %w", err)
 	}

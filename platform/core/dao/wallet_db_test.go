@@ -12,6 +12,7 @@ import (
 
 	"grad/platform/core/dao"
 	"grad/platform/internal/testutil"
+	"grad/platform/internal/walletmodel"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
@@ -64,11 +65,11 @@ func TestPostgresApplyOrderOutcomeReceiptConcurrentSameKey(t *testing.T) {
 		go func(idx int) {
 			defer wg.Done()
 			<-start
-			app, aErr := repo.ApplyOrderOutcomeReceipt(ctx, rec, func(matched *dao.ClientAction) (dao.ReceiptMutation, error) {
-				return dao.ReceiptMutation{
+			app, aErr := repo.ApplyOrderOutcomeReceipt(ctx, rec, func(matched *walletmodel.ClientAction) (walletmodel.ReceiptMutation, error) {
+				return walletmodel.ReceiptMutation{
 					ResponseStatus: "RECONCILED",
 					UpdateAction:   true,
-					NewStatus:      dao.ActionStatusReconciled,
+					NewStatus:      walletmodel.ActionStatusReconciled,
 					NewOutcome:     "CREATED",
 					OrderID:        ordID,
 					DecisionID:     decID,

@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"grad/platform/adapter/gatewayclient"
 	domgw "grad/platform/core/domain/gateway"
 	"grad/platform/internal/httpx"
 	"grad/platform/internal/mtls"
@@ -123,7 +124,6 @@ func TestNewServerValidation(t *testing.T) {
 	svc := &domgw.Service{}
 	srv, err := NewServer(svc)
 	require.NoError(t, err)
-	assert.Same(t, svc, srv.Service())
 	assert.NotNil(t, srv.Handler())
 }
 
@@ -244,7 +244,7 @@ func TestAllSevenRoutesSuccessAndRequestIDPropagation(t *testing.T) {
 		},
 	}
 
-	srv := newServerWithOps(&domgw.Service{}, ops)
+	srv := newServerWithOps(ops)
 	h := srv.Handler()
 
 	// 1. POST /v1/auth/challenges -> 201 Created + generated X-Request-Id.
@@ -351,7 +351,7 @@ func TestErrorStatusCodesAndErrorBodyDecisionID(t *testing.T) {
 
 	t.Run("415 unsupported media type and 413 payload too large and 400 invalid JSON", func(t *testing.T) {
 		t.Parallel()
-		srv := newServerWithOps(&domgw.Service{}, &stubDomainService{})
+		srv := newServerWithOps(&stubDomainService{})
 		h := srv.Handler()
 
 		// 415 missing/wrong Content-Type.
@@ -411,7 +411,7 @@ func TestErrorStatusCodesAndErrorBodyDecisionID(t *testing.T) {
 				}
 			},
 			getDecisionFn: func(_ context.Context, _ string) (*domgw.DecisionRecord, error) {
-				return nil, registry.WrapError(protocol.ErrCodeInvalidSchema, "decision not found", domgw.ErrDecisionNotFound)
+				return nil, domgw.ErrDecisionNotFound
 			},
 			updateContextFn: func(_ context.Context, _ string, _ domgw.ContextUpdateRequest) (*domgw.ContextResponse, error) {
 				return nil, registry.NewError(protocol.ErrCodeStateChanged, "expectedContextVersion mismatch")
@@ -424,7 +424,7 @@ func TestErrorStatusCodesAndErrorBodyDecisionID(t *testing.T) {
 			},
 		}
 
-		srv := newServerWithOps(&domgw.Service{}, ops)
+		srv := newServerWithOps(ops)
 		h := srv.Handler()
 
 		// 403 DENY with persisted decisionId.
@@ -467,7 +467,7 @@ func TestErrorStatusCodesAndErrorBodyDecisionID(t *testing.T) {
 		require.Equal(t, http.StatusNotFound, rec404.Code)
 		var eb404 ErrorBody
 		require.NoError(t, json.Unmarshal(rec404.Body.Bytes(), &eb404))
-		assert.Equal(t, protocol.ErrCodeInvalidSchema, eb404.Code)
+		assert.Equal(t, "NOT_FOUND", eb404.Code)
 		assert.Nil(t, eb404.DecisionID)
 
 		// 403 audit forbidden.
@@ -484,44 +484,6 @@ func TestErrorStatusCodesAndErrorBodyDecisionID(t *testing.T) {
 		require.NoError(t, json.Unmarshal(rec503.Body.Bytes(), &eb503))
 		assert.Equal(t, protocol.ErrCodeStateStale, eb503.Code)
 	})
-}
-
-func TestHTTPStatusForCodeMapping(t *testing.T) {
-	t.Parallel()
-
-	cases := []struct {
-		code string
-		want int
-	}{
-		{protocol.ErrCodePayloadTooLarge, http.StatusRequestEntityTooLarge},
-		{protocol.ErrCodeUnsupportedMediaType, http.StatusUnsupportedMediaType},
-		{protocol.ErrCodeInvalidSchema, http.StatusBadRequest},
-		{protocol.ErrCodeInvalidDisclosure, http.StatusBadRequest},
-		{protocol.ErrCodeRecoveryProofInvalid, http.StatusBadRequest},
-		{protocol.ErrCodeSignatureInvalid, http.StatusUnauthorized},
-		{protocol.ErrCodeBindingMismatch, http.StatusUnauthorized},
-		{protocol.ErrCodeChallengeExpired, http.StatusUnauthorized},
-		{protocol.ErrCodeChallengeReplay, http.StatusConflict},
-		{protocol.ErrCodeIdempotencyConflict, http.StatusConflict},
-		{protocol.ErrCodeStateChanged, http.StatusConflict},
-		{protocol.ErrCodeQuoteExpired, http.StatusConflict},
-		{protocol.ErrCodeAmountMismatch, http.StatusConflict},
-		{protocol.ErrCodePolicyDenied, http.StatusForbidden},
-		{protocol.ErrCodeAmountLimitExceeded, http.StatusForbidden},
-		{protocol.ErrCodeAuditForbidden, http.StatusForbidden},
-		{protocol.ErrCodeDomainInactive, http.StatusForbidden},
-		{protocol.ErrCodeStateUnavailable, http.StatusServiceUnavailable},
-		{protocol.ErrCodeStateStale, http.StatusServiceUnavailable},
-		{protocol.ErrCodeMaterialNotSynced, http.StatusServiceUnavailable},
-		{protocol.ErrCodeContextStale, http.StatusServiceUnavailable},
-		{protocol.ErrCodePriceUnavailable, http.StatusServiceUnavailable},
-		{"CUSTOM_INVALID_INPUT", http.StatusBadRequest},
-		{"UNEXPECTED_FAILURE", http.StatusInternalServerError},
-	}
-
-	for _, tc := range cases {
-		assert.Equal(t, tc.want, httpStatusForCode(tc.code), "code=%s", tc.code)
-	}
 }
 
 func TestExtractCallerIdentityMTLSBoundaries(t *testing.T) {
@@ -605,14 +567,14 @@ func TestNewHTTPReceiptSenderAndServerDelivery(t *testing.T) {
 		}))
 		defer receiver.Close()
 
-		ack, err := SendHTTPReceipt(t.Context(), receiver.Client(), receiver.URL, sampleReceipt)
+		ack, err := gatewayclient.SendHTTPReceipt(t.Context(), receiver.Client(), receiver.URL, sampleReceipt)
 		require.NoError(t, err)
 		require.NotNil(t, ack)
 		assert.Equal(t, "RECEIVED", ack.Status)
 		assert.Equal(t, "RECONCILED", ack.ClientActionStatus)
 		assert.Equal(t, sampleReceipt, ack.Receipt)
 
-		sender := NewHTTPReceiptSender(receiver.Client(), receiver.URL)
+		sender := gatewayclient.NewHTTPReceiptSender(receiver.Client(), receiver.URL)
 		require.NoError(t, sender(t.Context(), sampleReceipt))
 		assert.Equal(t, http.MethodPost, gotMethod)
 		assert.Equal(t, "application/json", gotContentType)
@@ -633,7 +595,7 @@ func TestNewHTTPReceiptSenderAndServerDelivery(t *testing.T) {
 		}))
 		defer receiver.Close()
 
-		sender := NewHTTPReceiptSender(receiver.Client(), receiver.URL)
+		sender := gatewayclient.NewHTTPReceiptSender(receiver.Client(), receiver.URL)
 		err := sender(t.Context(), sampleReceipt)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "receipt acknowledgement binding mismatch")
@@ -645,16 +607,16 @@ func TestNewHTTPReceiptSenderAndServerDelivery(t *testing.T) {
 			w.WriteHeader(http.StatusInternalServerError)
 		}))
 		defer srv500.Close()
-		err := NewHTTPReceiptSender(srv500.Client(), srv500.URL)(t.Context(), sampleReceipt)
+		err := gatewayclient.NewHTTPReceiptSender(srv500.Client(), srv500.URL)(t.Context(), sampleReceipt)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "receipt delivery HTTP 500")
+		assert.Contains(t, err.Error(), "gateway HTTP 500")
 
 		srvBadJSON := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("not-json"))
 		}))
 		defer srvBadJSON.Close()
-		err = NewHTTPReceiptSender(srvBadJSON.Client(), srvBadJSON.URL)(t.Context(), sampleReceipt)
+		err = gatewayclient.NewHTTPReceiptSender(srvBadJSON.Client(), srvBadJSON.URL)(t.Context(), sampleReceipt)
 		require.Error(t, err)
 
 		srvHuge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -662,61 +624,13 @@ func TestNewHTTPReceiptSenderAndServerDelivery(t *testing.T) {
 			_, _ = w.Write(bytes.Repeat([]byte(" "), domgw.MaxExecuteBodyBytes+10))
 		}))
 		defer srvHuge.Close()
-		err = NewHTTPReceiptSender(srvHuge.Client(), srvHuge.URL)(t.Context(), sampleReceipt)
+		err = gatewayclient.NewHTTPReceiptSender(srvHuge.Client(), srvHuge.URL)(t.Context(), sampleReceipt)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "exceeds")
 	})
 
-	t.Run("validation and Server delivery wrappers", func(t *testing.T) {
-		t.Parallel()
-		err := NewHTTPReceiptSender(nil, "https://b.local/receipts")(t.Context(), sampleReceipt)
-		require.Error(t, err)
-		err = NewHTTPReceiptSender(http.DefaultClient, "   ")(t.Context(), sampleReceipt)
-		require.Error(t, err)
-
-		receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			var rcpt domgw.OrderOutcomeReceipt
-			require.NoError(t, json.NewDecoder(r.Body).Decode(&rcpt))
-			httpx.WriteJSON(w, http.StatusOK, domgw.OrderOutcomeReceiptResponse{
-				Status:  "RECEIVED",
-				Receipt: rcpt,
-			})
-		}))
-		defer receiver.Close()
-
-		var deliveredEntries []domgw.ReceiptKey
-		ops := &stubDomainService{
-			deliverReceiptFn: func(ctx context.Context, entry domgw.ReceiptKey, send domgw.ReceiptSender) error {
-				deliveredEntries = append(deliveredEntries, entry)
-				return send(ctx, sampleReceipt)
-			},
-			deliverPendingReceiptsFn: func(ctx context.Context, send domgw.ReceiptSender) (int, error) {
-				if err := send(ctx, sampleReceipt); err != nil {
-					return 0, err
-				}
-				return 1, nil
-			},
-		}
-		srv := newServerWithOps(&domgw.Service{}, ops)
-
-		entry := domgw.ReceiptKey{
-			DeploymentID: "dep-1",
-			CaseID:       sampleReceipt.CaseID,
-			SendRevision: sampleReceipt.SendRevision,
-			CheckNo:      sampleReceipt.CheckNo,
-		}
-		require.Error(t, srv.DeliverReceipt(t.Context(), nil, receiver.URL, entry))
-		require.Error(t, srv.DeliverReceipt(t.Context(), receiver.Client(), "", entry))
-		require.NoError(t, srv.DeliverReceipt(t.Context(), receiver.Client(), receiver.URL, entry))
-		require.Len(t, deliveredEntries, 1)
-		assert.Equal(t, entry.CaseID, deliveredEntries[0].CaseID)
-
-		_, err = srv.DeliverPendingReceipts(t.Context(), nil, receiver.URL)
-		require.Error(t, err)
-		_, err = srv.DeliverPendingReceipts(t.Context(), receiver.Client(), "")
-		require.Error(t, err)
-		n, err := srv.DeliverPendingReceipts(t.Context(), receiver.Client(), receiver.URL)
-		require.NoError(t, err)
-		assert.Equal(t, 1, n)
+	t.Run("sender requires client and destination", func(t *testing.T) {
+		require.Error(t, gatewayclient.NewHTTPReceiptSender(nil, "https://b.local/receipts")(t.Context(), sampleReceipt))
+		require.Error(t, gatewayclient.NewHTTPReceiptSender(http.DefaultClient, " ")(t.Context(), sampleReceipt))
 	})
 }

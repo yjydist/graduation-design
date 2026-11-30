@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -23,9 +25,11 @@ type cliOptions struct {
 }
 
 func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	cmd := newRootCmd(os.Stdin, os.Stdout, os.Stderr)
-	if err := cmd.Execute(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
+	if err := cmd.ExecuteContext(ctx); err != nil {
+		fmt.Fprintln(cmd.ErrOrStderr(), err)
 		os.Exit(1)
 	}
 }
@@ -89,6 +93,17 @@ func writeJSONOutput(w io.Writer, v any) error {
 	return enc.Encode(v)
 }
 
+// writeCommandReport preserves partial operation evidence on the diagnostic stream.
+func writeCommandReport[T any](cmd *cobra.Command, report *T, commandErr error) error {
+	if report == nil {
+		return commandErr
+	}
+	if commandErr != nil {
+		return errors.Join(commandErr, writeJSONOutput(cmd.ErrOrStderr(), report))
+	}
+	return writeJSONOutput(cmd.OutOrStdout(), report)
+}
+
 func newDeployCmd(opts *cliOptions) *cobra.Command {
 	var retryInit bool
 	cmd := &cobra.Command{
@@ -98,11 +113,11 @@ func newDeployCmd(opts *cliOptions) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, cancel := commandContext(cmd, opts.timeout)
 			defer cancel()
-			inst, err := bootstrap.OpenInstance(opts.dir)
+			ledger, err := bootstrap.OpenLedger(opts.dir)
 			if err != nil {
 				return err
 			}
-			dep, err := bootstrap.DeployInstance(ctx, inst, retryInit)
+			dep, err := ledger.Deploy(ctx, retryInit)
 			if err != nil {
 				return err
 			}
@@ -121,15 +136,12 @@ func newSeedCmd(opts *cliOptions) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, cancel := commandContext(cmd, opts.timeout)
 			defer cancel()
-			inst, err := bootstrap.OpenInstance(opts.dir)
+			ledger, err := bootstrap.OpenLedger(opts.dir)
 			if err != nil {
 				return err
 			}
-			report, err := bootstrap.SeedInstance(ctx, inst)
-			if report != nil {
-				err = errors.Join(err, writeJSONOutput(cmd.OutOrStdout(), report))
-			}
-			return err
+			report, err := ledger.Seed(ctx)
+			return writeCommandReport(cmd, report, err)
 		},
 	}
 }
@@ -148,11 +160,11 @@ func newCheckCmd(opts *cliOptions) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, cancel := commandContext(cmd, opts.timeout)
 			defer cancel()
-			inst, err := bootstrap.OpenInstance(opts.dir)
+			ledger, err := bootstrap.OpenLedger(opts.dir)
 			if err != nil {
 				return err
 			}
-			snap, err := bootstrap.CheckRegistryAccess(ctx, inst, grant, probeRole, probeInterval, probeLifetime)
+			snap, err := ledger.CheckRegistryAccess(ctx, grant, probeRole, probeInterval, probeLifetime)
 			if err != nil {
 				return err
 			}
@@ -176,16 +188,16 @@ func newInspectCmd(opts *cliOptions) *cobra.Command {
 		Short: "Reconstruct a historical Fabric view snapshot for a grant at a committed block number",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if !cmd.Flags().Changed("block") || blockNo < 0 {
+			if blockNo < 0 {
 				return fmt.Errorf("inspect requires --block with a non-negative integer")
 			}
 			ctx, cancel := commandContext(cmd, opts.timeout)
 			defer cancel()
-			inst, err := bootstrap.OpenInstance(opts.dir)
+			ledger, err := bootstrap.OpenLedger(opts.dir)
 			if err != nil {
 				return err
 			}
-			snap, err := bootstrap.InspectHistory(ctx, inst, grant, blockNo)
+			snap, err := ledger.InspectHistory(ctx, grant, blockNo)
 			if err != nil {
 				return err
 			}
@@ -194,6 +206,7 @@ func newInspectCmd(opts *cliOptions) *cobra.Command {
 	}
 	cmd.Flags().StringVar(&grant, "grant", "", "Target grant ID (defaults to seeded G1)")
 	cmd.Flags().Int64Var(&blockNo, "block", -1, "Required non-negative Fabric block number")
+	_ = cmd.MarkFlagRequired("block")
 	return cmd
 }
 
@@ -209,7 +222,7 @@ func newInvokeCmd(opts *cliOptions) *cobra.Command {
 			}
 			ctx, cancel := commandContext(cmd, opts.timeout)
 			defer cancel()
-			inst, err := bootstrap.OpenInstance(opts.dir)
+			ledger, err := bootstrap.OpenLedger(opts.dir)
 			if err != nil {
 				return err
 			}
@@ -217,17 +230,17 @@ func newInvokeCmd(opts *cliOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			op, err := bootstrap.InvokeOperation(ctx, inst, key, role, method, raw)
-			if op != nil {
-				err = errors.Join(err, writeJSONOutput(cmd.OutOrStdout(), op))
-			}
-			return err
+			op, err := ledger.InvokeOperation(ctx, key, role, method, raw)
+			return writeCommandReport(cmd, op, err)
 		},
 	}
 	cmd.Flags().StringVar(&key, "key", "", "Durable operation key")
 	cmd.Flags().StringVar(&role, "role", "", "Management identity role")
 	cmd.Flags().StringVar(&method, "method", "", "Registry chaincode method")
 	cmd.Flags().StringVar(&inputPath, "input", "", "Path to JSON input payload file")
+	for _, name := range []string{"key", "role", "method", "input"} {
+		_ = cmd.MarkFlagRequired(name)
+	}
 	return cmd
 }
 
@@ -243,18 +256,16 @@ func newOperationCmd(opts *cliOptions) *cobra.Command {
 			}
 			ctx, cancel := commandContext(cmd, opts.timeout)
 			defer cancel()
-			inst, err := bootstrap.OpenInstance(opts.dir)
+			ledger, err := bootstrap.OpenLedger(opts.dir)
 			if err != nil {
 				return err
 			}
-			op, err := bootstrap.InspectOperation(ctx, inst, key)
-			if op != nil {
-				err = errors.Join(err, writeJSONOutput(cmd.OutOrStdout(), op))
-			}
-			return err
+			op, err := ledger.InspectOperation(ctx, key)
+			return writeCommandReport(cmd, op, err)
 		},
 	}
 	cmd.Flags().StringVar(&key, "key", "", "Durable operation key")
+	_ = cmd.MarkFlagRequired("key")
 	return cmd
 }
 
@@ -277,11 +288,15 @@ func newMCPCmd(opts *cliOptions) *cobra.Command {
 				ctx, cancel = context.WithTimeout(ctx, opts.timeout)
 				defer cancel()
 			}
-			inst, err := bootstrap.OpenInstance(opts.dir)
+			ledger, err := bootstrap.OpenLedger(opts.dir)
 			if err != nil {
 				return err
 			}
-			return bootstrap.RunInstanceMCP(ctx, inst, offline, gatewayURL, cmd.InOrStdin(), cmd.OutOrStdout())
+			err = ledger.RunMCP(ctx, offline, gatewayURL, cmd.InOrStdin(), cmd.OutOrStdout())
+			if errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, context.Canceled) {
+				return nil
+			}
+			return err
 		},
 	}
 	cmd.Flags().StringVar(&gatewayURL, "gateway", os.Getenv("GATEWAY_URL"), "Gateway HTTP base URL (defaults to $GATEWAY_URL or http://127.0.0.1:8103)")

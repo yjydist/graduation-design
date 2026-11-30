@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net/http"
 
+	"grad/platform/core/domain/dispatch"
 	"grad/platform/core/domain/evidence"
 	domgw "grad/platform/core/domain/gateway"
 	"grad/platform/core/domain/procurement"
@@ -77,7 +78,7 @@ func (c *PeerClient) EnsureContext(ctx context.Context, taskID string) error {
 }
 
 // SubmitDispatch submits a confirmed run and verified G2 delivery to Domain B.
-func (c *PeerClient) SubmitDispatch(ctx context.Context, req procurement.DispatchRequest) (procurement.DispatchStatusView, error) {
+func (c *PeerClient) SubmitDispatch(ctx context.Context, req dispatch.DispatchRequest) (procurement.DispatchStatusView, error) {
 	var out procurement.DispatchStatusView
 	err := c.callPeer(ctx, "B", http.MethodPost, PathDispatch, req, &out)
 	return out, err
@@ -91,8 +92,8 @@ func (c *PeerClient) GetDispatch(ctx context.Context, runID string) (procurement
 }
 
 // RequestDispatchProbe triggers a deterministic B1 quote/order probe on Domain B.
-func (c *PeerClient) RequestDispatchProbe(ctx context.Context, req procurement.ProbeRequest) (procurement.ProbeResponse, error) {
-	var out procurement.ProbeResponse
+func (c *PeerClient) RequestDispatchProbe(ctx context.Context, req dispatch.ProbeRequest) (dispatch.ProbeResponse, error) {
+	var out dispatch.ProbeResponse
 	err := c.callPeer(ctx, "B", http.MethodPost, PathProbe, req, &out)
 	return out, err
 }

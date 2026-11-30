@@ -12,12 +12,24 @@ import (
 	"grad/platform/agent/llm"
 )
 
-const (
-	// DefaultSystemPrompt guides bounded MCP procurement tool use without leaking credentials.
-	DefaultSystemPrompt = "You are a procurement delegation assistant operating strictly via MCP tools. Inspect wallet grants before delegating or ordering, never exceed grant maxAmountMinor or remainingDepth, quote before ordering (never reuse a quote issued for a different actor), use replace_grant when migrating to a replacement delegate, use reconcile_order instead of blind retries whenever create_order returns UNKNOWN or OUTCOME_UNKNOWN, and explain refusals clearly when limits are exceeded."
+// DefaultSystemPrompt guides bounded MCP procurement tool use without leaking credentials.
+const DefaultSystemPrompt = "You are a procurement delegation assistant operating strictly via MCP tools. Inspect wallet grants before delegating or ordering, never exceed grant maxAmountMinor or remainingDepth, quote before ordering (never reuse a quote issued for a different actor), use replace_grant when migrating to a replacement delegate, use reconcile_order instead of blind retries whenever create_order returns UNKNOWN or OUTCOME_UNKNOWN, and explain refusals clearly when limits are exceeded."
 
-	defaultDraftDialoguePrompt = "Help the buyer prepare a procurement task draft from the provided context."
-)
+// MCPConnection selects a local server or an active caller-owned client session.
+type MCPConnection struct {
+	Server  *mcp.Server
+	Session *mcp.ClientSession
+}
+
+func (c MCPConnection) run(ctx context.Context, cfg llm.RunnerConfig, prompt string) (*llm.RunResult, error) {
+	if (c.Server == nil) == (c.Session == nil) {
+		return nil, errors.New("exactly one MCP server or client session is required")
+	}
+	if c.Session != nil {
+		return RunWithMCPSession(ctx, c.Session, cfg, prompt)
+	}
+	return RunAgentTask(ctx, c.Server, cfg, prompt)
+}
 
 // RunAgentTask connects an in-memory MCP client session to mcpServer and executes
 // a bounded LLM tool-calling loop where every tool call goes through MCP.
@@ -67,7 +79,7 @@ func RunWithMCPSession(
 
 	listed, err := session.ListTools(ctx, nil)
 	if err != nil {
-		return nil, fmt.Errorf("list MCP tools: %s", llm.SanitizeText(err.Error(), cfg.APIKey))
+		return nil, llm.SanitizeError(fmt.Errorf("list MCP tools: %w", err), cfg.APIKey)
 	}
 
 	specs := toolSpecsFromMCP(listed.Tools)
@@ -76,13 +88,7 @@ func RunWithMCPSession(
 		systemPrompt = DefaultSystemPrompt
 	}
 
-	exec := func(callCtx context.Context, name, argsJSON string) (string, bool, error) {
-		args := map[string]any{}
-		if strings.TrimSpace(argsJSON) != "" {
-			if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
-				return "", true, fmt.Errorf("invalid tool JSON arguments: %w", err)
-			}
-		}
+	exec := func(callCtx context.Context, name string, args map[string]any) (string, bool, error) {
 		callRes, err := session.CallTool(callCtx, &mcp.CallToolParams{
 			Name:      name,
 			Arguments: args,
@@ -94,27 +100,6 @@ func RunWithMCPSession(
 	}
 
 	return llm.RunToolLoop(ctx, cfg, systemPrompt, prompt, specs, exec)
-}
-
-// RunDraftDialogue executes a single-turn text/JSON completion with no MCP tools.
-func RunDraftDialogue(
-	ctx context.Context,
-	cfg llm.RunnerConfig,
-	systemPrompt string,
-	userPrompt string,
-) (string, error) {
-	if strings.TrimSpace(systemPrompt) == "" {
-		if strings.TrimSpace(cfg.SystemPrompt) != "" {
-			systemPrompt = cfg.SystemPrompt
-		} else {
-			systemPrompt = defaultDraftDialoguePrompt
-		}
-	}
-	res, err := llm.RunDialogue(ctx, cfg, systemPrompt, userPrompt)
-	if err != nil {
-		return "", err
-	}
-	return res.FinalText, nil
 }
 
 func toolSpecsFromMCP(tools []*mcp.Tool) []llm.ToolSpec {

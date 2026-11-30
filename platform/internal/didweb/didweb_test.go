@@ -35,7 +35,7 @@ func mustGenKeyPair(t *testing.T) (*ecdsa.PrivateKey, string) {
 
 func TestDIDWebControlledHTTPSAndNegatives(t *testing.T) {
 	now := time.Now().UTC()
-	ca, err := didweb.GenerateTestCA(now)
+	ca, err := didweb.NewCertificateAuthority("didweb-test-root", now)
 	require.NoError(t, err)
 	caPool, err := didweb.ParseTestCAPublic(ca.CertPEM)
 	require.NoError(t, err)
@@ -169,7 +169,7 @@ func TestDIDWebControlledHTTPSAndNegatives(t *testing.T) {
 	wg.Wait()
 
 	// Negative 1: untrusted CA must reject TLS handshake.
-	otherCA, err := didweb.GenerateTestCA(now)
+	otherCA, err := didweb.NewCertificateAuthority("didweb-test-root", now)
 	require.NoError(t, err)
 	otherPool, err := didweb.ParseTestCAPublic(otherCA.CertPEM)
 	require.NoError(t, err)

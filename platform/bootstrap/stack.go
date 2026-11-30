@@ -4,13 +4,14 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"grad/platform/core/dao"
 	domgw "grad/platform/core/domain/gateway"
@@ -21,6 +22,7 @@ import (
 	"grad/platform/core/ledger/central"
 	"grad/platform/core/ledger/fabric"
 	"grad/platform/internal/mtls"
+	"grad/platform/seed"
 	apigw "grad/platform/service/api/gateway"
 	"grad/platform/service/api/interdomain"
 	apireg "grad/platform/service/api/registry"
@@ -33,15 +35,15 @@ const (
 	defaultSupplierID   = "urn:grad:supplier:C"
 	defaultCurrency     = "CNY"
 	defaultGatewayURL   = "http://127.0.0.1:8103"
-	defaultAuditorDID   = "did:web:c.local:auditors:c1"
+	defaultAuditorDID   = domgw.DefaultAuditorDID
 	defaultRecoveryDID  = "did:web:b.local:services:recovery"
 	defaultAuditSvcDID  = "did:web:c.local:services:audit"
 	receiptEndpointPath = "https://c.local" + interdomain.PathOrderOutcomeReceipts
 )
 
-// NewLocalMTLSClient creates an in-process HTTP client authenticated with a host-bound
-// mTLS identity (DID, role, MSPID) without exposing internal/mtls outside grad/platform.
-func NewLocalMTLSClient(handler http.Handler, did, role, mspID string) *http.Client {
+// localMTLSClient creates an in-process HTTP client authenticated with a host-bound
+// mTLS identity (DID, role, MSPID).
+func localMTLSClient(handler http.Handler, did, role, mspID string) *http.Client {
 	return mtls.NewLocalClient(handler, mtls.Identity{
 		DID:   did,
 		Role:  role,
@@ -49,77 +51,25 @@ func NewLocalMTLSClient(handler http.Handler, did, role, mspID string) *http.Cli
 	})
 }
 
-// NewLocalMTLSClientWithFingerprint creates an in-process HTTP client authenticated with a
-// host-bound mTLS identity including an X.509 DER SHA-256 certificate fingerprint.
-func NewLocalMTLSClientWithFingerprint(handler http.Handler, did, role, mspID, fingerprint string) *http.Client {
-	return mtls.NewLocalClient(handler, mtls.Identity{
-		DID:         did,
-		Role:        role,
-		MSPID:       mspID,
-		Fingerprint: fingerprint,
-	})
-}
-
-// NewMTLSClient loads a real network mTLS client certificate, private key, and server CA bundle.
-func NewMTLSClient(certPath, keyPath, caPath string) (*http.Client, error) {
-	return mtls.NewMTLSClient(certPath, keyPath, caPath)
-}
-
-// RunMCP builds the instance's isolated wallet MCP server and serves JSON-RPC over in/out
-// (or stdin/stdout when both in and out are nil).
-func RunMCP(
+// RunMCP loads instance materials, composes a wallet, and serves JSON-RPC over in/out.
+// If both streams are nil, it uses the SDK's stdio transport.
+func (l *Ledger) RunMCP(
 	ctx context.Context,
-	inst *fabric.Instance,
-	dep *fabric.Deployment,
-	db *pgxpool.Pool,
-	gatewayURL string,
-	in io.Reader,
-	out io.Writer,
-) error {
-	if strings.TrimSpace(gatewayURL) == "" {
-		gatewayURL = os.Getenv("GATEWAY_URL")
-	}
-	if strings.TrimSpace(gatewayURL) == "" {
-		gatewayURL = defaultGatewayURL
-	}
-	f, err := LoadFixtures(inst)
-	if err != nil {
-		return err
-	}
-	w, err := BuildWallet(ctx, inst, dep, f, db, nil, WithGatewayURL(gatewayURL))
-	if err != nil {
-		return err
-	}
-	return RunMCPServer(ctx, svcmcp.NewMCPServer(w), in, out)
-}
-
-// RunMCPStdio serves the instance's isolated wallet MCP server on os.Stdin/os.Stdout.
-func RunMCPStdio(ctx context.Context, inst *fabric.Instance, dep *fabric.Deployment, db *pgxpool.Pool, gatewayURL string) error {
-	return RunMCP(ctx, inst, dep, db, gatewayURL, nil, nil)
-}
-
-// RunMCPServer runs srv over StdioTransport when in and out are both nil,
-// or over IOTransport bound to in/out for deterministic stdio testing.
-func RunMCPServer(ctx context.Context, srv *mcp.Server, in io.Reader, out io.Writer) error {
-	return svcmcp.RunMCPServer(ctx, srv, in, out)
-}
-
-// RunInstanceMCP loads the deployment for inst, optionally opens PostgreSQL when
-// offline is false, and serves the isolated wallet MCP server over in/out.
-func RunInstanceMCP(
-	ctx context.Context,
-	inst *fabric.Instance,
 	offline bool,
 	gatewayURL string,
 	in io.Reader,
 	out io.Writer,
 ) error {
-	if inst == nil {
-		return fmt.Errorf("fabric instance is required")
-	}
+	inst := l.instance
 	dep, err := inst.LoadDeployment()
 	if err != nil {
 		return err
+	}
+	if strings.TrimSpace(gatewayURL) == "" {
+		gatewayURL = os.Getenv("GATEWAY_URL")
+	}
+	if strings.TrimSpace(gatewayURL) == "" {
+		gatewayURL = defaultGatewayURL
 	}
 	var db *pgxpool.Pool
 	if !offline {
@@ -129,81 +79,15 @@ func RunInstanceMCP(
 		}
 		defer db.Close()
 	}
-	return RunMCP(ctx, inst, dep, db, gatewayURL, in, out)
-}
-
-// SeedInstance loads the deployment for inst, opens PostgreSQL, validates the
-// Domain C read peer, and runs Seed to generate fixtures, anchor on Fabric,
-// and sync delivery outboxes.
-func SeedInstance(ctx context.Context, inst *fabric.Instance) (*SeedReport, error) {
-	if inst == nil {
-		return nil, fmt.Errorf("fabric instance is required")
-	}
-	dep, err := inst.LoadDeployment()
+	w, err := BuildWallet(ctx, inst, dep, nil, db, nil, WithGatewayURL(gatewayURL))
 	if err != nil {
-		return nil, err
+		return err
 	}
-	db, err := inst.Database(ctx)
+	srv, err := svcmcp.NewMCPServer(w)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	defer db.Close()
-	p, err := inst.ReadPeer()
-	if err != nil {
-		return nil, err
-	}
-	defer p.Close()
-	if err := dep.ValidatePeer(ctx, p); err != nil {
-		return nil, err
-	}
-	return Seed(ctx, inst, db, dep)
-}
-
-// InvokeOperation submits or idempotently resumes a durable original-txID
-// Fabric registry operation from raw JSON input against inst.
-func InvokeOperation(
-	ctx context.Context,
-	inst *fabric.Instance,
-	key, role, method string,
-	raw []byte,
-) (*fabric.Operation, error) {
-	if inst == nil {
-		return nil, fmt.Errorf("fabric instance is required")
-	}
-	dep, err := inst.LoadDeployment()
-	if err != nil {
-		return nil, err
-	}
-	db, err := inst.Database(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer db.Close()
-	if err := dao.Up(ctx, db); err != nil {
-		return nil, err
-	}
-	return fabric.NewJournal(inst, db, dep.DeploymentID).SubmitOrResume(ctx, dep, key, role, method, raw)
-}
-
-// InspectOperation queries or recovers an existing durable original-txID
-// Fabric registry operation by key against inst.
-func InspectOperation(ctx context.Context, inst *fabric.Instance, key string) (*fabric.Operation, error) {
-	if inst == nil {
-		return nil, fmt.Errorf("fabric instance is required")
-	}
-	dep, err := inst.LoadDeployment()
-	if err != nil {
-		return nil, err
-	}
-	db, err := inst.Database(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer db.Close()
-	if err := dao.Up(ctx, db); err != nil {
-		return nil, err
-	}
-	return fabric.NewJournal(inst, db, dep.DeploymentID).QueryOrRecover(ctx, dep, key)
+	return svcmcp.RunMCPServer(ctx, srv, in, out)
 }
 
 // Stack holds a fully wired procurement runtime combining state source, DID resolver,
@@ -212,7 +96,7 @@ func InspectOperation(ctx context.Context, inst *fabric.Instance, key string) (*
 type Stack struct {
 	Instance      *fabric.Instance
 	Deployment    *fabric.Deployment
-	Fixtures      *Fixtures
+	Fixtures      *seed.Fixtures
 	DB            *pgxpool.Pool
 	State         ledger.StateSource
 	FabricSP      *fabric.StateProvider
@@ -252,7 +136,6 @@ type stackOptions struct {
 	sigCache      *protocol.SignatureCache
 	nowFn         func() time.Time
 	auditorDIDs   []string
-	skipWallet    bool
 }
 
 // StackOption customizes StartFabricGatewayStack and StartCentralGatewayStack.
@@ -308,7 +191,7 @@ func StartFabricGatewayStack(
 	inst *fabric.Instance,
 	db *pgxpool.Pool,
 	d *fabric.Deployment,
-	f *Fixtures,
+	f *seed.Fixtures,
 	opts ...StackOption,
 ) (*Stack, error) {
 	if inst == nil || db == nil || d == nil {
@@ -322,7 +205,7 @@ func StartFabricGatewayStack(
 	}
 	if f == nil {
 		var err error
-		f, err = LoadFixtures(inst)
+		f, err = seed.LoadFixtures(inst)
 		if err != nil {
 			return nil, err
 		}
@@ -345,7 +228,7 @@ func StartFabricGatewayStack(
 	if err != nil {
 		return nil, err
 	}
-	mgmtSvc, _, err := domreg.NewFabricServiceWithDB(db, inst, d)
+	mgmtSvc, err := newFabricManagement(db, inst, d, inst.Roles())
 	if err != nil {
 		stopSP()
 		return nil, err
@@ -366,7 +249,7 @@ func StartCentralGatewayStack(
 	inst *fabric.Instance,
 	db *pgxpool.Pool,
 	d *fabric.Deployment,
-	f *Fixtures,
+	f *seed.Fixtures,
 	opts ...StackOption,
 ) (*Stack, error) {
 	if inst == nil || db == nil || d == nil {
@@ -380,7 +263,7 @@ func StartCentralGatewayStack(
 	}
 	if f == nil {
 		var err error
-		f, err = LoadFixtures(inst)
+		f, err = seed.LoadFixtures(inst)
 		if err != nil {
 			return nil, err
 		}
@@ -392,7 +275,7 @@ func StartCentralGatewayStack(
 	if cfg.nowFn != nil {
 		now = cfg.nowFn().UTC()
 	}
-	snap := BuildFixtureSnapshot(d, f, now)
+	snap := seed.BuildFixtureSnapshot(d, f, now)
 	src, err := central.Initialize(ctx, db, snap)
 	if err != nil {
 		return nil, err
@@ -405,7 +288,7 @@ func assembleGatewayStack(
 	inst *fabric.Instance,
 	db *pgxpool.Pool,
 	d *fabric.Deployment,
-	f *Fixtures,
+	f *seed.Fixtures,
 	src ledger.StateSource,
 	fabricSP *fabric.StateProvider,
 	centralSrc *central.Source,
@@ -440,7 +323,7 @@ func assembleGatewayStack(
 	if len(auditors) == 0 {
 		auditors = []string{defaultAuditorDID}
 	}
-	ds := domreg.NewDeliveryService(db, d.DeploymentID)
+	ds := domreg.NewDeliveryService(dao.NewRegistryStore(db), d.DeploymentID)
 	gwSvc, err := domgw.NewService(domgw.Config{
 		Store:          dao.NewGatewayRepository(db, d.DeploymentID),
 		ReceiptStore:   dao.NewGatewayReceipts(db),
@@ -469,16 +352,31 @@ func assembleGatewayStack(
 
 	var mgmtAPI *apireg.Server
 	if mgmtSvc != nil {
-		mgmtAPI = apireg.NewServer(mgmtSvc)
-	}
-
-	var walletCtx *wallet.WalletContext
-	if !cfg.skipWallet {
-		walletCtx, err = BuildWallet(ctx, inst, d, f, db, gw.Handler(), WithNow(cfg.nowFn))
+		mgmtAPI, err = apireg.NewServer(mgmtSvc)
 		if err != nil {
 			_ = didSrv.Close()
 			return nil, err
 		}
+	}
+
+	walletCtx, err := BuildWallet(ctx, inst, d, f, db, gw.Handler(), WithNow(cfg.nowFn))
+	if err != nil {
+		_ = didSrv.Close()
+		return nil, err
+	}
+
+	if mgmtSvc != nil {
+		workerCtx, cancel := context.WithCancel(ctx)
+		var worker sync.WaitGroup
+		worker.Go(func() {
+			if err := mgmtSvc.RunRecovery(workerCtx); err != nil && workerCtx.Err() == nil {
+				slog.ErrorContext(workerCtx, "management recovery stopped", "error", err)
+			}
+		})
+		cleanup = append(cleanup, func() {
+			cancel()
+			worker.Wait()
+		})
 	}
 
 	return &Stack{

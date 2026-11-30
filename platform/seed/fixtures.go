@@ -1,20 +1,14 @@
-// Package bootstrap assembles top-level protocol fixtures, Fabric seeding,
-// controlled material delivery, gateway/wallet/MCP stacks, and the three-domain
-// workbench dependency injection composition root.
-package bootstrap
+// Package seed prepares and registers the three-domain procurement protocol fixtures.
+package seed
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io/fs"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -100,32 +94,20 @@ type Fixtures struct {
 	BMG2                 registry.Grant                      `json:"bmG2,omitempty"`
 }
 
-// fixtureBody aliases Fixtures under an unexported name so SeedReport embeds its fields
-// cleanly in JSON while also exposing a Fixtures() method.
-type fixtureBody = Fixtures
-
 // SeedReport summarizes the seeded protocol fixtures and confirmed Fabric operations.
 type SeedReport struct {
-	*fixtureBody
+	*Fixtures
 	Operations []*fabric.Operation `json:"operations"`
 	Scope      string              `json:"scope"`
-}
-
-// Fixtures returns the underlying Fixtures payload of r.
-func (r *SeedReport) Fixtures() *Fixtures {
-	if r == nil {
-		return nil
-	}
-	return r.fixtureBody
 }
 
 // RegistrationSnapshot builds an active protocol.SnapshotView from r for delivery verification
 // or centralized registry preloading.
 func (r *SeedReport) RegistrationSnapshot(d *fabric.Deployment) *protocol.SnapshotView {
-	if r == nil || r.fixtureBody == nil {
+	if r == nil || r.Fixtures == nil {
 		return nil
 	}
-	return BuildFixtureSnapshot(d, r.fixtureBody, time.Time{})
+	return BuildFixtureSnapshot(d, r.Fixtures, time.Time{})
 }
 
 // LoadFixtures reads and strictly validates <instance>/registry/fixtures.json.
@@ -920,14 +902,14 @@ func seedInternal(ctx context.Context, inst *fabric.Instance, db *pgxpool.Pool, 
 	}
 	j := fabric.NewJournal(inst, db, d.DeploymentID)
 	var report *SeedReport
-	err := j.WithLock(ctx, "seed/fixture-generation", func(lockCtx context.Context) error {
+	err := j.WithWorkflowLease(ctx, "seed/fixture-generation", func(lockCtx context.Context) error {
 		f, err := PrepareFixtures(inst, d, setup)
 		if err != nil {
 			return err
 		}
 		report = &SeedReport{
-			fixtureBody: f,
-			Scope:       "Verifiable protocol anchors and Fabric management transactions",
+			Fixtures: f,
+			Scope:    "Verifiable protocol anchors and Fabric management transactions",
 		}
 		writeOp := func(key, role, method string, arg any) error {
 			raw, err := json.Marshal(arg)
@@ -1032,6 +1014,9 @@ func seedInternal(ctx context.Context, inst *fabric.Instance, db *pgxpool.Pool, 
 		if err := SyncSeedDeliveries(lockCtx, inst, db, d, report); err != nil {
 			return err
 		}
+		if err := lockCtx.Err(); err != nil {
+			return err
+		}
 		return provision.WritePublicJSON(inst.RegistryPath("seed.json"), report)
 	})
 	return report, err
@@ -1040,14 +1025,14 @@ func seedInternal(ctx context.Context, inst *fabric.Instance, db *pgxpool.Pool, 
 // SyncSeedDeliveries verifies and persists seeded domain certifications and grant delivery
 // packages into certification_outbox, certification_receipts, grant_outbox, and wallet_receipts.
 func SyncSeedDeliveries(ctx context.Context, inst *fabric.Instance, db *pgxpool.Pool, d *fabric.Deployment, report *SeedReport) error {
-	if inst == nil || db == nil || d == nil || report == nil || report.Fixtures() == nil {
+	if inst == nil || db == nil || d == nil || report == nil || report.Fixtures == nil {
 		return fmt.Errorf("instance, db, deployment, and seed report with fixtures are required")
 	}
 	if err := dao.Up(ctx, db); err != nil {
 		return err
 	}
-	f := report.Fixtures()
-	ds := domreg.NewDeliveryService(db, d.DeploymentID)
+	f := report.Fixtures
+	ds := domreg.NewDeliveryService(dao.NewRegistryStore(db), d.DeploymentID)
 	now := time.Now().UTC().Unix()
 	snap := BuildFixtureSnapshot(d, f, time.Unix(now, 0).UTC())
 
@@ -1308,201 +1293,4 @@ func BuildFixtureSnapshot(d *fabric.Deployment, f *Fixtures, at time.Time) *prot
 		snap.Links[link.ID] = link
 	}
 	return snap
-}
-
-// ScanDirForPrivateKeys walks dir and fails if any filename or file content contains private key material.
-// Returns the sorted relative paths of all scanned non-directory files.
-func ScanDirForPrivateKeys(dir string) ([]string, error) {
-	var scanned []string
-	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		if d.IsDir() {
-			return nil
-		}
-		rel, err := filepath.Rel(dir, p)
-		if err != nil {
-			return err
-		}
-		lower := strings.ToLower(filepath.ToSlash(rel))
-		if strings.HasSuffix(lower, ".key") || strings.Contains(lower, ".key.") ||
-			strings.Contains(lower, "keystore") || strings.Contains(lower, "private") {
-			return fmt.Errorf("forbidden private key filename in public directory: %s", rel)
-		}
-		scanned = append(scanned, filepath.ToSlash(rel))
-		if strings.HasSuffix(lower, ".tar.gz") || strings.HasSuffix(lower, ".pb") || lower == "registry" {
-			return nil
-		}
-		data, err := os.ReadFile(p)
-		if err != nil {
-			return err
-		}
-		if bytes.Contains(data, []byte("PRIVATE KEY")) || bytes.Contains(data, []byte("EC PRIVATE KEY")) {
-			return fmt.Errorf("forbidden PRIVATE KEY PEM content in public directory: %s", rel)
-		}
-		return nil
-	})
-	slices.Sort(scanned)
-	return scanned, err
-}
-
-// CollectRegistryPublicFiles returns sorted relative paths of public registry artifacts under <instance>/registry.
-// Any unexpected non-certificate file under registry/tls is rejected.
-func CollectRegistryPublicFiles(inst *fabric.Instance) ([]string, error) {
-	if inst == nil {
-		return nil, fmt.Errorf("fabric instance is required")
-	}
-	regDir := inst.RegistryPath(".")
-	var out []string
-	for _, sub := range []string{"ca", "tls", "did", "certifications", "credentials", "grants"} {
-		root := filepath.Join(regDir, sub)
-		if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				return walkErr
-			}
-			if d.IsDir() {
-				return nil
-			}
-			rel, err := filepath.Rel(regDir, p)
-			if err != nil {
-				return err
-			}
-			if sub == "tls" && !strings.HasSuffix(d.Name(), ".cert.pem") {
-				return fmt.Errorf("unexpected non-cert file %q in registry/tls", rel)
-			}
-			out = append(out, filepath.ToSlash(rel))
-			return nil
-		}); err != nil {
-			return nil, err
-		}
-	}
-	for _, single := range []string{
-		"vc-v2.context.json",
-		"context-manifest.json",
-		"taskspec.json",
-		"evidence-sample.json",
-		"u-quote-sample.json",
-		"fixtures.json",
-		"seed.json",
-	} {
-		if _, err := os.Stat(filepath.Join(regDir, single)); err == nil {
-			out = append(out, single)
-		}
-	}
-	slices.Sort(out)
-	return out, nil
-}
-
-// CheckRegistryAccess starts an online Fabric view with the requested probe cadence,
-// waits for a fresh original probe, and returns the assembled grant snapshot as a JSON-ready map.
-func CheckRegistryAccess(
-	ctx context.Context,
-	inst *fabric.Instance,
-	grantID, probeRole string,
-	probeInterval, probeLifetime time.Duration,
-) (map[string]any, error) {
-	if inst == nil {
-		return nil, fmt.Errorf("fabric instance is required")
-	}
-	if probeRole == "" {
-		probeRole = "probe1"
-	}
-	if probeInterval <= 0 {
-		probeInterval = registry.ProbeInterval
-	}
-	if probeLifetime <= 0 {
-		probeLifetime = registry.ProbeLifetime
-	}
-	if (probeRole != "probe1" && probeRole != "probe2") || probeInterval < 100*time.Millisecond || probeLifetime < probeInterval {
-		return nil, fmt.Errorf("invalid probe configuration (role=%q interval=%s lifetime=%s)", probeRole, probeInterval, probeLifetime)
-	}
-	d, err := inst.LoadDeployment()
-	if err != nil {
-		return nil, err
-	}
-	if grantID == "" {
-		f, err := LoadFixtures(inst)
-		if err != nil {
-			return nil, err
-		}
-		grantID = f.G1.ID
-	}
-	db, err := inst.Database(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer db.Close()
-	if err := dao.Up(ctx, db); err != nil {
-		return nil, err
-	}
-	rt := &fabric.Online{
-		View:      fabric.View{DB: db, Deployment: d},
-		Instance:  inst,
-		Role:      probeRole,
-		Interval:  probeInterval,
-		TimeLimit: probeLifetime,
-	}
-	stop, err := rt.Start(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer stop()
-
-	snap, err := rt.WaitOnline(ctx, grantID)
-	if err != nil {
-		return nil, err
-	}
-	return rawSnapshotToMap(snap)
-}
-
-// InspectHistory reconstructs an immutable historical Fabric view snapshot for grantID at blockNo.
-func InspectHistory(ctx context.Context, inst *fabric.Instance, grantID string, blockNo int64) (map[string]any, error) {
-	if inst == nil {
-		return nil, fmt.Errorf("fabric instance is required")
-	}
-	if blockNo < 0 {
-		return nil, fmt.Errorf("inspect requires a non-negative block number")
-	}
-	d, err := inst.LoadDeployment()
-	if err != nil {
-		return nil, err
-	}
-	if grantID == "" {
-		f, err := LoadFixtures(inst)
-		if err != nil {
-			return nil, err
-		}
-		grantID = f.G1.ID
-	}
-	db, err := inst.Database(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer db.Close()
-	if err := dao.Up(ctx, db); err != nil {
-		return nil, err
-	}
-	v := fabric.View{DB: db, Deployment: d}
-	n := uint64(blockNo)
-	snap, err := v.RawSnapshot(ctx, grantID, &n, nil, nil)
-	if err != nil {
-		return nil, err
-	}
-	return rawSnapshotToMap(snap)
-}
-
-func rawSnapshotToMap(snap *fabric.RawSnapshot) (map[string]any, error) {
-	b, err := json.Marshal(snap)
-	if err != nil {
-		return nil, err
-	}
-	var out map[string]any
-	if err := json.Unmarshal(b, &out); err != nil {
-		return nil, err
-	}
-	return out, nil
 }

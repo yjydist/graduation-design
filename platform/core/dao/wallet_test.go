@@ -10,32 +10,33 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"grad/platform/core/dao"
+	"grad/platform/internal/walletmodel"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
 
-func assertActionRepositoryParity(t *testing.T, repo dao.ActionRepository, depID string, now time.Time) {
+func assertActionRepositoryParity(t *testing.T, repo walletmodel.ActionRepository, depID string, now time.Time) {
 	t.Helper()
 	ctx := context.Background()
 
-	// 1. Missing lookups return dao.ErrNotFound (never pgx.ErrNoRows).
+	// 1. Missing lookups return walletmodel.ErrNotFound (never pgx.ErrNoRows).
 	_, err := repo.GetClientActionByKey(ctx, "did:web:b.local:b1", "task-missing", protocol.ActionOrderCreate, "idem-missing")
-	require.ErrorIs(t, err, dao.ErrNotFound)
+	require.ErrorIs(t, err, walletmodel.ErrNotFound)
 
 	_, err = repo.GetBoundQuote(ctx, depID, "did:web:b.local:b1", "task-missing", "qkey-missing")
-	require.ErrorIs(t, err, dao.ErrNotFound)
+	require.ErrorIs(t, err, walletmodel.ErrNotFound)
 
 	err = repo.VerifyDispatchAllowed(ctx, "urn:grad:action:missing", 1)
-	require.ErrorIs(t, err, dao.ErrNotFound)
+	require.ErrorIs(t, err, walletmodel.ErrNotFound)
 
 	_, err = repo.RecordClientActionChallenge(ctx, "urn:grad:action:missing", 1, "chal-1", "{}")
-	require.ErrorIs(t, err, dao.ErrNotFound)
+	require.ErrorIs(t, err, walletmodel.ErrNotFound)
 
 	_, err = repo.StopClientActionSend(ctx, "did:web:b.local:b1", "task-missing", protocol.ActionOrderCreate, "idem-missing", "case-x", "")
-	require.ErrorIs(t, err, dao.ErrNotFound)
+	require.ErrorIs(t, err, walletmodel.ErrNotFound)
 
-	err = repo.UpdateClientAction(ctx, "urn:grad:action:missing", dao.ActionStatusFailed, "", "", "", "")
-	require.ErrorIs(t, err, dao.ErrNotFound)
+	err = repo.UpdateClientAction(ctx, "urn:grad:action:missing", walletmodel.ActionUpdate{Status: walletmodel.ActionStatusFailed, FailureCode: registry.ErrCodePolicyDenied})
+	require.ErrorIs(t, err, walletmodel.ErrNotFound)
 
 	// 2. Structured key isolation: keys containing '|' must never collide.
 	reqHashA := registry.Digest([]byte("order-pipe-a"))
@@ -50,7 +51,7 @@ func assertActionRepositoryParity(t *testing.T, repo dao.ActionRepository, depID
 	reqHash := registry.Digest([]byte("order-request-1"))
 	act, err := repo.BeginClientAction(ctx, "did:web:b.local:b1", "task-1", protocol.ActionOrderCreate, "idem-1", reqHash, `{"ok":true}`)
 	require.NoError(t, err)
-	assert.Equal(t, dao.ActionStatusOutcomeUnknown, act.Status)
+	assert.Equal(t, walletmodel.ActionStatusOutcomeUnknown, act.Status)
 	assert.Equal(t, int64(1), act.SendRevision)
 	assert.Empty(t, act.ChallengeIDs)
 
@@ -127,20 +128,20 @@ func assertActionRepositoryParity(t *testing.T, repo dao.ActionRepository, depID
 	}
 
 	// Failing decide callback must not persist the receipt or mutate the action.
-	_, err = repo.ApplyOrderOutcomeReceipt(ctx, rec, func(*dao.ClientAction) (dao.ReceiptMutation, error) {
-		return dao.ReceiptMutation{}, registry.NewError(protocol.ErrCodeBindingMismatch, "simulated domain reject")
+	_, err = repo.ApplyOrderOutcomeReceipt(ctx, rec, func(*walletmodel.ClientAction) (walletmodel.ReceiptMutation, error) {
+		return walletmodel.ReceiptMutation{}, registry.NewError(protocol.ErrCodeBindingMismatch, "simulated domain reject")
 	})
 	require.Error(t, err)
 	assert.True(t, registry.HasCode(err, protocol.ErrCodeBindingMismatch))
 
 	// Subsequent valid apply succeeds (proving prior failed attempt was rolled back).
-	app, err := repo.ApplyOrderOutcomeReceipt(ctx, rec, func(matched *dao.ClientAction) (dao.ReceiptMutation, error) {
+	app, err := repo.ApplyOrderOutcomeReceipt(ctx, rec, func(matched *walletmodel.ClientAction) (walletmodel.ReceiptMutation, error) {
 		require.NotNil(t, matched)
 		assert.Equal(t, act.ActionID, matched.ActionID)
-		return dao.ReceiptMutation{
+		return walletmodel.ReceiptMutation{
 			ResponseStatus: "RECONCILED",
 			UpdateAction:   true,
-			NewStatus:      dao.ActionStatusReconciled,
+			NewStatus:      walletmodel.ActionStatusReconciled,
 			NewOutcome:     "CREATED",
 			OrderID:        orderID,
 			DecisionID:     decID,
@@ -149,35 +150,35 @@ func assertActionRepositoryParity(t *testing.T, repo dao.ActionRepository, depID
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "RECONCILED", app.Status)
-	assert.Equal(t, dao.ActionStatusReconciled, app.ClientActionStatus)
+	assert.Equal(t, walletmodel.ActionStatusReconciled, app.ClientActionStatus)
 
 	// Identical receipt replay returns IDEMPOTENT_REPLAY without calling decide.
-	replayApp, err := repo.ApplyOrderOutcomeReceipt(ctx, rec, func(*dao.ClientAction) (dao.ReceiptMutation, error) {
-		return dao.ReceiptMutation{}, errors.New("decide must not be called on idempotent replay")
+	replayApp, err := repo.ApplyOrderOutcomeReceipt(ctx, rec, func(*walletmodel.ClientAction) (walletmodel.ReceiptMutation, error) {
+		return walletmodel.ReceiptMutation{}, errors.New("decide must not be called on idempotent replay")
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "IDEMPOTENT_REPLAY", replayApp.Status)
-	assert.Equal(t, dao.ActionStatusReconciled, replayApp.ClientActionStatus)
+	assert.Equal(t, walletmodel.ActionStatusReconciled, replayApp.ClientActionStatus)
 
 	// Conflicting receipt for same (caseId, sendRevision, checkNo) returns IDEMPOTENCY_CONFLICT.
 	otherOrder := "ord-999"
 	conflictRec := rec
 	conflictRec.OrderID = &otherOrder
-	_, err = repo.ApplyOrderOutcomeReceipt(ctx, conflictRec, func(*dao.ClientAction) (dao.ReceiptMutation, error) {
-		return dao.ReceiptMutation{}, nil
+	_, err = repo.ApplyOrderOutcomeReceipt(ctx, conflictRec, func(*walletmodel.ClientAction) (walletmodel.ReceiptMutation, error) {
+		return walletmodel.ReceiptMutation{}, nil
 	})
 	require.Error(t, err)
 	assert.True(t, registry.HasCode(err, protocol.ErrCodeIdempotencyConflict))
 
 	// Monotonic UpdateClientAction must never downgrade RECONCILED back to FAILED.
-	require.NoError(t, repo.UpdateClientAction(ctx, act.ActionID, dao.ActionStatusFailed, "", "", "", ""))
+	require.NoError(t, repo.UpdateClientAction(ctx, act.ActionID, walletmodel.ActionUpdate{Status: walletmodel.ActionStatusFailed, FailureCode: registry.ErrCodePolicyDenied}))
 	afterUpdate, err := repo.GetClientActionByKey(ctx, "did:web:b.local:b1", "task-1", protocol.ActionOrderCreate, "idem-1")
 	require.NoError(t, err)
-	assert.Equal(t, dao.ActionStatusReconciled, afterUpdate.Status)
+	assert.Equal(t, walletmodel.ActionStatusReconciled, afterUpdate.Status)
 	assert.Equal(t, orderID, afterUpdate.OrderID)
 
 	// 7. BoundQuote parity: save, identical replay, conflicting terms, lookup.
-	bq := dao.BoundQuote{
+	bq := walletmodel.BoundQuote{
 		DeploymentID:     depID,
 		Actor:            "did:web:b.local:b1",
 		TaskID:           "task-1",
@@ -207,7 +208,7 @@ func assertActionRepositoryParity(t *testing.T, repo dao.ActionRepository, depID
 	assert.Equal(t, bq, loadedBQ)
 
 	// Invalid bound quote is rejected on both backends.
-	_, err = repo.SaveBoundQuote(ctx, dao.BoundQuote{DeploymentID: depID})
+	_, err = repo.SaveBoundQuote(ctx, walletmodel.BoundQuote{DeploymentID: depID})
 	require.Error(t, err)
 	assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema))
 

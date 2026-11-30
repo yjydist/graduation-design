@@ -9,12 +9,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
-
-	"grad/platform/core/dao"
 	"grad/platform/core/ledger/fabric"
+	"grad/platform/internal/registrymodel"
 	"grad/protocol"
 	preg "grad/protocol/registry"
 )
@@ -38,26 +36,11 @@ type IssueChallengeRequest struct {
 // RegistrationCoordinator manages identity registration and recovery challenges
 // and dual-proof verification in PostgreSQL.
 type RegistrationCoordinator struct {
-	db *pgxpool.Pool
+	store ChallengeStore
 }
 
-// NewRegistrationCoordinator constructs a RegistrationCoordinator backed by db.
-func NewRegistrationCoordinator(db *pgxpool.Pool) *RegistrationCoordinator {
-	return &RegistrationCoordinator{db: db}
-}
-
-type registrationChallengeRow struct {
-	DeploymentID      string `db:"deployment_id"`
-	ChallengeSHA256   string `db:"challenge_sha256"`
-	MSPID             string `db:"msp_id"`
-	CertificateSHA256 string `db:"certificate_sha256"`
-	DomainID          string `db:"domain_id"`
-	SubjectID         string `db:"subject_id"`
-	AppKeyID          string `db:"app_key_id"`
-	Nonce             string `db:"nonce"`
-	IssuedAt          int64  `db:"issued_at"`
-	ExpiresAt         int64  `db:"expires_at"`
-	Consumed          bool   `db:"consumed"`
+func NewRegistrationCoordinator(store ChallengeStore) *RegistrationCoordinator {
+	return &RegistrationCoordinator{store: store}
 }
 
 // IssueRegistrationChallenge creates and persists a fresh single-use registration challenge
@@ -67,7 +50,7 @@ func (rc *RegistrationCoordinator) IssueRegistrationChallenge(
 	dep protocol.DeploymentBinding,
 	req IssueChallengeRequest,
 ) (*protocol.RegistrationChallenge, string, error) {
-	if rc == nil || rc.db == nil {
+	if rc == nil || rc.store == nil {
 		return nil, "", preg.NewError(preg.ErrCodeStateUnavailable, "registration store not configured")
 	}
 	depID, err := protocol.ComputeDeploymentID(dep)
@@ -120,13 +103,7 @@ func (rc *RegistrationCoordinator) IssueRegistrationChallenge(
 	sum := sha256.Sum256(jcsBytes)
 	chalSHA256 := hex.EncodeToString(sum[:])
 
-	_, err = rc.db.Exec(ctx, `INSERT INTO registration_challenges(
-		challenge_id, deployment_id, challenge_sha256, msp_id, certificate_sha256,
-		domain_id, subject_id, app_key_id, nonce, challenge_json, issued_at, expires_at, consumed
-	) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,FALSE)`,
-		chal.ChallengeID, depID, chalSHA256, req.MSPID, req.CertificateSHA256,
-		req.DomainID, req.SubjectID, req.AppKeyID, nonce, jcsBytes, chal.IssuedAt, chal.ExpiresAt,
-	)
+	err = rc.store.InsertRegistrationChallenge(ctx, *chal, chalSHA256, jcsBytes)
 	if err != nil {
 		return nil, "", err
 	}
@@ -147,7 +124,7 @@ func (rc *RegistrationCoordinator) AcceptRegistrationBundle(
 	now int64,
 	submitFn func(context.Context, string) (*fabric.Operation, error),
 ) error {
-	if rc == nil || rc.db == nil {
+	if rc == nil || rc.store == nil {
 		return preg.NewError(preg.ErrCodeStateUnavailable, "registration store not configured")
 	}
 	if bundle == nil {
@@ -165,127 +142,140 @@ func (rc *RegistrationCoordinator) AcceptRegistrationBundle(
 		return err
 	}
 
-	return dao.RunInTx(ctx, rc.db, func(tx dao.Tx) error {
-		if err := tx.AdvisoryXactLock(ctx, operationID); err != nil {
+	req := registrymodel.OperationRequest{
+		OperationScope: registrymodel.OperationScope{DeploymentID: bundle.DeploymentID, Caller: caller, Method: method, Key: operationKey},
+		ID:             operationID, PayloadHash: payloadHash,
+	}
+	challengeID := bundle.Challenge.ChallengeID
+	var token string
+	err = rc.store.WriteOperation(ctx, operationID, func(writeCtx context.Context) error {
+		recorded, err := rc.store.RegistrationRecorded(writeCtx, challengeID, operationID, payloadHash)
+		if recorded || err != nil {
 			return err
 		}
-		var existingHash string
-		var registered bool
-		err := tx.QueryRow(ctx, `SELECT o.payload_hash, o.status='CONFIRMED' AND EXISTS (
-			SELECT 1 FROM registration_challenges c WHERE c.challenge_id=$2
-			AND c.consumed AND c.consumed_by_operation_id=o.operation_id
-		) FROM operations o WHERE o.operation_id=$1`, operationID, bundle.Challenge.ChallengeID).Scan(&existingHash, &registered)
-		if err == nil {
-			if payloadHash != existingHash {
+		stored, err := rc.store.LockRegistrationChallenge(writeCtx, challengeID)
+		if err != nil {
+			return err
+		}
+		if stored.OperationID != "" {
+			if stored.OperationID != operationID {
+				return preg.NewError(preg.ErrCodeChallengeReplay, "registration challenge already reserved")
+			}
+			if stored.PayloadHash != payloadHash {
 				return preg.NewError(preg.ErrCodeIdempotencyConflict, "registration key already used for another request")
 			}
-			if !registered {
-				return preg.NewError(preg.ErrCodeStateUnavailable, "confirmed registration evidence unavailable")
-			}
-			return nil
 		}
-		if !errors.Is(err, pgx.ErrNoRows) {
+		if err := validateRegistrationProof(bundle, stored, expectedMSPID, authorizedCerts, didDocBytes, now); err != nil {
 			return err
 		}
-
-		rows, err := tx.Query(ctx, `SELECT deployment_id, challenge_sha256, msp_id, certificate_sha256,
-			domain_id, subject_id, app_key_id, nonce, issued_at, expires_at, consumed
-			FROM registration_challenges WHERE challenge_id=$1 FOR UPDATE`, bundle.Challenge.ChallengeID)
-		if err != nil {
-			return err
-		}
-		stored, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[registrationChallengeRow])
-		if errors.Is(err, pgx.ErrNoRows) {
-			return preg.NewError(preg.ErrCodeChallengeUnknown, "unknown registration challenge")
-		}
-		if err != nil {
-			return err
-		}
-		if stored.Consumed {
-			return preg.NewError(preg.ErrCodeChallengeReplay, "registration challenge already consumed")
-		}
-		if expectedMSPID != "" && expectedMSPID != stored.MSPID {
-			return preg.NewError(preg.ErrCodeRegistrationProofInvalid, "caller MSP mismatch")
-		}
-		if now < stored.IssuedAt || now >= stored.ExpiresAt {
-			return preg.NewError(preg.ErrCodeChallengeExpired, "registration challenge expired")
-		}
-
-		if bundle.DeploymentID != stored.DeploymentID ||
-			bundle.Challenge.DeploymentID != stored.DeploymentID ||
-			bundle.ChallengeSha256 != stored.ChallengeSHA256 ||
-			bundle.Challenge.Nonce != stored.Nonce ||
-			bundle.Challenge.DomainID != stored.DomainID ||
-			bundle.Challenge.SubjectID != stored.SubjectID ||
-			bundle.Challenge.AppKeyID != stored.AppKeyID ||
-			bundle.Challenge.ManagementIdentity.MSPID != stored.MSPID ||
-			bundle.Challenge.ManagementIdentity.CertificateSHA256 != stored.CertificateSHA256 {
-			return preg.NewError(preg.ErrCodeChallengeMismatch, "registration bundle does not match issued challenge")
-		}
-
-		if err := bundle.Verify(); err != nil {
-			return preg.WrapError(preg.ErrCodeRegistrationProofInvalid, "dual proof verification failed", err)
-		}
-
-		certDER, err := protocol.DecodeStrictBase64URL(bundle.ManagementCertificateDER)
-		if err != nil {
-			return preg.WrapError(preg.ErrCodeRegistrationProofInvalid, "decode management certificate", err)
-		}
-		leafCert, err := x509.ParseCertificate(certDER)
-		if err != nil {
-			return preg.WrapError(preg.ErrCodeRegistrationProofInvalid, "parse management certificate", err)
-		}
-		if len(authorizedCerts) > 0 {
-			if err := verifyAuthorizedMgmtCert(leafCert, authorizedCerts); err != nil {
-				return err
-			}
-		}
-
-		if len(didDocBytes) > 0 {
-			doc, dig, err := protocol.ParseDIDDocument(didDocBytes)
-			if err != nil {
-				return preg.WrapError(preg.ErrCodeRegistrationProofInvalid, "parse DID document", err)
-			}
-			if dig != bundle.Challenge.DIDDocumentDigest {
-				return preg.NewError(preg.ErrCodeDIDDocumentMismatch, "DID document digest mismatches challenge")
-			}
-			pub, err := doc.ResolveKey(bundle.Challenge.AppKeyID, protocol.KeyPurposeAuthentication)
-			if err != nil {
-				return preg.WrapError(preg.ErrCodeDIDDocumentMismatch, "DID key mismatch", err)
-			}
-			pubHex, err := protocol.FormatAppPublicKey(pub)
-			if err != nil || pubHex != bundle.Challenge.AppPublicKey {
-				return preg.NewError(preg.ErrCodeDIDDocumentMismatch, "DID public key mismatches challenge appPublicKey")
-			}
-		}
-
 		if submitFn == nil {
 			return preg.NewError(preg.ErrCodeStateUnavailable, "registration submission unavailable")
 		}
-		res, err := submitFn(ctx, operationID)
-		if err != nil {
-			return err
-		}
-		if res == nil || res.Key != operationID || res.Status != "CONFIRMED" ||
-			!hasValidCommit(res.TxID, res.Commit) {
-			return preg.NewError(preg.ErrCodeStateUnavailable, "confirmed registration transaction evidence required")
-		}
-
-		if _, err := tx.Exec(ctx, `UPDATE registration_challenges
-			SET consumed=TRUE, consumed_by_operation_id=$2, consumed_at=$3
-			WHERE challenge_id=$1`, bundle.Challenge.ChallengeID, operationID, now); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO operations(
-			deployment_id, operation_key, operation_id, caller_msp_id, caller_fingerprint,
-			method, tx_id, block_no, block_hash, transaction_index, observed_peer, stage, status, validation_code, failure_code, payload_hash, updated_at
-		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'COMMIT','CONFIRMED','VALID',NULL,$12,NOW())`,
-			bundle.DeploymentID, operationKey, operationID, caller.MSPID, caller.CertificateSHA256,
-			method, res.TxID, res.Commit.Number, res.Commit.Hash, res.Commit.Index, res.Commit.ObservedPeer, payloadHash); err != nil {
-			return err
-		}
-		return nil
+		token, err = rc.store.ClaimRegistration(writeCtx, challengeID, req)
+		return err
 	})
+	if err != nil || token == "" {
+		return err
+	}
+
+	attempt, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	res, err := submitFn(attempt, operationID)
+	if err == nil && (res == nil || res.Key != operationID || res.Status != "CONFIRMED" || !hasValidCommit(res.TxID, res.Commit)) {
+		err = preg.NewError(preg.ErrCodeStateUnavailable, "confirmed registration transaction evidence required")
+	}
+	if err != nil {
+		return rc.releaseRegistration(ctx, challengeID, token, err)
+	}
+
+	view := OperationView{
+		TxID:             res.TxID,
+		BlockNumber:      int64(res.Commit.Number),
+		BlockHash:        res.Commit.Hash,
+		TransactionIndex: &res.Commit.Index,
+		ObservedPeer:     &res.Commit.ObservedPeer,
+	}
+	err = rc.store.WriteOperation(ctx, operationID, func(writeCtx context.Context) error {
+		if _, err := rc.store.LockRegistrationChallenge(writeCtx, challengeID); err != nil {
+			return err
+		}
+		return rc.store.FinishRegistration(writeCtx, challengeID, req, token, view, now)
+	})
+	if err != nil {
+		return rc.releaseRegistration(ctx, challengeID, token, err)
+	}
+	return nil
+}
+
+func (rc *RegistrationCoordinator) releaseRegistration(ctx context.Context, challengeID, token string, submissionErr error) error {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	return errors.Join(submissionErr, rc.store.ReleaseRegistration(cleanup, challengeID, token))
+}
+
+func validateRegistrationProof(bundle *protocol.ManagementDualProofBundle, stored registrymodel.RegistrationChallenge,
+	expectedMSPID string, authorizedCerts []*x509.Certificate, didDocBytes []byte, now int64) error {
+	if stored.Consumed {
+		return preg.NewError(preg.ErrCodeChallengeReplay, "registration challenge already consumed")
+	}
+	if expectedMSPID != "" && expectedMSPID != stored.MSPID {
+		return preg.NewError(preg.ErrCodeRegistrationProofInvalid, "caller MSP mismatch")
+	}
+	// The same admitted request can recover its original transaction after
+	// expiry. A new request must still prove possession within the challenge window.
+	if stored.OperationID == "" && (now < stored.IssuedAt || now >= stored.ExpiresAt) {
+		return preg.NewError(preg.ErrCodeChallengeExpired, "registration challenge expired")
+	}
+
+	if bundle.DeploymentID != stored.DeploymentID ||
+		bundle.Challenge.DeploymentID != stored.DeploymentID ||
+		bundle.ChallengeSha256 != stored.ChallengeSHA256 ||
+		bundle.Challenge.Nonce != stored.Nonce ||
+		bundle.Challenge.DomainID != stored.DomainID ||
+		bundle.Challenge.SubjectID != stored.SubjectID ||
+		bundle.Challenge.AppKeyID != stored.AppKeyID ||
+		bundle.Challenge.ManagementIdentity.MSPID != stored.MSPID ||
+		bundle.Challenge.ManagementIdentity.CertificateSHA256 != stored.CertificateSHA256 {
+		return preg.NewError(preg.ErrCodeChallengeMismatch, "registration bundle does not match issued challenge")
+	}
+
+	if err := bundle.Verify(); err != nil {
+		return preg.WrapError(preg.ErrCodeRegistrationProofInvalid, "dual proof verification failed", err)
+	}
+
+	certDER, err := protocol.DecodeStrictBase64URL(bundle.ManagementCertificateDER)
+	if err != nil {
+		return preg.WrapError(preg.ErrCodeRegistrationProofInvalid, "decode management certificate", err)
+	}
+	leafCert, err := x509.ParseCertificate(certDER)
+	if err != nil {
+		return preg.WrapError(preg.ErrCodeRegistrationProofInvalid, "parse management certificate", err)
+	}
+	if len(authorizedCerts) > 0 {
+		if err := verifyAuthorizedMgmtCert(leafCert, authorizedCerts); err != nil {
+			return err
+		}
+	}
+
+	if len(didDocBytes) > 0 {
+		doc, dig, err := protocol.ParseDIDDocument(didDocBytes)
+		if err != nil {
+			return preg.WrapError(preg.ErrCodeRegistrationProofInvalid, "parse DID document", err)
+		}
+		if dig != bundle.Challenge.DIDDocumentDigest {
+			return preg.NewError(preg.ErrCodeDIDDocumentMismatch, "DID document digest mismatches challenge")
+		}
+		pub, err := doc.ResolveKey(bundle.Challenge.AppKeyID, protocol.KeyPurposeAuthentication)
+		if err != nil {
+			return preg.WrapError(preg.ErrCodeDIDDocumentMismatch, "DID key mismatch", err)
+		}
+		pubHex, err := protocol.FormatAppPublicKey(pub)
+		if err != nil || pubHex != bundle.Challenge.AppPublicKey {
+			return preg.NewError(preg.ErrCodeDIDDocumentMismatch, "DID public key mismatches challenge appPublicKey")
+		}
+	}
+
+	return nil
 }
 
 // IssueRecoveryChallengeRequest defines parameters for issuing a grad-identity-recovery-v1 challenge.
@@ -312,7 +302,7 @@ func (rc *RegistrationCoordinator) IssueRecoveryChallenge(
 	dep protocol.DeploymentBinding,
 	req IssueRecoveryChallengeRequest,
 ) (*protocol.RecoveryChallenge, string, error) {
-	if rc == nil || rc.db == nil {
+	if rc == nil || rc.store == nil {
 		return nil, "", preg.NewError(preg.ErrCodeStateUnavailable, "recovery store not configured")
 	}
 	depID, err := protocol.ComputeDeploymentID(dep)
@@ -364,18 +354,7 @@ func (rc *RegistrationCoordinator) IssueRecoveryChallenge(
 	sum := sha256.Sum256(jcsBytes)
 	chalSHA256 := hex.EncodeToString(sum[:])
 
-	_, err = rc.db.Exec(ctx, `INSERT INTO recovery_challenges(
-		challenge_id, deployment_id, challenge_sha256, domain_id, subject_id, account_commitment,
-		old_msp_id, old_certificate_sha256, new_msp_id, new_certificate_sha256,
-		expected_revision, expected_key_version, new_app_key_id, new_app_key_version,
-		nonce, challenge_json, issued_at, expires_at, consumed
-	) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,FALSE)`,
-		chal.ChallengeID, depID, chalSHA256, req.DomainID, req.SubjectID, req.AccountCommitment,
-		req.OldManagementIdentity.MSPID, req.OldManagementIdentity.CertificateSHA256,
-		req.NewManagementIdentity.MSPID, req.NewManagementIdentity.CertificateSHA256,
-		req.ExpectedRevision, req.ExpectedKeyVersion, req.NewAppKeyID, chal.NewAppKeyVersion,
-		nonce, jcsBytes, chal.IssuedAt, chal.ExpiresAt,
-	)
+	err = rc.store.InsertRecoveryChallenge(ctx, *chal, chalSHA256, jcsBytes)
 	if err != nil {
 		return nil, "", err
 	}
@@ -451,36 +430,17 @@ func (s *Service) parseRecoveryRequest(raw json.RawMessage) (*protocol.RecoveryD
 	return &bundle, input, nil
 }
 
-type recoveryChallengeRow struct {
-	ChallengeJSON   []byte `db:"challenge_json"`
-	ChallengeSHA256 string `db:"challenge_sha256"`
-	Consumed        bool   `db:"consumed"`
-	IssuedAt        int64  `db:"issued_at"`
-	ExpiresAt       int64  `db:"expires_at"`
-	Now             int64  `db:"now_epoch"`
-}
-
-// consumeRecoveryChallenge executes inside the admission transaction so challenge consumption
-// and the derived immutable operation row commit atomically.
-func consumeRecoveryChallenge(ctx context.Context, tx dao.Tx, deploymentID, opID string, bundle *protocol.RecoveryDualProofBundle) error {
-	rows, err := tx.Query(ctx, `SELECT challenge_json, challenge_sha256, consumed, issued_at, expires_at,
-		FLOOR(EXTRACT(EPOCH FROM clock_timestamp()))::bigint AS now_epoch
-		FROM recovery_challenges WHERE deployment_id=$1 AND challenge_id=$2 FOR UPDATE`,
-		deploymentID, bundle.Challenge.ChallengeID)
-	if err != nil {
-		return err
-	}
-	row, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[recoveryChallengeRow])
-	if errors.Is(err, pgx.ErrNoRows) {
-		return preg.NewError(preg.ErrCodeChallengeUnknown, "server-issued recovery challenge required")
-	}
+// consumeRecoveryChallenge verifies and consumes the approval in the same short
+// transaction that writes the immutable operation request.
+func (s *Service) consumeRecoveryChallenge(ctx context.Context, opID string, bundle *protocol.RecoveryDualProofBundle) error {
+	row, err := s.store.LockRecoveryChallenge(ctx, s.deploymentID, bundle.Challenge.ChallengeID)
 	if err != nil {
 		return err
 	}
 	if row.Consumed {
 		return preg.NewError(preg.ErrCodeChallengeReplay, "recovery challenge already consumed")
 	}
-	issued, err := protocol.CanonicalizeJSON(row.ChallengeJSON)
+	issued, err := protocol.CanonicalizeJSON(row.JSON)
 	if err != nil {
 		return err
 	}
@@ -488,43 +448,25 @@ func consumeRecoveryChallenge(ctx context.Context, tx dao.Tx, deploymentID, opID
 	if err != nil {
 		return err
 	}
-	if row.ChallengeSHA256 != bundle.ChallengeSha256 || !bytes.Equal(issued, provided) {
+	if row.Digest != bundle.ChallengeSha256 || !bytes.Equal(issued, provided) {
 		return preg.NewError(preg.ErrCodeChallengeMismatch, "recovery challenge differs from server approval")
 	}
-	if row.Now < row.IssuedAt || row.Now >= row.ExpiresAt {
+	if row.Now < row.IssuedAt || row.Now >= row.Expires {
 		return preg.NewError(preg.ErrCodeChallengeExpired, "recovery challenge expired")
 	}
-	_, err = tx.Exec(ctx, `UPDATE recovery_challenges SET consumed=TRUE, consumed_by_operation_id=$3, consumed_at=$4
-		WHERE deployment_id=$1 AND challenge_id=$2`,
-		deploymentID, bundle.Challenge.ChallengeID, opID, row.Now)
-	return err
-}
-
-type recoveryAdmissionRow struct {
-	ChallengeJSON []byte `db:"challenge_json"`
+	return s.store.ConsumeRecoveryChallenge(ctx, s.deploymentID, bundle.Challenge.ChallengeID, opID, row.Now)
 }
 
 // verifyRecoveryAdmission re-checks the durable recovery approval on every dispatch and crash recovery.
 // Unapproved or modified durable requests fail closed.
 func (s *Service) verifyRecoveryAdmission(ctx context.Context, key, opID string, caller preg.Management, input json.RawMessage) error {
-	rows, err := s.db.Query(ctx, `SELECT c.challenge_json
-		FROM recovery_challenges c
-		JOIN operations o ON o.deployment_id=c.deployment_id AND o.operation_id=c.consumed_by_operation_id
-		WHERE c.deployment_id=$1 AND o.operation_id=$2 AND o.operation_key=$3
-		  AND o.caller_msp_id=$4 AND o.caller_fingerprint=$5 AND c.consumed AND o.method='RecoverIdentity'`,
-		s.deploymentID, opID, key, caller.MSPID, caller.CertificateSHA256)
-	if err != nil {
-		return err
-	}
-	row, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[recoveryAdmissionRow])
-	if errors.Is(err, pgx.ErrNoRows) {
-		return preg.NewError(preg.ErrCodeRecoveryProofInvalid, "durable recovery approval unavailable")
-	}
+	scope := registrymodel.OperationScope{DeploymentID: s.deploymentID, Caller: caller, Key: key}
+	approval, err := s.store.RecoveryApproval(ctx, scope, opID)
 	if err != nil {
 		return err
 	}
 	var challenge protocol.RecoveryChallenge
-	if err := json.Unmarshal(row.ChallengeJSON, &challenge); err != nil {
+	if err := json.Unmarshal(approval, &challenge); err != nil {
 		return err
 	}
 	want, err := protocol.MarshalJCS(recoveryMutation(challenge))
@@ -536,4 +478,38 @@ func (s *Service) verifyRecoveryAdmission(ctx context.Context, key, opID string,
 		return preg.NewError(preg.ErrCodeRecoveryProofInvalid, "pending recovery differs from approved challenge")
 	}
 	return nil
+}
+
+// ValidateRecoveryAuthority ties the approved replacement identity to the
+// active registrar, account and domain qualification before reading its MSP CA.
+func ValidateRecoveryAuthority(ctx context.Context, caller preg.Management, bundle *protocol.RecoveryDualProofBundle,
+	domain preg.Domain, subject preg.Identity, cert preg.Certification, authorities CertAuthorityReader, now time.Time) error {
+	c := bundle.Challenge
+	if caller != domain.Registrar || c.NewManagementIdentity.MSPID != domain.ID+"Msp" {
+		return preg.NewError(preg.ErrCodeIdentityManagementForbidden, "current domain registrar required")
+	}
+	if subject.Domain != domain.ID || !preg.IsOrdinaryEntityKind(subject.Kind) ||
+		(subject.Status != preg.Active && subject.Status != preg.Suspended) || subject.Management != c.OldManagementIdentity ||
+		subject.AccountCommitment != c.AccountCommitment || subject.KeyVersion != c.ExpectedKeyVersion {
+		return preg.NewError(preg.ErrCodeRecoveryProofInvalid, "recovery approval does not match current ordinary identity")
+	}
+	if domain.Status != preg.Active || cert.Status != preg.Active || !cert.Interval.Current(now, preg.PeerTimeWindow+preg.ClockError) {
+		return preg.NewError(preg.ErrCodeRecoveryProofInvalid, "domain qualification inactive")
+	}
+	trusted, err := authorities.ManagementAuthorities(ctx, domain.ID)
+	if err != nil {
+		return err
+	}
+	if len(trusted) == 0 {
+		return preg.NewError(preg.ErrCodeStateUnavailable, "recovery MSP CA unavailable")
+	}
+	der, err := protocol.DecodeStrictBase64URL(bundle.NewManagementCertificateDER)
+	if err != nil {
+		return preg.WrapError(preg.ErrCodeRecoveryProofInvalid, "decode new management certificate", err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		return preg.WrapError(preg.ErrCodeRecoveryProofInvalid, "parse new management certificate", err)
+	}
+	return verifyAuthorizedMgmtCert(leaf, trusted)
 }

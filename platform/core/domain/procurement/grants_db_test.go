@@ -14,6 +14,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 
+	"grad/platform/adapter/fabricregistry"
+	"grad/platform/core/dao"
+	"grad/platform/core/domain/dispatch"
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/domain/wallet"
 	"grad/platform/core/ledger/fabric"
@@ -370,15 +373,17 @@ func TestGrantOperationsIssueDeliverChildAnchorAndDispatchTransitions(t *testing
 	seedBaseBlocks(t, ctx, fx, dbA, dbB, dbC)
 
 	// Verify SyncCertifications uses fabric.View.FirstVersionCommit cleanly.
-	syncedA, err := SyncCertifications(ctx, dbA, fx.dep, "A", fx.certs, now)
+	syncedA, err := domreg.SyncCertifications(ctx, fabricregistry.NewGrantLedger(dbA, fx.dep), domreg.NewDeliveryService(dao.NewRegistryStore(dbA), fx.dep.DeploymentID), fx.dep, "A", fx.certs, now)
 	require.NoError(t, err)
 	require.Len(t, syncedA, 3)
 
-	mgmtC := domreg.NewService(dbC, fx.dep.DeploymentID, fx.dep.Bootstrap.Root.Management, nil)
-	gC, err := NewGrantOperations(GrantOperationsConfig{
+	mgmtC := domreg.NewService(dao.NewRegistryStore(dbC), fx.dep.DeploymentID, fx.dep.Bootstrap.Root.Management, nil)
+	gC, err := domreg.NewGrantOperations(domreg.GrantOperationsConfig{
 		Deployment:     fx.dep,
 		DomainID:       "C",
-		DB:             dbC,
+		Store:          dao.NewGrantStore(dbC, fx.dep.DeploymentID, "C"),
+		Ledger:         fabricregistry.NewGrantLedger(dbC, fx.dep),
+		Delivery:       domreg.NewDeliveryService(dao.NewRegistryStore(dbC), fx.dep.DeploymentID),
 		Management:     mgmtC,
 		Certifications: fx.certs,
 		Now:            clock,
@@ -386,11 +391,13 @@ func TestGrantOperationsIssueDeliverChildAnchorAndDispatchTransitions(t *testing
 	})
 	require.NoError(t, err)
 
-	mgmtA := domreg.NewService(dbA, fx.dep.DeploymentID, fx.dep.Bootstrap.Root.Management, nil)
-	gA, err := NewGrantOperations(GrantOperationsConfig{
+	mgmtA := domreg.NewService(dao.NewRegistryStore(dbA), fx.dep.DeploymentID, fx.dep.Bootstrap.Root.Management, nil)
+	gA, err := domreg.NewGrantOperations(domreg.GrantOperationsConfig{
 		Deployment:     fx.dep,
 		DomainID:       "A",
-		DB:             dbA,
+		Store:          dao.NewGrantStore(dbA, fx.dep.DeploymentID, "A"),
+		Ledger:         fabricregistry.NewGrantLedger(dbA, fx.dep),
+		Delivery:       domreg.NewDeliveryService(dao.NewRegistryStore(dbA), fx.dep.DeploymentID),
 		Management:     mgmtA,
 		Certifications: fx.certs,
 		Now:            clock,
@@ -438,7 +445,7 @@ func TestGrantOperationsIssueDeliverChildAnchorAndDispatchTransitions(t *testing
 	require.True(t, preg.HasCode(err, preg.ErrCodeMaterialNotSynced), "%v", err)
 	require.Nil(t, delivery)
 
-	g0Anchor := LedgerGrant(parsed)
+	g0Anchor := domreg.BuildChainGrant(parsed.Claims.DeploymentID, parsed.Claims, parsed.Digest, "")
 	g0Anchor.Version = preg.Version{Status: preg.Active, Revision: 1}
 	applyTestBlock(t, ctx, dbC, fx.dep.DeploymentID, point.Number, point.Hash, fx.dep.InitBlock.Hash, txID, map[string]any{preg.Key("grant", g0Anchor.ID): g0Anchor})
 	applyTestBlock(t, ctx, dbB, fx.dep.DeploymentID, point.Number, point.Hash, fx.dep.InitBlock.Hash, txID, map[string]any{preg.Key("grant", g0Anchor.ID): g0Anchor})
@@ -491,6 +498,7 @@ func TestGrantOperationsIssueDeliverChildAnchorAndDispatchTransitions(t *testing
 		var signed wallet.AnchorChildGrantRequest
 		w, err := wallet.NewWalletContext(wallet.WalletConfig{
 			DeploymentID: fx.dep.DeploymentID,
+			ActionRepo:   dao.NewMemoryActionRepository(fx.dep.DeploymentID, clock),
 			Now:          clock,
 			AnchorChildFunc: func(_ context.Context, req wallet.AnchorChildGrantRequest) (*wallet.AnchorChildGrantResult, error) {
 				signed = req
@@ -522,7 +530,7 @@ func TestGrantOperationsIssueDeliverChildAnchorAndDispatchTransitions(t *testing
 
 	g1Parsed, err := protocol.ParseAndVerifyGrant(signedG1.RawGrantJWS, &fx.actors["U"].Signer.PrivateKey.PublicKey, fx.actors["U"].Signer.KeyID)
 	require.NoError(t, err)
-	g1Anchor := LedgerGrant(g1Parsed)
+	g1Anchor := domreg.BuildChainGrant(g1Parsed.Claims.DeploymentID, g1Parsed.Claims, g1Parsed.Digest, "")
 	g1Anchor.Version = preg.Version{Status: preg.Active, Revision: 1}
 	g1Tx := preg.Digest([]byte("g1-tx"))
 	g1Point := fabric.Point{Number: 4, Hash: preg.Digest([]byte("g1-blk"))}
@@ -545,7 +553,7 @@ func TestGrantOperationsIssueDeliverChildAnchorAndDispatchTransitions(t *testing
 	require.NoError(t, err)
 	g2Parsed, err := protocol.ParseAndVerifyGrant(signedG2.RawGrantJWS, &fx.actors["A1"].Signer.PrivateKey.PublicKey, fx.actors["A1"].Signer.KeyID)
 	require.NoError(t, err)
-	g2Anchor := LedgerGrant(g2Parsed)
+	g2Anchor := domreg.BuildChainGrant(g2Parsed.Claims.DeploymentID, g2Parsed.Claims, g2Parsed.Digest, "")
 	g2Anchor.Version = preg.Version{Status: preg.Active, Revision: 1}
 	g2Tx := preg.Digest([]byte("g2-tx"))
 	g2Point := fabric.Point{Number: 5, Hash: preg.Digest([]byte("g2-blk"))}
@@ -559,11 +567,13 @@ func TestGrantOperationsIssueDeliverChildAnchorAndDispatchTransitions(t *testing
 	require.NotNil(t, g2Delivery)
 
 	// Domain B DispatchService accepts G2 delivery, replays idempotently, and rejects mismatched bindings.
-	mgmtB := domreg.NewService(dbB, fx.dep.DeploymentID, fx.dep.Bootstrap.Root.Management, nil)
-	gB, err := NewGrantOperations(GrantOperationsConfig{
+	mgmtB := domreg.NewService(dao.NewRegistryStore(dbB), fx.dep.DeploymentID, fx.dep.Bootstrap.Root.Management, nil)
+	gB, err := domreg.NewGrantOperations(domreg.GrantOperationsConfig{
 		Deployment:     fx.dep,
 		DomainID:       "B",
-		DB:             dbB,
+		Store:          dao.NewGrantStore(dbB, fx.dep.DeploymentID, "B"),
+		Ledger:         fabricregistry.NewGrantLedger(dbB, fx.dep),
+		Delivery:       domreg.NewDeliveryService(dao.NewRegistryStore(dbB), fx.dep.DeploymentID),
 		Management:     mgmtB,
 		Certifications: fx.certs,
 		Now:            clock,
@@ -572,7 +582,7 @@ func TestGrantOperationsIssueDeliverChildAnchorAndDispatchTransitions(t *testing
 	require.NoError(t, err)
 	walletB, err := wallet.NewWalletContext(wallet.WalletConfig{
 		DeploymentID: fx.dep.DeploymentID,
-		DB:           dbB,
+		ActionRepo:   dao.NewPostgresActionRepository(dbB, fx.dep.DeploymentID, clock),
 		Now:          clock,
 		Audience:     DefaultAudience,
 		SupplierID:   DefaultSupplierID,
@@ -582,8 +592,8 @@ func TestGrantOperationsIssueDeliverChildAnchorAndDispatchTransitions(t *testing
 	require.NoError(t, err)
 	require.NoError(t, walletB.RegisterActor(fx.actors["B1"].Signer))
 
-	dispatchSvc, err := NewDispatchService(DispatchConfig{
-		DB:          dbB,
+	dispatchSvc, err := dispatch.NewDispatchService(dispatch.DispatchConfig{
+		Store:       dao.NewDispatchStore(dbB, fx.dep.DeploymentID),
 		Deployment:  fx.dep,
 		DomainID:    "B",
 		DelegateDID: fx.actors["A1"].Signer.DID,
@@ -649,9 +659,9 @@ func TestDispatchPendingRunsRotateAcrossRestart(t *testing.T) {
 			DispatchStatusView{Status: RunPending}, scheduled)
 		require.NoError(t, err)
 	}
-	newWorker := func() *DispatchService {
-		svc, err := NewDispatchService(DispatchConfig{
-			DB:         db,
+	newWorker := func() *dispatch.DispatchService {
+		svc, err := dispatch.NewDispatchService(dispatch.DispatchConfig{
+			Store:      dao.NewDispatchStore(db, deployment),
 			Deployment: &fabric.Deployment{DeploymentID: deployment},
 			DomainID:   "B",
 		})

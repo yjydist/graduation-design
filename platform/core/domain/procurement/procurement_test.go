@@ -8,7 +8,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"grad/platform/core/domain/auth"
 	domreg "grad/platform/core/domain/registry"
+	"grad/platform/internal/workbenchmodel"
 	"grad/protocol"
 	preg "grad/protocol/registry"
 )
@@ -45,7 +47,7 @@ func TestBoundedTracePreservesBusinessReferences(t *testing.T) {
 		},
 	} {
 		t.Run(tc.tool, func(t *testing.T) {
-			trace := BoundedTrace(ToolTrace{
+			trace := workbenchmodel.BoundedTrace(ToolTrace{
 				ToolName:  tc.tool,
 				Step:      2,
 				Output:    tc.output,
@@ -131,25 +133,25 @@ func TestDraftValidateAndTaskSpec(t *testing.T) {
 
 func TestSessionHelpersAndCSRF(t *testing.T) {
 	t.Parallel()
-	require.True(t, ValidUsername("buyer_1.demo-a"))
-	require.False(t, ValidUsername(""))
-	require.False(t, ValidUsername("bad user"))
-	require.True(t, ValidPassword("secret"))
-	require.False(t, ValidPassword(""))
-	require.False(t, ValidPassword(strings.Repeat("x", 73)))
+	require.True(t, auth.ValidUsername("buyer_1.demo-a"))
+	require.False(t, auth.ValidUsername(""))
+	require.False(t, auth.ValidUsername("bad user"))
+	require.True(t, auth.ValidPassword("secret"))
+	require.False(t, auth.ValidPassword(""))
+	require.False(t, auth.ValidPassword(strings.Repeat("x", 73)))
 
 	mgmtA := preg.Management{MSPID: "AMsp", CertificateSHA256: strings.Repeat("a", 64)}
 	mgmtC := preg.Management{MSPID: "CMsp", CertificateSHA256: strings.Repeat("c", 64)}
-	require.True(t, ValidPrincipal(Principal{DomainID: "A", SubjectID: "did:web:a.local:u", Role: RoleBuyer, Management: mgmtA}, "A"))
-	require.False(t, ValidPrincipal(Principal{DomainID: "C", SubjectID: "did:web:c.local:u", Role: RoleBuyer, Management: mgmtC}, "C"))
-	require.True(t, ValidPrincipal(Principal{DomainID: "C", SubjectID: "did:web:c.local", Role: RoleAuditor, Management: mgmtC}, "C"))
-	require.False(t, ValidPrincipal(Principal{DomainID: "A", SubjectID: "did:web:a.local", Role: RoleAuditor, Management: mgmtA}, "A"))
+	require.True(t, auth.ValidPrincipal(auth.Principal{DomainID: "A", SubjectID: "did:web:a.local:u", Role: auth.RoleBuyer, Management: mgmtA}, "A"))
+	require.False(t, auth.ValidPrincipal(auth.Principal{DomainID: "C", SubjectID: "did:web:c.local:u", Role: auth.RoleBuyer, Management: mgmtC}, "C"))
+	require.True(t, auth.ValidPrincipal(auth.Principal{DomainID: "C", SubjectID: "did:web:c.local", Role: auth.RoleAuditor, Management: mgmtC}, "C"))
+	require.False(t, auth.ValidPrincipal(auth.Principal{DomainID: "A", SubjectID: "did:web:a.local", Role: auth.RoleAuditor, Management: mgmtA}, "A"))
 
 	tok := strings.Repeat("A", 43)
-	csrf := CSRFToken(tok)
-	require.True(t, VerifyCSRF(tok, csrf))
-	require.False(t, VerifyCSRF(tok, csrf+"x"))
-	view := BuildSessionView(Principal{DomainID: "A", SubjectID: "did:web:a.local:u", Role: RoleBuyer, Management: mgmtA}, tok)
+	csrf := auth.CSRFToken(tok)
+	require.True(t, auth.VerifyCSRF(tok, csrf))
+	require.False(t, auth.VerifyCSRF(tok, csrf+"x"))
+	view := auth.BuildSessionView(auth.Principal{DomainID: "A", SubjectID: "did:web:a.local:u", Role: auth.RoleBuyer, Management: mgmtA}, tok)
 	require.Equal(t, []string{"procure"}, view.Actions)
 	require.Equal(t, csrf, view.CSRFToken)
 }

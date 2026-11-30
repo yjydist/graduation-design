@@ -17,7 +17,7 @@ import (
 )
 
 func TestBrowserOpenAPIAndErrorEnvelope(t *testing.T) {
-	server := &Server{}
+	server := newServer(Config{})
 	handler := server.Handler()
 	doc := httptest.NewRecorder()
 	handler.ServeHTTP(doc, httptest.NewRequest(http.MethodGet, apiPrefix+"/openapi.json", nil))
@@ -56,7 +56,7 @@ func TestBrowserOpenAPIAndErrorEnvelope(t *testing.T) {
 		status                                int
 		allow                                 string
 	}{
-		{http.MethodGet, "/missing", "", "", "ROUTE_NOT_FOUND", http.StatusNotFound, ""},
+		{http.MethodGet, "/missing", "", "", "NOT_FOUND", http.StatusNotFound, ""},
 		{http.MethodDelete, "/session", "", "", "METHOD_NOT_ALLOWED", http.StatusMethodNotAllowed, "GET, HEAD"},
 		{http.MethodGet, "/session", "", "", "SESSION_REQUIRED", http.StatusUnauthorized, ""},
 		{http.MethodPost, "/session/login", `{}`, "text/plain", "UNSUPPORTED_MEDIA_TYPE", http.StatusUnsupportedMediaType, ""},
@@ -93,10 +93,10 @@ func TestNewServerValidation(t *testing.T) {
 
 func TestLoginCrossSiteAndReadiness(t *testing.T) {
 	readyErr := errors.New("peer down")
-	server := &Server{cfg: Config{
+	server := newServer(Config{
 		DomainID: "A",
 		Ready:    func(context.Context) error { return readyErr },
-	}}
+	})
 	h := server.Handler()
 
 	req := httptest.NewRequest(http.MethodPost, apiPrefix+"/session/login", strings.NewReader(`{"username":"admin","password":"example-password"}`))

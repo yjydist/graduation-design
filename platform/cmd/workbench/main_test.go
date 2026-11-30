@@ -154,6 +154,26 @@ func TestServeWorkbenchMTLSGuards(t *testing.T) {
 	}
 }
 
+func TestServeWorkbenchReportsBothListenerFailures(t *testing.T) {
+	t.Parallel()
+
+	browser, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = browser.Close() })
+	internal, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = internal.Close() })
+
+	handler := http.NewServeMux()
+	err = serveWorkbench(t.Context(), &bootstrap.Workbench{
+		Browser: handler, BrowserAddr: browser.Addr().String(),
+		Internal: handler, InternalAddr: internal.Addr().String(),
+		InternalTLS: &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert},
+	})
+	require.ErrorContains(t, err, "browser listener")
+	require.ErrorContains(t, err, "internal listener")
+}
+
 func newTestMTLSConfigs(t *testing.T) (*tls.Config, *tls.Config) {
 	t.Helper()
 	now := time.Now().UTC()

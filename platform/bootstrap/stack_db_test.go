@@ -16,11 +16,15 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"grad/platform/core/dao"
 	domgw "grad/platform/core/domain/gateway"
 	"grad/platform/core/domain/policy"
 	"grad/platform/core/domain/wallet"
 	"grad/platform/core/ledger"
 	"grad/platform/internal/testutil"
+	"grad/platform/internal/testutil/fabricfixture"
+	"grad/platform/internal/walletmodel"
+	"grad/platform/seed"
 	"grad/protocol"
 )
 
@@ -50,14 +54,14 @@ func TestCentralStackEndToEndQuoteOrderResponseLossAndReconcile(t *testing.T) {
 	defer cancel()
 
 	db := testutil.OpenMigratedPool(t)
-	inst, dep := newOfflineInstanceAndDeployment(t)
+	inst, dep := fabricfixture.NewOfflineInstance(t)
 
-	f, err := PrepareFixtures(inst, dep, nil)
+	f, err := seed.PrepareFixtures(inst, dep, nil)
 	require.NoError(t, err)
 
 	// 1. Sync domain certifications and grant delivery packages into PostgreSQL outbox/receipt tables.
-	report := &SeedReport{fixtureBody: f, Scope: "db-test"}
-	require.NoError(t, SyncSeedDeliveries(ctx, inst, db, dep, report))
+	report := &seed.SeedReport{Fixtures: f, Scope: "db-test"}
+	require.NoError(t, seed.SyncSeedDeliveries(ctx, inst, db, dep, report))
 
 	var receiptCount int
 	require.NoError(t, db.QueryRow(ctx, `SELECT count(*) FROM wallet_receipts WHERE deployment_id=$1`, dep.DeploymentID).Scan(&receiptCount))
@@ -106,7 +110,7 @@ func TestCentralStackEndToEndQuoteOrderResponseLossAndReconcile(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, "ALLOW", rpOrder.Decision, "error=%s %s", rpOrder.ErrorCode, rpOrder.ErrorMessage)
-	assert.Equal(t, wallet.ActionStatusCompleted, rpOrder.ActionStatus)
+	assert.Equal(t, walletmodel.ActionStatusCompleted, rpOrder.ActionStatus)
 	assert.NotEmpty(t, rpOrder.OrderID)
 
 	// 5. Response-loss simulation on order.create followed by full C audit + outbox delivery + receipt reconciliation.
@@ -150,7 +154,7 @@ func TestCentralStackEndToEndQuoteOrderResponseLossAndReconcile(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "UNKNOWN", lostOrder.Decision)
-	assert.Equal(t, wallet.ActionStatusOutcomeUnknown, lostOrder.ActionStatus)
+	assert.Equal(t, walletmodel.ActionStatusOutcomeUnknown, lostOrder.ActionStatus)
 	assert.Empty(t, lostOrder.OrderID)
 
 	// Reconcile the lost order: stop send (sendRevision=2) -> register case (B_RECOVERY) ->
@@ -162,7 +166,7 @@ func TestCentralStackEndToEndQuoteOrderResponseLossAndReconcile(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, "CREATED", reconciled.Outcome, "error=%s %s", reconciled.ErrorCode, reconciled.ErrorMessage)
-	assert.Equal(t, wallet.ActionStatusReconciled, reconciled.ActionStatus)
+	assert.Equal(t, walletmodel.ActionStatusReconciled, reconciled.ActionStatus)
 	assert.Equal(t, int64(2), reconciled.SendRevision)
 	assert.NotEmpty(t, reconciled.OrderID)
 	assert.NotEmpty(t, reconciled.CreationDecisionID)
@@ -184,9 +188,9 @@ func TestCentralStackEndToEndQuoteOrderResponseLossAndReconcile(t *testing.T) {
 	).Scan(&receiptOutcome))
 	assert.Equal(t, "CREATED", receiptOutcome)
 
-	act, err := lossWallet.GetClientActionByKey(ctx, f.Identities["B1"].ID, f.RPTask.ID, protocol.ActionOrderCreate, "rp-order-loss-01")
+	act, err := dao.NewPostgresActionRepository(db, dep.DeploymentID, nil).GetClientActionByKey(ctx, f.Identities["B1"].ID, f.RPTask.ID, protocol.ActionOrderCreate, "rp-order-loss-01")
 	require.NoError(t, err)
-	assert.Equal(t, wallet.ActionStatusReconciled, act.Status)
+	assert.Equal(t, walletmodel.ActionStatusReconciled, act.Status)
 	assert.Equal(t, "CREATED", act.Outcome)
 	assert.Equal(t, reconciled.OrderID, act.OrderID)
 
@@ -212,6 +216,6 @@ func TestCentralStackEndToEndQuoteOrderResponseLossAndReconcile(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, "ALLOW", bmOrder.Decision, "error=%s %s", bmOrder.ErrorCode, bmOrder.ErrorMessage)
-	assert.Equal(t, wallet.ActionStatusCompleted, bmOrder.ActionStatus)
+	assert.Equal(t, walletmodel.ActionStatusCompleted, bmOrder.ActionStatus)
 	assert.NotEmpty(t, bmOrder.OrderID)
 }

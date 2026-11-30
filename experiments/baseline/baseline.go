@@ -29,6 +29,7 @@ import (
 	"grad/platform/core/ledger"
 	"grad/platform/core/ledger/central"
 	"grad/platform/core/ledger/fabric"
+	platformseed "grad/platform/seed"
 	apigw "grad/platform/service/api/gateway"
 	"grad/protocol"
 	"grad/protocol/registry"
@@ -71,7 +72,7 @@ type baselineRun struct {
 	i        *fabric.Instance
 	dir      string
 	d        *fabric.Deployment
-	f        *bootstrap.Fixtures
+	f        *platformseed.Fixtures
 	db, c0db *pgxpool.Pool
 	c0       *central.Source
 	resolver protocol.DIDResolver
@@ -277,7 +278,7 @@ func (r *baselineRun) prepare(ctx context.Context) error {
 		return err
 	}
 
-	d, err := bootstrap.DeployInstance(ctx, i, false)
+	d, err := platformseed.DeployInstance(ctx, i, false)
 	if err != nil {
 		return err
 	}
@@ -311,11 +312,11 @@ func (r *baselineRun) prepare(ctx context.Context) error {
 	}()
 
 	setup := baselineProcurement(d.DeploymentID, r.inputs)
-	report, err := bootstrap.SeedProcurement(ctx, i, db, d, setup)
+	report, err := platformseed.SeedProcurement(ctx, i, db, d, setup)
 	if err != nil {
 		return err
 	}
-	r.f = report.Fixtures()
+	r.f = report.Fixtures
 	centralInput, err := prepareRegistration(r.dir, d, report, setup)
 	if err != nil {
 		return err
@@ -363,7 +364,7 @@ func (r *baselineRun) prepare(ctx context.Context) error {
 	if err = bootstrap.PrepareGatewayDatabase(ctx, db, d.DeploymentID, r.inputs.Fixture.Supplier); err != nil {
 		return err
 	}
-	if err = bootstrap.SyncSeedDeliveries(ctx, i, c0db, d, report); err != nil {
+	if err = platformseed.SyncSeedDeliveries(ctx, i, c0db, d, report); err != nil {
 		return err
 	}
 	e.Manifest["configurations"] = []any{}
@@ -388,7 +389,7 @@ func (r *baselineRun) claimInstance() error {
 	if err != nil {
 		return err
 	}
-	inst, err := bootstrap.OpenInstance(dir)
+	inst, err := platformseed.OpenInstance(dir)
 	if err != nil {
 		return err
 	}
@@ -439,7 +440,7 @@ func (r *baselineRun) configuration(ctx context.Context, name string) error {
 		Store:          dao.NewGatewayRepository(db, r.d.DeploymentID),
 		ReceiptStore:   dao.NewGatewayReceipts(db),
 		State:          src,
-		CertChecker:    domreg.NewDeliveryService(db, r.d.DeploymentID),
+		CertChecker:    domreg.NewDeliveryService(dao.NewRegistryStore(db), r.d.DeploymentID),
 		DIDs:           r.resolver,
 		Policy:         bundle,
 		SignatureCache: cache,

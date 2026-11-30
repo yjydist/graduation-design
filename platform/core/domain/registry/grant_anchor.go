@@ -5,11 +5,8 @@ import (
 	"crypto/ecdsa"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"time"
-
-	"github.com/jackc/pgx/v5/pgxpool"
 
 	"grad/platform/core/ledger/fabric"
 	"grad/protocol"
@@ -29,9 +26,6 @@ type IssuerDeliveryMaterial struct {
 // GrantAnchorConfig configures GrantAnchorService for anchoring delegated and replacement
 // grants on Fabric and synchronizing controlled outbox/receipt deliveries.
 type GrantAnchorConfig struct {
-	Instance        *fabric.Instance
-	DB              *pgxpool.Pool
-	Deployment      *fabric.Deployment
 	DeploymentID    string
 	RootPublicKey   *ecdsa.PublicKey
 	WriteOperation  func(ctx context.Context, key, role, method string, raw []byte) (*fabric.Operation, error)
@@ -87,43 +81,13 @@ type GrantAnchorService struct {
 }
 
 // NewGrantAnchorService validates cfg and constructs a GrantAnchorService.
-// When Instance, DB, and Deployment are supplied, missing journal, endorser, root key,
-// and DeliveryService bindings default to the standard Fabric journal and PostgreSQL store.
 func NewGrantAnchorService(cfg GrantAnchorConfig) (*GrantAnchorService, error) {
 	depID := strings.TrimSpace(cfg.DeploymentID)
-	if depID == "" && cfg.Deployment != nil {
-		depID = strings.TrimSpace(cfg.Deployment.DeploymentID)
-	}
 	if depID == "" {
 		return nil, errors.New("registry: deploymentId is required for GrantAnchorService")
 	}
-
-	rootPub := cfg.RootPublicKey
-	if rootPub == nil && cfg.Deployment != nil && strings.TrimSpace(cfg.Deployment.Bootstrap.Root.PublicKey) != "" {
-		var err error
-		rootPub, err = protocol.ParseAppPublicKey(cfg.Deployment.Bootstrap.Root.PublicKey)
-		if err != nil {
-			return nil, fmt.Errorf("registry: parse root public key: %w", err)
-		}
-	}
-
-	writeOp := cfg.WriteOperation
-	if writeOp == nil && cfg.Instance != nil && cfg.DB != nil {
-		journal := fabric.NewJournal(cfg.Instance, cfg.DB, depID)
-		writeOp = journal.Write
-	}
-	if writeOp == nil {
+	if cfg.WriteOperation == nil {
 		return nil, errors.New("registry: ledger journal writer is required for GrantAnchorService")
-	}
-
-	awaitEndorsers := cfg.AwaitEndorsers
-	if awaitEndorsers == nil && cfg.Instance != nil {
-		awaitEndorsers = cfg.Instance.AwaitEndorsers
-	}
-
-	deliver := cfg.Delivery
-	if deliver == nil && cfg.DB != nil {
-		deliver = NewDeliveryService(cfg.DB, depID)
 	}
 
 	nowFn := cfg.Now
@@ -133,10 +97,10 @@ func NewGrantAnchorService(cfg GrantAnchorConfig) (*GrantAnchorService, error) {
 
 	return &GrantAnchorService{
 		deploymentID:    depID,
-		rootPub:         rootPub,
-		writeOp:         writeOp,
-		awaitEndorsers:  awaitEndorsers,
-		deliver:         deliver,
+		rootPub:         cfg.RootPublicKey,
+		writeOp:         cfg.WriteOperation,
+		awaitEndorsers:  cfg.AwaitEndorsers,
+		deliver:         cfg.Delivery,
 		taskSpec:        cfg.TaskSpec,
 		snapshotBuilder: cfg.SnapshotBuilder,
 		resolveIssuer:   cfg.ResolveIssuer,

@@ -46,20 +46,20 @@ func newWalletMCPServer() *sdkmcp.Server {
 	return sdkmcp.NewServer(&sdkmcp.Implementation{Name: "grad-auth-wallet", Version: "v1.0.0"}, nil)
 }
 
-func addWalletTool[In, Out any](
+func addWalletTool[Schema, In, Out any](
 	srv *sdkmcp.Server,
 	tool sdkmcp.Tool,
 	run func(context.Context, In) (Out, error),
-	bound bool,
+	toInput func(Schema) In,
 ) {
-	sdkmcp.AddTool(srv, &tool, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in In) (*sdkmcp.CallToolResult, Out, error) {
-		out, err := run(ctx, in)
-		if !bound || err == nil {
+	sdkmcp.AddTool(srv, &tool, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in Schema) (*sdkmcp.CallToolResult, Out, error) {
+		out, err := run(ctx, toInput(in))
+		if err == nil {
 			return nil, out, err
 		}
 		code := registry.CodeOf(err)
 		if code == "" {
-			code = protocol.ErrCodeInvalidSchema
+			code = protocol.ErrCodeStateUnavailable
 		}
 		body, _ := json.Marshal(map[string]string{
 			"code":    code,
@@ -70,36 +70,45 @@ func addWalletTool[In, Out any](
 }
 
 // NewMCPServer registers the six grad-auth-v1 wallet tools over the official MCP Go SDK.
-func NewMCPServer(w *wallet.WalletContext) *sdkmcp.Server {
+func NewMCPServer(w *wallet.WalletContext) (*sdkmcp.Server, error) {
+	if w == nil {
+		return nil, errors.New("wallet context is required")
+	}
 	srv := newWalletMCPServer()
-	addWalletTool(srv, inspectWalletTool, w.InspectWallet, false)
-	addWalletTool(srv, delegateGrantTool, w.DelegateGrant, false)
-	addWalletTool(srv, replaceGrantTool, w.ReplaceGrant, false)
-	addWalletTool(srv, requestQuoteTool, w.RequestQuote, false)
-	addWalletTool(srv, createOrderTool, w.CreateOrder, false)
-	addWalletTool(srv, reconcileOrderTool, w.ReconcileOrder, false)
-	return srv
+	addWalletTool(srv, inspectWalletTool, w.InspectWallet, func(in inspectWalletInput) wallet.InspectWalletInput { return wallet.InspectWalletInput(in) })
+	addWalletTool(srv, delegateGrantTool, w.DelegateGrant, func(in delegateGrantInput) wallet.DelegateGrantInput { return wallet.DelegateGrantInput(in) })
+	addWalletTool(srv, replaceGrantTool, w.ReplaceGrant, func(in replaceGrantInput) wallet.ReplaceGrantInput { return wallet.ReplaceGrantInput(in) })
+	addWalletTool(srv, requestQuoteTool, w.RequestQuote, func(in requestQuoteInput) wallet.RequestQuoteInput { return wallet.RequestQuoteInput(in) })
+	addWalletTool(srv, createOrderTool, w.CreateOrder, func(in createOrderInput) wallet.CreateOrderInput { return wallet.CreateOrderInput(in) })
+	addWalletTool(srv, reconcileOrderTool, w.ReconcileOrder, func(in reconcileOrderInput) wallet.ReconcileOrderInput { return wallet.ReconcileOrderInput(in) })
+	return srv, nil
 }
 
 // NewBoundMCPServer registers the stage-restricted tool subset backed by ops with sanitized error envelopes.
 // StageDelegate exposes only inspect_wallet and delegate_grant;
 // StageExecute exposes only inspect_wallet, request_quote, create_order, and reconcile_order.
-func NewBoundMCPServer(ops *wallet.BoundOperations) *sdkmcp.Server {
+func NewBoundMCPServer(ops *wallet.BoundOperations) (*sdkmcp.Server, error) {
+	if ops == nil {
+		return nil, errors.New("bound wallet operations are required")
+	}
 	srv := newWalletMCPServer()
-	addWalletTool(srv, inspectWalletTool, ops.InspectWallet, true)
+	addWalletTool(srv, inspectWalletTool, ops.InspectWallet, func(in inspectWalletInput) wallet.InspectWalletInput { return wallet.InspectWalletInput(in) })
 	switch ops.Scope().Stage {
 	case wallet.StageDelegate:
-		addWalletTool(srv, delegateGrantTool, ops.DelegateGrant, true)
+		addWalletTool(srv, delegateGrantTool, ops.DelegateGrant, func(in delegateGrantInput) wallet.DelegateGrantInput { return wallet.DelegateGrantInput(in) })
 	case wallet.StageExecute:
-		addWalletTool(srv, requestQuoteTool, ops.RequestQuote, true)
-		addWalletTool(srv, createOrderTool, ops.CreateOrder, true)
-		addWalletTool(srv, reconcileOrderTool, ops.ReconcileOrder, true)
+		addWalletTool(srv, requestQuoteTool, ops.RequestQuote, func(in requestQuoteInput) wallet.RequestQuoteInput { return wallet.RequestQuoteInput(in) })
+		addWalletTool(srv, createOrderTool, ops.CreateOrder, func(in createOrderInput) wallet.CreateOrderInput { return wallet.CreateOrderInput(in) })
+		addWalletTool(srv, reconcileOrderTool, ops.ReconcileOrder, func(in reconcileOrderInput) wallet.ReconcileOrderInput { return wallet.ReconcileOrderInput(in) })
+	default:
+		return nil, fmt.Errorf("unsupported wallet execution stage %q", ops.Scope().Stage)
 	}
-	return srv
+	return srv, nil
 }
 
 // RunMCPServer runs srv over StdioTransport when in and out are both nil,
-// or over IOTransport bound to in/out for deterministic stdio and pipe transport.
+// or over IOTransport bound to in/out. The session owns any closable input stream
+// so shutdown can interrupt a pending read.
 func RunMCPServer(ctx context.Context, srv *sdkmcp.Server, in io.Reader, out io.Writer) error {
 	if srv == nil {
 		return fmt.Errorf("mcp server is required")
@@ -113,8 +122,12 @@ func RunMCPServer(ctx context.Context, srv *sdkmcp.Server, in io.Reader, out io.
 	if out == nil {
 		out = os.Stdout
 	}
+	reader, ok := in.(io.ReadCloser)
+	if !ok {
+		reader = io.NopCloser(in)
+	}
 	return srv.Run(ctx, &sdkmcp.IOTransport{
-		Reader: io.NopCloser(in),
+		Reader: reader,
 		Writer: nopWriteCloser{Writer: out},
 	})
 }

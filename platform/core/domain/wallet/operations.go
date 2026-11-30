@@ -5,20 +5,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"slices"
 	"strings"
 
-	"grad/platform/internal/httpx"
+	"grad/platform/internal/walletmodel"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
 
 // InspectWalletInput filters wallet metadata returned to a caller without exposing private keys or salts.
 type InspectWalletInput struct {
-	Actor             string `json:"actor" jsonschema:"Logical actor name such as A1 or B1 whose wallet grants and intent actions should be inspected."`
-	TaskID            string `json:"taskId,omitempty" jsonschema:"Optional task ID filter."`
-	AuthorizationMode string `json:"authorizationMode,omitempty" jsonschema:"Optional authorization mode filter (RESOURCE_PREAUTHORIZED or BUYER_MANDATE)."`
+	Actor             string `json:"actor"`
+	TaskID            string `json:"taskId,omitempty"`
+	AuthorizationMode string `json:"authorizationMode,omitempty"`
 }
 
 // InspectWalletOutput exposes safe actor identity metadata, active grants, quotes, orders, and persisted client actions.
@@ -36,16 +35,16 @@ type InspectWalletOutput struct {
 
 // DelegateGrantInput describes child grant creation (for example A1 issuing G2 to B1).
 type DelegateGrantInput struct {
-	IssuerActor       string `json:"issuerActor" jsonschema:"Actor issuing the child grant, for example A1."`
-	SubjectActor      string `json:"subjectActor,omitempty" jsonschema:"Logical recipient actor name (for example B1) if subjectDid is omitted."`
-	SubjectDID        string `json:"subjectDid,omitempty" jsonschema:"Recipient DID (grantee). Resolved from subjectActor if omitted."`
-	ParentGrantID     string `json:"parentGrantId" jsonschema:"Parent grant ID held by issuerActor (for example G1)."`
-	GrantID           string `json:"grantId,omitempty" jsonschema:"Child grant ID to issue; auto-generated if omitted."`
-	TaskID            string `json:"taskId,omitempty" jsonschema:"Task ID bound to this delegation; defaults to parent grant taskId."`
-	AuthorizationMode string `json:"authorizationMode,omitempty" jsonschema:"Authorization mode; defaults to parent grant mode."`
-	MaxAmountMinor    int64  `json:"maxAmountMinor" jsonschema:"Narrowed minor currency ceiling for the child grant."`
-	RemainingDepth    int    `json:"remainingDepth" jsonschema:"Remaining delegation depth (must be strictly less than parent remainingDepth)."`
-	ExpiresInSeconds  int64  `json:"expiresInSeconds,omitempty" jsonschema:"Optional lifetime in seconds clamped to parent exp."`
+	IssuerActor       string `json:"issuerActor"`
+	SubjectActor      string `json:"subjectActor,omitempty"`
+	SubjectDID        string `json:"subjectDid,omitempty"`
+	ParentGrantID     string `json:"parentGrantId"`
+	GrantID           string `json:"grantId,omitempty"`
+	TaskID            string `json:"taskId,omitempty"`
+	AuthorizationMode string `json:"authorizationMode,omitempty"`
+	MaxAmountMinor    int64  `json:"maxAmountMinor"`
+	RemainingDepth    int    `json:"remainingDepth"`
+	ExpiresInSeconds  int64  `json:"expiresInSeconds,omitempty"`
 }
 
 // DelegateGrantOutput returns sanitized metadata for the newly issued child grant.
@@ -57,15 +56,15 @@ type DelegateGrantOutput struct {
 
 // ReplaceGrantInput atomically revokes an old child grant and issues a narrowed replacement to a new delegate.
 type ReplaceGrantInput struct {
-	IssuerActor      string `json:"issuerActor" jsonschema:"Actor revoking and replacing the old child grant, for example A1."`
-	OldGrantID       string `json:"oldGrantId" jsonschema:"Existing child grant ID to atomically revoke and replace (for example G2 issued to B1)."`
-	NewSubjectActor  string `json:"newSubjectActor,omitempty" jsonschema:"New logical recipient actor (for example B2) if newSubjectDid is omitted."`
-	NewSubjectDID    string `json:"newSubjectDid,omitempty" jsonschema:"New recipient DID (grantee). Resolved from newSubjectActor if omitted."`
-	NewGrantID       string `json:"newGrantId,omitempty" jsonschema:"Replacement child grant ID; auto-generated if omitted."`
-	MaxAmountMinor   int64  `json:"maxAmountMinor,omitempty" jsonschema:"Narrowed minor currency ceiling for the replacement grant; defaults to parent ceiling clamped to old grant."`
-	RemainingDepth   int    `json:"remainingDepth" jsonschema:"Remaining delegation depth (must be strictly less than parent remainingDepth)."`
-	ExpiresInSeconds int64  `json:"expiresInSeconds,omitempty" jsonschema:"Optional lifetime in seconds clamped to parent exp."`
-	Reason           string `json:"reason,omitempty" jsonschema:"Optional replacement reason."`
+	IssuerActor      string `json:"issuerActor"`
+	OldGrantID       string `json:"oldGrantId"`
+	NewSubjectActor  string `json:"newSubjectActor,omitempty"`
+	NewSubjectDID    string `json:"newSubjectDid,omitempty"`
+	NewGrantID       string `json:"newGrantId,omitempty"`
+	MaxAmountMinor   int64  `json:"maxAmountMinor"`
+	RemainingDepth   int    `json:"remainingDepth"`
+	ExpiresInSeconds int64  `json:"expiresInSeconds,omitempty"`
+	Reason           string `json:"reason,omitempty"`
 }
 
 // ReplaceGrantOutput returns sanitized metadata for the revoked grant ID and newly delivered replacement grant.
@@ -78,20 +77,20 @@ type ReplaceGrantOutput struct {
 
 // RequestQuoteInput triggers quote.read against supplier gateway C using the actor's active wallet grant.
 type RequestQuoteInput struct {
-	Actor             string  `json:"actor" jsonschema:"Acting wallet agent (for example B1)."`
-	GrantID           string  `json:"grantId,omitempty" jsonschema:"Optional explicit grant ID held by actor; automatically selects matching leaf grant when omitted."`
-	TaskID            string  `json:"taskId" jsonschema:"Target procurement task ID."`
-	AuthorizationMode string  `json:"authorizationMode" jsonschema:"RESOURCE_PREAUTHORIZED or BUYER_MANDATE."`
-	ProductID         string  `json:"productId" jsonschema:"Product identifier such as urn:grad:product:P1."`
-	Quantity          int64   `json:"quantity" jsonschema:"Requested integer quantity >= 1."`
-	IdempotencyKey    string  `json:"idempotencyKey,omitempty" jsonschema:"Optional caller idempotency key; generated if empty."`
-	BlockHeight       *uint64 `json:"blockHeight,omitempty" jsonschema:"Optional Fabric block height pinned in the access request."`
+	Actor             string  `json:"actor"`
+	GrantID           string  `json:"grantId,omitempty"`
+	TaskID            string  `json:"taskId"`
+	AuthorizationMode string  `json:"authorizationMode"`
+	ProductID         string  `json:"productId"`
+	Quantity          int64   `json:"quantity"`
+	IdempotencyKey    string  `json:"idempotencyKey,omitempty"`
+	BlockHeight       *uint64 `json:"blockHeight,omitempty"`
 }
 
 // RequestQuoteOutput returns gateway quote.read decision details and quoted pricing.
 type RequestQuoteOutput struct {
-	Decision         string `json:"decision"`
-	StatusCode       int    `json:"statusCode"`
+	Decision string `json:"decision"`
+
 	DecisionID       string `json:"decisionId,omitempty"`
 	QuoteID          string `json:"quoteId,omitempty"`
 	TaskID           string `json:"taskId"`
@@ -107,23 +106,23 @@ type RequestQuoteOutput struct {
 
 // CreateOrderInput triggers order.create after persisting an intent lock into client_actions.
 type CreateOrderInput struct {
-	Actor             string  `json:"actor" jsonschema:"Acting wallet agent (for example B1)."`
-	GrantID           string  `json:"grantId,omitempty" jsonschema:"Optional explicit grant ID held by actor."`
-	TaskID            string  `json:"taskId" jsonschema:"Target procurement task ID."`
-	AuthorizationMode string  `json:"authorizationMode" jsonschema:"RESOURCE_PREAUTHORIZED or BUYER_MANDATE."`
-	QuoteID           string  `json:"quoteId" jsonschema:"Quote ID returned by request_quote."`
-	ProductID         string  `json:"productId,omitempty" jsonschema:"Product ID matching the quote; filled from cached quote if omitted."`
-	Quantity          int64   `json:"quantity,omitempty" jsonschema:"Quantity matching the quote; filled from cached quote if omitted."`
-	AmountMinor       int64   `json:"amountMinor" jsonschema:"Order amount in minor currency units presented for authorization and quote verification."`
-	Currency          string  `json:"currency,omitempty" jsonschema:"ISO currency code (defaults to CNY)."`
-	IdempotencyKey    string  `json:"idempotencyKey" jsonschema:"Deterministic caller idempotency key persisted in client_actions before gateway submission."`
-	BlockHeight       *uint64 `json:"blockHeight,omitempty" jsonschema:"Optional Fabric block height pinned in the access request."`
+	Actor             string  `json:"actor"`
+	GrantID           string  `json:"grantId,omitempty"`
+	TaskID            string  `json:"taskId"`
+	AuthorizationMode string  `json:"authorizationMode"`
+	QuoteID           string  `json:"quoteId"`
+	ProductID         string  `json:"productId,omitempty"`
+	Quantity          int64   `json:"quantity,omitempty"`
+	AmountMinor       int64   `json:"amountMinor"`
+	Currency          string  `json:"currency,omitempty"`
+	IdempotencyKey    string  `json:"idempotencyKey"`
+	BlockHeight       *uint64 `json:"blockHeight,omitempty"`
 }
 
 // CreateOrderOutput returns gateway order.create decision details plus intent lock tracking metadata.
 type CreateOrderOutput struct {
-	Decision         string `json:"decision"`
-	StatusCode       int    `json:"statusCode"`
+	Decision string `json:"decision"`
+
 	ActionID         string `json:"actionId,omitempty"`
 	ActionStatus     string `json:"actionStatus,omitempty"`
 	SendRevision     int64  `json:"sendRevision,omitempty"`
@@ -140,11 +139,11 @@ type CreateOrderOutput struct {
 
 // ReconcileOrderInput stops retrying an unknown order intent and reconciles its ground-truth outcome via C audit.
 type ReconcileOrderInput struct {
-	Actor          string `json:"actor" jsonschema:"Original acting wallet agent (for example B1) whose unknown order intent should be stopped and reconciled."`
-	TaskID         string `json:"taskId" jsonschema:"Procurement task ID."`
-	IdempotencyKey string `json:"idempotencyKey" jsonschema:"Original order idempotencyKey persisted in client_actions."`
-	CaseID         string `json:"caseId,omitempty" jsonschema:"Optional deterministic case ID."`
-	Action         string `json:"action,omitempty" jsonschema:"Action name (defaults to order.create)."`
+	Actor          string `json:"actor"`
+	TaskID         string `json:"taskId"`
+	IdempotencyKey string `json:"idempotencyKey"`
+	CaseID         string `json:"caseId,omitempty"`
+	Action         string `json:"action,omitempty"`
 }
 
 // ReconcileOrderOutput returns sanitized reconciliation outcome and historical audit result without exposing secrets.
@@ -226,7 +225,7 @@ func (w *WalletContext) InspectWallet(ctx context.Context, in InspectWalletInput
 	if err == nil && len(actions) > 0 {
 		out.ClientActions = make([]ClientActionView, len(actions))
 		for i, a := range actions {
-			out.ClientActions[i] = NewClientActionView(a)
+			out.ClientActions[i] = clientActionView(a)
 		}
 	}
 	return out, nil
@@ -354,8 +353,8 @@ func (w *WalletContext) ReplaceGrant(ctx context.Context, in ReplaceGrantInput) 
 	if in.IssuerActor == "" || in.OldGrantID == "" {
 		return ReplaceGrantOutput{}, errors.New("issuerActor and oldGrantId are required")
 	}
-	if in.RemainingDepth < 0 {
-		return ReplaceGrantOutput{}, errors.New("remainingDepth must be >= 0")
+	if in.MaxAmountMinor <= 0 || in.RemainingDepth < 0 {
+		return ReplaceGrantOutput{}, registry.NewError(protocol.ErrCodeInvalidSchema, "maxAmountMinor must be positive and remainingDepth must be nonnegative")
 	}
 
 	w.mu.Lock()
@@ -391,16 +390,12 @@ func (w *WalletContext) ReplaceGrant(ctx context.Context, in ReplaceGrantInput) 
 		w.mu.Unlock()
 		return ReplaceGrantOutput{}, err
 	}
-	maxAmt := in.MaxAmountMinor
-	if maxAmt <= 0 {
-		maxAmt = min(oldBundle.Claims.MaxAmountMinor, parent.Claims.MaxAmountMinor)
-	}
 	oldRev := oldBundle.Revision
 	if oldRev == 0 {
 		oldRev = 1
 	}
 	oldDigest := oldBundle.Digest
-	signed, err := w.signChildGrantLocked(issuer, parent, granteeSigner, subjectDID, in.NewGrantID, oldBundle.Claims.TaskID, oldBundle.Claims.AuthorizationMode, maxAmt, in.RemainingDepth, in.ExpiresInSeconds)
+	signed, err := w.signChildGrantLocked(issuer, parent, granteeSigner, subjectDID, in.NewGrantID, oldBundle.Claims.TaskID, oldBundle.Claims.AuthorizationMode, in.MaxAmountMinor, in.RemainingDepth, in.ExpiresInSeconds)
 	if err != nil {
 		w.mu.Unlock()
 		return ReplaceGrantOutput{}, errors.New(w.SanitizeString(err.Error()))
@@ -522,52 +517,47 @@ func (w *WalletContext) requestQuote(ctx context.Context, in RequestQuoteInput, 
 	if err != nil {
 		return RequestQuoteOutput{}, err
 	}
-	code, execResp, gwErr, _, err := w.submitAccessExecute(ctx, &signerCopy, &grantCopy, req, reqHash, "", 0, "")
+	submission, err := w.submitAccessExecute(ctx, &signerCopy, &grantCopy, req, reqHash, nil)
+
+	out := RequestQuoteOutput{
+		TaskID:    in.TaskID,
+		ProductID: in.ProductID,
+		Quantity:  in.Quantity,
+		Currency:  req.Currency,
+	}
+	var failure *GatewayFailure
+	if errors.As(err, &failure) {
+		out.Decision = "DENY"
+		out.DecisionID = failure.DecisionID
+		out.ErrorCode = failure.Problem.Code
+		out.ErrorMessage = w.SanitizeString(failure.Problem.Message)
+		return out, nil
+	}
 	if err != nil {
 		return RequestQuoteOutput{}, errors.New(w.SanitizeString(err.Error()))
 	}
-
-	out := RequestQuoteOutput{
-		StatusCode: code,
-		TaskID:     in.TaskID,
-		ProductID:  in.ProductID,
-		Quantity:   in.Quantity,
-		Currency:   req.Currency,
+	execResp := submission.Response
+	if execResp == nil || execResp.Quote == nil {
+		return RequestQuoteOutput{}, registry.NewError(protocol.ErrCodeStateUnavailable, "gateway did not return a quote")
 	}
-	if code == http.StatusOK && execResp != nil {
-		if persistBoundQuote {
-			if err := w.saveBoundQuote(ctx, req, execResp.Quote); err != nil {
-				return RequestQuoteOutput{}, err
-			}
+	quote := execResp.Quote
+	if persistBoundQuote {
+		if err := w.saveBoundQuote(ctx, req, quote); err != nil {
+			return RequestQuoteOutput{}, err
 		}
-		out.Decision = "ALLOW"
-		out.DecisionID = execResp.DecisionID
-		if execResp.Quote != nil {
-			out.QuoteID = execResp.Quote.QuoteID
-			out.UnitPriceMinor = execResp.Quote.UnitPriceMinor
-			out.TotalAmountMinor = execResp.Quote.TotalAmountMinor
-			out.Currency = execResp.Quote.Currency
-			out.ValidUntil = execResp.Quote.ValidUntil
-			qRec := QuoteRecord{
-				QuotePayload:   *execResp.Quote,
-				IdempotencyKey: idem,
-			}
-			qRec.Actor = in.Actor
-			w.mu.Lock()
-			w.quotes[execResp.Quote.QuoteID] = qRec
-			w.mu.Unlock()
-		}
-		return out, nil
 	}
-
-	out.Decision = "DENY"
-	if gwErr != nil {
-		if gwErr.DecisionID != nil {
-			out.DecisionID = *gwErr.DecisionID
-		}
-		out.ErrorCode = gwErr.Code
-		out.ErrorMessage = w.SanitizeString(gwErr.Message)
-	}
+	out.Decision = "ALLOW"
+	out.DecisionID = execResp.DecisionID
+	out.QuoteID = quote.QuoteID
+	out.UnitPriceMinor = quote.UnitPriceMinor
+	out.TotalAmountMinor = quote.TotalAmountMinor
+	out.Currency = quote.Currency
+	out.ValidUntil = quote.ValidUntil
+	record := QuoteRecord{QuotePayload: *quote, IdempotencyKey: idem}
+	record.Actor = in.Actor
+	w.mu.Lock()
+	w.quotes[quote.QuoteID] = record
+	w.mu.Unlock()
 	return out, nil
 }
 
@@ -652,10 +642,10 @@ func (w *WalletContext) CreateOrder(ctx context.Context, in CreateOrderInput) (C
 	w.actionRequests[actionRec.ActionID] = req
 	w.mu.Unlock()
 
-	if actionRec.Status == ActionStatusCompleted || (actionRec.Status == ActionStatusReconciled && actionRec.Outcome == "CREATED") {
+	if actionRec.Status == walletmodel.ActionStatusCompleted || (actionRec.Status == walletmodel.ActionStatusReconciled && actionRec.Outcome == "CREATED") {
 		return CreateOrderOutput{
-			Decision:     "ALLOW",
-			StatusCode:   http.StatusOK,
+			Decision: "ALLOW",
+
 			ActionID:     actionRec.ActionID,
 			ActionStatus: actionRec.Status,
 			SendRevision: actionRec.SendRevision,
@@ -667,10 +657,10 @@ func (w *WalletContext) CreateOrder(ctx context.Context, in CreateOrderInput) (C
 			Currency:     currency,
 		}, nil
 	}
-	if actionRec.CaseID != "" || actionRec.Status == ActionStatusReconciled {
+	if actionRec.CaseID != "" || actionRec.Status == walletmodel.ActionStatusReconciled {
 		return CreateOrderOutput{
-			Decision:     "UNKNOWN",
-			StatusCode:   http.StatusConflict,
+			Decision: "UNKNOWN",
+
 			ActionID:     actionRec.ActionID,
 			ActionStatus: actionRec.Status,
 			SendRevision: actionRec.SendRevision,
@@ -683,63 +673,8 @@ func (w *WalletContext) CreateOrder(ctx context.Context, in CreateOrderInput) (C
 		}, nil
 	}
 
-	code, execResp, gwErr, chalID, callErr := w.submitAccessExecute(ctx, &signerCopy, &grantCopy, req, reqHash, actionRec.ActionID, actionRec.SendRevision, string(reqBytes))
-
-	// A stale/stopped worker rejected by STATE_CHANGED MUST NOT overwrite client_actions status.
-	if registry.HasCode(callErr, protocol.ErrCodeStateChanged) || (gwErr != nil && gwErr.Code == protocol.ErrCodeStateChanged && code == http.StatusConflict) {
-		msg := "intent stopped before dispatch"
-		if callErr != nil {
-			msg = w.SanitizeString(callErr.Error())
-		} else if gwErr != nil && gwErr.Message != "" {
-			msg = w.SanitizeString(gwErr.Message)
-		}
-		return CreateOrderOutput{
-			Decision:     "UNKNOWN",
-			StatusCode:   http.StatusConflict,
-			ActionID:     actionRec.ActionID,
-			ActionStatus: ActionStatusOutcomeUnknown,
-			SendRevision: actionRec.SendRevision,
-			QuoteID:      in.QuoteID,
-			ProductID:    productID,
-			Quantity:     quantity,
-			Currency:     currency,
-			ErrorCode:    protocol.ErrCodeStateChanged,
-			ErrorMessage: msg,
-		}, nil
-	}
-
-	if callErr != nil || code >= http.StatusInternalServerError {
-		// Preserve OUTCOME_UNKNOWN so reconcile_order can stop retries and query C audit.
-		errCode := ActionStatusOutcomeUnknown
-		errMsg := ""
-		if callErr != nil {
-			errMsg = w.SanitizeString(callErr.Error())
-		}
-		if gwErr != nil {
-			if gwErr.Code != "" {
-				errCode = gwErr.Code
-			}
-			if gwErr.Message != "" {
-				errMsg = w.SanitizeString(gwErr.Message)
-			}
-		}
-		return CreateOrderOutput{
-			Decision:     "UNKNOWN",
-			StatusCode:   code,
-			ActionID:     actionRec.ActionID,
-			ActionStatus: ActionStatusOutcomeUnknown,
-			SendRevision: actionRec.SendRevision,
-			QuoteID:      in.QuoteID,
-			ProductID:    productID,
-			Quantity:     quantity,
-			Currency:     currency,
-			ErrorCode:    errCode,
-			ErrorMessage: errMsg,
-		}, nil
-	}
-
+	submission, callErr := w.submitAccessExecute(ctx, &signerCopy, &grantCopy, req, reqHash, actionRec)
 	out := CreateOrderOutput{
-		StatusCode:   code,
 		ActionID:     actionRec.ActionID,
 		SendRevision: actionRec.SendRevision,
 		QuoteID:      in.QuoteID,
@@ -747,16 +682,37 @@ func (w *WalletContext) CreateOrder(ctx context.Context, in CreateOrderInput) (C
 		Quantity:     quantity,
 		Currency:     currency,
 	}
-	if code == http.StatusOK && execResp != nil && execResp.Order != nil {
+	execResp, chalID := submission.Response, submission.ChallengeID
+	var failure *GatewayFailure
+	rejected := errors.As(callErr, &failure) && failure.Rejected && failure.Problem.Code != protocol.ErrCodeStateChanged
+	confirmed := callErr == nil && execResp != nil && execResp.Order != nil
+	if !rejected && !confirmed {
+		out.Decision = "UNKNOWN"
+		out.ActionStatus = walletmodel.ActionStatusOutcomeUnknown
+		out.ErrorCode = walletmodel.ActionStatusOutcomeUnknown
+		out.ErrorMessage = "gateway did not confirm an order"
+		if callErr != nil {
+			if code := registry.CodeOf(callErr); code != "" {
+				out.ErrorCode = code
+			}
+			out.ErrorMessage = w.SanitizeString(callErr.Error())
+		}
+		return out, nil
+	}
+
+	if confirmed {
 		out.Decision = "ALLOW"
-		out.ActionStatus = ActionStatusCompleted
+		out.ActionStatus = walletmodel.ActionStatusCompleted
 		out.DecisionID = execResp.DecisionID
 		out.OrderID = execResp.Order.OrderID
 		out.ProductID = execResp.Order.ProductID
 		out.Quantity = execResp.Order.Quantity
 		out.TotalAmountMinor = execResp.Order.TotalAmountMinor
 		out.Currency = execResp.Order.Currency
-		if err := w.repo.UpdateClientAction(ctx, actionRec.ActionID, ActionStatusCompleted, chalID, in.QuoteID, execResp.Order.OrderID, execResp.DecisionID); err != nil {
+		if err := w.repo.UpdateClientAction(ctx, actionRec.ActionID, walletmodel.ActionUpdate{
+			Status: walletmodel.ActionStatusCompleted, ChallengeID: chalID, QuoteID: in.QuoteID,
+			OrderID: execResp.Order.OrderID, DecisionID: execResp.DecisionID,
+		}); err != nil {
 			return CreateOrderOutput{}, errors.New(w.SanitizeString(err.Error()))
 		}
 		oRec := *execResp.Order
@@ -768,22 +724,21 @@ func (w *WalletContext) CreateOrder(ctx context.Context, in CreateOrderInput) (C
 	}
 
 	out.Decision = "DENY"
-	out.ActionStatus = ActionStatusFailed
-	if gwErr != nil {
-		if gwErr.DecisionID != nil {
-			out.DecisionID = *gwErr.DecisionID
-		}
-		out.ErrorCode = gwErr.Code
-		out.ErrorMessage = w.SanitizeString(gwErr.Message)
-	}
-	if err := w.repo.UpdateClientAction(ctx, actionRec.ActionID, ActionStatusFailed, chalID, in.QuoteID, "", out.DecisionID); err != nil {
+	out.ActionStatus = walletmodel.ActionStatusFailed
+	out.DecisionID = failure.DecisionID
+	out.ErrorCode = failure.Problem.Code
+	out.ErrorMessage = w.SanitizeString(failure.Problem.Message)
+	if err := w.repo.UpdateClientAction(ctx, actionRec.ActionID, walletmodel.ActionUpdate{
+		Status: walletmodel.ActionStatusFailed, ChallengeID: chalID, QuoteID: in.QuoteID,
+		DecisionID: out.DecisionID, FailureCode: out.ErrorCode,
+	}); err != nil {
 		return CreateOrderOutput{}, errors.New(w.SanitizeString(err.Error()))
 	}
 	return out, nil
 }
 
 // ReconcileOrder atomically increments sendRevision to stop delayed retries, registers the order-outcome case
-// via HTTP client, triggers/queries C audit, applies the returned receipt, and returns the sanitized recovery result.
+// through the gateway port, applies its audit receipt, and returns the sanitized recovery result.
 func (w *WalletContext) ReconcileOrder(ctx context.Context, in ReconcileOrderInput) (ReconcileOrderOutput, error) {
 	if in.Actor == "" || in.TaskID == "" || in.IdempotencyKey == "" {
 		return ReconcileOrderOutput{}, errors.New("actor, taskId, and idempotencyKey are required")
@@ -806,7 +761,7 @@ func (w *WalletContext) ReconcileOrder(ctx context.Context, in ReconcileOrderInp
 	if err != nil {
 		return ReconcileOrderOutput{}, errors.New(w.SanitizeString(err.Error()))
 	}
-	if existing.Status == ActionStatusReconciled || existing.Status == ActionStatusCompleted {
+	if existing.Status == walletmodel.ActionStatusReconciled || existing.Status == walletmodel.ActionStatusCompleted {
 		outcome := existing.Outcome
 		if outcome == "" && existing.OrderID != "" {
 			outcome = "CREATED"
@@ -831,7 +786,10 @@ func (w *WalletContext) ReconcileOrder(ctx context.Context, in ReconcileOrderInp
 	}
 	w.mu.Unlock()
 
-	stopped, err := w.StopClientActionSend(ctx, actorDID, in.TaskID, action, in.IdempotencyKey, in.CaseID, fallbackJSON)
+	stopped, err := w.repo.StopClientActionSend(ctx, actorDID, in.TaskID, action, in.IdempotencyKey, in.CaseID, fallbackJSON)
+	if errors.Is(err, walletmodel.ErrNotFound) {
+		return ReconcileOrderOutput{}, registry.NewError(protocol.ErrCodeInvalidSchema, "client action not found")
+	}
 	if err != nil {
 		return ReconcileOrderOutput{}, errors.New(w.SanitizeString(err.Error()))
 	}
@@ -853,26 +811,11 @@ func (w *WalletContext) ReconcileOrder(ctx context.Context, in ReconcileOrderInp
 		RequestHash:  reqHash,
 		ChallengeIDs: slices.Clone(stopped.ChallengeIDs),
 	}
-	if _, caseCode, gwErr, err := w.client.RegisterOrderOutcomeCase(ctx, caseReq); err != nil {
-		return ReconcileOrderOutput{
-			CaseID:       stopped.CaseID,
-			SendRevision: stopped.SendRevision,
-			Outcome:      "UNKNOWN",
-			ActionStatus: ActionStatusOutcomeUnknown,
-			ChallengeIDs: slices.Clone(stopped.ChallengeIDs),
-			ErrorCode:    protocol.ErrCodeStateUnavailable,
-			ErrorMessage: w.SanitizeString(err.Error()),
-		}, nil
-	} else if caseCode != http.StatusAccepted {
-		return ReconcileOrderOutput{
-			CaseID:       stopped.CaseID,
-			SendRevision: stopped.SendRevision,
-			Outcome:      "UNKNOWN",
-			ActionStatus: ActionStatusOutcomeUnknown,
-			ChallengeIDs: slices.Clone(stopped.ChallengeIDs),
-			ErrorCode:    gwErr.Code,
-			ErrorMessage: w.SanitizeString(gwErr.Message),
-		}, nil
+	if w.gateway == nil {
+		return w.unknownOrderOutcome(stopped, registry.NewError(protocol.ErrCodeStateUnavailable, "gateway is unavailable"), protocol.ErrCodeStateUnavailable), nil
+	}
+	if _, err := w.gateway.RegisterOrderOutcomeCase(ctx, caseReq); err != nil {
+		return w.unknownOrderOutcome(stopped, err, protocol.ErrCodeStateUnavailable), nil
 	}
 
 	auditReq := protocol.AuditOrderOutcomeRequest{
@@ -882,66 +825,22 @@ func (w *WalletContext) ReconcileOrder(ctx context.Context, in ReconcileOrderInp
 		RequestHash:  reqHash,
 		ChallengeIDs: slices.Clone(stopped.ChallengeIDs),
 	}
-	auditResp, auditCode, gwErr, err := w.client.AuditOrderOutcome(ctx, auditReq)
+	auditResp, err := w.gateway.AuditOrderOutcome(ctx, auditReq)
 	if err != nil {
-		return ReconcileOrderOutput{
-			CaseID:       stopped.CaseID,
-			SendRevision: stopped.SendRevision,
-			Outcome:      "UNKNOWN",
-			ActionStatus: ActionStatusOutcomeUnknown,
-			ChallengeIDs: slices.Clone(stopped.ChallengeIDs),
-			ErrorCode:    protocol.ErrCodeStateUnavailable,
-			ErrorMessage: w.SanitizeString(err.Error()),
-		}, nil
+		return w.unknownOrderOutcome(stopped, err, protocol.ErrCodeStateUnavailable), nil
 	}
-	if auditCode != http.StatusOK || auditResp == nil {
-		return ReconcileOrderOutput{
-			CaseID:       stopped.CaseID,
-			SendRevision: stopped.SendRevision,
-			Outcome:      "UNKNOWN",
-			ActionStatus: ActionStatusOutcomeUnknown,
-			ChallengeIDs: slices.Clone(stopped.ChallengeIDs),
-			ErrorCode:    gwErr.Code,
-			ErrorMessage: w.SanitizeString(gwErr.Message),
-		}, nil
+	if auditResp == nil {
+		err := registry.NewError(protocol.ErrCodeStateUnavailable, "gateway did not return audit evidence")
+		return w.unknownOrderOutcome(stopped, err, protocol.ErrCodeStateUnavailable), nil
 	}
 
-	var recResp *protocol.OrderOutcomeReceiptResponse
-	switch {
-	case w.cfg.ReceiptDelivery != nil:
-		recResp, err = w.cfg.ReceiptDelivery(ctx, auditResp.Receipt)
-	case w.client.HasReceiptClient():
-		var recCode int
-		var recErr *GatewayError
-		recResp, recCode, recErr, err = w.client.DeliverOrderOutcomeReceipt(ctx, auditResp.Receipt)
-		if err == nil && recCode != http.StatusOK {
-			return ReconcileOrderOutput{
-				CaseID:       stopped.CaseID,
-				SendRevision: stopped.SendRevision,
-				Outcome:      "UNKNOWN",
-				ActionStatus: ActionStatusOutcomeUnknown,
-				ChallengeIDs: slices.Clone(stopped.ChallengeIDs),
-				ErrorCode:    recErr.Code,
-				ErrorMessage: w.SanitizeString(recErr.Message),
-			}, nil
-		}
-	default:
-		recResp, err = w.ApplyOrderOutcomeReceipt(ctx, auditResp.Receipt)
+	deliver := w.cfg.ReceiptDelivery
+	if deliver == nil {
+		deliver = w.ApplyOrderOutcomeReceipt
 	}
+	recResp, err := deliver(ctx, auditResp.Receipt)
 	if err != nil {
-		errCode := registry.CodeOf(err)
-		if errCode == "" {
-			errCode = "RECEIPT_DELIVERY_FAILED"
-		}
-		return ReconcileOrderOutput{
-			CaseID:       stopped.CaseID,
-			SendRevision: stopped.SendRevision,
-			Outcome:      "UNKNOWN",
-			ActionStatus: ActionStatusOutcomeUnknown,
-			ChallengeIDs: slices.Clone(stopped.ChallengeIDs),
-			ErrorCode:    errCode,
-			ErrorMessage: w.SanitizeString(err.Error()),
-		}, nil
+		return w.unknownOrderOutcome(stopped, err, "RECEIPT_DELIVERY_FAILED"), nil
 	}
 
 	finalActionStatus := ""
@@ -950,9 +849,9 @@ func (w *WalletContext) ReconcileOrder(ctx context.Context, in ReconcileOrderInp
 	}
 	if finalActionStatus == "" {
 		if auditResp.Outcome == "CREATED" || auditResp.Outcome == "NOT_CREATED" {
-			finalActionStatus = ActionStatusReconciled
+			finalActionStatus = walletmodel.ActionStatusReconciled
 		} else {
-			finalActionStatus = ActionStatusOutcomeUnknown
+			finalActionStatus = walletmodel.ActionStatusOutcomeUnknown
 		}
 	}
 
@@ -970,7 +869,23 @@ func (w *WalletContext) ReconcileOrder(ctx context.Context, in ReconcileOrderInp
 	}, nil
 }
 
-func (w *WalletContext) resolveActionRequest(act *ClientAction, fallbackJSON string) (protocol.AccessRequest, error) {
+func (w *WalletContext) unknownOrderOutcome(stopped *walletmodel.ClientAction, err error, fallbackCode string) ReconcileOrderOutput {
+	code := registry.CodeOf(err)
+	if code == "" {
+		code = fallbackCode
+	}
+	return ReconcileOrderOutput{
+		CaseID:       stopped.CaseID,
+		SendRevision: stopped.SendRevision,
+		Outcome:      "UNKNOWN",
+		ActionStatus: walletmodel.ActionStatusOutcomeUnknown,
+		ChallengeIDs: slices.Clone(stopped.ChallengeIDs),
+		ErrorCode:    code,
+		ErrorMessage: w.SanitizeString(err.Error()),
+	}
+}
+
+func (w *WalletContext) resolveActionRequest(act *walletmodel.ClientAction, fallbackJSON string) (protocol.AccessRequest, error) {
 	rawJSON := act.RequestJSON
 	if rawJSON == "" {
 		rawJSON = fallbackJSON
@@ -991,37 +906,35 @@ func (w *WalletContext) resolveActionRequest(act *ClientAction, fallbackJSON str
 	return cached, nil
 }
 
+type accessSubmission struct {
+	Response    *protocol.ExecuteResponse
+	ChallengeID string
+}
+
 func (w *WalletContext) submitAccessExecute(
 	ctx context.Context,
 	signer *Signer,
 	grant *GrantBundle,
 	req protocol.AccessRequest,
 	reqHash string,
-	actionID string,
-	expectedSendRevision int64,
-	requestJSON string,
-) (int, *protocol.ExecuteResponse, *GatewayError, string, error) {
-	chal, chalCode, gwErr, err := w.client.CreateChallenge(ctx, protocol.ChallengeRequest{
-		Actor:       req.Actor,
-		TaskID:      req.TaskID,
-		RequestHash: reqHash,
+	intent *walletmodel.ClientAction,
+) (accessSubmission, error) {
+	if w.gateway == nil {
+		return accessSubmission{}, registry.NewError(protocol.ErrCodeStateUnavailable, "gateway is unavailable")
+	}
+	chal, err := w.gateway.CreateChallenge(ctx, protocol.ChallengeRequest{
+		Actor: req.Actor, TaskID: req.TaskID, RequestHash: reqHash,
 	})
 	if err != nil {
-		return 0, nil, nil, "", err
+		return accessSubmission{}, err
 	}
-	if chalCode != http.StatusCreated || chal == nil {
-		return chalCode, nil, gwErr, "", nil
+	if chal == nil || chal.ChallengeID == "" {
+		return accessSubmission{}, registry.NewError(protocol.ErrCodeStateUnavailable, "gateway did not return a challenge")
 	}
-
-	if actionID != "" {
-		if _, err := w.repo.RecordClientActionChallenge(ctx, actionID, expectedSendRevision, chal.ChallengeID, requestJSON); err != nil {
-			return http.StatusConflict, nil, &GatewayError{
-				StatusCode: http.StatusConflict,
-				ErrorEnvelope: httpx.ErrorEnvelope{
-					Code:    protocol.ErrCodeStateChanged,
-					Message: err.Error(),
-				},
-			}, chal.ChallengeID, err
+	submission := accessSubmission{ChallengeID: chal.ChallengeID}
+	if intent != nil {
+		if _, err := w.repo.RecordClientActionChallenge(ctx, intent.ActionID, intent.SendRevision, chal.ChallengeID, intent.RequestJSON); err != nil {
+			return submission, err
 		}
 	}
 
@@ -1052,37 +965,18 @@ func (w *WalletContext) submitAccessExecute(
 		w.cfg.Now().UTC().Unix(),
 		false,
 	); err != nil {
-		return 0, nil, nil, chal.ChallengeID, fmt.Errorf("assemble AccessEvidencePackage: %w", err)
+		return submission, fmt.Errorf("assemble AccessEvidencePackage: %w", err)
 	}
-
-	var (
-		execResp *protocol.ExecuteResponse
-		execCode int
-		execErr  *GatewayError
-	)
 	send := func() error {
-		var e error
-		execResp, execCode, execErr, e = w.client.ExecuteAccess(ctx, pkg)
-		return e
+		submission.Response, err = w.gateway.ExecuteAccess(ctx, pkg)
+		return err
 	}
-	if actionID == "" {
+	if intent == nil {
 		err = send()
 	} else {
-		err = w.DispatchClientAction(ctx, actionID, expectedSendRevision, send)
+		err = w.DispatchClientAction(ctx, intent.ActionID, intent.SendRevision, send)
 	}
-	if err != nil {
-		if registry.HasCode(err, protocol.ErrCodeStateChanged) {
-			return http.StatusConflict, nil, &GatewayError{
-				StatusCode: http.StatusConflict,
-				ErrorEnvelope: httpx.ErrorEnvelope{
-					Code:    protocol.ErrCodeStateChanged,
-					Message: err.Error(),
-				},
-			}, chal.ChallengeID, err
-		}
-		return 0, nil, nil, chal.ChallengeID, err
-	}
-	return execCode, execResp, execErr, chal.ChallengeID, nil
+	return submission, err
 }
 
 func (w *WalletContext) resolveSubjectLocked(subjectActor, subjectDID string) (string, *Signer, error) {

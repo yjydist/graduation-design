@@ -3,17 +3,14 @@
 package registry
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strings"
 
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/internal/httpx"
 	"grad/platform/internal/mtls"
-	"grad/protocol"
 	preg "grad/protocol/registry"
 )
 
@@ -27,167 +24,84 @@ type operationService interface {
 
 // Server adapts L2 core/domain/registry.Service to the management HTTP/mTLS API.
 type Server struct {
-	svc *domreg.Service
-	ops operationService
+	ops     operationService
+	handler http.Handler
 }
 
-// NewServer constructs a Server backed by svc.
-func NewServer(svc *domreg.Service) *Server {
-	s := &Server{svc: svc}
-	if svc != nil {
-		s.ops = svc
+// NewServer constructs and registers the management API routes for svc.
+func NewServer(svc *domreg.Service) (*Server, error) {
+	if svc == nil {
+		return nil, errors.New("registry domain service is required")
 	}
-	return s
+	return newServerWithOps(svc), nil
 }
 
 func newServerWithOps(ops operationService) *Server {
-	return &Server{ops: ops}
-}
-
-// Handler exposes POST /v1/management/{method} and GET /v1/operations/{operationId}
-// wrapped with X-Request-Id propagation and unified httpx error envelopes.
-func (s *Server) Handler() http.Handler {
+	s := &Server{ops: ops}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/operations/{operationId...}", s.handleGetOperation)
 	mux.HandleFunc("POST /v1/management/{method}", s.handlePostManagement)
-	return httpx.WithRequestID(mux)
+	s.handler = httpx.JSONRoutes(mux)
+	return s
 }
 
-func (s *Server) resolveCaller(w http.ResponseWriter, r *http.Request, reqID string) (preg.Management, bool) {
+// Handler serves registration and operation queries through the common HTTP pipeline.
+func (s *Server) Handler() http.Handler { return s.handler }
+
+func (s *Server) resolveCaller(w http.ResponseWriter, r *http.Request) (preg.Management, bool) {
 	id, authenticated := mtls.Caller(r)
-	if !authenticated || id.Fingerprint == "" {
-		httpx.WriteError(w, http.StatusForbidden, reqID, preg.ErrCodeIdentityManagementForbidden, nil, "verified mTLS management caller required")
-		return preg.Management{}, false
+	if authenticated && id.Fingerprint != "" {
+		if caller, ok := s.ops.ResolveManagementCaller(id.Fingerprint, id.MSPID); ok {
+			return caller, true
+		}
+		if s.ops.IsOperationAuditor(id.Fingerprint, id.MSPID) {
+			return preg.Management{MSPID: id.MSPID, CertificateSHA256: id.Fingerprint}, true
+		}
 	}
-	if s == nil || s.ops == nil {
-		httpx.WriteError(w, http.StatusServiceUnavailable, reqID, preg.ErrCodeStateUnavailable, nil, "registry service unavailable")
-		return preg.Management{}, false
-	}
-	if caller, ok := s.ops.ResolveManagementCaller(id.Fingerprint, id.MSPID); ok {
-		return caller, true
-	}
-	if s.ops.IsOperationAuditor(id.Fingerprint, id.MSPID) {
-		return preg.Management{MSPID: id.MSPID, CertificateSHA256: id.Fingerprint}, true
-	}
-	httpx.WriteError(w, http.StatusForbidden, reqID, preg.ErrCodeIdentityManagementForbidden, nil, "verified mTLS management caller required")
+	httpx.WriteDomainError(w, r, preg.NewError(preg.ErrCodeIdentityManagementForbidden, "verified mTLS management caller required"))
 	return preg.Management{}, false
 }
 
 func (s *Server) handleGetOperation(w http.ResponseWriter, r *http.Request) {
-	reqID := httpx.RequestID(r)
-	caller, ok := s.resolveCaller(w, r, reqID)
+	caller, ok := s.resolveCaller(w, r)
 	if !ok {
 		return
 	}
 	opID := r.PathValue("operationId")
 	if opID == "" {
-		httpx.WriteError(w, http.StatusBadRequest, reqID, preg.ErrCodeInvalidSchema, nil, "missing operationId")
+		httpx.WriteDomainError(w, r, preg.NewError(preg.ErrCodeInvalidSchema, "missing operationId"))
 		return
 	}
 	view, err := s.ops.Operation(r.Context(), caller, opID)
 	if err != nil {
-		if preg.HasCode(err, preg.ErrCodeIdentityManagementForbidden) {
-			httpx.WriteError(w, http.StatusForbidden, reqID, preg.ErrCodeIdentityManagementForbidden, nil, "operation query forbidden")
-			return
-		}
-		status, code := statusForError(err)
-		httpx.WriteError(w, status, reqID, code, nil, err.Error())
+		httpx.WriteDomainError(w, r, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusOK, view)
 }
 
 func (s *Server) handlePostManagement(w http.ResponseWriter, r *http.Request) {
-	reqID := httpx.RequestID(r)
-	caller, ok := s.resolveCaller(w, r, reqID)
+	caller, ok := s.resolveCaller(w, r)
 	if !ok {
 		return
 	}
 	if !s.ops.HasBackend() {
-		httpx.WriteError(w, http.StatusServiceUnavailable, reqID, preg.ErrCodeStateUnavailable, nil, "management submission backend unavailable")
+		httpx.WriteDomainError(w, r, preg.NewError(preg.ErrCodeStateUnavailable, "management submission backend unavailable"))
 		return
 	}
-	body, err := httpx.ReadBoundedBody(r, protocol.MaxJSONBytes)
-	if err != nil {
-		switch {
-		case errors.Is(err, httpx.ErrUnsupportedMediaType):
-			httpx.WriteError(w, http.StatusUnsupportedMediaType, reqID, preg.ErrCodeUnsupportedMediaType, nil, err.Error())
-		case errors.Is(err, httpx.ErrPayloadTooLarge):
-			httpx.WriteError(w, http.StatusRequestEntityTooLarge, reqID, preg.ErrCodePayloadTooLarge, nil, err.Error())
-		default:
-			httpx.WriteError(w, http.StatusBadRequest, reqID, preg.ErrCodeInvalidSchema, nil, err.Error())
-		}
+	var body json.RawMessage
+	if !httpx.DecodeRequest(w, r, &body) {
 		return
 	}
-	if len(bytes.TrimSpace(body)) == 0 || !json.Valid(body) {
-		httpx.WriteError(w, http.StatusBadRequest, reqID, preg.ErrCodeInvalidSchema, nil, "invalid JSON request body")
+	opKey, ok := httpx.RequestKey(w, r)
+	if !ok {
 		return
 	}
 	method := r.PathValue("method")
-	opKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-	view, err := s.ops.Accept(r.Context(), opKey, caller, method, json.RawMessage(body), true)
+	view, err := s.ops.Accept(r.Context(), opKey, caller, method, body, true)
 	if err != nil {
-		status, code := statusForError(err)
-		httpx.WriteError(w, status, reqID, code, nil, err.Error())
+		httpx.WriteDomainError(w, r, err)
 		return
 	}
 	httpx.WriteJSON(w, http.StatusAccepted, view)
-}
-
-func statusForError(err error) (int, string) {
-	code := preg.CodeOf(err)
-	switch code {
-	case preg.ErrCodeInvalidSchema,
-		preg.ErrCodeInvalidStructure:
-		return http.StatusBadRequest, code
-
-	case preg.ErrCodeIdentityManagementForbidden,
-		preg.ErrCodeTrustManagementForbidden,
-		preg.ErrCodeIdentityRecoveryForbidden,
-		preg.ErrCodeRecoveryProofInvalid,
-		preg.ErrCodeRegistrationProofInvalid,
-		preg.ErrCodeSignatureInvalid,
-		preg.ErrCodeChallengeUnknown,
-		preg.ErrCodeChallengeReplay,
-		preg.ErrCodeChallengeMismatch,
-		preg.ErrCodeChallengeExpired,
-		preg.ErrCodeDIDDocumentMismatch,
-		preg.ErrCodeAuditForbidden,
-		preg.ErrCodeUnauthorized,
-		preg.ErrCodePolicyDenied,
-		preg.ErrCodeLinkApprovalForbidden:
-		return http.StatusForbidden, code
-
-	case preg.ErrCodeOperationUnknown:
-		return http.StatusNotFound, code
-
-	case preg.ErrCodeIdempotencyConflict,
-		preg.ErrCodeStateChanged,
-		preg.ErrCodeDeliveryConflict,
-		preg.ErrCodeIdentityStateConflict,
-		preg.ErrCodeTaskStateConflict,
-		preg.ErrCodeGrantStateConflict,
-		preg.ErrCodeLinkStateConflict,
-		preg.ErrCodeIDAlreadyUsed,
-		preg.ErrCodeAlreadyRevoked,
-		preg.ErrCodeInvalidState:
-		return http.StatusConflict, code
-
-	case preg.ErrCodePayloadTooLarge:
-		return http.StatusRequestEntityTooLarge, code
-
-	case preg.ErrCodeUnsupportedMediaType:
-		return http.StatusUnsupportedMediaType, code
-
-	case preg.ErrCodeStateUnavailable,
-		preg.ErrCodeStateStale,
-		preg.ErrCodeMaterialNotSynced:
-		return http.StatusServiceUnavailable, code
-
-	default:
-		if code == "" {
-			code = preg.ErrCodeStateUnavailable
-		}
-		return http.StatusServiceUnavailable, code
-	}
 }

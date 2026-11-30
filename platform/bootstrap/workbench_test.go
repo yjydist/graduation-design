@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -19,12 +20,18 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"grad/platform/adapter/gatewayclient"
 	"grad/platform/agent/llm"
+	"grad/platform/core/dao"
+	"grad/platform/core/domain/dispatch"
 	domgw "grad/platform/core/domain/gateway"
 	"grad/platform/core/domain/procurement"
 	"grad/platform/core/domain/wallet"
 	"grad/platform/internal/httpx"
 	"grad/platform/internal/mtls"
+	"grad/platform/internal/testutil/fabricfixture"
+	"grad/platform/internal/walletmodel"
+	"grad/platform/seed"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
@@ -318,6 +325,7 @@ func (g *stubWorkbenchGateway) handleAuditOutcome(w http.ResponseWriter, r *http
 }
 
 func TestWorkbenchDraftAdvisorAdapter(t *testing.T) {
+	const draftActorDID = "did:web:a.local:a1"
 	t.Parallel()
 
 	var (
@@ -360,7 +368,7 @@ func TestWorkbenchDraftAdvisorAdapter(t *testing.T) {
 			APIKey:   "sk-wb-draft-secret",
 			Model:    "mock-draft",
 		},
-		delegateDID: workbenchA1,
+		delegateDID: draftActorDID,
 	}
 
 	before := time.Now().Unix()
@@ -376,7 +384,7 @@ func TestWorkbenchDraftAdvisorAdapter(t *testing.T) {
 	assert.Equal(t, int64(1), draft.Quantity)
 	assert.Equal(t, protocol.ModeBuyerMandate, draft.Mode)
 	assert.Equal(t, int64(100000), draft.MaxAmountMinor)
-	assert.Equal(t, workbenchA1, draft.DelegateDID)
+	assert.Equal(t, draftActorDID, draft.DelegateDID)
 	assert.Equal(t, "Buy 1 P1 via BM", draft.Description)
 	assert.GreaterOrEqual(t, draft.ExpiresAt, before+90*60-5)
 	assert.Equal(t, "Draft ready for buyer confirmation.", reply)
@@ -390,8 +398,8 @@ func TestWorkbenchDraftAdvisorAdapter(t *testing.T) {
 func TestWorkbenchDelegateAndExecuteAdaptersOverBoundMCP(t *testing.T) {
 	t.Parallel()
 
-	inst, dep := newOfflineInstanceAndDeployment(t)
-	fx, err := PrepareFixtures(inst, dep, nil)
+	inst, dep := fabricfixture.NewOfflineInstance(t)
+	fx, err := seed.PrepareFixtures(inst, dep, nil)
 	require.NoError(t, err)
 	mat, err := loadWalletMaterials(inst, fx)
 	require.NoError(t, err)
@@ -412,9 +420,12 @@ func TestWorkbenchDelegateAndExecuteAdaptersOverBoundMCP(t *testing.T) {
 		SupplierDID:     fx.Identities["C"].ID,
 		DefaultTaskSpec: fx.ProcurementTaskSpec,
 		Currency:        defaultCurrency,
-		HTTPHandler:     gwHandler,
-		RecoveryClient:  NewLocalMTLSClient(gwHandler, defaultRecoveryDID, "B_RECOVERY", "BMsp"),
-		AuditClient:     NewLocalMTLSClient(gwHandler, defaultAuditorDID, "C_AUDITOR", "CMsp"),
+		ActionRepo:      dao.NewMemoryActionRepository(dep.DeploymentID, func() time.Time { return now }),
+		Gateway: gatewayclient.New(gatewayclient.Config{
+			Handler:        gwHandler,
+			RecoveryClient: localMTLSClient(gwHandler, defaultRecoveryDID, "B_RECOVERY", "BMsp"),
+			AuditClient:    localMTLSClient(gwHandler, defaultAuditorDID, "C_AUDITOR", "CMsp"),
+		}),
 		ReceiptDelivery: func(ctx context.Context, receipt protocol.OrderOutcomeReceipt) (*protocol.OrderOutcomeReceiptResponse, error) {
 			return w.ApplyOrderOutcomeReceipt(ctx, receipt)
 		},
@@ -767,7 +778,7 @@ func TestWorkbenchDelegateAndExecuteAdaptersOverBoundMCP(t *testing.T) {
 			MaxSteps: 6,
 		},
 	}
-	execRes, err := execAdapter.RunExecute(t.Context(), execOps, procurement.ExecuteRunInput{
+	execRes, err := execAdapter.RunExecute(t.Context(), execOps, dispatch.ExecuteRunInput{
 		TaskID:         fx.BMTask.ID,
 		Mode:           protocol.ModeBuyerMandate,
 		GrantID:        childGrantID,
@@ -791,10 +802,10 @@ func TestWorkbenchDelegateAndExecuteAdaptersOverBoundMCP(t *testing.T) {
 	assert.Equal(t, "ALLOW", execRes.Traces[0].Output["decision"])
 	assert.Equal(t, "create_order", execRes.Traces[1].ToolName)
 	assert.Equal(t, "UNKNOWN", execRes.Traces[1].Output["decision"])
-	assert.Equal(t, wallet.ActionStatusOutcomeUnknown, execRes.Traces[1].Output["actionStatus"])
+	assert.Equal(t, walletmodel.ActionStatusOutcomeUnknown, execRes.Traces[1].Output["actionStatus"])
 	assert.Equal(t, "reconcile_order", execRes.Traces[2].ToolName)
 	assert.Equal(t, "CREATED", execRes.Traces[2].Output["outcome"])
-	assert.Equal(t, wallet.ActionStatusReconciled, execRes.Traces[2].Output["actionStatus"])
+	assert.Equal(t, walletmodel.ActionStatusReconciled, execRes.Traces[2].Output["actionStatus"])
 	assert.NotEmpty(t, execRes.Traces[2].Output["orderId"])
 	assert.Contains(t, execRes.Summary, "[REDACTED_API_KEY]")
 
@@ -803,9 +814,8 @@ func TestWorkbenchDelegateAndExecuteAdaptersOverBoundMCP(t *testing.T) {
 	assertNoSecrets(t, "executeRunnerAdapter result", string(execRaw), executeAPIKey)
 }
 
-func TestSeedInstanceRejectsNilInstance(t *testing.T) {
+func TestOpenLedgerRejectsMissingInstance(t *testing.T) {
 	t.Parallel()
-	_, err := SeedInstance(t.Context(), nil)
+	_, err := OpenLedger(filepath.Join(t.TempDir(), "missing"))
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "fabric instance is required")
 }

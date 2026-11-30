@@ -103,38 +103,89 @@ func validateOperationKey(key string) error {
 	return nil
 }
 
-// WithLock executes fn while holding a PostgreSQL session advisory lock for (DeploymentID, key),
-// reusing dao.WithSessionAdvisoryLock without exposing *pgxpool.Conn to callers.
-func (j Journal) WithLock(ctx context.Context, key string, fn func(context.Context) error) error {
-	if err := validateOperationKey(key); err != nil {
-		return err
-	}
-	return dao.WithSessionAdvisoryLock(ctx, j.DB, j.lockKey(key), func(lockCtx context.Context, _ *pgxpool.Conn) error {
-		return fn(lockCtx)
+const journalLeaseDuration = 2 * time.Minute
+
+// WithWorkflowLease serializes provisioning or seeding for the same key across
+// processes. The lease is renewed while run honors its context and owns no pool
+// connection between lease updates. Loss of the claim cancels the workflow.
+func (j Journal) WithWorkflowLease(ctx context.Context, key string, run func(context.Context) error) error {
+	return j.withLease(ctx, key, func(ctx context.Context, lease *dao.FabricOperationLease) (err error) {
+		workflow, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+		renewal, stop := context.WithCancel(workflow)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ticker := time.NewTicker(journalLeaseDuration / 4)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-renewal.Done():
+					return
+				case <-ticker.C:
+					attempt, finish := context.WithTimeout(renewal, 10*time.Second)
+					err := lease.Renew(attempt, journalLeaseDuration)
+					finish()
+					if err != nil && renewal.Err() == nil {
+						cancel(fmt.Errorf("renew Fabric workflow %q: %w", key, err))
+						return
+					}
+				}
+			}
+		}()
+		defer func() {
+			stop()
+			<-done
+			err = errors.Join(err, context.Cause(workflow))
+		}()
+		return run(workflow)
 	})
 }
 
-func (j Journal) lockKey(key string) string {
-	return "fabric-op:" + j.DeploymentID + "/" + key
+// withOperationLease keeps the original proposal and transaction single-writer
+// across processes, releasing the connection before any peer or filesystem I/O.
+func (j Journal) withOperationLease(ctx context.Context, key string, run func(context.Context, *dao.FabricOperationLease) error) error {
+	return j.withLease(ctx, key, func(ctx context.Context, lease *dao.FabricOperationLease) error {
+		attempt, cancel := context.WithTimeout(ctx, journalLeaseDuration-15*time.Second)
+		defer cancel()
+		return run(attempt, lease)
+	})
 }
 
-func (j Journal) withLockedConn(ctx context.Context, key string, fn func(context.Context, dao.Querier) error) error {
+func (j Journal) withLease(ctx context.Context, key string, run func(context.Context, *dao.FabricOperationLease) error) (err error) {
 	if err := validateOperationKey(key); err != nil {
 		return err
 	}
-	return dao.WithSessionAdvisoryLock(ctx, j.DB, j.lockKey(key), func(lockCtx context.Context, conn *pgxpool.Conn) error {
-		return fn(lockCtx, conn)
-	})
+	if j.DB == nil {
+		return fmt.Errorf("Fabric operation journal requires a database")
+	}
+	retry := time.NewTicker(100 * time.Millisecond)
+	defer retry.Stop()
+	for {
+		lease, claimErr := dao.ClaimFabricOperation(ctx, j.DB, j.DeploymentID, key, journalLeaseDuration)
+		if claimErr != nil {
+			return claimErr
+		}
+		if lease != nil {
+			defer func() {
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+				defer cancel()
+				err = errors.Join(err, lease.Release(cleanup))
+			}()
+			return run(ctx, lease)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-retry.C:
+		}
+	}
 }
 
 // Load retrieves a journaled Operation from fabric_operation, returning (nil, nil) if absent.
 func (j Journal) Load(ctx context.Context, key string) (*Operation, error) {
-	return j.load(ctx, key, j.DB)
-}
-
-func (j Journal) load(ctx context.Context, key string, q RowReader) (*Operation, error) {
 	var raw []byte
-	err := q.QueryRow(ctx, "SELECT data FROM fabric_operation WHERE deployment=$1 AND operation_key=$2",
+	err := j.DB.QueryRow(ctx, "SELECT data FROM fabric_operation WHERE deployment=$1 AND operation_key=$2",
 		j.DeploymentID, key).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -152,14 +203,12 @@ func (j Journal) load(ctx context.Context, key string, q RowReader) (*Operation,
 	return &op, nil
 }
 
-func (j Journal) save(ctx context.Context, q dao.Querier, op *Operation) error {
+func (j Journal) save(ctx context.Context, lease *dao.FabricOperationLease, op *Operation) error {
 	raw, err := json.Marshal(op)
 	if err != nil {
 		return err
 	}
-	_, err = q.Exec(ctx, `INSERT INTO fabric_operation(deployment, operation_key, data) VALUES($1,$2,$3)
-		ON CONFLICT(deployment, operation_key) DO UPDATE SET data=EXCLUDED.data`, j.DeploymentID, op.Key, raw)
-	return err
+	return lease.Save(ctx, raw)
 }
 
 // MatchInput verifies that role, method, and input match stored's persisted input digest.
@@ -182,8 +231,8 @@ func (j Journal) MatchInput(stored *Operation, role, method string, input []byte
 // Prepare durably persists an original signed proposal (if new) and collects endorsements without broadcasting.
 func (j Journal) Prepare(ctx context.Context, key, role, method string, input []byte, orgs ...string) (*Operation, error) {
 	var out *Operation
-	err := j.withLockedConn(ctx, key, func(lockCtx context.Context, q dao.Querier) error {
-		op, err := j.load(lockCtx, key, q)
+	err := j.withOperationLease(ctx, key, func(attempt context.Context, lease *dao.FabricOperationLease) error {
+		op, err := j.Load(attempt, key)
 		if err != nil {
 			return err
 		}
@@ -223,7 +272,7 @@ func (j Journal) Prepare(ctx context.Context, key, role, method string, input []
 				Stage:        "ENDORSE",
 				AcceptedAt:   time.Now().UTC(),
 			}
-			if err := j.save(lockCtx, q, op); err != nil {
+			if err := j.save(attempt, lease, op); err != nil {
 				return err
 			}
 		} else {
@@ -233,13 +282,13 @@ func (j Journal) Prepare(ctx context.Context, key, role, method string, input []
 				return err
 			}
 		}
-		out, err = j.endorse(lockCtx, q, p, proposal, op)
+		out, err = j.endorse(attempt, lease, p, proposal, op)
 		return err
 	})
 	return out, err
 }
 
-func (j Journal) endorse(ctx context.Context, q dao.Querier, p *PeerClient, proposal *client.Proposal, op *Operation) (*Operation, error) {
+func (j Journal) endorse(ctx context.Context, lease *dao.FabricOperationLease, p *PeerClient, proposal *client.Proposal, op *Operation) (*Operation, error) {
 	endorseCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	tx, err := proposal.EndorseWithContext(endorseCtx)
 	cancel()
@@ -248,7 +297,7 @@ func (j Journal) endorse(ctx context.Context, q dao.Querier, p *PeerClient, prop
 		if code := ParseEndorsementFailure(err); code != "" {
 			op.Status, op.FailureCode = "FAILED", &code
 		}
-		return op, j.save(ctx, q, op)
+		return op, j.save(ctx, lease, op)
 	}
 	if tx.TransactionID() != op.TxID {
 		return op, fmt.Errorf("endorsed transaction ID mismatch")
@@ -259,7 +308,7 @@ func (j Journal) endorse(ctx context.Context, q dao.Querier, p *PeerClient, prop
 	}
 	now := time.Now().UTC()
 	op.SignedAt, op.Stage, op.Observation = &now, "SUBMIT", ""
-	return op, j.save(ctx, q, op)
+	return op, j.save(ctx, lease, op)
 }
 
 type endorseErrorDetails interface {
@@ -394,8 +443,8 @@ func (j Journal) Recover(ctx context.Context, key string) (*Operation, error) {
 
 func (j Journal) recoverWithSubmit(ctx context.Context, key string, submitOverride func(context.Context, *client.Transaction) error) (*Operation, error) {
 	var out *Operation
-	err := j.withLockedConn(ctx, key, func(lockCtx context.Context, q dao.Querier) error {
-		op, err := j.load(lockCtx, key, q)
+	err := j.withOperationLease(ctx, key, func(attempt context.Context, lease *dao.FabricOperationLease) error {
+		op, err := j.Load(attempt, key)
 		if err != nil {
 			out = op
 			return err
@@ -423,7 +472,7 @@ func (j Journal) recoverWithSubmit(ctx context.Context, key string, submitOverri
 				out = op
 				return err
 			}
-			op, err = j.endorse(lockCtx, q, p, proposal, op)
+			op, err = j.endorse(attempt, lease, p, proposal, op)
 			if err != nil || op.Status != "PENDING" || len(op.Signed) == 0 {
 				out = op
 				return err
@@ -439,17 +488,17 @@ func (j Journal) recoverWithSubmit(ctx context.Context, key string, submitOverri
 			return err
 		}
 		if op.BroadcastAt != nil {
-			commit, observedAt, err := p.originalObserved(lockCtx, op, prepared)
+			commit, observedAt, err := p.originalObserved(attempt, op, prepared)
 			if err == nil {
 				op.confirmAt(commit, observedAt)
 				out = op
-				return j.save(lockCtx, q, op)
+				return j.save(attempt, lease, op)
 			}
 		} else {
 			now := time.Now().UTC()
 			op.BroadcastAt = &now
 			op.Stage = "COMMIT"
-			if err := j.save(lockCtx, q, op); err != nil {
+			if err := j.save(attempt, lease, op); err != nil {
 				out = op
 				return err
 			}
@@ -459,7 +508,7 @@ func (j Journal) recoverWithSubmit(ctx context.Context, key string, submitOverri
 			out = op
 			return err
 		}
-		submitCtx, cancel := context.WithTimeout(lockCtx, 4*time.Second)
+		submitCtx, cancel := context.WithTimeout(attempt, 4*time.Second)
 		if submitOverride != nil {
 			err = submitOverride(submitCtx, tx)
 		} else {
@@ -470,17 +519,17 @@ func (j Journal) recoverWithSubmit(ctx context.Context, key string, submitOverri
 			op.Observation = err.Error()
 			out = op
 			// A rejected or lost submission response is not a commit result.
-			return j.save(lockCtx, q, op)
+			return j.save(attempt, lease, op)
 		}
 		op.Observation = "broadcast acknowledged"
-		commit, observedAt, err := p.originalObserved(lockCtx, op, prepared)
+		commit, observedAt, err := p.originalObserved(attempt, op, prepared)
 		if err != nil {
 			op.Observation += "; " + err.Error()
 		} else {
 			op.confirmAt(commit, observedAt)
 		}
 		out = op
-		return j.save(lockCtx, q, op)
+		return j.save(attempt, lease, op)
 	})
 	return out, err
 }

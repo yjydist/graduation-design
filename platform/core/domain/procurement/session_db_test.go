@@ -17,6 +17,9 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/bcrypt"
 
+	"grad/platform/adapter/password"
+	"grad/platform/core/dao"
+	"grad/platform/core/domain/auth"
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/ledger/fabric"
 	"grad/platform/internal/testutil"
@@ -33,18 +36,18 @@ type stubAuthorityReader struct {
 	eligibleExtra []string
 }
 
-func (a *stubAuthorityReader) VerifyPrincipal(_ context.Context, principal Principal) error {
+func (a *stubAuthorityReader) VerifyPrincipal(_ context.Context, principal auth.Principal) error {
 	if a.verifyErr != nil {
 		return a.verifyErr
 	}
-	if !ValidPrincipal(principal, a.domain) {
+	if !auth.ValidPrincipal(principal, a.domain) {
 		return principalForbidden()
 	}
 	return nil
 }
 
-func (a *stubAuthorityReader) ReadPurchasingAuthority(_ context.Context, principal Principal) (PurchasingAuthority, error) {
-	if principal.Role != RoleAdmin {
+func (a *stubAuthorityReader) ReadPurchasingAuthority(_ context.Context, principal auth.Principal) (PurchasingAuthority, error) {
+	if principal.Role != auth.RoleAdmin {
 		return PurchasingAuthority{}, principalForbidden()
 	}
 	return PurchasingAuthority{
@@ -54,7 +57,7 @@ func (a *stubAuthorityReader) ReadPurchasingAuthority(_ context.Context, princip
 	}, nil
 }
 
-func (a *stubAuthorityReader) CheckPurchasingAuthority(_ context.Context, _ Principal, did string) error {
+func (a *stubAuthorityReader) CheckPurchasingAuthority(_ context.Context, _ auth.Principal, did string) error {
 	if did != testServiceDID(a.domain) {
 		return preg.Reject(preg.ErrCodePurchasingAuthorityInvalid)
 	}
@@ -65,9 +68,9 @@ func testServiceDID(domain string) string {
 	return "did:web:" + strings.ToLower(domain) + ".local:pa"
 }
 
-func testAccount(domain, name string, role Role, hashChar string) AccountSeed {
-	return AccountSeed{
-		Principal: Principal{
+func testAccount(domain, name string, role auth.Role, hashChar string) auth.AccountSeed {
+	return auth.AccountSeed{
+		Principal: auth.Principal{
 			DomainID:  domain,
 			SubjectID: "did:web:" + strings.ToLower(domain) + ".local:" + name,
 			Role:      role,
@@ -131,44 +134,43 @@ func TestSessionServiceAndAuthorityManagement(t *testing.T) {
 	authB := &stubAuthorityReader{domain: "B"}
 	authC := &stubAuthorityReader{domain: "C"}
 
-	sessA, err := NewSessionService(db, "dep-1", "A", authA)
+	sessA, err := auth.NewSessionService(dao.NewSessionStore(db, "dep-1", "A"), "A", authA, password.Bcrypt{})
 	require.NoError(t, err)
-	sessB, err := NewSessionService(db, "dep-1", "B", authB)
+	sessB, err := auth.NewSessionService(dao.NewSessionStore(db, "dep-1", "B"), "B", authB, password.Bcrypt{})
 	require.NoError(t, err)
-	sessC, err := NewSessionService(db, "dep-1", "C", authC)
+	sessC, err := auth.NewSessionService(dao.NewSessionStore(db, "dep-1", "C"), "C", authC, password.Bcrypt{})
 	require.NoError(t, err)
 
-	regSvc := func() *domreg.Service {
-		return domreg.NewService(db, "dep-1", preg.Management{}, backend)
-	}
-	mgmtA := NewAuthorityService("dep-1", authA, regSvc())
-	mgmtB := NewAuthorityService("dep-1", authB, regSvc())
-	mgmtC := NewAuthorityService("dep-1", authC, regSvc())
+	regSvc := domreg.NewService(dao.NewRegistryStore(db), "dep-1", preg.Management{}, backend)
+	testutil.RunWorker(t, regSvc.RunRecovery)
+	mgmtA := NewAuthorityService("dep-1", authA, regSvc)
+	mgmtB := NewAuthorityService("dep-1", authB, regSvc)
+	mgmtC := NewAuthorityService("dep-1", authC, regSvc)
 
-	a := testAccount("A", "admin", RoleAdmin, "a")
-	b := testAccount("B", "admin", RoleAdmin, "b")
-	c := testAccount("C", "admin", RoleAdmin, "c")
-	u := testAccount("A", "buyer", RoleBuyer, "d")
-	caudit := AccountSeed{Principal: c.Principal, Username: "audit", Password: c.Password}
-	caudit.Role = RoleAuditor
+	a := testAccount("A", "admin", auth.RoleAdmin, "a")
+	b := testAccount("B", "admin", auth.RoleAdmin, "b")
+	c := testAccount("C", "admin", auth.RoleAdmin, "c")
+	u := testAccount("A", "buyer", auth.RoleBuyer, "d")
+	caudit := auth.AccountSeed{Principal: c.Principal, Username: "audit", Password: c.Password}
+	caudit.Role = auth.RoleAuditor
 
-	require.NoError(t, sessA.SeedAccounts(ctx, []AccountSeed{a, u}))
-	require.NoError(t, sessB.SeedAccounts(ctx, []AccountSeed{b}))
-	require.NoError(t, sessC.SeedAccounts(ctx, []AccountSeed{c, caudit}))
+	require.NoError(t, sessA.SeedAccounts(ctx, []auth.AccountSeed{a, u}))
+	require.NoError(t, sessB.SeedAccounts(ctx, []auth.AccountSeed{b}))
+	require.NoError(t, sessC.SeedAccounts(ctx, []auth.AccountSeed{c, caudit}))
 
 	type domainSet struct {
-		sess    *SessionService
+		sess    *auth.SessionService
 		mgmt    *AuthorityService
-		account AccountSeed
+		account auth.AccountSeed
 	}
 	var operations []string
 	var aToken string
-	var aPrincipal Principal
+	var aPrincipal auth.Principal
 
 	for _, ds := range []domainSet{{sessA, mgmtA, a}, {sessB, mgmtB, b}, {sessC, mgmtC, c}} {
 		tok, principal, expires, err := ds.sess.Login(ctx, ds.account.Username, ds.account.Password, "")
 		require.NoError(t, err)
-		require.True(t, ValidSessionToken(tok))
+		require.True(t, auth.ValidSessionToken(tok))
 		require.Equal(t, ds.account.Principal, principal)
 		require.True(t, expires.After(time.Now()))
 		if ds.account.DomainID == "A" {
@@ -178,9 +180,9 @@ func TestSessionServiceAndAuthorityManagement(t *testing.T) {
 		authed, err := ds.sess.Authenticate(ctx, tok)
 		require.NoError(t, err)
 		require.Equal(t, principal, authed)
-		view := ds.sess.SessionView(authed, tok)
+		view := auth.BuildSessionView(authed, tok)
 		require.Equal(t, []string{"managePurchasingAuthority"}, view.Actions)
-		require.True(t, VerifyCSRF(tok, view.CSRFToken))
+		require.True(t, auth.VerifyCSRF(tok, view.CSRFToken))
 
 		qual, err := ds.mgmt.ReadPurchasingAuthority(ctx, principal)
 		require.NoError(t, err)
@@ -250,40 +252,40 @@ func TestSessionServiceAndAuthorityManagement(t *testing.T) {
 
 	// Cross-domain and cross-deployment session isolation.
 	_, err = sessB.Authenticate(ctx, aToken)
-	require.ErrorIs(t, err, ErrSessionRequired)
-	otherDep, err := NewSessionService(db, "dep-2", "A", authA)
+	require.ErrorIs(t, err, auth.ErrSessionRequired)
+	otherDep, err := auth.NewSessionService(dao.NewSessionStore(db, "dep-2", "A"), "A", authA, password.Bcrypt{})
 	require.NoError(t, err)
 	_, err = otherDep.Authenticate(ctx, aToken)
-	require.ErrorIs(t, err, ErrSessionRequired)
+	require.ErrorIs(t, err, auth.ErrSessionRequired)
 
 	// Restart preserves unchanged accounts/sessions; revocation blocks VerifyPrincipal but allows Logout.
-	restarted, err := NewSessionService(db, "dep-1", "A", authA)
+	restarted, err := auth.NewSessionService(dao.NewSessionStore(db, "dep-1", "A"), "A", authA, password.Bcrypt{})
 	require.NoError(t, err)
-	require.NoError(t, restarted.SeedAccounts(ctx, []AccountSeed{a, u}))
+	require.NoError(t, restarted.SeedAccounts(ctx, []auth.AccountSeed{a, u}))
 	_, err = restarted.Authenticate(ctx, buyerTok)
 	require.NoError(t, err)
 
 	revokedAuth := &stubAuthorityReader{domain: "A", verifyErr: principalForbidden()}
-	revokedSess, err := NewSessionService(db, "dep-1", "A", revokedAuth)
+	revokedSess, err := auth.NewSessionService(dao.NewSessionStore(db, "dep-1", "A"), "A", revokedAuth, password.Bcrypt{})
 	require.NoError(t, err)
 	p, err := revokedSess.Authenticate(ctx, buyerTok)
 	require.NoError(t, err)
 	require.Equal(t, preg.ErrCodeIdentityManagementForbidden, preg.CodeOf(revokedSess.VerifyPrincipal(ctx, p)))
 	require.NoError(t, revokedSess.Logout(ctx, buyerTok))
 	_, err = restarted.Authenticate(ctx, buyerTok)
-	require.ErrorIs(t, err, ErrSessionRequired)
+	require.ErrorIs(t, err, auth.ErrSessionRequired)
 
 	// Removing an account or changing password revokes existing sessions.
 	oldAuditTok, _, _, err := sessC.Login(ctx, caudit.Username, caudit.Password, "")
 	require.NoError(t, err)
-	require.NoError(t, sessC.SeedAccounts(ctx, []AccountSeed{c}))
+	require.NoError(t, sessC.SeedAccounts(ctx, []auth.AccountSeed{c}))
 	_, err = sessC.Authenticate(ctx, oldAuditTok)
-	require.ErrorIs(t, err, ErrSessionRequired)
+	require.ErrorIs(t, err, auth.ErrSessionRequired)
 
 	a.Password = "updated-example-password"
-	require.NoError(t, restarted.SeedAccounts(ctx, []AccountSeed{a, u}))
+	require.NoError(t, restarted.SeedAccounts(ctx, []auth.AccountSeed{a, u}))
 	_, err = restarted.Authenticate(ctx, aToken)
-	require.ErrorIs(t, err, ErrSessionRequired)
+	require.ErrorIs(t, err, auth.ErrSessionRequired)
 	_, _, _, err = restarted.Login(ctx, a.Username, a.Password, "")
 	require.NoError(t, err)
 	var hash []byte
@@ -292,5 +294,5 @@ func TestSessionServiceAndAuthorityManagement(t *testing.T) {
 
 	// Invalid login returns ErrLoginFailed.
 	_, _, _, err = restarted.Login(ctx, "unknown-user", "wrong", "")
-	require.ErrorIs(t, err, ErrLoginFailed)
+	require.ErrorIs(t, err, auth.ErrLoginFailed)
 }

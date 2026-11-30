@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"grad/platform/bootstrap"
+	"grad/platform/bootstrap/prepare"
 )
 
 func main() {
@@ -48,7 +50,7 @@ func newCommand() *cobra.Command {
 		Short: "Provision an isolated Fabric deployment for the three workbenches",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return bootstrap.PrepareWorkbench(cmd.Context(), fabricPath, output)
+			return prepare.PrepareWorkbench(cmd.Context(), fabricPath, output)
 		},
 	}
 	prepare.Flags().StringVar(&fabricPath, "fabric", "", "Directory of the running isolated Fabric deployment")
@@ -73,52 +75,107 @@ func serveWorkbench(ctx context.Context, app *bootstrap.Workbench) error {
 		return errors.New("browser handler and listener address are required")
 	}
 
-	browser := newHTTPServer(app.BrowserAddr, app.Browser)
-	listener, err := net.Listen("tcp", browser.Addr)
-	if err != nil {
-		return fmt.Errorf("browser listener: %w", err)
+	listeners := []workbenchListener{
+		{name: "browser", server: newHTTPServer(app.BrowserAddr, app.Browser, 60*time.Second)},
 	}
-	defer listener.Close()
-
-	var internal *http.Server
-	results := make(chan error, 2)
 	if app.InternalAddr != "" {
 		if app.Internal == nil || app.InternalTLS == nil || app.InternalTLS.ClientAuth != tls.RequireAndVerifyClientCert {
 			return errors.New("the internal listener requires mutually authenticated TLS")
 		}
-		internal = newHTTPServer(app.InternalAddr, app.Internal)
+		internal := newHTTPServer(app.InternalAddr, app.Internal, 35*time.Second)
 		internal.TLSConfig = app.InternalTLS
-		internalListener, err := net.Listen("tcp", internal.Addr)
-		if err != nil {
-			return fmt.Errorf("internal listener: %w", err)
-		}
-		defer internalListener.Close()
-		go func() { results <- internal.ServeTLS(internalListener, "", "") }()
+		listeners = append(listeners, workbenchListener{name: "internal", server: internal})
 	}
-	go func() { results <- browser.Serve(listener) }()
 
-	select {
-	case err = <-results:
-		if errors.Is(err, http.ErrServerClosed) {
-			err = nil
+	var listenErr error
+	var config net.ListenConfig
+	for i := range listeners {
+		entry := &listeners[i]
+		listener, err := config.Listen(ctx, "tcp", entry.server.Addr)
+		if err != nil {
+			listenErr = errors.Join(listenErr, fmt.Errorf("%s listener: %w", entry.name, err))
+			continue
 		}
+		entry.listener = listener
+		defer listener.Close()
+	}
+	if listenErr != nil {
+		return listenErr
+	}
+
+	serveErrors := make(chan error, len(listeners))
+	for _, entry := range listeners {
+		slog.InfoContext(ctx, "workbench listener starting", "listener", entry.name, "address", entry.listener.Addr().String())
+		go func() {
+			serveErrors <- entry.serve()
+		}()
+	}
+
+	var err error
+	remaining := len(listeners)
+	select {
+	case err = <-serveErrors:
+		remaining--
 	case <-ctx.Done():
 	}
-	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+
+	shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
-	err = errors.Join(err, browser.Shutdown(shutdown))
-	if internal != nil {
-		err = errors.Join(err, internal.Shutdown(shutdown))
+	slog.InfoContext(shutdown, "workbench shutdown started")
+	shutdownErrors := make(chan error, len(listeners))
+	for _, entry := range listeners {
+		go func() {
+			shutdownErrors <- entry.shutdown(shutdown)
+		}()
+	}
+	for range listeners {
+		err = errors.Join(err, <-shutdownErrors)
+	}
+	for range remaining {
+		err = errors.Join(err, <-serveErrors)
+	}
+
+	if err != nil {
+		slog.ErrorContext(shutdown, "workbench stopped with errors", "error", err)
+	} else {
+		slog.InfoContext(shutdown, "workbench stopped")
 	}
 	return err
 }
 
-func newHTTPServer(addr string, handler http.Handler) *http.Server {
+type workbenchListener struct {
+	name     string
+	server   *http.Server
+	listener net.Listener
+}
+
+func (l workbenchListener) serve() error {
+	var err error
+	if l.server.TLSConfig == nil {
+		err = l.server.Serve(l.listener)
+	} else {
+		err = l.server.ServeTLS(l.listener, "", "")
+	}
+	if err == nil || errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return fmt.Errorf("%s server: %w", l.name, err)
+}
+
+func (l workbenchListener) shutdown(ctx context.Context) error {
+	if err := l.server.Shutdown(ctx); err != nil {
+		return fmt.Errorf("%s shutdown: %w", l.name, errors.Join(err, l.server.Close()))
+	}
+	return nil
+}
+
+func newHTTPServer(addr string, handler http.Handler, writeTimeout time.Duration) *http.Server {
 	return &http.Server{
 		Addr:              addr,
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      writeTimeout,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    32 << 10,
 	}

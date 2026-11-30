@@ -11,27 +11,25 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
-
-	"grad/platform/core/dao"
+	"grad/platform/core/domain/auth"
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/domain/wallet"
 	"grad/platform/core/ledger/fabric"
+	m "grad/platform/internal/workbenchmodel"
 	preg "grad/protocol/registry"
 )
 
 // ServiceConfig configures the Domain A procurement coordinator and Domain C root/context handlers.
 type ServiceConfig struct {
-	DB          *pgxpool.Pool
+	Store       RunStore
 	Deployment  *fabric.Deployment
-	Instance    *fabric.Instance
+	ReadGrant   GrantReader
 	DomainID    string
 	DelegateDID string
 	Actors      map[string]GrantActor
 	Recipients  map[string]GrantRecipient
 	Management  *domreg.Service
-	Grants      *GrantOperations
+	Grants      ProcurementGrants
 	Wallet      *wallet.WalletContext
 	Advisor     DraftAdvisor
 	Delegator   DelegateRunner
@@ -43,16 +41,11 @@ type ServiceConfig struct {
 // and Domain C remote root/context operations without inbound HTTP or L4 callback inversion.
 type Service struct {
 	cfg ServiceConfig
-
-	// Test-only overrides for isolated DB unit tests without live Fabric peers.
-	advanceOverride   func(ctx context.Context, owner string, run Run) (StageResult, error)
-	readGrantOverride func(ctx context.Context, grantID string) (preg.Grant, error)
-	readTaskOverride  func(ctx context.Context, taskID string) (preg.Task, error)
 }
 
 // NewService constructs a procurement Service.
 func NewService(cfg ServiceConfig) (*Service, error) {
-	if cfg.DB == nil || cfg.Deployment == nil || cfg.Deployment.DeploymentID == "" ||
+	if cfg.Store == nil || cfg.Deployment == nil || cfg.Deployment.DeploymentID == "" ||
 		(cfg.DomainID != "A" && cfg.DomainID != "B" && cfg.DomainID != "C") {
 		return nil, errors.New("procurement service requires database, deployment, and domainId (A/B/C)")
 	}
@@ -95,7 +88,7 @@ func newObjectID() (string, error) {
 }
 
 // ChatDraft invokes the configured DraftAdvisor and persists or updates the buyer's draft.
-func (s *Service) ChatDraft(ctx context.Context, principal Principal, message, draftID string) (string, Draft, error) {
+func (s *Service) ChatDraft(ctx context.Context, principal auth.Principal, message, draftID string) (string, Draft, error) {
 	msg := strings.TrimSpace(message)
 	if msg == "" || utf8.RuneCountInString(message) > MaxChatMessageLength {
 		return "", Draft{}, preg.NewError(preg.ErrCodeInvalidSchema, "invalid message")
@@ -124,15 +117,13 @@ func (s *Service) ChatDraft(ctx context.Context, principal Principal, message, d
 			return "", Draft{}, err
 		}
 		d.Version = 1
-		if _, err := s.cfg.DB.Exec(ctx, `INSERT INTO workbench_drafts(deployment_id,domain_id,owner_id,draft_id,version,body)
-			VALUES($1,$2,$3,$4,$5,$6)`,
-			s.deploymentID(), s.cfg.DomainID, principal.SubjectID, d.DraftID, d.Version, d); err != nil {
+		if err := s.cfg.Store.AddDraft(ctx, principal.SubjectID, d); err != nil {
 			return "", Draft{}, err
 		}
 	} else {
 		d.DraftID = previous.DraftID
 		d.Version = previous.Version
-		d, err = s.UpdateDraft(ctx, principal.SubjectID, d)
+		d, err = s.saveDraftRevision(ctx, principal.SubjectID, d)
 		if err != nil {
 			return "", Draft{}, err
 		}
@@ -142,14 +133,7 @@ func (s *Service) ChatDraft(ctx context.Context, principal Principal, message, d
 
 // GetDraft reads an owner-scoped procurement draft.
 func (s *Service) GetDraft(ctx context.Context, owner, draftID string) (Draft, error) {
-	var d Draft
-	err := s.cfg.DB.QueryRow(ctx, `SELECT body FROM workbench_drafts
-		WHERE deployment_id=$1 AND domain_id=$2 AND owner_id=$3 AND draft_id=$4`,
-		s.deploymentID(), s.cfg.DomainID, owner, draftID).Scan(&d)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Draft{}, ErrNotFound
-	}
-	return d, err
+	return s.cfg.Store.Draft(ctx, owner, draftID)
 }
 
 // UpdateDraft validates and saves an unconfirmed draft with optimistic version checking.
@@ -157,15 +141,17 @@ func (s *Service) UpdateDraft(ctx context.Context, owner string, draft Draft) (D
 	if err := draft.Validate(s.cfg.DelegateDID, s.now()); err != nil {
 		return Draft{}, err
 	}
+	return s.saveDraftRevision(ctx, owner, draft)
+}
+
+func (s *Service) saveDraftRevision(ctx context.Context, owner string, draft Draft) (Draft, error) {
 	version := draft.Version
 	draft.Version++
-	tag, err := s.cfg.DB.Exec(ctx, `UPDATE workbench_drafts SET version=$6,body=$7
-		WHERE deployment_id=$1 AND domain_id=$2 AND owner_id=$3 AND draft_id=$4 AND version=$5 AND run_id IS NULL`,
-		s.deploymentID(), s.cfg.DomainID, owner, draft.DraftID, version, draft.Version, draft)
+	updated, err := s.cfg.Store.UpdateDraft(ctx, owner, version, draft)
 	if err != nil {
 		return Draft{}, err
 	}
-	if tag.RowsAffected() != 1 {
+	if !updated {
 		if _, err := s.GetDraft(ctx, owner, draft.DraftID); err != nil {
 			return Draft{}, err
 		}
@@ -179,15 +165,8 @@ func (s *Service) UpdateDraft(ctx context.Context, owner string, draft Draft) (D
 func (s *Service) ConfirmDraft(ctx context.Context, owner, draftID string, version int64) (Run, error) {
 	var out Run
 	now := s.now()
-	err := dao.RunInTx(ctx, s.cfg.DB, func(tx dao.Tx) error {
-		var d Draft
-		var existing *string
-		err := tx.QueryRow(ctx, `SELECT body,run_id FROM workbench_drafts
-			WHERE deployment_id=$1 AND domain_id=$2 AND owner_id=$3 AND draft_id=$4 FOR UPDATE`,
-			s.deploymentID(), s.cfg.DomainID, owner, draftID).Scan(&d, &existing)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
-		}
+	err := s.cfg.Store.Write(ctx, func(writeCtx context.Context) error {
+		d, existing, err := s.cfg.Store.LockDraft(writeCtx, owner, draftID)
 		if err != nil {
 			return err
 		}
@@ -195,7 +174,7 @@ func (s *Service) ConfirmDraft(ctx context.Context, owner, draftID string, versi
 			return ErrDraftVersionConflict
 		}
 		if existing != nil {
-			out, err = s.readRun(ctx, tx, owner, *existing)
+			out, err = s.cfg.Store.Run(writeCtx, owner, *existing)
 			return err
 		}
 		if err := d.Validate(s.cfg.DelegateDID, now); err != nil {
@@ -217,14 +196,7 @@ func (s *Service) ConfirmDraft(ctx context.Context, owner, draftID string, versi
 			Steps:          []RunStep{{Stage: StageTask, Status: RunPending, At: now.Unix()}},
 			Traces:         []ToolTrace{},
 		}
-		if _, err := tx.Exec(ctx, `INSERT INTO workbench_runs(deployment_id,domain_id,owner_id,run_id,task_id,status,body)
-			VALUES($1,$2,$3,$4,$5,$6,$7)`,
-			s.deploymentID(), s.cfg.DomainID, owner, run.RunID, run.TaskID, run.Status, run); err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `UPDATE workbench_drafts SET run_id=$5
-			WHERE deployment_id=$1 AND domain_id=$2 AND owner_id=$3 AND draft_id=$4`,
-			s.deploymentID(), s.cfg.DomainID, owner, draftID, run.RunID); err != nil {
+		if err := s.cfg.Store.AddRun(writeCtx, owner, run); err != nil {
 			return err
 		}
 		out = run
@@ -233,32 +205,14 @@ func (s *Service) ConfirmDraft(ctx context.Context, owner, draftID string, versi
 	return out, err
 }
 
-func (s *Service) readRun(ctx context.Context, q interface {
-	QueryRow(context.Context, string, ...any) pgx.Row
-}, owner, id string) (Run, error) {
-	var run Run
-	err := q.QueryRow(ctx, `SELECT body FROM workbench_runs WHERE deployment_id=$1 AND domain_id=$2 AND owner_id=$3 AND run_id=$4`,
-		s.deploymentID(), s.cfg.DomainID, owner, id).Scan(&run)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Run{}, ErrNotFound
-	}
-	return run, err
-}
-
 // GetRunRecord returns the persisted Run record without remote B1 trace queries (used by evidence).
 func (s *Service) GetRunRecord(ctx context.Context, owner, runID string) (Run, error) {
-	return s.readRun(ctx, s.cfg.DB, owner, runID)
+	return s.cfg.Store.Run(ctx, owner, runID)
 }
 
 // ListRuns lists all runs owned by owner in reverse chronological order.
 func (s *Service) ListRuns(ctx context.Context, owner string) ([]Run, error) {
-	rows, err := s.cfg.DB.Query(ctx, `SELECT body FROM workbench_runs
-		WHERE deployment_id=$1 AND domain_id=$2 AND owner_id=$3 ORDER BY created_at DESC`,
-		s.deploymentID(), s.cfg.DomainID, owner)
-	if err != nil {
-		return nil, err
-	}
-	runs, err := pgx.CollectRows(rows, pgx.RowTo[Run])
+	runs, err := s.cfg.Store.Runs(ctx, owner)
 	if err != nil {
 		return nil, err
 	}
@@ -278,13 +232,7 @@ func (s *Service) GetRun(ctx context.Context, owner, runID string) (Run, error) 
 }
 
 func (s *Service) addToolTraces(ctx context.Context, run Run) (Run, error) {
-	rows, err := s.cfg.DB.Query(ctx, `SELECT body FROM workbench_tool_trace
-		WHERE deployment_id=$1 AND domain_id=$2 AND run_id=$3 ORDER BY seq`,
-		s.deploymentID(), s.cfg.DomainID, run.RunID)
-	if err != nil {
-		return run, err
-	}
-	local, err := pgx.CollectRows(rows, pgx.RowTo[ToolTrace])
+	local, err := s.cfg.Store.Traces(ctx, run.RunID)
 	if err != nil {
 		return run, err
 	}
@@ -315,27 +263,24 @@ func (s *Service) controlRun(ctx context.Context, owner, runID, requestKey, meth
 		return Run{}, preg.NewError(preg.ErrCodeInvalidSchema, "idempotency key required")
 	}
 	var terminal bool
-	run, err := s.withRun(ctx, owner, runID, true, func(ctx context.Context, conn *pgxpool.Conn, run *Run) error {
-		var mutation preg.Mutation
-		var savedMethod string
-		err := conn.QueryRow(ctx, `SELECT method,input FROM workbench_grant_controls
-			WHERE deployment_id=$1 AND domain_id=$2 AND run_id=$3 AND request_key=$4`,
-			s.deploymentID(), s.cfg.DomainID, runID, requestKey).Scan(&savedMethod, &mutation)
-		if errors.Is(err, pgx.ErrNoRows) {
-			mutation, err = s.grantMutation(ctx, *run)
+	run, err := s.withRun(ctx, owner, runID, false, true, func(ctx context.Context, run *Run) error {
+		control, err := s.cfg.Store.Control(ctx, runID, requestKey)
+		if errors.Is(err, ErrNotFound) {
+			mutation, err := s.grantMutation(ctx, *run)
 			if err != nil {
 				return err
 			}
-			_, err = conn.Exec(ctx, `INSERT INTO workbench_grant_controls(deployment_id,domain_id,run_id,request_key,method,input)
-				VALUES($1,$2,$3,$4,$5,$6)`, s.deploymentID(), s.cfg.DomainID, runID, requestKey, method, mutation)
-			savedMethod = method
-		}
-		if err != nil {
+			control = m.Control{RunKey: m.RunKey{Owner: owner, ID: runID}, Method: method, Key: requestKey, Input: mutation}
+			if err := s.cfg.Store.AddControl(ctx, control); err != nil {
+				return err
+			}
+		} else if err != nil {
 			return err
 		}
-		if savedMethod != method {
+		if control.Method != method {
 			return ErrDraftVersionConflict
 		}
+		mutation := control.Input
 		key := "workbench/" + runID + "/control/" + preg.Digest([]byte(requestKey))
 		op, err := s.submitControl(ctx, owner, key, method, mutation)
 		if err != nil {
@@ -368,22 +313,10 @@ func (s *Service) grantMutation(ctx context.Context, run Run) (preg.Mutation, er
 }
 
 func (s *Service) readGrantFromLedger(ctx context.Context, grantID string) (preg.Grant, error) {
-	if s.readGrantOverride != nil {
-		return s.readGrantOverride(ctx, grantID)
-	}
-	if s.cfg.Instance == nil {
+	if s.cfg.ReadGrant == nil {
 		return preg.Grant{}, ErrUnavailable
 	}
-	p, err := s.cfg.Instance.ReadPeer()
-	if err != nil {
-		return preg.Grant{}, err
-	}
-	defer p.Close()
-	g, err := fabric.ReadLedgerRecord[preg.Grant](ctx, p, preg.KeyKindGrant, grantID)
-	if fabric.IsMissingRecord(err) {
-		return preg.Grant{}, ErrNotFound
-	}
-	return g, err
+	return s.cfg.ReadGrant(ctx, grantID)
 }
 
 func (s *Service) submitControl(ctx context.Context, owner, key, method string, mutation preg.Mutation) (*domreg.OperationView, error) {
@@ -397,35 +330,42 @@ func (s *Service) submitControl(ctx context.Context, owner, key, method string, 
 	return s.cfg.Management.Submit(ctx, u.Management, method, key, mutation)
 }
 
-func (s *Service) withRun(ctx context.Context, owner, id string, wait bool, fn func(context.Context, *pgxpool.Conn, *Run) error) (Run, error) {
-	lockKey := s.deploymentID() + "/" + s.cfg.DomainID + "/" + id
-	var out Run
-	work := func(ctx context.Context, conn *pgxpool.Conn) error {
-		run, err := s.readRun(ctx, conn, owner, id)
+func (s *Service) withRun(ctx context.Context, owner, id string, advance, wait bool, fn func(context.Context, *Run) error) (Run, error) {
+	const leaseDuration = 5 * time.Minute
+	retry := time.NewTicker(100 * time.Millisecond)
+	defer retry.Stop()
+	for {
+		run, token, err := s.cfg.Store.ClaimRun(ctx, owner, id, advance, leaseDuration)
 		if err != nil {
-			return err
+			return Run{}, err
 		}
-		if err := fn(ctx, conn, &run); err != nil {
-			return err
+		if token != "" {
+			return s.runClaim(ctx, owner, token, run, leaseDuration, fn)
 		}
-		_, err = conn.Exec(ctx, `UPDATE workbench_runs SET status=$5,body=$6
-			WHERE deployment_id=$1 AND domain_id=$2 AND owner_id=$3 AND run_id=$4`,
-			s.deploymentID(), s.cfg.DomainID, owner, id, run.Status, run)
-		if err != nil {
-			return err
+		if !wait {
+			return Run{}, nil
 		}
-		out = run
-		return nil
+		select {
+		case <-ctx.Done():
+			return Run{}, ctx.Err()
+		case <-retry.C:
+		}
 	}
-	if wait {
-		err := dao.WithSessionAdvisoryLock(ctx, s.cfg.DB, lockKey, work)
-		return out, err
+}
+
+func (s *Service) runClaim(ctx context.Context, owner, token string, run Run, leaseDuration time.Duration, fn func(context.Context, *Run) error) (Run, error) {
+	attempt, cancel := context.WithTimeout(ctx, leaseDuration-15*time.Second)
+	defer cancel()
+	err := fn(attempt, &run)
+	if err == nil {
+		err = s.cfg.Store.SaveRun(ctx, owner, token, run)
 	}
-	acquired, err := dao.TryWithSessionAdvisoryLock(ctx, s.cfg.DB, lockKey, work)
-	if err != nil || !acquired {
-		return Run{}, err
+	if err != nil {
+		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer stop()
+		return Run{}, errors.Join(err, s.cfg.Store.ReleaseRun(cleanup, owner, run.RunID, token))
 	}
-	return out, nil
+	return run, nil
 }
 
 func appendStep(run *Run, stage string, result StageResult, now time.Time) {
@@ -463,20 +403,9 @@ func appendStep(run *Run, stage string, result StageResult, now time.Time) {
 }
 
 func (s *Service) advanceRun(ctx context.Context, owner, id string) error {
-	_, err := s.withRun(ctx, owner, id, false, func(ctx context.Context, conn *pgxpool.Conn, run *Run) error {
-		if run.Status != RunPending && run.Status != RunUnknown {
-			return nil
-		}
-		// Move attempted runs behind those already waiting, even if this attempt
-		// cannot progress or the process restarts before saving the result.
-		tag, err := conn.Exec(ctx, `UPDATE workbench_runs SET next_attempt_at=clock_timestamp()
-			WHERE deployment_id=$1 AND domain_id=$2 AND owner_id=$3 AND run_id=$4
-			AND next_attempt_at <= statement_timestamp()`, s.deploymentID(), s.cfg.DomainID, owner, id)
-		if err != nil || tag.RowsAffected() == 0 {
-			return err
-		}
+	_, err := s.withRun(ctx, owner, id, true, false, func(ctx context.Context, run *Run) error {
 		stage := run.Stage
-		result, err := s.AdvanceStage(ctx, owner, *run)
+		result, err := s.AdvanceStage(ctx, *run)
 		if err != nil {
 			result.Status = run.Status
 			result.Code = preg.CodeOf(err)
@@ -513,24 +442,8 @@ func (s *Service) advanceRun(ctx context.Context, owner, id string) error {
 
 // ProcessPending advances persisted runs and polls accepted grant controls.
 func (s *Service) ProcessPending(ctx context.Context) error {
-	rows, err := s.cfg.DB.Query(ctx, `SELECT owner_id,run_id FROM workbench_runs
-		WHERE deployment_id=$1 AND domain_id=$2 AND status IN ('PENDING','OUTCOME_UNKNOWN')
-		AND next_attempt_at <= statement_timestamp() ORDER BY next_attempt_at,run_id LIMIT 50`,
-		s.deploymentID(), s.cfg.DomainID)
+	keys, err := s.cfg.Store.PendingRuns(ctx)
 	if err != nil {
-		return err
-	}
-	type key struct{ Owner, ID string }
-	var keys []key
-	for rows.Next() {
-		var k key
-		if err := rows.Scan(&k.Owner, &k.ID); err != nil {
-			rows.Close()
-			return err
-		}
-		keys = append(keys, k)
-	}
-	if err := rows.Err(); err != nil {
 		return err
 	}
 	var advanceErr error
@@ -546,45 +459,26 @@ func (s *Service) ProcessPending(ctx context.Context) error {
 }
 
 func (s *Service) refreshControls(ctx context.Context) error {
-	rows, err := s.cfg.DB.Query(ctx, `SELECT r.owner_id,c.run_id,c.request_key,c.method,c.input
-		FROM workbench_grant_controls c JOIN workbench_runs r USING(deployment_id,domain_id,run_id)
-		WHERE c.deployment_id=$1 AND c.domain_id=$2 AND NOT c.terminal`,
-		s.deploymentID(), s.cfg.DomainID)
+	controls, err := s.cfg.Store.PendingControls(ctx)
 	if err != nil {
-		return err
-	}
-	type control struct {
-		owner, run, key, method string
-		input                   preg.Mutation
-	}
-	var controls []control
-	for rows.Next() {
-		var c control
-		if err := rows.Scan(&c.owner, &c.run, &c.key, &c.method, &c.input); err != nil {
-			rows.Close()
-			return err
-		}
-		controls = append(controls, c)
-	}
-	if err := rows.Err(); err != nil {
 		return err
 	}
 	for _, c := range controls {
 		var terminal bool
-		_, err := s.withRun(ctx, c.owner, c.run, false, func(ctx context.Context, _ *pgxpool.Conn, run *Run) error {
-			key := "workbench/" + c.run + "/control/" + preg.Digest([]byte(c.key))
-			op, err := s.submitControl(ctx, c.owner, key, c.method, c.input)
+		_, err := s.withRun(ctx, c.Owner, c.ID, false, false, func(ctx context.Context, run *Run) error {
+			key := "workbench/" + c.ID + "/control/" + preg.Digest([]byte(c.Key))
+			op, err := s.submitControl(ctx, c.Owner, key, c.Method, c.Input)
 			if err != nil {
 				return err
 			}
-			terminal = applyControlResult(run, c.method, c.input, op, s.now())
+			terminal = applyControlResult(run, c.Method, c.Input, op, s.now())
 			return nil
 		})
 		if err != nil {
 			return err
 		}
 		if terminal {
-			if err := s.markControlTerminal(ctx, c.run, c.key); err != nil {
+			if err := s.markControlTerminal(ctx, c.ID, c.Key); err != nil {
 				return err
 			}
 		}
@@ -617,20 +511,12 @@ func applyControlResult(run *Run, method string, mutation preg.Mutation, op *dom
 }
 
 func (s *Service) markControlTerminal(ctx context.Context, runID, key string) error {
-	_, err := s.cfg.DB.Exec(ctx, `UPDATE workbench_grant_controls SET terminal=true
-		WHERE deployment_id=$1 AND domain_id=$2 AND run_id=$3 AND request_key=$4`,
-		s.deploymentID(), s.cfg.DomainID, runID, key)
-	return err
+	return s.cfg.Store.CompleteControl(ctx, runID, key)
 }
 
 // AdvanceStage executes one deterministic progression attempt for run's current stage.
-func (s *Service) AdvanceStage(ctx context.Context, owner string, run Run) (StageResult, error) {
-	if s.advanceOverride != nil {
-		return s.advanceOverride(ctx, owner, run)
-	}
-	if owner != s.cfg.Deployment.Bootstrap.TaskCreator.Subject || run.Task.DelegateDID != s.cfg.DelegateDID {
-		return StageResult{Status: RunFailed, Code: preg.ErrCodeBindingMismatch}, nil
-	}
+func (s *Service) AdvanceStage(ctx context.Context, run Run) (StageResult, error) {
+
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
 	defer cancel()
 	now := s.now()
@@ -771,12 +657,15 @@ func (s *Service) childOperation(ctx context.Context, actor, grantID string) *do
 	if !ok {
 		return nil
 	}
-	key := ChildGrantOperationKey(grantID)
+	key := domreg.ChildGrantOperationKey(grantID)
 	op, _ := s.cfg.Management.Operation(ctx, a.Management, domreg.ManagementOperationID(s.deploymentID(), a.Management, "RegisterGrant", key))
 	return op
 }
 
 func (s *Service) issueG1(ctx context.Context, run Run) (StageResult, error) {
+	if s.cfg.Grants == nil {
+		return StageResult{}, ErrUnavailable
+	}
 	id := run.GrantID("G1")
 	step := StageResult{GrantID: id, Status: RunPending}
 	recipient := s.recipient("A1")
@@ -834,6 +723,9 @@ func (s *Service) issueG1(ctx context.Context, run Run) (StageResult, error) {
 }
 
 func (s *Service) delegateDispatch(ctx context.Context, run Run) (StageResult, error) {
+	if s.cfg.Grants == nil {
+		return StageResult{}, ErrUnavailable
+	}
 	id := run.GrantID("G2")
 	step := StageResult{GrantID: id, Status: RunPending}
 	recipient := s.recipient("B1")
@@ -978,9 +870,7 @@ func (s *Service) applyDispatchReceipt(ctx context.Context, step StageResult, de
 }
 
 func (s *Service) storeTrace(ctx context.Context, runID string, trace ToolTrace) error {
-	_, err := s.cfg.DB.Exec(ctx, `INSERT INTO workbench_tool_trace(deployment_id,domain_id,run_id,body) VALUES($1,$2,$3,$4)`,
-		s.deploymentID(), s.cfg.DomainID, runID, BoundedTrace(trace))
-	return err
+	return s.cfg.Store.AddTrace(ctx, runID, m.BoundedTrace(trace))
 }
 
 func (s *Service) storeModelRun(ctx context.Context, runID string, result ModelRunResult) error {
@@ -1000,82 +890,3 @@ func (s *Service) storeModelRun(ctx context.Context, runID string, result ModelR
 }
 
 // --- Domain C operations ---
-
-// IssueRemoteRoot validates a Domain A root grant request and issues G0 under Domain C's service authority.
-func (s *Service) IssueRemoteRoot(ctx context.Context, req RootGrantRequest) (*GrantDelivery, *domreg.OperationView, error) {
-	if req.Recipient != s.recipient("U") || req.GrantID != (Run{TaskID: req.TaskID}).GrantID("G0") ||
-		req.Depth != 2 || req.TaskSpec.SupplierID != DefaultSupplierID {
-		return nil, nil, preg.NewError(preg.ErrCodeBindingMismatch, "root request outside workbench scope")
-	}
-	if s.cfg.Grants == nil {
-		return nil, nil, ErrUnavailable
-	}
-	op, delivery, err := s.cfg.Grants.IssueRoot(ctx, "C", "workbench-root/"+req.TaskID, req)
-	return delivery, op, err
-}
-
-// AckRemoteRootReceipt marks Domain C's published G0 operation as delivered after verifying the recipient receipt digest.
-func (s *Service) AckRemoteRootReceipt(ctx context.Context, grantID, digest string) error {
-	if s.cfg.Grants == nil {
-		return ErrUnavailable
-	}
-	delivery, err := s.cfg.Grants.Published(ctx, s.recipient("U"), grantID)
-	if err != nil {
-		return err
-	}
-	return s.cfg.Grants.MarkReceived(ctx, *delivery, digest)
-}
-
-// ReadWorkbenchTask reads a confirmed Domain A buyer task from the pinned peer fabric.
-func (s *Service) ReadWorkbenchTask(ctx context.Context, taskID string) (preg.Task, error) {
-	if !preg.IsDigest(taskID) {
-		return preg.Task{}, preg.NewError(preg.ErrCodeInvalidSchema, "invalid workbench task ID")
-	}
-	var task preg.Task
-	var err error
-	if s.readTaskOverride != nil {
-		task, err = s.readTaskOverride(ctx, taskID)
-	} else {
-		if s.cfg.Instance == nil {
-			return preg.Task{}, ErrUnavailable
-		}
-		p, peerErr := s.cfg.Instance.ReadPeer()
-		if peerErr != nil {
-			return preg.Task{}, peerErr
-		}
-		defer p.Close()
-		task, err = fabric.ReadLedgerRecord[preg.Task](ctx, p, preg.KeyKindTask, taskID)
-		if fabric.IsMissingRecord(err) {
-			return preg.Task{}, ErrNotFound
-		}
-	}
-	if err == nil && (task.Creator != s.cfg.Deployment.Bootstrap.TaskCreator.Subject || task.Domain != "A" || task.DeploymentID != s.deploymentID()) {
-		err = preg.NewError(preg.ErrCodeBindingMismatch, "task is outside the workbench owner scope")
-	}
-	return task, err
-}
-
-// EnsureSupplierContext installs the supplier C trusted context for a confirmed active task
-// via updater, succeeding idempotently if the context already exists.
-func (s *Service) EnsureSupplierContext(ctx context.Context, taskID string, updater ContextUpdater) error {
-	task, err := s.ReadWorkbenchTask(ctx, taskID)
-	if err != nil {
-		return preg.WrapError(preg.ErrCodeStateUnavailable, "confirmed workbench task unavailable", err)
-	}
-	current := s.now()
-	if !task.Interval.Current(current, 0) || task.Status != preg.Active {
-		return preg.NewError(preg.ErrCodeTaskInactive, "workbench task is no longer active")
-	}
-	if updater == nil {
-		return preg.NewError(preg.ErrCodeStateUnavailable, "supplier context updater unavailable")
-	}
-	if err := updater(ctx, task.ID, 0, riskLevelNormal, task.EXP); err != nil {
-		var exists bool
-		readErr := s.cfg.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM trusted_contexts
-			WHERE deployment_id=$1 AND task_id=$2)`, s.deploymentID(), taskID).Scan(&exists)
-		if readErr != nil || !exists {
-			return preg.NewError(preg.ErrCodeStateUnavailable, "supplier environment unavailable")
-		}
-	}
-	return nil
-}

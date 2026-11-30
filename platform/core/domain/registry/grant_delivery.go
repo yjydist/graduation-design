@@ -1,39 +1,24 @@
-package procurement
+package registry
 
 import (
 	"context"
-	"crypto/ecdsa"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
 
-	"github.com/jackc/pgx/v5"
-
-	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/domain/wallet"
+	"grad/platform/internal/registrymodel"
 	"grad/protocol"
 	preg "grad/protocol/registry"
 )
 
 func (g *GrantOperations) grantSnapshot(ctx context.Context, grantID string) (*protocol.SnapshotView, error) {
-	head, err := g.view.Head(ctx, g.cfg.DB, false)
-	if err != nil {
-		return nil, err
-	}
-	if head == nil || head.Number == 0 {
-		return nil, preg.NewError(preg.ErrCodeMaterialNotSynced, "registry checkpoint has not reached grant registration")
-	}
-	state, err := g.state.AssembleHistoricalSnapshot(ctx, grantID, int64(head.Number), g.Now())
-	if err != nil {
-		return nil, err
-	}
-	return state.Snapshot, nil
+	return g.cfg.Ledger.GrantSnapshot(ctx, grantID, g.Now())
 }
 
-func (g *GrantOperations) verifyOriginal(ctx context.Context, op domreg.OperationView, grantID, grantDigest string) error {
+func (g *GrantOperations) verifyOriginal(ctx context.Context, op OperationView, grantID, grantDigest string) error {
 	if op.Method != "RegisterGrant" || op.Status != "CONFIRMED" || op.ValidationCode == nil || *op.ValidationCode != "VALID" ||
 		!preg.IsDigest(op.TxID) || op.BlockNumber <= 0 || !preg.IsDigest(op.BlockHash) ||
 		op.TransactionIndex == nil || *op.TransactionIndex < 0 {
@@ -41,7 +26,7 @@ func (g *GrantOperations) verifyOriginal(ctx context.Context, op domreg.Operatio
 	}
 	// AppliedVersionValue verifies writes from independently validated VALID
 	// transactions in the continuous locally applied block history.
-	raw, found, err := g.view.AppliedVersionValue(ctx, preg.Key(preg.KeyKindGrant, grantID), op.TxID, op.BlockNumber, op.BlockHash, *op.TransactionIndex)
+	raw, found, err := g.cfg.Ledger.AppliedVersionValue(ctx, preg.Key(preg.KeyKindGrant, grantID), op.TxID, op.BlockNumber, op.BlockHash, *op.TransactionIndex)
 	if err != nil {
 		return err
 	}
@@ -58,7 +43,7 @@ func (g *GrantOperations) verifyOriginal(ctx context.Context, op domreg.Operatio
 	return nil
 }
 
-func (g *GrantOperations) publish(ctx context.Context, op *domreg.OperationView, pkg domreg.GrantDeliveryPackage) (*domreg.OperationView, *GrantDelivery, error) {
+func (g *GrantOperations) publish(ctx context.Context, op *OperationView, pkg GrantDeliveryPackage) (*OperationView, *GrantDelivery, error) {
 	if err := g.Sync(ctx); err != nil {
 		return op, nil, err
 	}
@@ -76,12 +61,15 @@ func (g *GrantOperations) publish(ctx context.Context, op *domreg.OperationView,
 	if err != nil {
 		return op, nil, err
 	}
-	_, keys, err := g.verifyPackage(snap, pkg, true)
+	_, proofs, err := g.verifyPackage(snap, pkg, true)
 	if err != nil {
 		return op, nil, err
 	}
-	digest, err := g.delivery.PublishGrantOutbox(ctx, snap, pkg, g.root, keys.credentialIssuer, keys.grantor,
-		op.TxID, op.BlockNumber, true, g.Now().UTC().Unix())
+	now := snap.Now.Unix()
+	if err := g.delivery.verifyGrantDeliveryPackage(ctx, snap, pkg, g.root, nil, nil, proofs, now); err != nil {
+		return op, nil, err
+	}
+	digest, err := g.delivery.publishVerifiedGrant(ctx, pkg, op.TxID, op.BlockNumber, now)
 	if err != nil {
 		return op, nil, err
 	}
@@ -94,16 +82,16 @@ func (g *GrantOperations) Published(ctx context.Context, recipient GrantRecipien
 	if err != nil {
 		return nil, err
 	}
-	var issuer, key string
-	err = g.cfg.DB.QueryRow(ctx, `SELECT issuer_did, operation_key FROM workbench_grant_issue
-		WHERE deployment_id=$1 AND domain_id=$2 AND grant_id=$3`,
-		g.cfg.Deployment.DeploymentID, g.cfg.DomainID, grantID).Scan(&issuer, &key)
+	issue, err := g.cfg.Store.Issuance(ctx, grantID)
 	if err != nil {
 		return nil, err
 	}
+	if issue == nil {
+		return nil, preg.NewError(preg.ErrCodeMaterialNotSynced, "original grant issuance unavailable")
+	}
 	var a GrantActor
 	for _, candidate := range g.cfg.Actors {
-		if candidate.Signer.DID == issuer {
+		if candidate.Signer.DID == issue.Issuer {
 			a = candidate
 			break
 		}
@@ -119,7 +107,7 @@ func (g *GrantOperations) Published(ctx context.Context, recipient GrantRecipien
 		return nil, preg.NewError(preg.ErrCodeBindingMismatch, "publication recipient credential differs")
 	}
 	dep := g.cfg.Deployment.DeploymentID
-	opID := domreg.ManagementOperationID(dep, a.Management, "RegisterGrant", key)
+	opID := ManagementOperationID(dep, a.Management, "RegisterGrant", issue.Key)
 	op, err := g.cfg.Management.Operation(ctx, a.Management, opID)
 	if err != nil {
 		return nil, err
@@ -137,7 +125,7 @@ func (g *GrantOperations) Receive(ctx context.Context, recipient GrantRecipient,
 	if pkg.Recipient != recipient.DID || pkg.DeploymentID != g.cfg.Deployment.DeploymentID {
 		return wallet.GrantBundle{}, "", preg.NewError(preg.ErrCodeBindingMismatch, "delivery is addressed to another wallet or deployment")
 	}
-	_, digest, err := pkg.Digest()
+	canonical, digest, err := pkg.Digest()
 	if err != nil {
 		return wallet.GrantBundle{}, "", err
 	}
@@ -159,10 +147,10 @@ func (g *GrantOperations) Receive(ctx context.Context, recipient GrantRecipient,
 	}
 	issuer := snap.Identities[snap.Grants[pkg.GrantID].Issuer]
 	op := delivery.Operation
-	if op.OperationID != domreg.ManagementOperationID(snap.DeploymentID, issuer.Management, op.Method, op.OperationKey) {
+	if op.OperationID != ManagementOperationID(snap.DeploymentID, issuer.Management, op.Method, op.OperationKey) {
 		return wallet.GrantBundle{}, "", preg.NewError(preg.ErrCodeBindingMismatch, "original operation does not match issuer and operation key")
 	}
-	bundle, keys, err := g.verifyPackage(snap, pkg, true)
+	bundle, proofs, err := g.verifyPackage(snap, pkg, true)
 	if err != nil {
 		return wallet.GrantBundle{}, "", err
 	}
@@ -173,12 +161,15 @@ func (g *GrantOperations) Receive(ctx context.Context, recipient GrantRecipient,
 	if !slices.Equal(paths, pkg.TrustPaths) {
 		return wallet.GrantBundle{}, "", preg.NewError(preg.ErrCodeBindingMismatch, "delivery trust paths differ from registry")
 	}
-	_, receipt, err := g.delivery.DeliverGrantReceipt(ctx, snap, snap.DeploymentID, recipient.DID, pkg.GrantID,
-		&pkg, g.root, keys.credentialIssuer, keys.grantor, g.Now().UTC().Unix())
-	if err != nil {
+	now := snap.Now.Unix()
+	if err := g.delivery.verifyGrantDeliveryPackage(ctx, snap, pkg, g.root, nil, nil, proofs, now); err != nil {
 		return wallet.GrantBundle{}, "", err
 	}
-	return bundle, receipt, nil
+	key := registrymodel.GrantKey{DeploymentID: pkg.DeploymentID, Recipient: pkg.Recipient, ID: pkg.GrantID}
+	if err := g.delivery.receiveVerifiedGrant(ctx, key, registrymodel.GrantMaterial{JSON: canonical, Digest: digest}, now); err != nil {
+		return wallet.GrantBundle{}, "", err
+	}
+	return bundle, digest, nil
 }
 
 // MarkReceived advances the issuer-side operation after its authenticated
@@ -257,9 +248,13 @@ func (g *GrantOperations) load(ctx context.Context, recipient GrantRecipient, gr
 // committed digest authenticates the exact signed bytes, including after expiry.
 func (g *GrantOperations) AnchoredAmount(ctx context.Context, anchor preg.Grant) (int64, error) {
 	var raw string
-	err := g.cfg.DB.QueryRow(ctx, `SELECT grant_jws FROM workbench_grant_issue
-		WHERE deployment_id=$1 AND domain_id=$2 AND grant_id=$3`, g.cfg.Deployment.DeploymentID, g.cfg.DomainID, anchor.ID).Scan(&raw)
-	if errors.Is(err, pgx.ErrNoRows) {
+	issue, err := g.cfg.Store.Issuance(ctx, anchor.ID)
+	if err != nil {
+		return 0, err
+	}
+	if issue != nil {
+		raw = issue.JWS
+	} else {
 		pkg, _, err := g.delivery.ReceivedGrant(ctx, anchor.Grantee, anchor.ID)
 		if preg.HasCode(err, preg.ErrCodeMaterialNotSynced) {
 			return 0, nil
@@ -268,8 +263,6 @@ func (g *GrantOperations) AnchoredAmount(ctx context.Context, anchor preg.Grant)
 			return 0, err
 		}
 		raw = pkg.GrantJWS
-	} else if err != nil {
-		return 0, err
 	}
 	if preg.Digest([]byte(raw)) != anchor.Digest {
 		return 0, preg.NewError(preg.ErrCodeBindingMismatch, "stored grant differs from the grant anchor")
@@ -286,13 +279,13 @@ func (g *GrantOperations) AnchoredAmount(ctx context.Context, anchor preg.Grant)
 		return 0, err
 	}
 	anchor.Version = preg.Version{}
-	if LedgerGrant(&protocol.ParsedGrant{Claims: claims, Digest: signed.Digest}) != anchor {
+	if BuildChainGrant(claims.DeploymentID, claims, signed.Digest, "") != anchor {
 		return 0, preg.NewError(preg.ErrCodeBindingMismatch, "stored grant claims differ from the grant anchor")
 	}
 	return claims.MaxAmountMinor, nil
 }
 
-func (g *GrantOperations) bundle(ctx context.Context, pkg domreg.GrantDeliveryPackage, requireActive bool) (wallet.GrantBundle, error) {
+func (g *GrantOperations) bundle(ctx context.Context, pkg GrantDeliveryPackage, requireActive bool) (wallet.GrantBundle, error) {
 	snap, err := g.grantSnapshot(ctx, pkg.GrantID)
 	if err != nil {
 		return wallet.GrantBundle{}, err
@@ -301,18 +294,13 @@ func (g *GrantOperations) bundle(ctx context.Context, pkg domreg.GrantDeliveryPa
 	return bundle, err
 }
 
-type deliveryKeys struct {
-	grantor          *ecdsa.PublicKey
-	credentialIssuer *ecdsa.PublicKey
-}
-
-func (g *GrantOperations) verifyPackage(snap *protocol.SnapshotView, pkg domreg.GrantDeliveryPackage, requireActive bool) (wallet.GrantBundle, deliveryKeys, error) {
+func (g *GrantOperations) verifyPackage(snap *protocol.SnapshotView, pkg GrantDeliveryPackage, requireActive bool) (wallet.GrantBundle, deliveryProofs, error) {
 	var bundle wallet.GrantBundle
-	var keys deliveryKeys
+	var proofs deliveryProofs
 	rawChain := append(slices.Clone(pkg.AncestorGrants), pkg.GrantJWS)
 	chain, err := parseDeliveryChain(snap, rawChain, requireActive)
 	if err != nil {
-		return bundle, keys, err
+		return bundle, proofs, err
 	}
 	leaf := chain[len(chain)-1]
 	c := leaf.Claims
@@ -320,23 +308,23 @@ func (g *GrantOperations) verifyPackage(snap *protocol.SnapshotView, pkg domreg.
 	taskSpec := pkg.TaskSpec
 	digest, err := taskSpec.Digest()
 	if err != nil {
-		return bundle, keys, err
+		return bundle, proofs, err
 	}
 	if pkg.DeploymentID != c.DeploymentID || pkg.Recipient != c.Grantee || pkg.GrantID != c.ID ||
 		task.DeploymentID != c.DeploymentID || task.Digest != digest || chain[0].Claims.Grantee != task.Creator ||
 		task.Domain != c.PrincipalDomain || task.Mode != c.AuthorizationMode || task.Resource != c.ResourceID {
-		return bundle, keys, preg.NewError(preg.ErrCodeBindingMismatch, "grant package differs from confirmed task or recipient")
+		return bundle, proofs, preg.NewError(preg.ErrCodeBindingMismatch, "grant package differs from confirmed task or recipient")
 	}
 	if requireActive && (task.Status != preg.Active || !task.Interval.Current(snap.Now, 0)) {
-		return bundle, keys, preg.NewError(preg.ErrCodeTaskInactive, "delivered task is inactive or expired")
+		return bundle, proofs, preg.NewError(preg.ErrCodeTaskInactive, "delivered task is inactive or expired")
 	}
 	root := chain[0].Claims
 	if root.AuthorizationMode == preg.RP && root.Issuer != g.cfg.Deployment.Bootstrap.ResourceOwner {
-		return bundle, keys, preg.NewError(preg.ErrCodeRootAuthorityInvalid, "root issuer differs from deployment resource authority")
+		return bundle, proofs, preg.NewError(preg.ErrCodeRootAuthorityInvalid, "root issuer differs from deployment resource authority")
 	}
 	issuer := snap.Identities[c.Issuer]
 	if pkg.DomainCertificationJWS != g.cfg.Certifications[issuer.Domain] || pkg.DomainCertificationJWS == "" {
-		return bundle, keys, preg.NewError(preg.ErrCodeDomainCertificationInvalid, "publication certification differs from configured trust material")
+		return bundle, proofs, preg.NewError(preg.ErrCodeDomainCertificationInvalid, "publication certification differs from configured trust material")
 	}
 
 	ancestors := append(slices.Clone(pkg.AncestorCredentials),
@@ -347,24 +335,21 @@ func (g *GrantOperations) verifyPackage(snap *protocol.SnapshotView, pkg domreg.
 	}
 	for _, a := range ancestors {
 		if _, ok := expected[a.CredentialID]; !ok {
-			return bundle, keys, preg.NewError(preg.ErrCodeBindingMismatch, "unexpected or repeated ancestor credential")
+			return bundle, proofs, preg.NewError(preg.ErrCodeBindingMismatch, "unexpected or repeated ancestor credential")
 		}
 		delete(expected, a.CredentialID)
-		credentialIssuer, err := verifyDeliveryCredential(snap, a, requireActive)
+		credential, err := verifyDeliveryCredential(snap, a, requireActive)
 		if err != nil {
-			return bundle, keys, err
+			return bundle, proofs, err
 		}
 		if a.CredentialID == c.IssuerCredentialID {
-			keys.credentialIssuer = credentialIssuer
+			proofs.credential = credential
 		}
 	}
 	if len(expected) != 0 {
-		return bundle, keys, preg.NewError(preg.ErrCodeMaterialNotSynced, "delivery is missing ancestor credentials")
+		return bundle, proofs, preg.NewError(preg.ErrCodeMaterialNotSynced, "delivery is missing ancestor credentials")
 	}
-	keys.grantor, err = protocol.ParseAppPublicKey(issuer.PublicKey)
-	if err != nil {
-		return bundle, keys, err
-	}
+	proofs.grant = leaf
 	slices.SortFunc(ancestors, func(a, b protocol.AncestorCredential) int {
 		return protocol.CompareUTF16(a.CredentialID, b.CredentialID)
 	})
@@ -379,7 +364,7 @@ func (g *GrantOperations) verifyPackage(snap *protocol.SnapshotView, pkg domreg.
 		Anchored:            true,
 		Revision:            snap.Grants[c.ID].Revision,
 	}
-	return bundle, keys, nil
+	return bundle, proofs, nil
 }
 
 func parseDeliveryChain(snap *protocol.SnapshotView, rawChain []string, requireActive bool) ([]*protocol.ParsedGrant, error) {
@@ -420,7 +405,7 @@ func parseDeliveryChain(snap *protocol.SnapshotView, rawChain []string, requireA
 			return nil, err
 		}
 		onChain.Version = preg.Version{}
-		if onChain != LedgerGrant(parsed) {
+		if onChain != BuildChainGrant(parsed.Claims.DeploymentID, parsed.Claims, parsed.Digest, "") {
 			return nil, preg.NewError(preg.ErrCodeBindingMismatch, "signed grant differs from registry anchor")
 		}
 		chain = append(chain, parsed)
@@ -431,7 +416,7 @@ func parseDeliveryChain(snap *protocol.SnapshotView, rawChain []string, requireA
 	return chain, nil
 }
 
-func verifyDeliveryCredential(snap *protocol.SnapshotView, credential protocol.AncestorCredential, requireActive bool) (*ecdsa.PublicKey, error) {
+func verifyDeliveryCredential(snap *protocol.SnapshotView, credential protocol.AncestorCredential, requireActive bool) (*protocol.VerifiedIdentityCredential, error) {
 	anchor := snap.Credentials[credential.CredentialID]
 	holder := snap.Identities[anchor.Subject]
 	issuer := snap.Identities[anchor.Issuer]
@@ -470,7 +455,7 @@ func verifyDeliveryCredential(snap *protocol.SnapshotView, credential protocol.A
 		}) {
 		return nil, preg.NewError(preg.ErrCodeIssuerScopeInvalid, "disclosure is outside certified issuer scope")
 	}
-	return pub, nil
+	return vc, nil
 }
 
 func claimsInScope(value, certified, registered []string) bool {
@@ -487,7 +472,7 @@ func (g *GrantOperations) trustPaths(ctx context.Context, snap *protocol.Snapsho
 	for grant := snap.Grants[grantID]; grant.ID != ""; grant = snap.Grants[grant.Parent] {
 		issuers = append(issuers, snap.Credentials[grant.IssuerCredential].Issuer, snap.Credentials[grant.GranteeCredential].Issuer)
 	}
-	paths, err := domreg.BuildAccessTrustPaths(g.cfg.Certifications, snap, issuers...)
+	paths, err := BuildAccessTrustPaths(g.cfg.Certifications, snap, issuers...)
 	if err != nil {
 		return nil, err
 	}
@@ -507,10 +492,14 @@ func (g *GrantOperations) syncCertification(ctx context.Context, snap *protocol.
 		cert.DeploymentID != snap.DeploymentID || cert.Domain != domainID || cert.Digest != preg.Digest([]byte(raw)) {
 		return preg.NewError(preg.ErrCodeDomainCertificationInvalid, "configured certification differs from current domain")
 	}
-	if existing, err := g.delivery.SyncedCertificationJWS(ctx, snap.DeploymentID, domainID, cert.ID, cert.Digest); err == nil && existing == raw {
+	existing, err := g.delivery.SyncedCertificationJWS(ctx, snap.DeploymentID, domainID, cert.ID, cert.Digest)
+	if err != nil && !preg.HasCode(err, preg.ErrCodeMaterialNotSynced) {
+		return err
+	}
+	if existing == raw {
 		return nil
 	}
-	txID, blockNo, found, err := g.view.FirstVersionCommit(ctx, preg.Key(preg.KeyKindCertification, cert.ID), snap.Height)
+	txID, blockNo, found, err := g.cfg.Ledger.FirstVersionCommit(ctx, preg.Key(preg.KeyKindCertification, cert.ID), snap.Height)
 	if err != nil {
 		return err
 	}

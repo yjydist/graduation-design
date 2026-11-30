@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"grad/platform/core/domain/auth"
 	"grad/platform/core/domain/evidence"
 	domgw "grad/platform/core/domain/gateway"
 	"grad/platform/core/domain/procurement"
@@ -114,9 +115,9 @@ func TestProjectRunFiveEvidenceCategoriesAndRootAmountBinding(t *testing.T) {
 	assert.True(t, preg.HasCode(err, preg.ErrCodeBindingMismatch))
 }
 
-func TestReadDecisionWithoutGatewayReturnsNotFound(t *testing.T) {
+func TestReadDecisionWithoutGatewayReturnsUnavailable(t *testing.T) {
 	t.Parallel()
 	svc := evidence.NewService(evidence.Config{})
-	_, err := svc.ReadDecision(context.Background(), procurement.Principal{DomainID: "A", Role: procurement.RoleBuyer}, "dec-1")
-	require.ErrorIs(t, err, evidence.ErrNotFound)
+	_, err := svc.ReadDecision(context.Background(), auth.Principal{DomainID: "A", Role: auth.RoleBuyer}, "dec-1")
+	require.True(t, preg.HasCode(err, preg.ErrCodeStateUnavailable))
 }

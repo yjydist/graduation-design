@@ -20,12 +20,16 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"grad/platform/core/dao"
 	domgw "grad/platform/core/domain/gateway"
 	"grad/platform/core/domain/policy"
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/domain/wallet"
 	"grad/platform/core/ledger"
 	"grad/platform/core/ledger/fabric"
+	"grad/platform/internal/mtls"
+	"grad/platform/internal/testutil"
+	"grad/platform/seed"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
@@ -39,26 +43,26 @@ func TestFabricLiveFullStackAcceptance(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
 
-	inst, err := OpenInstance(dir)
+	inst, err := seed.OpenInstance(dir)
 	require.NoError(t, err)
 
 	// 1. Deploy, seed, verify outbox deliveries, and scan registry for zero private key leakage.
-	dep, err := DeployInstance(ctx, inst, false)
+	dep, err := seed.DeployInstance(ctx, inst, false)
 	require.NoError(t, err)
 	db, err := inst.Database(ctx)
 	require.NoError(t, err)
 	defer db.Close()
 
-	report, err := Seed(ctx, inst, db, dep)
+	report, err := seed.Seed(ctx, inst, db, dep)
 	require.NoError(t, err)
-	require.NotNil(t, report.Fixtures())
-	require.NoError(t, SyncSeedDeliveries(ctx, inst, db, dep, report))
+	require.NotNil(t, report.Fixtures)
+	require.NoError(t, seed.SyncSeedDeliveries(ctx, inst, db, dep, report))
 
-	scanned, err := ScanDirForPrivateKeys(inst.RegistryPath("."))
+	scanned, err := testutil.ScanDirForPrivateKeys(inst.RegistryPath("."))
 	require.NoError(t, err)
 	assert.GreaterOrEqual(t, len(scanned), 25)
 
-	f := report.Fixtures()
+	f := report.Fixtures
 
 	// 2. Start full Fabric-backed Stack (core/ledger + core/domain/{policy,registry,gateway,wallet} + service/api/{gateway,registry}).
 	stack, err := StartFabricGatewayStack(ctx, inst, db, dep, f,
@@ -196,7 +200,9 @@ func TestFabricLiveFullStackAcceptance(t *testing.T) {
 	// Revoke childID on Fabric and await view replay past block r.
 	a1Mgmt, _, err := inst.Role("A1")
 	require.NoError(t, err)
-	mgmtClient := NewLocalMTLSClientWithFingerprint(stack.ManagementAPI.Handler(), f.Identities["A1"].ID, "MANAGEMENT", a1Mgmt.MSPID, a1Mgmt.CertificateSHA256)
+	mgmtClient := mtls.NewLocalClient(stack.ManagementAPI.Handler(), mtls.Identity{
+		DID: f.Identities["A1"].ID, Role: "MANAGEMENT", MSPID: a1Mgmt.MSPID, Fingerprint: a1Mgmt.CertificateSHA256,
+	})
 	child, err := stack.FabricSP.AssembleSnapshot(ctx, childID, time.Now().UTC())
 	require.NoError(t, err)
 	mutation, err := json.Marshal(registry.Mutation{
@@ -259,9 +265,9 @@ func TestFabricLiveFullStackAcceptance(t *testing.T) {
 	assert.Equal(t, "DENY", postRevQuote.Decision)
 
 	// Historical h < r audit for b2Order must return CREATED + MATCHED with h < r!
-	b2Act, err := stack.Wallet.GetClientActionByKey(ctx, f.Identities["B2"].ID, f.RPTask.ID, protocol.ActionOrderCreate, b2OrderKey)
+	b2Act, err := dao.NewPostgresActionRepository(db, dep.DeploymentID, nil).GetClientActionByKey(ctx, f.Identities["B2"].ID, f.RPTask.ID, protocol.ActionOrderCreate, b2OrderKey)
 	require.NoError(t, err)
-	audClient := NewLocalMTLSClient(stack.Gateway.Handler(), defaultAuditorDID, "C_AUDITOR", "CMsp")
+	audClient := localMTLSClient(stack.Gateway.Handler(), defaultAuditorDID, "C_AUDITOR", "CMsp")
 	auditPayload, err := json.Marshal(domgw.AuditOrderOutcomeRequest{
 		DeploymentID:   dep.DeploymentID,
 		Actor:          f.Identities["B2"].ID,

@@ -98,9 +98,7 @@ func WithRequestIDFunc(next http.HandlerFunc) http.HandlerFunc {
 func WriteJSON(w http.ResponseWriter, status int, v any) {
 	raw, err := json.Marshal(v)
 	if err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(`{"requestId":"","code":"INTERNAL_ERROR","decisionId":null,"message":"failed to encode response"}`))
+		WriteError(w, http.StatusInternalServerError, w.Header().Get(HeaderRequestID), "INTERNAL_ERROR", nil, "failed to encode response")
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -182,4 +180,23 @@ func DecodeJSON(r *http.Request, maxBytes int64, dst any) error {
 		return fmt.Errorf("%w: %v", ErrInvalidJSON, err)
 	}
 	return nil
+}
+
+// DecodeRequest applies the shared JSON request contract and reports failures
+// through the same error mapper used by the service's domain calls.
+func DecodeRequest(w http.ResponseWriter, r *http.Request, dst any) bool {
+	if err := DecodeStrictJSON(r, dst); err != nil {
+		WriteDomainError(w, r, err)
+		return false
+	}
+	return true
+}
+
+// RequestKey validates the shared operation key contract and reports failures.
+func RequestKey(w http.ResponseWriter, r *http.Request) (string, bool) {
+	key, err := RequireIdempotencyKey(r)
+	if err != nil {
+		WriteDomainError(w, r, err)
+	}
+	return key, err == nil
 }

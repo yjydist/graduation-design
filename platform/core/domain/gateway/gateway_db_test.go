@@ -104,7 +104,7 @@ func newGatewayFixture(t *testing.T) *gatewayFixture {
 	pool := testutil.OpenMigratedPool(t)
 
 	now := time.Now().UTC().Truncate(time.Second)
-	ca, err := didweb.GenerateTestCA(now)
+	ca, err := didweb.NewCertificateAuthority("gateway-test-root", now)
 	require.NoError(t, err)
 	caPool, err := didweb.ParseTestCAPublic(ca.CertPEM)
 	require.NoError(t, err)
@@ -1394,7 +1394,13 @@ func TestOrderOutcomeReconciliationHistoricalAuditAndOutboxDelivery(t *testing.T
 	}
 
 	// 5. Authorized C_AUDITOR executes reconciliation -> CREATED + MATCHED with h=1 < r=2.
-	auditResp, err := svc.AuditOrderOutcome(ctx, cAuditorID, gateway.AuditOrderOutcomeRequest{CaseID: caseReq.CaseID})
+	peerRequest := gateway.AuditOrderOutcomeRequest{CaseID: caseReq.CaseID, DeploymentID: caseReq.DeploymentID,
+		RequestHash: caseReq.RequestHash, Request: &caseReq.Request}
+	badPeerRequest := peerRequest
+	badPeerRequest.CaseID = "unregistered"
+	_, err = svc.AuditOrderOutcomeForPeer(ctx, bRecoveryID, caseReq.Request.Actor, badPeerRequest)
+	require.True(t, registry.HasCode(err, protocol.ErrCodeBindingMismatch))
+	auditResp, err := svc.AuditOrderOutcomeForPeer(ctx, bRecoveryID, caseReq.Request.Actor, peerRequest)
 	require.NoError(t, err)
 	assert.Equal(t, "CREATED", auditResp.Outcome)
 	require.NotNil(t, auditResp.OrderID)

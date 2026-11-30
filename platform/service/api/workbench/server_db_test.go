@@ -22,6 +22,10 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/crypto/bcrypt"
 
+	"grad/platform/adapter/password"
+	"grad/platform/core/dao"
+	"grad/platform/core/domain/auth"
+	"grad/platform/core/domain/dispatch"
 	"grad/platform/core/domain/evidence"
 	domgw "grad/platform/core/domain/gateway"
 	"grad/platform/core/domain/procurement"
@@ -44,21 +48,21 @@ func TestBrowserSessionsAndLocalManagement(t *testing.T) {
 	sb, sessB, _ := testServer(t, db, backend, "dep-1", "B")
 	sc, sessC, _ := testServer(t, db, backend, "dep-1", "C")
 
-	a := testAccount("A", "admin", procurement.RoleAdmin, "a")
-	b := testAccount("B", "admin", procurement.RoleAdmin, "b")
-	c := testAccount("C", "admin", procurement.RoleAdmin, "c")
-	u := testAccount("A", "buyer", procurement.RoleBuyer, "d")
-	caudit := procurement.AccountSeed{Principal: c.Principal, Username: "audit", Password: c.Password}
-	caudit.Role = procurement.RoleAuditor
+	a := testAccount("A", "admin", auth.RoleAdmin, "a")
+	b := testAccount("B", "admin", auth.RoleAdmin, "b")
+	c := testAccount("C", "admin", auth.RoleAdmin, "c")
+	u := testAccount("A", "buyer", auth.RoleBuyer, "d")
+	caudit := auth.AccountSeed{Principal: c.Principal, Username: "audit", Password: c.Password}
+	caudit.Role = auth.RoleAuditor
 
-	require.NoError(t, sessA.SeedAccounts(ctx, []procurement.AccountSeed{a, u}))
-	require.NoError(t, sessB.SeedAccounts(ctx, []procurement.AccountSeed{b}))
-	require.NoError(t, sessC.SeedAccounts(ctx, []procurement.AccountSeed{c, caudit}))
+	require.NoError(t, sessA.SeedAccounts(ctx, []auth.AccountSeed{a, u}))
+	require.NoError(t, sessB.SeedAccounts(ctx, []auth.AccountSeed{b}))
+	require.NoError(t, sessC.SeedAccounts(ctx, []auth.AccountSeed{c, caudit}))
 
 	const management = "/management/purchasing-authority"
 	type adminRun struct {
 		server  *Server
-		account procurement.AccountSeed
+		account auth.AccountSeed
 	}
 	var operations []string
 	var aToken browserToken
@@ -125,9 +129,9 @@ func TestBrowserSessionsAndLocalManagement(t *testing.T) {
 	assertError(t, res, http.StatusServiceUnavailable, preg.ErrCodeStateUnavailable)
 	res = browserRequest(h, "GET", "/runs/some-run/evidence", "", buyerToken, "")
 	assertError(t, res, http.StatusServiceUnavailable, preg.ErrCodeStateUnavailable)
-	// Without Evidence/Gateway configured, decision lookup returns 404 NOT_FOUND.
+	// An unavailable evidence service returns 503 STATE_UNAVAILABLE.
 	res = browserRequest(h, "GET", "/decisions/dec-unknown", "", buyerToken, "")
-	assertError(t, res, http.StatusNotFound, "NOT_FOUND")
+	assertError(t, res, http.StatusServiceUnavailable, preg.ErrCodeStateUnavailable)
 
 	res = browserRequest(h, "GET", "/operations/"+operations[0], "", buyerToken, "")
 	assertError(t, res, http.StatusNotFound, preg.ErrCodeOperationUnknown)
@@ -165,7 +169,7 @@ func TestBrowserSessionsAndLocalManagement(t *testing.T) {
 	assertError(t, res, http.StatusUnauthorized, "SESSION_REQUIRED")
 
 	restarted, restartedSess, _ := testServer(t, db, backend, "dep-1", "A")
-	require.NoError(t, restartedSess.SeedAccounts(ctx, []procurement.AccountSeed{a, u}))
+	require.NoError(t, restartedSess.SeedAccounts(ctx, []auth.AccountSeed{a, u}))
 	res = browserRequest(restarted.Handler(), "GET", "/session", "", buyerToken, "")
 	require.Equal(t, http.StatusOK, res.Code)
 	res = browserRequest(h, "POST", "/session/logout", "", browserToken{cookie: buyerToken.cookie}, "")
@@ -183,12 +187,12 @@ func TestBrowserSessionsAndLocalManagement(t *testing.T) {
 	assertError(t, res, http.StatusUnauthorized, "SESSION_REQUIRED")
 
 	oldAudit := loginTestAccount(t, sc.Handler(), caudit)
-	require.NoError(t, sessC.SeedAccounts(ctx, []procurement.AccountSeed{c}))
+	require.NoError(t, sessC.SeedAccounts(ctx, []auth.AccountSeed{c}))
 	res = browserRequest(sc.Handler(), "GET", "/session", "", oldAudit, "")
 	assertError(t, res, http.StatusUnauthorized, "SESSION_REQUIRED")
 
 	a.Password = "updated-example-password"
-	require.NoError(t, restartedSess.SeedAccounts(ctx, []procurement.AccountSeed{a, u}))
+	require.NoError(t, restartedSess.SeedAccounts(ctx, []auth.AccountSeed{a, u}))
 	res = browserRequest(restarted.Handler(), "GET", "/session", "", aToken, "")
 	assertError(t, res, http.StatusUnauthorized, "SESSION_REQUIRED")
 	loginTestAccount(t, restarted.Handler(), a)
@@ -201,12 +205,12 @@ func TestProcurementTextLimitsMatchOpenAPI(t *testing.T) {
 	ctx := t.Context()
 	const deploy, domain, delegate = "procurement-text", "A", "did:web:a.local:a1"
 	db := testutil.OpenMigratedPool(t)
-	buyer := testAccount(domain, "buyer", procurement.RoleBuyer, "a")
+	buyer := testAccount(domain, "buyer", auth.RoleBuyer, "a")
 
 	api, sess, _ := testServer(t, db, nil, deploy, domain)
-	require.NoError(t, sess.SeedAccounts(ctx, []procurement.AccountSeed{buyer}))
+	require.NoError(t, sess.SeedAccounts(ctx, []auth.AccountSeed{buyer}))
 	procSvc, err := procurement.NewService(procurement.ServiceConfig{
-		DB:          db,
+		Store:       dao.NewProcurementStore(db, deploy, domain),
 		Deployment:  &fabric.Deployment{DeploymentID: deploy},
 		DomainID:    domain,
 		DelegateDID: delegate,
@@ -274,8 +278,8 @@ func TestProcurementAndEvidenceEndpoints(t *testing.T) {
 	ctx := t.Context()
 	db := testutil.OpenMigratedPool(t)
 	const deploy, domain, delegate = "procurement-http", "A", "did:web:a.local:a1"
-	buyer := testAccount(domain, "buyer", procurement.RoleBuyer, "a")
-	other := testAccount(domain, "other", procurement.RoleBuyer, "b")
+	buyer := testAccount(domain, "buyer", auth.RoleBuyer, "a")
+	other := testAccount(domain, "other", auth.RoleBuyer, "b")
 
 	initDraft := procurement.Draft{
 		ProductID:      "urn:grad:product:P1",
@@ -298,7 +302,7 @@ func TestProcurementAndEvidenceEndpoints(t *testing.T) {
 	}
 
 	procSvc, err := procurement.NewService(procurement.ServiceConfig{
-		DB:          db,
+		Store:       dao.NewProcurementStore(db, deploy, domain),
 		Deployment:  &fabric.Deployment{DeploymentID: deploy},
 		DomainID:    domain,
 		DelegateDID: delegate,
@@ -326,7 +330,7 @@ func TestProcurementAndEvidenceEndpoints(t *testing.T) {
 	api, sess, _ := testServer(t, db, nil, deploy, domain)
 	api.cfg.Procurement = procSvc
 	api.cfg.Evidence = evSvc
-	require.NoError(t, sess.SeedAccounts(ctx, []procurement.AccountSeed{buyer, other}))
+	require.NoError(t, sess.SeedAccounts(ctx, []auth.AccountSeed{buyer, other}))
 
 	h := api.Handler()
 	token := loginTestAccount(t, h, buyer)
@@ -434,8 +438,8 @@ func TestProcurementAndEvidenceEndpoints(t *testing.T) {
 	require.NoError(t, evSchema.Validate(evBody))
 	assertError(t, browserRequest(h, http.MethodGet, runPath+"/evidence", "", otherToken, ""), http.StatusNotFound, "NOT_FOUND")
 
-	// GET /decisions/{decisionId} -> 404 when no gateway configured on evidence service
-	assertError(t, browserRequest(h, http.MethodGet, "/decisions/dec-1", "", token, ""), http.StatusNotFound, "NOT_FOUND")
+	// GET /decisions/{decisionId} reports unavailable when the gateway is absent
+	assertError(t, browserRequest(h, http.MethodGet, "/decisions/dec-1", "", token, ""), http.StatusServiceUnavailable, preg.ErrCodeStateUnavailable)
 }
 
 type stubAuthorityReader struct {
@@ -443,18 +447,18 @@ type stubAuthorityReader struct {
 	verifyErr error
 }
 
-func (a *stubAuthorityReader) VerifyPrincipal(_ context.Context, principal procurement.Principal) error {
+func (a *stubAuthorityReader) VerifyPrincipal(_ context.Context, principal auth.Principal) error {
 	if a.verifyErr != nil {
 		return a.verifyErr
 	}
-	if !procurement.ValidPrincipal(principal, a.domain) {
+	if !auth.ValidPrincipal(principal, a.domain) {
 		return preg.NewError(preg.ErrCodeIdentityManagementForbidden, "principal forbidden")
 	}
 	return nil
 }
 
-func (a *stubAuthorityReader) ReadPurchasingAuthority(_ context.Context, principal procurement.Principal) (procurement.PurchasingAuthority, error) {
-	if principal.Role != procurement.RoleAdmin {
+func (a *stubAuthorityReader) ReadPurchasingAuthority(_ context.Context, principal auth.Principal) (procurement.PurchasingAuthority, error) {
+	if principal.Role != auth.RoleAdmin {
 		return procurement.PurchasingAuthority{}, preg.NewError(preg.ErrCodeIdentityManagementForbidden, "admin required")
 	}
 	return procurement.PurchasingAuthority{
@@ -464,20 +468,23 @@ func (a *stubAuthorityReader) ReadPurchasingAuthority(_ context.Context, princip
 	}, nil
 }
 
-func (a *stubAuthorityReader) CheckPurchasingAuthority(_ context.Context, _ procurement.Principal, did string) error {
+func (a *stubAuthorityReader) CheckPurchasingAuthority(_ context.Context, _ auth.Principal, did string) error {
 	if did != testServiceDID(a.domain) {
 		return preg.Reject(preg.ErrCodePurchasingAuthorityInvalid)
 	}
 	return nil
 }
 
-func testServer(t *testing.T, db *pgxpool.Pool, backend domreg.OperationSubmitBackend, deployment, domain string) (*Server, *procurement.SessionService, *stubAuthorityReader) {
+func testServer(t *testing.T, db *pgxpool.Pool, backend domreg.OperationSubmitBackend, deployment, domain string) (*Server, *auth.SessionService, *stubAuthorityReader) {
 	t.Helper()
-	auth := &stubAuthorityReader{domain: domain}
-	sessions, err := procurement.NewSessionService(db, deployment, domain, auth)
+	verifier := &stubAuthorityReader{domain: domain}
+	sessions, err := auth.NewSessionService(dao.NewSessionStore(db, deployment, domain), domain, verifier, password.Bcrypt{})
 	require.NoError(t, err)
-	regSvc := domreg.NewService(db, deployment, preg.Management{}, backend)
-	authority := procurement.NewAuthorityService(deployment, auth, regSvc)
+	regSvc := domreg.NewService(dao.NewRegistryStore(db), deployment, preg.Management{}, backend)
+	if domain == "A" && deployment == "dep-1" && backend != nil {
+		testutil.RunWorker(t, regSvc.RunRecovery)
+	}
+	authority := procurement.NewAuthorityService(deployment, verifier, regSvc)
 	server, err := NewServer(Config{
 		DeploymentID: deployment,
 		DomainID:     domain,
@@ -486,16 +493,16 @@ func testServer(t *testing.T, db *pgxpool.Pool, backend domreg.OperationSubmitBa
 		Ready:        func(context.Context) error { return nil },
 	})
 	require.NoError(t, err)
-	return server, sessions, auth
+	return server, sessions, verifier
 }
 
 func testServiceDID(domain string) string {
 	return "did:web:" + strings.ToLower(domain) + ".local:pa"
 }
 
-func testAccount(domain, name string, role procurement.Role, hashChar string) procurement.AccountSeed {
-	return procurement.AccountSeed{
-		Principal: procurement.Principal{
+func testAccount(domain, name string, role auth.Role, hashChar string) auth.AccountSeed {
+	return auth.AccountSeed{
+		Principal: auth.Principal{
 			DomainID:  domain,
 			SubjectID: "did:web:" + strings.ToLower(domain) + ".local:" + name,
 			Role:      role,
@@ -535,18 +542,18 @@ func browserRequest(h http.Handler, method, path, body string, token browserToke
 	return res
 }
 
-func loginTestAccount(t *testing.T, h http.Handler, account procurement.AccountSeed) browserToken {
+func loginTestAccount(t *testing.T, h http.Handler, account auth.AccountSeed) browserToken {
 	t.Helper()
 	credentials, err := json.Marshal(map[string]string{"username": account.Username, "password": account.Password})
 	require.NoError(t, err)
 	res := browserRequest(h, "POST", "/session/login", string(credentials), browserToken{}, "")
 	require.Equal(t, http.StatusOK, res.Code, res.Body.String())
-	var view procurement.SessionView
+	var view auth.SessionView
 	require.NoError(t, json.Unmarshal(res.Body.Bytes(), &view))
 	require.Equal(t, account.DomainID, view.DomainID)
 	require.Equal(t, account.SubjectID, view.SubjectID)
 	require.Equal(t, account.Role, view.Role)
-	require.Equal(t, procurement.BuildSessionView(account.Principal, "").Actions, view.Actions)
+	require.Equal(t, auth.BuildSessionView(account.Principal, "").Actions, view.Actions)
 	require.NotEmpty(t, view.CSRFToken)
 	cookies := res.Result().Cookies()
 	require.Len(t, cookies, 1)
@@ -610,7 +617,7 @@ func (*stubPeerClient) RequestRoot(context.Context, procurement.RootGrantRequest
 }
 func (*stubPeerClient) AckRootReceipt(context.Context, string, string) error { return nil }
 func (*stubPeerClient) EnsureContext(context.Context, string) error          { return nil }
-func (*stubPeerClient) SubmitDispatch(context.Context, procurement.DispatchRequest) (procurement.DispatchStatusView, error) {
+func (*stubPeerClient) SubmitDispatch(context.Context, dispatch.DispatchRequest) (procurement.DispatchStatusView, error) {
 	return procurement.DispatchStatusView{}, procurement.ErrUnavailable
 }
 func (p *stubPeerClient) GetDispatch(ctx context.Context, runID string) (procurement.DispatchStatusView, error) {
@@ -619,8 +626,8 @@ func (p *stubPeerClient) GetDispatch(ctx context.Context, runID string) (procure
 	}
 	return procurement.DispatchStatusView{}, procurement.ErrUnavailable
 }
-func (*stubPeerClient) RequestDispatchProbe(context.Context, procurement.ProbeRequest) (procurement.ProbeResponse, error) {
-	return procurement.ProbeResponse{}, procurement.ErrUnavailable
+func (*stubPeerClient) RequestDispatchProbe(context.Context, dispatch.ProbeRequest) (dispatch.ProbeResponse, error) {
+	return dispatch.ProbeResponse{}, procurement.ErrUnavailable
 }
 
 type stubPeerEvidence struct {

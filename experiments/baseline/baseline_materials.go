@@ -2,28 +2,28 @@ package baseline
 
 import (
 	"fmt"
+	platformseed "grad/platform/seed"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 
-	"grad/platform/bootstrap"
 	"grad/platform/core/ledger/fabric"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
 
-func baselineProcurement(deploymentID string, in *Inputs) bootstrap.ProcurementSetup {
-	ids := func(mode string) bootstrap.ProcurementPathIDs {
+func baselineProcurement(deploymentID string, in *Inputs) platformseed.ProcurementSetup {
+	ids := func(mode string) platformseed.ProcurementPathIDs {
 		namespace := deploymentID + "/baseline/" + in.LogicalID(mode, "")
-		return bootstrap.ProcurementPathIDs{
+		return platformseed.ProcurementPathIDs{
 			Task: registry.Digest([]byte(namespace + "task")),
 			G0:   registry.Digest([]byte(namespace + "G0")),
 			G1:   registry.Digest([]byte(namespace + "G1")),
 			G2:   registry.Digest([]byte(namespace + "G2")),
 		}
 	}
-	return bootstrap.ProcurementSetup{
+	return platformseed.ProcurementSetup{
 		Spec: protocol.TaskSpec{
 			SupplierID:  in.Fixture.Supplier,
 			ProductID:   in.Fixture.Product,
@@ -46,8 +46,8 @@ type baselineRegistration struct {
 }
 
 // prepareRegistration prepares the C0 preload snapshot from the exact fixtures submitted to Fabric.
-func prepareRegistration(dir string, d *fabric.Deployment, report *bootstrap.SeedReport, setup bootstrap.ProcurementSetup) (*baselineRegistration, error) {
-	f := report.Fixtures()
+func prepareRegistration(dir string, d *fabric.Deployment, report *platformseed.SeedReport, setup platformseed.ProcurementSetup) (*baselineRegistration, error) {
+	f := report.Fixtures
 	if f.RPTask.ID != setup.RP.Task || f.BMTask.ID != setup.BM.Task {
 		return nil, fmt.Errorf("baseline requires fixtures prepared for this seed in a clean instance")
 	}

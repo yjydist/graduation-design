@@ -12,16 +12,20 @@ type CatalogStore interface {
 	SetCatalogPrice(context.Context, string, int64) (bool, error)
 }
 
-// EnsureCatalogPrices provisions missing default prices without changing existing items.
-func EnsureCatalogPrices(ctx context.Context, store CatalogStore, supplierID string) error {
+// DefaultCatalogPrices describes the products and indicative prices provisioned for a new catalog.
+func DefaultCatalogPrices(supplierID string) []CatalogPrice {
 	if strings.TrimSpace(supplierID) == "" {
 		supplierID = DefaultSupplierID
 	}
-	defaults := []CatalogPrice{
+	return []CatalogPrice{
 		{ProductID: DefaultProductID, SupplierID: supplierID, Currency: DefaultCurrency, UnitPriceMinor: DefaultProductPriceMinor},
 		{ProductID: SecondaryProductID, SupplierID: supplierID, Currency: DefaultCurrency, UnitPriceMinor: SecondaryProductPriceMinor},
 	}
-	for _, price := range defaults {
+}
+
+// EnsureCatalogPrices provisions missing default prices without changing existing items.
+func EnsureCatalogPrices(ctx context.Context, store CatalogStore, supplierID string) error {
+	for _, price := range DefaultCatalogPrices(supplierID) {
 		if err := store.PutCatalogPrice(ctx, price); err != nil {
 			return fmt.Errorf("seed catalog price %s: %w", price.ProductID, err)
 		}

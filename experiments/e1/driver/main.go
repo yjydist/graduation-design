@@ -29,6 +29,7 @@ import (
 	"grad/platform/core/domain/wallet"
 	"grad/platform/core/ledger"
 	"grad/platform/core/ledger/fabric"
+	platformseed "grad/platform/seed"
 	apigw "grad/platform/service/api/gateway"
 	"grad/protocol"
 	"grad/protocol/registry"
@@ -70,7 +71,7 @@ type e1Trial struct {
 	configuredURL                string
 	d                            deployment
 	db                           *pgxpool.Pool
-	f                            platformrt.Fixtures
+	f                            platformseed.Fixtures
 	seed                         seedReport
 	sp                           *fabric.StateProvider
 	state                        ledger.StateSource
@@ -208,7 +209,7 @@ func (e *e1Trial) setup() error {
 	if err := e.command(e.ctx, &e.d, "deploy"); err != nil {
 		return err
 	}
-	inst, err := platformrt.OpenInstance(e.instanceDir)
+	inst, err := platformseed.OpenInstance(e.instanceDir)
 	if err != nil {
 		return err
 	}
@@ -371,7 +372,7 @@ func (e *e1Trial) newGateway(resolver protocol.DIDResolver, bundle *policy.Verif
 		Store:        dao.NewGatewayRepository(e.db, e.d.DeploymentID),
 		ReceiptStore: dao.NewGatewayReceipts(e.db),
 		State:        e.state,
-		CertChecker:  domreg.NewDeliveryService(e.db, e.d.DeploymentID),
+		CertChecker:  domreg.NewDeliveryService(dao.NewRegistryStore(e.db), e.d.DeploymentID),
 		DIDs:         resolver,
 		Policy:       bundle,
 		DeploymentID: e.d.DeploymentID,

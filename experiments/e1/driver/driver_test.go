@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/csv"
 	"encoding/json"
+	platformseed "grad/platform/seed"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,7 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"grad/platform/agent/llm"
-	platformrt "grad/platform/bootstrap"
+
 	domgw "grad/platform/core/domain/gateway"
 	"grad/protocol"
 	"grad/protocol/registry"
@@ -91,7 +92,7 @@ func TestFixturesSchemaProcurementTaskSpec(t *testing.T) {
 	}
 	require.NoError(t, spec.Validate())
 
-	fx := platformrt.Fixtures{
+	fx := platformseed.Fixtures{
 		SchemaVersion:       protocol.SchemaVersion,
 		Bound:               registry.Bound{DeploymentID: strings.Repeat("a", 64)},
 		Domains:             map[string]registry.DomainBootstrap{},
@@ -108,7 +109,7 @@ func TestFixturesSchemaProcurementTaskSpec(t *testing.T) {
 	require.NoError(t, json.Unmarshal(raw, &rawObj))
 	assert.Contains(t, rawObj, "procurementTaskSpec")
 
-	var decoded platformrt.Fixtures
+	var decoded platformseed.Fixtures
 	require.NoError(t, protocol.DecodeStrictJSON(raw, &decoded))
 	assert.Equal(t, spec, decoded.ProcurementTaskSpec)
 	assert.True(t, slices.Contains(decoded.ProcurementTaskSpec.Resources, registry.ResourceQuotes))

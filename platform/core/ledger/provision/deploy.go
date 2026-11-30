@@ -163,7 +163,7 @@ func Deploy(ctx context.Context, inst *fabric.Instance, opts DeployOptions) (*fa
 	var deployed *fabric.Deployment
 	bootstrapJournal := fabric.NewJournal(inst, pool, "provision")
 	// Serialize build, approvals and manifest creation for the same instance.
-	err = bootstrapJournal.WithLock(ctx, "provision", func(lockCtx context.Context) error {
+	err = bootstrapJournal.WithWorkflowLease(ctx, "provision", func(lockCtx context.Context) error {
 		if d, err := inst.LoadDeployment(); err == nil {
 			if err := d.ValidatePeer(lockCtx, p); err != nil {
 				return err
@@ -182,6 +182,9 @@ func Deploy(ctx context.Context, inst *fabric.Instance, opts DeployOptions) (*fa
 			return err
 		}
 		if err := d.ValidatePeer(lockCtx, p); err != nil {
+			return err
+		}
+		if err := lockCtx.Err(); err != nil {
 			return err
 		}
 		if err := WriteJSON(inst.RegistryPath("deployment.json"), d); err != nil {

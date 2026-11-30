@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -75,23 +74,16 @@ func (b *resolvingNoopBackend) ManagementForFingerprint(fp string) (preg.Managem
 func TestHandlerUnifiedErrorEnvelopeWithoutDB(t *testing.T) {
 	caller := mtls.Identity{Role: "MANAGEMENT", MSPID: "AMsp", Fingerprint: strings.Repeat("a", 64)}
 
-	// Nil service returns 403 for unauthenticated callers and 503 for authenticated callers.
-	hNil := NewServer(nil).Handler()
-	req := httptest.NewRequest(http.MethodPost, "/v1/management/RotateIdentity", strings.NewReader(`{}`))
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	hNil.ServeHTTP(rec, req)
-	assertUnifiedErrorEnvelope(t, rec, http.StatusForbidden, preg.ErrCodeIdentityManagementForbidden)
-
-	req = httptest.NewRequest(http.MethodGet, "/v1/operations/op-1", nil)
-	req = req.WithContext(mtls.WithIdentity(req.Context(), caller))
-	rec = httptest.NewRecorder()
-	hNil.ServeHTTP(rec, req)
-	assertUnifiedErrorEnvelope(t, rec, http.StatusServiceUnavailable, preg.ErrCodeStateUnavailable)
+	_, err := NewServer(nil)
+	require.Error(t, err)
+	var req *http.Request
+	var rec *httptest.ResponseRecorder
 
 	// Service with nil backend -> 503 STATE_UNAVAILABLE on POST.
 	svcNoBackend := domreg.NewService(nil, strings.Repeat("1", 64), preg.Management{}, nil)
-	hNoBackend := NewServer(svcNoBackend).Handler()
+	srv, err := NewServer(svcNoBackend)
+	require.NoError(t, err)
+	hNoBackend := srv.Handler()
 
 	// Unauthenticated POST -> 403 IDENTITY_MANAGEMENT_FORBIDDEN (self-asserted headers ignored).
 	req = httptest.NewRequest(http.MethodPost, "/v1/management/RotateIdentity", strings.NewReader(`{}`))
@@ -133,11 +125,14 @@ func TestHandlerUnifiedErrorEnvelopeWithoutDB(t *testing.T) {
 
 	// Service with backend and nil DB to verify HTTP body validation errors.
 	svcWithBackend := domreg.NewService(nil, strings.Repeat("1", 64), preg.Management{}, &noopBackend{})
-	h := NewServer(svcWithBackend).Handler()
+	srv, err = NewServer(svcWithBackend)
+	require.NoError(t, err)
+	h := srv.Handler()
 
 	// Unsupported Content-Type -> 415 UNSUPPORTED_MEDIA_TYPE.
 	req = httptest.NewRequest(http.MethodPost, "/v1/management/RotateIdentity", strings.NewReader(`{}`))
 	req.Header.Set("Content-Type", "text/plain")
+	req.Header.Set("Idempotency-Key", "op-json-test")
 	req = req.WithContext(mtls.WithIdentity(req.Context(), caller))
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -145,6 +140,7 @@ func TestHandlerUnifiedErrorEnvelopeWithoutDB(t *testing.T) {
 
 	// Missing Content-Type -> 415 UNSUPPORTED_MEDIA_TYPE.
 	req = httptest.NewRequest(http.MethodPost, "/v1/management/RotateIdentity", strings.NewReader(`{}`))
+	req.Header.Set("Idempotency-Key", "op-json-test")
 	req = req.WithContext(mtls.WithIdentity(req.Context(), caller))
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -154,6 +150,7 @@ func TestHandlerUnifiedErrorEnvelopeWithoutDB(t *testing.T) {
 	bigBody := bytes.Repeat([]byte("a"), protocol.MaxJSONBytes+1)
 	req = httptest.NewRequest(http.MethodPost, "/v1/management/RotateIdentity", bytes.NewReader(bigBody))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", "op-json-test")
 	req = req.WithContext(mtls.WithIdentity(req.Context(), caller))
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -162,6 +159,7 @@ func TestHandlerUnifiedErrorEnvelopeWithoutDB(t *testing.T) {
 	// Empty JSON body -> 400 INVALID_SCHEMA.
 	req = httptest.NewRequest(http.MethodPost, "/v1/management/RotateIdentity", strings.NewReader("   "))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Idempotency-Key", "op-json-test")
 	req = req.WithContext(mtls.WithIdentity(req.Context(), caller))
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -171,6 +169,7 @@ func TestHandlerUnifiedErrorEnvelopeWithoutDB(t *testing.T) {
 	req = httptest.NewRequest(http.MethodPost, "/v1/management/RotateIdentity", strings.NewReader(`{"broken":`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(httpx.HeaderRequestID, "urn:grad:req:custom-1")
+	req.Header.Set("Idempotency-Key", "op-json-test")
 	req = req.WithContext(mtls.WithIdentity(req.Context(), caller))
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -189,7 +188,9 @@ func TestHandlerResolverBackedCallerAndAuditor(t *testing.T) {
 		bound: map[string]preg.Management{fpA: mgmtA},
 	})
 	svc.SetOperationAuditors([]preg.Management{auditorB})
-	h := NewServer(svc).Handler()
+	srv, err := NewServer(svc)
+	require.NoError(t, err)
+	h := srv.Handler()
 
 	// Unbound mTLS fingerprint -> 403 IDENTITY_MANAGEMENT_FORBIDDEN.
 	req := httptest.NewRequest(http.MethodGet, "/v1/operations/op-1", nil)
@@ -374,7 +375,7 @@ func TestHandlerManagementAcceptReplayConflictAndOperationQueries(t *testing.T) 
 	httpReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://c.local/v1/management/RotateIdentity", bytes.NewReader(inA))
 	require.NoError(t, err)
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Idempotency-Key", "run1/op-1")
+	httpReq.Header.Set("Idempotency-Key", "run1-op-1")
 	resp, err := client.Do(httpReq)
 	require.NoError(t, err)
 	defer resp.Body.Close()
@@ -383,14 +384,14 @@ func TestHandlerManagementAcceptReplayConflictAndOperationQueries(t *testing.T) 
 	var created domreg.OperationView
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(&created))
 	assert.NotEmpty(t, created.OperationID)
-	assert.Equal(t, "run1/op-1", created.OperationKey)
+	assert.Equal(t, "run1-op-1", created.OperationKey)
 	assert.Equal(t, "RotateIdentity", created.Method)
 	assert.Equal(t, "PENDING", created.Status)
 
 	// 5. Idempotency replay with canonically equivalent payload -> 202 with same operationId.
 	req = httptest.NewRequest(http.MethodPost, "/v1/management/RotateIdentity", strings.NewReader(`{"keyId":"k2", "expectedRevision":2, "id":"did:web:b.local:u"}`))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Idempotency-Key", "run1/op-1")
+	req.Header.Set("Idempotency-Key", "run1-op-1")
 	req = req.WithContext(mtls.WithIdentity(req.Context(), mtls.Identity{Role: "MANAGEMENT", MSPID: owner.MSPID, Fingerprint: owner.CertificateSHA256}))
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -402,7 +403,7 @@ func TestHandlerManagementAcceptReplayConflictAndOperationQueries(t *testing.T) 
 	// 6. Idempotency conflict (different payload, same key) -> 409 IDEMPOTENCY_CONFLICT.
 	req = httptest.NewRequest(http.MethodPost, "/v1/management/RotateIdentity", strings.NewReader(`{"id":"did:web:b.local:u","expectedRevision":2,"keyId":"k3"}`))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Idempotency-Key", "run1/op-1")
+	req.Header.Set("Idempotency-Key", "run1-op-1")
 	req = req.WithContext(mtls.WithIdentity(req.Context(), mtls.Identity{Role: "MANAGEMENT", MSPID: owner.MSPID, Fingerprint: owner.CertificateSHA256}))
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -463,36 +464,4 @@ func TestHandlerManagementAcceptReplayConflictAndOperationQueries(t *testing.T) 
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	assertUnifiedErrorEnvelope(t, rec, http.StatusServiceUnavailable, preg.ErrCodeStateUnavailable)
-}
-
-func TestStatusForErrorMapping(t *testing.T) {
-	cases := []struct {
-		err        error
-		wantStatus int
-		wantCode   string
-	}{
-		{preg.NewError(preg.ErrCodeInvalidSchema, "bad"), http.StatusBadRequest, preg.ErrCodeInvalidSchema},
-		{preg.NewError(preg.ErrCodeInvalidStructure, "bad"), http.StatusBadRequest, preg.ErrCodeInvalidStructure},
-		{preg.NewError(preg.ErrCodeIdentityManagementForbidden, "forbid"), http.StatusForbidden, preg.ErrCodeIdentityManagementForbidden},
-		{preg.NewError(preg.ErrCodeTrustManagementForbidden, "forbid"), http.StatusForbidden, preg.ErrCodeTrustManagementForbidden},
-		{preg.NewError(preg.ErrCodeRecoveryProofInvalid, "bad proof"), http.StatusForbidden, preg.ErrCodeRecoveryProofInvalid},
-		{preg.NewError(preg.ErrCodeSignatureInvalid, "bad sig"), http.StatusForbidden, preg.ErrCodeSignatureInvalid},
-		{preg.NewError(preg.ErrCodeChallengeUnknown, "unknown"), http.StatusForbidden, preg.ErrCodeChallengeUnknown},
-		{preg.NewError(preg.ErrCodeChallengeReplay, "replay"), http.StatusForbidden, preg.ErrCodeChallengeReplay},
-		{preg.NewError(preg.ErrCodeChallengeMismatch, "mismatch"), http.StatusForbidden, preg.ErrCodeChallengeMismatch},
-		{preg.NewError(preg.ErrCodeChallengeExpired, "expired"), http.StatusForbidden, preg.ErrCodeChallengeExpired},
-		{preg.NewError(preg.ErrCodeOperationUnknown, "missing"), http.StatusNotFound, preg.ErrCodeOperationUnknown},
-		{preg.NewError(preg.ErrCodeIdempotencyConflict, "conflict"), http.StatusConflict, preg.ErrCodeIdempotencyConflict},
-		{preg.NewError(preg.ErrCodeStateChanged, "changed"), http.StatusConflict, preg.ErrCodeStateChanged},
-		{preg.NewError(preg.ErrCodePayloadTooLarge, "too large"), http.StatusRequestEntityTooLarge, preg.ErrCodePayloadTooLarge},
-		{preg.NewError(preg.ErrCodeUnsupportedMediaType, "bad media"), http.StatusUnsupportedMediaType, preg.ErrCodeUnsupportedMediaType},
-		{preg.NewError(preg.ErrCodeStateUnavailable, "down"), http.StatusServiceUnavailable, preg.ErrCodeStateUnavailable},
-		{errors.New("untyped transport failure"), http.StatusServiceUnavailable, preg.ErrCodeStateUnavailable},
-	}
-
-	for _, tc := range cases {
-		status, code := statusForError(tc.err)
-		assert.Equal(t, tc.wantStatus, status, "err=%v", tc.err)
-		assert.Equal(t, tc.wantCode, code, "err=%v", tc.err)
-	}
 }

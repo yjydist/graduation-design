@@ -1,4 +1,4 @@
-package procurement
+package registry
 
 import (
 	"context"
@@ -11,12 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
-
-	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/domain/wallet"
 	"grad/platform/core/ledger/fabric"
+	"grad/platform/internal/registrymodel"
 	"grad/protocol"
 	preg "grad/protocol/registry"
 )
@@ -25,8 +22,10 @@ import (
 type GrantOperationsConfig struct {
 	Deployment     *fabric.Deployment
 	DomainID       string
-	DB             *pgxpool.Pool
-	Management     *domreg.Service
+	Store          IssuanceStore
+	Ledger         GrantLedger
+	Delivery       *DeliveryService
+	Management     *Service
 	Actors         map[string]GrantActor
 	Certifications map[string]string
 	Sync           func(context.Context) error
@@ -37,15 +36,13 @@ type GrantOperationsConfig struct {
 // transaction journal and the fixed checkpoint of the domain's replayed registry.
 type GrantOperations struct {
 	cfg      GrantOperationsConfig
-	delivery *domreg.DeliveryService
-	state    *fabric.StateProvider
-	view     fabric.View
+	delivery *DeliveryService
 	root     *ecdsa.PublicKey
 }
 
 // NewGrantOperations validates cfg and constructs a GrantOperations instance.
 func NewGrantOperations(cfg GrantOperationsConfig) (*GrantOperations, error) {
-	if cfg.Deployment == nil || cfg.Deployment.DeploymentID == "" || cfg.DB == nil || cfg.Management == nil ||
+	if cfg.Deployment == nil || cfg.Deployment.DeploymentID == "" || cfg.Store == nil || cfg.Ledger == nil || cfg.Delivery == nil || cfg.Management == nil ||
 		(cfg.DomainID != "A" && cfg.DomainID != "B" && cfg.DomainID != "C") {
 		return nil, errors.New("grant operations require a deployment, domain, database and management service")
 	}
@@ -68,9 +65,7 @@ func NewGrantOperations(cfg GrantOperationsConfig) (*GrantOperations, error) {
 	return &GrantOperations{
 		cfg:      cfg,
 		root:     root,
-		delivery: domreg.NewDeliveryService(cfg.DB, cfg.Deployment.DeploymentID),
-		state:    fabric.NewStateProvider(cfg.DB, cfg.Deployment, nil),
-		view:     fabric.View{DB: cfg.DB, Deployment: cfg.Deployment},
+		delivery: cfg.Delivery,
 	}, nil
 }
 
@@ -95,7 +90,7 @@ func (g *GrantOperations) ResolveRecipient(ctx context.Context, recipient GrantR
 	if err := g.Sync(ctx); err != nil {
 		return wallet.GrantRecipient{}, err
 	}
-	read, err := fabric.ReadAppliedRegistry(ctx, g.cfg.DB, g.cfg.Deployment, recipientKeys(recipient))
+	read, err := g.cfg.Ledger.ReadRecords(ctx, recipientKeys(recipient))
 	if err != nil {
 		return wallet.GrantRecipient{}, err
 	}
@@ -142,7 +137,7 @@ func (g *GrantOperations) actor(name string) (GrantActor, error) {
 }
 
 // IssueRoot signs, journals, and publishes a root grant G0 once its original RegisterGrant commit is verified.
-func (g *GrantOperations) IssueRoot(ctx context.Context, actor, key string, req RootGrantRequest) (*domreg.OperationView, *GrantDelivery, error) {
+func (g *GrantOperations) IssueRoot(ctx context.Context, actor, key string, req RootGrantRequest) (*OperationView, *GrantDelivery, error) {
 	if !preg.IsDigest(req.GrantID) || !preg.IsDigest(req.TaskID) || key == "" ||
 		req.MaxAmountMinor <= 0 || req.MaxAmountMinor > protocol.MaxSafeInt || req.Depth < 0 || req.Depth > protocol.MaxGrantDepth {
 		return nil, nil, preg.NewError(preg.ErrCodeInvalidSchema, "invalid root grant scope or operation key")
@@ -159,7 +154,7 @@ func (g *GrantOperations) IssueRoot(ctx context.Context, actor, key string, req 
 	keys := []string{preg.Key(preg.KeyKindTask, req.TaskID), preg.Key(preg.KeyKindDomain, dep.Bootstrap.TaskCreator.Domain)}
 	keys = append(keys, recipientKeys(req.Recipient)...)
 	keys = append(keys, recipientKeys(GrantRecipient{DID: issuer.Signer.DID, CredentialID: issuer.Signer.CredentialID})...)
-	read, err := fabric.ReadAppliedRegistry(ctx, g.cfg.DB, dep, keys)
+	read, err := g.cfg.Ledger.ReadRecords(ctx, keys)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -231,7 +226,7 @@ func (g *GrantOperations) IssueRoot(ctx context.Context, actor, key string, req 
 		Resources:           slices.Clone(req.TaskSpec.Resources),
 		Actions:             slices.Clone(req.TaskSpec.Actions),
 		Suppliers:           []string{req.TaskSpec.SupplierID},
-		Aud:                 DefaultAudience,
+		Aud:                 "https://c.local",
 		Currency:            req.TaskSpec.Currency,
 		MaxAmountMinor:      req.MaxAmountMinor,
 		NBF:                 task.NBF,
@@ -271,7 +266,7 @@ func requestHash(v any) (string, error) {
 }
 
 // PublishChild journals a signed wallet delegation after rechecking its delivered parent.
-func (g *GrantOperations) PublishChild(ctx context.Context, req wallet.AnchorChildGrantRequest) (*domreg.OperationView, *GrantDelivery, error) {
+func (g *GrantOperations) PublishChild(ctx context.Context, req wallet.AnchorChildGrantRequest) (*OperationView, *GrantDelivery, error) {
 	c := req.Claims
 	if !preg.IsDigest(c.ID) || c.ParentID == nil || *c.ParentID != req.ParentID || c.Grantee != req.GranteeDID ||
 		c.DeploymentID != g.cfg.Deployment.DeploymentID || preg.Digest([]byte(req.RawGrantJWS)) != req.GrantDigest {
@@ -313,32 +308,29 @@ func (g *GrantOperations) PublishChild(ctx context.Context, req wallet.AnchorChi
 
 // ResumeChild continues a previously signed child grant with its original bytes
 // and operation key, independently of the wallet process or model response.
-func (g *GrantOperations) ResumeChild(ctx context.Context, actor, grantID string) (*domreg.OperationView, *GrantDelivery, error) {
+func (g *GrantOperations) ResumeChild(ctx context.Context, actor, grantID string) (*OperationView, *GrantDelivery, error) {
 	issuer, err := g.actor(actor)
 	if err != nil {
 		return nil, nil, err
 	}
-	var raw, requestDigest string
-	err = g.cfg.DB.QueryRow(ctx, `SELECT grant_jws, request_digest FROM workbench_grant_issue
-		WHERE deployment_id=$1 AND domain_id=$2 AND grant_id=$3 AND issuer_did=$4 AND operation_key=$5`,
-		g.cfg.Deployment.DeploymentID, g.cfg.DomainID, grantID, issuer.Signer.DID, ChildGrantOperationKey(grantID)).Scan(&raw, &requestDigest)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil, preg.NewError(preg.ErrCodeMaterialNotSynced, "no signed child grant to resume")
-	}
+	issue, err := g.cfg.Store.Issuance(ctx, grantID)
 	if err != nil {
 		return nil, nil, err
 	}
-	parsed, err := protocol.ParseAndVerifyGrant(raw, &issuer.Signer.PrivateKey.PublicKey, issuer.Signer.KeyID)
+	if issue == nil || issue.Issuer != issuer.Signer.DID || issue.Key != ChildGrantOperationKey(grantID) {
+		return nil, nil, preg.NewError(preg.ErrCodeMaterialNotSynced, "no signed child grant to resume")
+	}
+	parsed, err := protocol.ParseAndVerifyGrant(issue.JWS, &issuer.Signer.PrivateKey.PublicKey, issuer.Signer.KeyID)
 	if err != nil {
 		return nil, nil, err
 	}
 	if parsed.Claims.ID != grantID || parsed.Claims.ParentID == nil {
 		return nil, nil, preg.NewError(preg.ErrCodeBindingMismatch, "stored child grant differs from original request")
 	}
-	return g.publishSignedChild(ctx, issuer, parsed, requestDigest)
+	return g.publishSignedChild(ctx, issuer, parsed, issue.RequestDigest)
 }
 
-func (g *GrantOperations) publishSignedChild(ctx context.Context, issuer GrantActor, parsed *protocol.ParsedGrant, requestDigest string) (*domreg.OperationView, *GrantDelivery, error) {
+func (g *GrantOperations) publishSignedChild(ctx context.Context, issuer GrantActor, parsed *protocol.ParsedGrant, requestDigest string) (*OperationView, *GrantDelivery, error) {
 	c := parsed.Claims
 	parentID := *c.ParentID
 	parent, err := g.Load(ctx, GrantRecipient{DID: c.Issuer, CredentialID: c.IssuerCredentialID}, parentID)
@@ -399,39 +391,33 @@ func (g *GrantOperations) AnchorChild(ctx context.Context, req wallet.AnchorChil
 	}
 }
 
-func (g *GrantOperations) issue(ctx context.Context, issuer GrantActor, key, requestDigest, grantID, raw string, spec protocol.TaskSpec, ancestorGrants []string, ancestorCredentials []protocol.AncestorCredential) (*domreg.OperationView, *GrantDelivery, error) {
+func (g *GrantOperations) issue(ctx context.Context, issuer GrantActor, key, requestDigest, grantID, raw string, spec protocol.TaskSpec, ancestorGrants []string, ancestorCredentials []protocol.AncestorCredential) (*OperationView, *GrantDelivery, error) {
 	dep := g.cfg.Deployment.DeploymentID
-	_, err := g.cfg.DB.Exec(ctx, `INSERT INTO workbench_grant_issue
-		(deployment_id, domain_id, grant_id, issuer_did, operation_key, request_digest, grant_jws)
-		VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING`,
-		dep, g.cfg.DomainID, grantID, issuer.Signer.DID, key, requestDigest, raw)
+	issue := registrymodel.GrantIssuance{ID: grantID, Issuer: issuer.Signer.DID, Key: key, RequestDigest: requestDigest, JWS: raw}
+	if err := g.cfg.Store.SaveIssuance(ctx, issue); err != nil {
+		return nil, nil, err
+	}
+	stored, err := g.cfg.Store.Issuance(ctx, grantID)
 	if err != nil {
 		return nil, nil, err
 	}
-	var storedKey, storedDID, storedDigest, storedJWS string
-	err = g.cfg.DB.QueryRow(ctx, `SELECT operation_key, issuer_did, request_digest, grant_jws
-		FROM workbench_grant_issue WHERE deployment_id=$1 AND domain_id=$2 AND grant_id=$3`,
-		dep, g.cfg.DomainID, grantID).Scan(&storedKey, &storedDID, &storedDigest, &storedJWS)
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && (storedKey != key || storedDID != issuer.Signer.DID || storedDigest != requestDigest)) {
+	if stored == nil || stored.Key != key || stored.Issuer != issue.Issuer || stored.RequestDigest != requestDigest {
 		return nil, nil, preg.NewError(preg.ErrCodeIdempotencyConflict, "grant ID or operation key has another issuance request")
 	}
+	p, err := protocol.ParseAndVerifyGrant(stored.JWS, &issuer.Signer.PrivateKey.PublicKey, issuer.Signer.KeyID)
 	if err != nil {
 		return nil, nil, err
 	}
-	p, err := protocol.ParseAndVerifyGrant(storedJWS, &issuer.Signer.PrivateKey.PublicKey, issuer.Signer.KeyID)
-	if err != nil {
-		return nil, nil, err
-	}
-	anchor := LedgerGrant(p)
-	op, err := g.cfg.Management.Submit(ctx, issuer.Management, "RegisterGrant", storedKey, anchor)
+	anchor := BuildChainGrant(p.Claims.DeploymentID, p.Claims, p.Digest, "")
+	op, err := g.cfg.Management.Submit(ctx, issuer.Management, "RegisterGrant", stored.Key, anchor)
 	if err != nil || op.Status != "CONFIRMED" {
 		return op, nil, err
 	}
-	pkg := domreg.GrantDeliveryPackage{
+	pkg := GrantDeliveryPackage{
 		DeploymentID:        dep,
 		Recipient:           p.Claims.Grantee,
 		GrantID:             grantID,
-		GrantJWS:            storedJWS,
+		GrantJWS:            stored.JWS,
 		TaskSpec:            spec,
 		ServicePresentation: issuer.Signer.SDJWTPresentation,
 		AncestorGrants:      ancestorGrants,
@@ -440,55 +426,25 @@ func (g *GrantOperations) issue(ctx context.Context, issuer GrantActor, key, req
 	return g.publish(ctx, op, pkg)
 }
 
-// LedgerGrant projects a parsed signed grant into its on-chain registry.Grant anchor representation.
-func LedgerGrant(parsed *protocol.ParsedGrant) preg.Grant {
-	c := parsed.Claims
-	g := preg.Grant{
-		Bound:             preg.Bound{DeploymentID: c.DeploymentID},
-		ID:                c.ID,
-		Schema:            preg.Schema,
-		Root:              c.RootID,
-		Task:              c.TaskID,
-		Mode:              c.AuthorizationMode,
-		Domain:            c.PrincipalDomain,
-		Resource:          c.ResourceID,
-		Issuer:            c.Issuer,
-		Grantee:           c.Grantee,
-		IssuerKeyVersion:  c.IssuerKeyVersion,
-		GranteeKeyVersion: c.GranteeKeyVersion,
-		IssuerCredential:  c.IssuerCredentialID,
-		GranteeCredential: c.GranteeCredentialID,
-		Depth:             uint8(c.RemainingDepth),
-		Digest:            parsed.Digest,
-		Interval:          preg.Interval{NBF: c.NBF, EXP: c.EXP},
-	}
-	if c.ParentID != nil {
-		g.Parent = *c.ParentID
-	}
-	if c.ParentDigest != nil {
-		g.ParentDigest = *c.ParentDigest
-	}
-	return g
-}
-
 // SyncCertifications publishes and receipts domain certification JWS documents for A, B, and C
 // against the locally applied registry view using fabric.View.FirstVersionCommit.
 func SyncCertifications(
 	ctx context.Context,
-	db *pgxpool.Pool,
+	reader GrantLedger,
+	ds *DeliveryService,
 	dep *fabric.Deployment,
 	localDomainID string,
 	rawCerts map[string]string,
 	now time.Time,
 ) (map[string]string, error) {
-	if db == nil || dep == nil {
+	if reader == nil || ds == nil || dep == nil {
 		return nil, preg.NewError(preg.ErrCodeStateUnavailable, "database and deployment required for certification sync")
 	}
 	if now.IsZero() {
 		now = time.Now()
 	}
 	domainKeys := []string{preg.Key(preg.KeyKindDomain, "A"), preg.Key(preg.KeyKindDomain, "B"), preg.Key(preg.KeyKindDomain, "C")}
-	read, err := fabric.ReadAppliedRegistry(ctx, db, dep, domainKeys)
+	read, err := reader.ReadRecords(ctx, domainKeys)
 	if err != nil {
 		return nil, err
 	}
@@ -514,7 +470,7 @@ func SyncCertifications(
 			issuerKeys = append(issuerKeys, preg.Key(preg.KeyKindIdentity, issuer))
 		}
 	}
-	read, err = fabric.ReadAppliedRegistry(ctx, db, dep, append(keys, issuerKeys...))
+	read, err = reader.ReadRecords(ctx, append(keys, issuerKeys...))
 	if err != nil {
 		return nil, err
 	}
@@ -543,8 +499,6 @@ func SyncCertifications(
 	if err != nil {
 		return nil, err
 	}
-	view := fabric.View{DB: db, Deployment: dep}
-	ds := domreg.NewDeliveryService(db, dep.DeploymentID)
 	certs := make(map[string]string, 3)
 	recipient := "did:web:" + strings.ToLower(localDomainID) + ".local"
 	nowSec := now.Unix()
@@ -554,7 +508,7 @@ func SyncCertifications(
 			return nil, preg.NewError(preg.ErrCodeMaterialNotSynced, fmt.Sprintf("missing raw certification JWS for domain %s", domain))
 		}
 		certID := snap.Domains[domain].Certification
-		txID, block, found, err := view.FirstVersionCommit(ctx, preg.Key(preg.KeyKindCertification, certID), 0)
+		txID, block, found, err := reader.FirstVersionCommit(ctx, preg.Key(preg.KeyKindCertification, certID), 0)
 		if err != nil {
 			return nil, err
 		}
@@ -574,6 +528,6 @@ func SyncCertifications(
 
 // SyncCertifications syncs the configured domain certification JWS documents for this GrantOperations instance.
 func (g *GrantOperations) SyncCertifications(ctx context.Context) error {
-	_, err := SyncCertifications(ctx, g.cfg.DB, g.cfg.Deployment, g.cfg.DomainID, g.cfg.Certifications, g.Now())
+	_, err := SyncCertifications(ctx, g.cfg.Ledger, g.delivery, g.cfg.Deployment, g.cfg.DomainID, g.cfg.Certifications, g.Now())
 	return err
 }

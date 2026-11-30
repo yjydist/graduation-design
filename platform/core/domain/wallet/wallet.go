@@ -9,37 +9,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
-
-	"grad/platform/core/dao"
 	"grad/platform/internal/redact"
+	"grad/platform/internal/walletmodel"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
-
-const (
-	// ActionStatusPending marks an action row prior to network dispatch.
-	ActionStatusPending = dao.ActionStatusPending
-	// ActionStatusOutcomeUnknown marks a persisted order intent whose gateway outcome is not yet known.
-	ActionStatusOutcomeUnknown = dao.ActionStatusOutcomeUnknown
-	// ActionStatusSubmitted marks an action explicitly recorded as submitted.
-	ActionStatusSubmitted = dao.ActionStatusSubmitted
-	// ActionStatusCompleted marks an order intent confirmed directly by a 200 OK gateway response.
-	ActionStatusCompleted = dao.ActionStatusCompleted
-	// ActionStatusReconciled marks an order intent finalized via C audit receipt (CREATED or NOT_CREATED).
-	ActionStatusReconciled = dao.ActionStatusReconciled
-	// ActionStatusFailed marks an order intent definitively rejected by a 4xx gateway response.
-	ActionStatusFailed = dao.ActionStatusFailed
-)
-
-// ClientAction is the persisted local intent lock record owned by the wallet repository.
-type ClientAction = dao.ClientAction
 
 // ClientActionView summarizes an order execution intent lock for inspection without sensitive secrets.
 type ClientActionView struct {
@@ -49,6 +28,7 @@ type ClientActionView struct {
 	Action         string   `json:"action"`
 	IdempotencyKey string   `json:"idempotencyKey"`
 	Status         string   `json:"status"`
+	FailureCode    string   `json:"errorCode,omitempty"`
 	SendRevision   int64    `json:"sendRevision"`
 	ChallengeID    string   `json:"challengeId,omitempty"`
 	ChallengeIDs   []string `json:"challengeIds,omitempty"`
@@ -59,8 +39,8 @@ type ClientActionView struct {
 	Outcome        string   `json:"outcome,omitempty"`
 }
 
-// NewClientActionView projects a persisted ClientAction into a sanitized ClientActionView.
-func NewClientActionView(a ClientAction) ClientActionView {
+// clientActionView projects a persisted ClientAction into a sanitized ClientActionView.
+func clientActionView(a walletmodel.ClientAction) ClientActionView {
 	return ClientActionView{
 		ActionID:       a.ActionID,
 		Actor:          a.Actor,
@@ -68,6 +48,7 @@ func NewClientActionView(a ClientAction) ClientActionView {
 		Action:         a.Action,
 		IdempotencyKey: a.IdempotencyKey,
 		Status:         a.Status,
+		FailureCode:    a.FailureCode,
 		SendRevision:   a.SendRevision,
 		ChallengeID:    a.ChallengeID,
 		ChallengeIDs:   slices.Clone(a.ChallengeIDs),
@@ -192,24 +173,19 @@ type ReplaceGrantResult struct {
 
 // WalletConfig configures WalletContext.
 type WalletConfig struct {
-	DeploymentID          string
-	GatewayURL            string
-	ReceiptURL            string
-	Audience              string
-	SupplierID            string
-	SupplierDID           string
-	DefaultTaskSpec       protocol.TaskSpec
-	Currency              string
-	AuditorDID            string
-	RecoveryDID           string
-	DB                    *pgxpool.Pool
-	ActionRepo            dao.ActionRepository
-	GatewayClient         *GatewayClient
-	HTTPClient            *http.Client
-	HTTPHandler           http.Handler
-	RecoveryClient        *http.Client
-	AuditClient           *http.Client
-	ReceiptClient         *http.Client
+	DeploymentID string
+
+	Audience        string
+	SupplierID      string
+	SupplierDID     string
+	DefaultTaskSpec protocol.TaskSpec
+	Currency        string
+	AuditorDID      string
+	RecoveryDID     string
+
+	ActionRepo walletmodel.ActionRepository
+	Gateway    GatewayPort
+
 	ReceiptDelivery       func(context.Context, protocol.OrderOutcomeReceipt) (*protocol.OrderOutcomeReceiptResponse, error)
 	Now                   func() time.Time
 	AnchorChildFunc       func(ctx context.Context, req AnchorChildGrantRequest) (*AnchorChildGrantResult, error)
@@ -229,8 +205,8 @@ type WalletContext struct {
 	dispatchMu     sync.Mutex
 	dispatchLocks  map[string]*actionLockEntry
 	cfg            WalletConfig
-	client         *GatewayClient
-	repo           dao.ActionRepository
+	gateway        GatewayPort
+	repo           walletmodel.ActionRepository
 	signers        map[string]*Signer
 	grants         []*GrantBundle
 	quotes         map[string]QuoteRecord
@@ -245,7 +221,7 @@ func NewWalletContext(cfg WalletConfig) (*WalletContext, error) {
 		return nil, errors.New("agent wallet requires DeploymentID")
 	}
 	if cfg.Audience == "" {
-		cfg.Audience = defaultGatewayBaseURL
+		cfg.Audience = "https://c.local"
 	}
 	if cfg.SupplierID == "" {
 		cfg.SupplierID = "urn:grad:supplier:C"
@@ -256,73 +232,19 @@ func NewWalletContext(cfg WalletConfig) (*WalletContext, error) {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	gwClient := cfg.GatewayClient
-	if gwClient == nil {
-		gwClient = NewGatewayClient(GatewayClientConfig{
-			BaseURL:        cfg.GatewayURL,
-			ReceiptBaseURL: cfg.ReceiptURL,
-			HTTPClient:     cfg.HTTPClient,
-			HTTPHandler:    cfg.HTTPHandler,
-			RecoveryClient: cfg.RecoveryClient,
-			AuditClient:    cfg.AuditClient,
-			ReceiptClient:  cfg.ReceiptClient,
-		})
-	}
-	repo := cfg.ActionRepo
-	if repo == nil {
-		repo = dao.NewActionRepository(cfg.DB, cfg.DeploymentID, cfg.Now)
+	if cfg.ActionRepo == nil {
+		return nil, errors.New("agent wallet requires an action repository")
 	}
 	return &WalletContext{
 		cfg:            cfg,
-		client:         gwClient,
-		repo:           repo,
+		gateway:        cfg.Gateway,
+		repo:           cfg.ActionRepo,
 		dispatchLocks:  make(map[string]*actionLockEntry),
 		signers:        make(map[string]*Signer),
 		quotes:         make(map[string]QuoteRecord),
 		orders:         make(map[string]OrderRecord),
 		actionRequests: make(map[string]protocol.AccessRequest),
 	}, nil
-}
-
-// ActionRepo returns the underlying ActionRepository owning client_actions, bound quotes, and receipts.
-func (w *WalletContext) ActionRepo() dao.ActionRepository {
-	return w.repo
-}
-
-// GatewayClient returns the HTTP gateway client configured for this wallet.
-func (w *WalletContext) GatewayClient() *GatewayClient {
-	return w.client
-}
-
-// BeginClientAction delegates to ActionRepository.BeginClientAction.
-func (w *WalletContext) BeginClientAction(
-	ctx context.Context,
-	actor, taskID, action, idempotencyKey, requestHash, requestJSON string,
-) (*ClientAction, error) {
-	return w.repo.BeginClientAction(ctx, actor, taskID, action, idempotencyKey, requestHash, requestJSON)
-}
-
-// GetClientActionByKey delegates to ActionRepository.GetClientActionByKey.
-func (w *WalletContext) GetClientActionByKey(
-	ctx context.Context,
-	actor, taskID, action, idempotencyKey string,
-) (*ClientAction, error) {
-	return w.repo.GetClientActionByKey(ctx, actor, taskID, action, idempotencyKey)
-}
-
-// ListClientActions delegates to ActionRepository.ListClientActions.
-func (w *WalletContext) ListClientActions(ctx context.Context, actor, taskID string) ([]ClientAction, error) {
-	return w.repo.ListClientActions(ctx, actor, taskID)
-}
-
-// RecordClientActionChallenge delegates to ActionRepository.RecordClientActionChallenge.
-func (w *WalletContext) RecordClientActionChallenge(
-	ctx context.Context,
-	actionID string,
-	expectedSendRevision int64,
-	challengeID, requestJSON string,
-) (*ClientAction, error) {
-	return w.repo.RecordClientActionChallenge(ctx, actionID, expectedSendRevision, challengeID, requestJSON)
 }
 
 func (w *WalletContext) lockActionDispatch(actionID string) func() {
@@ -364,32 +286,12 @@ func (w *WalletContext) DispatchClientAction(
 	defer unlock()
 
 	if err := w.repo.VerifyDispatchAllowed(ctx, actionID, expectedSendRevision); err != nil {
-		if errors.Is(err, dao.ErrNotFound) {
+		if errors.Is(err, walletmodel.ErrNotFound) {
 			return registry.NewError(protocol.ErrCodeInvalidSchema, "client action not found")
 		}
 		return err
 	}
 	return send()
-}
-
-// StopClientActionSend delegates to ActionRepository.StopClientActionSend.
-func (w *WalletContext) StopClientActionSend(
-	ctx context.Context,
-	actor, taskID, action, idempotencyKey, caseID, requestJSON string,
-) (*ClientAction, error) {
-	rec, err := w.repo.StopClientActionSend(ctx, actor, taskID, action, idempotencyKey, caseID, requestJSON)
-	if errors.Is(err, dao.ErrNotFound) {
-		return nil, registry.NewError(protocol.ErrCodeInvalidSchema, "client action not found")
-	}
-	return rec, err
-}
-
-// UpdateClientAction delegates to ActionRepository.UpdateClientAction.
-func (w *WalletContext) UpdateClientAction(
-	ctx context.Context,
-	actionID, status, challengeID, quoteID, orderID, decisionID string,
-) error {
-	return w.repo.UpdateClientAction(ctx, actionID, status, challengeID, quoteID, orderID, decisionID)
 }
 
 // ApplyOrderOutcomeReceipt validates rec against domain rules and atomically applies
@@ -398,7 +300,7 @@ func (w *WalletContext) ApplyOrderOutcomeReceipt(ctx context.Context, receipt pr
 	if err := validateOrderOutcomeReceipt(w.cfg.DeploymentID, &receipt); err != nil {
 		return nil, err
 	}
-	applied, err := w.repo.ApplyOrderOutcomeReceipt(ctx, receipt, func(matched *dao.ClientAction) (dao.ReceiptMutation, error) {
+	applied, err := w.repo.ApplyOrderOutcomeReceipt(ctx, receipt, func(matched *walletmodel.ClientAction) (walletmodel.ReceiptMutation, error) {
 		return decideOrderOutcomeReceipt(receipt, matched)
 	})
 	if err != nil {
@@ -440,30 +342,30 @@ func validateOrderOutcomeReceipt(deploymentID string, rec *protocol.OrderOutcome
 	return nil
 }
 
-func decideOrderOutcomeReceipt(rec protocol.OrderOutcomeReceipt, matched *dao.ClientAction) (dao.ReceiptMutation, error) {
+func decideOrderOutcomeReceipt(rec protocol.OrderOutcomeReceipt, matched *walletmodel.ClientAction) (walletmodel.ReceiptMutation, error) {
 	if matched == nil {
-		return dao.ReceiptMutation{ResponseStatus: rec.Outcome}, nil
+		return walletmodel.ReceiptMutation{ResponseStatus: rec.Outcome}, nil
 	}
 	if matched.Actor != rec.Actor || matched.TaskID != rec.TaskID || matched.RequestHash != rec.RequestHash {
-		return dao.ReceiptMutation{}, registry.NewError(protocol.ErrCodeBindingMismatch, "receipt bindings do not match client action")
+		return walletmodel.ReceiptMutation{}, registry.NewError(protocol.ErrCodeBindingMismatch, "receipt bindings do not match client action")
 	}
 	switch {
-	case matched.Status == ActionStatusReconciled || matched.Status == ActionStatusCompleted:
-		return dao.ReceiptMutation{ResponseStatus: "ALREADY_FINALIZED"}, nil
+	case matched.Status == walletmodel.ActionStatusReconciled || matched.Status == walletmodel.ActionStatusCompleted:
+		return walletmodel.ReceiptMutation{ResponseStatus: "ALREADY_FINALIZED"}, nil
 	case rec.SendRevision != matched.SendRevision:
-		return dao.ReceiptMutation{ResponseStatus: "STALE_SEND_REVISION"}, nil
+		return walletmodel.ReceiptMutation{ResponseStatus: "STALE_SEND_REVISION"}, nil
 	case rec.Outcome == "CREATED" || rec.Outcome == "NOT_CREATED":
-		return dao.ReceiptMutation{
+		return walletmodel.ReceiptMutation{
 			ResponseStatus: "RECONCILED",
 			UpdateAction:   true,
-			NewStatus:      ActionStatusReconciled,
+			NewStatus:      walletmodel.ActionStatusReconciled,
 			NewOutcome:     rec.Outcome,
 			OrderID:        derefString(rec.OrderID),
 			DecisionID:     derefString(rec.CreationDecisionID),
 			CaseID:         rec.CaseID,
 		}, nil
 	default:
-		return dao.ReceiptMutation{
+		return walletmodel.ReceiptMutation{
 			ResponseStatus: "UNKNOWN",
 			UpdateAction:   true,
 			NewStatus:      matched.Status,
@@ -490,11 +392,6 @@ func AuthorizeReceiptSender(role, did string) error {
 // IsAuthorizedReceiptSender reports whether (role, did) is authorized to deliver order outcome receipts.
 func IsAuthorizedReceiptSender(role, did string) bool {
 	return AuthorizeReceiptSender(role, did) == nil
-}
-
-// AuthorizeReceiptCaller checks whether an inbound caller (role, did) may deliver order outcome receipts to this wallet.
-func (w *WalletContext) AuthorizeReceiptCaller(role, did string) error {
-	return AuthorizeReceiptSender(role, did)
 }
 
 // RegisterSecret registers an extra secret value to scrub from tool outputs and error strings.
@@ -687,7 +584,8 @@ func didWebHost(did string) string {
 	}
 	rest := strings.TrimPrefix(did, "did:web:")
 	host, _, _ := strings.Cut(rest, ":")
-	return strings.Split(host, "%3A")[0]
+	hostname, _, _ := strings.Cut(strings.ToLower(host), "%3a")
+	return hostname
 }
 
 func randomHex(nBytes int) string {

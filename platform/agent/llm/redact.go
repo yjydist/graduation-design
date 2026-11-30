@@ -51,3 +51,21 @@ func sanitizeValue(v any, secrets ...string) any {
 		return sanitizeValue(decoded, secrets...)
 	}
 }
+
+// SanitizedError displays a redacted message and retains the original error for inspection.
+type SanitizedError struct {
+	message string
+	cause   error
+}
+
+func (e *SanitizedError) Error() string { return e.message }
+
+func (e *SanitizedError) Unwrap() error { return e.cause }
+
+// SanitizeError redacts secrets from err's displayed message.
+func SanitizeError(err error, secrets ...string) error {
+	if err == nil {
+		return nil
+	}
+	return &SanitizedError{message: SanitizeText(err.Error(), secrets...), cause: err}
+}

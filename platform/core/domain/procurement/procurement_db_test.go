@@ -12,10 +12,13 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"grad/platform/core/dao"
+	"grad/platform/core/domain/auth"
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/domain/wallet"
 	"grad/platform/core/ledger/fabric"
 	"grad/platform/internal/testutil"
+	"grad/protocol"
 	preg "grad/protocol/registry"
 )
 
@@ -32,7 +35,8 @@ func (a stubAdvisor) SuggestDraft(_ context.Context, _ string, _ *Draft) (Draft,
 }
 
 type stubPeerClient struct {
-	getDispatchFn func(ctx context.Context, runID string) (DispatchStatusView, error)
+	submitDispatchFn func(context.Context, DispatchRequest) (DispatchStatusView, error)
+	getDispatchFn    func(ctx context.Context, runID string) (DispatchStatusView, error)
 }
 
 func (p *stubPeerClient) RequestRoot(context.Context, RootGrantRequest) (RootGrantResponse, error) {
@@ -40,7 +44,10 @@ func (p *stubPeerClient) RequestRoot(context.Context, RootGrantRequest) (RootGra
 }
 func (p *stubPeerClient) AckRootReceipt(context.Context, string, string) error { return nil }
 func (p *stubPeerClient) EnsureContext(context.Context, string) error          { return nil }
-func (p *stubPeerClient) SubmitDispatch(context.Context, DispatchRequest) (DispatchStatusView, error) {
+func (p *stubPeerClient) SubmitDispatch(ctx context.Context, req DispatchRequest) (DispatchStatusView, error) {
+	if p.submitDispatchFn != nil {
+		return p.submitDispatchFn(ctx, req)
+	}
 	return DispatchStatusView{}, ErrUnavailable
 }
 func (p *stubPeerClient) GetDispatch(ctx context.Context, runID string) (DispatchStatusView, error) {
@@ -57,9 +64,9 @@ func TestProcurementTextLimits(t *testing.T) {
 	ctx := t.Context()
 	const deploy, domain, delegate = "procurement-text", "A", "did:web:a.local:a1"
 	db := testutil.OpenMigratedPool(t)
-	buyer := testAccount(domain, "buyer", RoleBuyer, "a")
+	buyer := testAccount(domain, "buyer", auth.RoleBuyer, "a")
 	svc, err := NewService(ServiceConfig{
-		DB:          db,
+		Store:       dao.NewProcurementStore(db, deploy, domain),
 		Deployment:  &fabric.Deployment{DeploymentID: deploy},
 		DomainID:    domain,
 		DelegateDID: delegate,
@@ -99,8 +106,8 @@ func TestProcurementConfirmAndRestartPreserveRunAndOriginalOperation(t *testing.
 	ctx := t.Context()
 	db := testutil.OpenMigratedPool(t)
 	const deploy, domain, delegate = "procurement-test", "A", "did:web:a.local:a1"
-	buyer := testAccount(domain, "buyer", RoleBuyer, "a")
-	other := testAccount(domain, "other", RoleBuyer, "b")
+	buyer := testAccount(domain, "buyer", auth.RoleBuyer, "a")
+	other := testAccount(domain, "other", auth.RoleBuyer, "b")
 	initDraft := Draft{
 		ProductID:      "urn:grad:product:P1",
 		Quantity:       1,
@@ -111,12 +118,14 @@ func TestProcurementConfirmAndRestartPreserveRunAndOriginalOperation(t *testing.
 		Description:    "Procurement demo",
 	}
 
-	var lastStage string
 	var dispatch StageResult
 	var liveTraces []ToolTrace
-	rootDelivered := false
+	grants := &procurementRunGrants{buyer: buyer.SubjectID}
 
 	peers := &stubPeerClient{
+		submitDispatchFn: func(_ context.Context, req DispatchRequest) (DispatchStatusView, error) {
+			return DispatchStatusView{Receipt: req.Delivery.Digest, Status: dispatch.Status, Code: dispatch.Code, Traces: dispatch.Traces}, nil
+		},
 		getDispatchFn: func(_ context.Context, _ string) (DispatchStatusView, error) {
 			if liveTraces == nil {
 				return DispatchStatusView{}, errors.New("dispatcher unavailable")
@@ -127,54 +136,22 @@ func TestProcurementConfirmAndRestartPreserveRunAndOriginalOperation(t *testing.
 
 	newSvc := func(regSvc *domreg.Service) *Service {
 		svc, err := NewService(ServiceConfig{
-			DB:          db,
+			Store:       dao.NewProcurementStore(db, deploy, domain),
 			Deployment:  &fabric.Deployment{DeploymentID: deploy},
 			DomainID:    domain,
 			DelegateDID: delegate,
 			Management:  regSvc,
+			Grants:      grants,
+			Actors:      map[string]GrantActor{"U": {Signer: wallet.Signer{DID: buyer.SubjectID}, Management: buyer.Management}},
 			Advisor:     stubAdvisor{draft: initDraft},
 			Peers:       peers,
 		})
 		require.NoError(t, err)
-		svc.advanceOverride = func(ctx context.Context, owner string, run Run) (StageResult, error) {
-			if owner != buyer.SubjectID {
-				return StageResult{}, errors.New("unexpected run owner")
-			}
-			lastStage = run.Stage
-			switch run.Stage {
-			case StageTask:
-				spec := run.Task.TaskSpec()
-				digest, err := spec.Digest()
-				if err != nil {
-					return StageResult{}, err
-				}
-				op, err := regSvc.Submit(ctx, buyer.Management, "RegisterTask", run.RunID+"/task", preg.Task{
-					Bound:    preg.Bound{DeploymentID: deploy},
-					ID:       run.TaskID,
-					Creator:  owner,
-					Domain:   domain,
-					Mode:     run.Task.Mode,
-					Digest:   digest,
-					Interval: preg.Interval{NBF: run.ConfirmedAt, EXP: run.Task.ExpiresAt},
-				})
-				return StageResult{Operation: op}, err
-			case StageRoot:
-				if rootDelivered {
-					return StageResult{Status: "DELIVERED", GrantID: run.GrantID("G0")}, nil
-				}
-				return StageResult{Status: RunPending, GrantID: run.GrantID("G0")}, nil
-			case StageDelegation:
-				return StageResult{Status: "DELIVERED", GrantID: run.GrantID("G1")}, nil
-			case StageDispatch:
-				return dispatch, nil
-			default:
-				return StageResult{}, errors.New("unexpected stage")
-			}
-		}
+
 		return svc
 	}
 
-	regSvc := domreg.NewService(db, deploy, preg.Management{}, nil)
+	regSvc := domreg.NewService(dao.NewRegistryStore(db), deploy, preg.Management{}, nil)
 	svc := newSvc(regSvc)
 
 	reply, initial, err := svc.ChatDraft(ctx, buyer.Principal, "please draft a purchase", "")
@@ -196,7 +173,6 @@ func TestProcurementConfirmAndRestartPreserveRunAndOriginalOperation(t *testing.
 	require.ErrorIs(t, err, ErrNotFound)
 
 	require.NoError(t, svc.ProcessPending(ctx))
-	require.Empty(t, lastStage, "unconfirmed draft must not execute")
 	var runs, operations int
 	require.NoError(t, db.QueryRow(ctx, "SELECT (SELECT count(*) FROM workbench_runs), (SELECT count(*) FROM operations)").Scan(&runs, &operations))
 	require.Zero(t, runs)
@@ -218,6 +194,7 @@ func TestProcurementConfirmAndRestartPreserveRunAndOriginalOperation(t *testing.
 	first := <-replies
 	require.NoError(t, first.err)
 	run := first.run
+	grants.taskID = run.TaskID
 	require.True(t, preg.IsDigest(run.RunID))
 	require.True(t, preg.IsDigest(run.TaskID))
 	require.Equal(t, changed, run.Task)
@@ -257,7 +234,7 @@ func TestProcurementConfirmAndRestartPreserveRunAndOriginalOperation(t *testing.
 	}, nil, false))
 
 	// Restart service and resume without duplicating operation.
-	restarted := newSvc(domreg.NewService(db, deploy, preg.Management{}, nil))
+	restarted := newSvc(domreg.NewService(dao.NewRegistryStore(db), deploy, preg.Management{}, nil))
 	require.NoError(t, restarted.ProcessPending(ctx))
 	resumed, err := restarted.GetRun(ctx, buyer.SubjectID, run.RunID)
 	require.NoError(t, err)
@@ -275,10 +252,12 @@ func TestProcurementConfirmAndRestartPreserveRunAndOriginalOperation(t *testing.
 	require.Equal(t, StageRoot, waiting.Stage)
 	require.Equal(t, run.GrantID("G0"), waiting.Steps[len(waiting.Steps)-1].GrantID)
 
-	rootDelivered = true
+	grants.rootDelivered = true
 	require.NoError(t, restarted.ProcessPending(ctx))
 	require.NoError(t, restarted.ProcessPending(ctx))
-	require.Equal(t, StageDelegation, lastStage)
+	delegated, err := restarted.GetRunRecord(ctx, buyer.SubjectID, run.RunID)
+	require.NoError(t, err)
+	require.Equal(t, StageDispatch, delegated.Stage)
 
 	decision := "urn:grad:decision:workbench-restart"
 	action := "urn:grad:action:workbench-restart"
@@ -330,21 +309,28 @@ func TestProcurementGrantControlsSuspendAndResume(t *testing.T) {
 	ctx := t.Context()
 	db := testutil.OpenMigratedPool(t)
 	const deploy, domain, delegate = "control-test", "A", "did:web:a.local:a1"
-	buyer := testAccount(domain, "buyer", RoleBuyer, "a")
+	buyer := testAccount(domain, "buyer", auth.RoleBuyer, "a")
 
-	regSvc := domreg.NewService(db, deploy, preg.Management{}, nil)
+	regSvc := domreg.NewService(dao.NewRegistryStore(db), deploy, preg.Management{}, nil)
 	dep := &fabric.Deployment{
 		DeploymentID: deploy,
 		Bootstrap: preg.Bootstrap{
 			TaskCreator: preg.TaskAuthority{Domain: domain, Subject: buyer.SubjectID, Management: buyer.Management},
 		},
 	}
+	var g1 preg.Grant
 	svc, err := NewService(ServiceConfig{
-		DB:          db,
+		Store:       dao.NewProcurementStore(db, dep.DeploymentID, domain),
 		Deployment:  dep,
 		DomainID:    domain,
 		DelegateDID: delegate,
 		Management:  regSvc,
+		ReadGrant: func(_ context.Context, id string) (preg.Grant, error) {
+			if id != g1.ID {
+				return preg.Grant{}, ErrNotFound
+			}
+			return g1, nil
+		},
 		Actors: map[string]GrantActor{
 			"U": {
 				Signer:     wallet.Signer{Actor: "U", DomainID: domain, DID: buyer.SubjectID},
@@ -371,19 +357,13 @@ func TestProcurementGrantControlsSuspendAndResume(t *testing.T) {
 		VALUES($1,$2,$3,$4,$5,$6,$7)`, deploy, domain, buyer.SubjectID, run.RunID, run.TaskID, run.Status, run)
 	require.NoError(t, err)
 
-	g1 := preg.Grant{
+	g1 = preg.Grant{
 		Bound:   preg.Bound{DeploymentID: deploy},
 		ID:      run.GrantID("G1"),
 		Task:    taskID,
 		Issuer:  buyer.SubjectID,
 		Digest:  preg.Digest([]byte("g1-jws")),
 		Version: preg.Version{Status: preg.Active, Revision: 1},
-	}
-	svc.readGrantOverride = func(_ context.Context, grantID string) (preg.Grant, error) {
-		if grantID != g1.ID {
-			return preg.Grant{}, ErrNotFound
-		}
-		return g1, nil
 	}
 
 	// Submit SuspendGrant control -> PENDING, allowedActions cleared.
@@ -441,9 +421,10 @@ func TestProcurementPendingRunsRotateAcrossRestart(t *testing.T) {
 	scheduled := time.Now().Truncate(time.Second).Add(-time.Minute)
 	backlog := make([]string, 0, batch+1)
 	for i := 0; i <= batch; i++ {
-		run := Run{RunID: fmt.Sprintf("%064x", i), TaskID: fmt.Sprintf("task-%d", i), Stage: StageDispatch, Status: RunUnknown}
+		run := Run{RunID: fmt.Sprintf("%064x", i), TaskID: fmt.Sprintf("task-%d", i), Stage: StageTask, Status: RunUnknown, Task: Draft{ExpiresAt: time.Now().Add(time.Hour).Unix()}}
 		if i == batch {
 			run.Status = RunPending
+			run.Task.ExpiresAt = time.Now().Add(-time.Minute).Unix()
 		}
 		_, err := db.Exec(ctx, `INSERT INTO workbench_runs(deployment_id,domain_id,owner_id,run_id,task_id,status,body,created_at,next_attempt_at)
 			VALUES($1,$2,$3,$4,$5,$6,$7,$8,$8)`, deployment, domain, owner, run.RunID, run.TaskID, run.Status, run, scheduled)
@@ -453,18 +434,12 @@ func TestProcurementPendingRunsRotateAcrossRestart(t *testing.T) {
 	var attempted []string
 	newSvc := func() *Service {
 		svc, err := NewService(ServiceConfig{
-			DB:         db,
+			Store:      recordingRunStore{RunStore: dao.NewProcurementStore(db, deployment, domain), attempts: &attempted},
 			Deployment: &fabric.Deployment{DeploymentID: deployment},
 			DomainID:   domain,
 		})
 		require.NoError(t, err)
-		svc.advanceOverride = func(_ context.Context, _ string, run Run) (StageResult, error) {
-			attempted = append(attempted, run.RunID)
-			if run.RunID == backlog[batch] {
-				return StageResult{Status: RunDecided}, nil
-			}
-			return StageResult{Status: RunUnknown}, nil
-		}
+
 		return svc
 	}
 
@@ -478,70 +453,40 @@ func TestProcurementPendingRunsRotateAcrossRestart(t *testing.T) {
 	require.Equal(t, backlog[batch], attempted[0])
 	run, err := restarted.GetRunRecord(ctx, owner, backlog[batch])
 	require.NoError(t, err)
-	require.Equal(t, RunDecided, run.Status)
+	require.Equal(t, RunFailed, run.Status)
 }
 
-func TestDomainCEnsureSupplierContextAndReadWorkbenchTask(t *testing.T) {
-	ctx := t.Context()
-	db := testutil.OpenMigratedPool(t)
-	now := time.Now().UTC().Truncate(time.Second)
-	const deploy = "ctx-test"
-	buyerDID := "did:web:a.local:u"
-	dep := &fabric.Deployment{
-		DeploymentID: deploy,
-		Bootstrap: preg.Bootstrap{
-			TaskCreator: preg.TaskAuthority{Domain: "A", Subject: buyerDID},
-		},
+type recordingRunStore struct {
+	RunStore
+	attempts *[]string
+}
+
+func (s recordingRunStore) ClaimRun(ctx context.Context, owner, id string, advance bool, ttl time.Duration) (Run, string, error) {
+	run, token, err := s.RunStore.ClaimRun(ctx, owner, id, advance, ttl)
+	if err == nil && token != "" && advance {
+		*s.attempts = append(*s.attempts, id)
 	}
-	svc, err := NewService(ServiceConfig{
-		DB:         db,
-		Deployment: dep,
-		DomainID:   "C",
-		Now:        func() time.Time { return now },
-	})
-	require.NoError(t, err)
+	return run, token, err
+}
 
-	taskID := preg.Digest([]byte("confirmed-task"))
-	task := preg.Task{
-		Bound:    preg.Bound{DeploymentID: deploy},
-		ID:       taskID,
-		Creator:  buyerDID,
-		Domain:   "A",
-		Version:  preg.Version{Status: preg.Active, Revision: 1},
-		Interval: preg.Interval{NBF: now.Add(-time.Minute).Unix(), EXP: now.Add(time.Hour).Unix()},
+type procurementRunGrants struct {
+	ProcurementGrants
+	buyer         string
+	taskID        string
+	rootDelivered bool
+}
+
+func (g *procurementRunGrants) Now() time.Time { return time.Now() }
+func (g *procurementRunGrants) IssueRoot(_ context.Context, _, _ string, req RootGrantRequest) (*domreg.OperationView, *GrantDelivery, error) {
+	if !g.rootDelivered {
+		return nil, nil, nil
 	}
-	svc.readTaskOverride = func(_ context.Context, id string) (preg.Task, error) {
-		if id != taskID {
-			return preg.Task{}, ErrNotFound
-		}
-		return task, nil
-	}
-
-	got, err := svc.ReadWorkbenchTask(ctx, taskID)
-	require.NoError(t, err)
-	require.Equal(t, task, got)
-
-	_, err = svc.ReadWorkbenchTask(ctx, "not-a-digest")
-	require.Equal(t, preg.ErrCodeInvalidSchema, preg.CodeOf(err))
-
-	var called bool
-	err = svc.EnsureSupplierContext(ctx, taskID, func(_ context.Context, id string, expectedVersion int64, risk string, deadline int64) error {
-		called = true
-		require.Equal(t, taskID, id)
-		require.Zero(t, expectedVersion)
-		require.Equal(t, "NORMAL", risk)
-		require.Equal(t, task.EXP, deadline)
-		return nil
-	})
-	require.NoError(t, err)
-	require.True(t, called)
-
-	// If updater reports a conflict because trusted_contexts already exists, EnsureSupplierContext succeeds idempotently.
-	_, err = db.Exec(ctx, `INSERT INTO trusted_contexts(deployment_id, task_id, source_id, context_version, observed_at, risk_level, access_deadline)
-		VALUES($1,$2,'C-workbench-demo-environment',1,$3,'NORMAL',$4)`, deploy, taskID, now.Unix(), task.EXP)
-	require.NoError(t, err)
-	err = svc.EnsureSupplierContext(ctx, taskID, func(context.Context, string, int64, string, int64) error {
-		return errors.New("already exists")
-	})
-	require.NoError(t, err)
+	return nil, &GrantDelivery{Package: domreg.GrantDeliveryPackage{GrantID: req.GrantID, Recipient: g.buyer}, Digest: "digest"}, nil
+}
+func (g *procurementRunGrants) Receive(_ context.Context, _ GrantRecipient, grant GrantDelivery) (wallet.GrantBundle, string, error) {
+	return wallet.GrantBundle{Claims: protocol.GrantClaims{TaskID: g.taskID, AuthorizationMode: preg.BM, Issuer: ""}}, grant.Digest, nil
+}
+func (g *procurementRunGrants) MarkReceived(context.Context, GrantDelivery, string) error { return nil }
+func (g *procurementRunGrants) Published(_ context.Context, _ GrantRecipient, id string) (*GrantDelivery, error) {
+	return &GrantDelivery{Package: domreg.GrantDeliveryPackage{GrantID: id}, Digest: "digest", Operation: domreg.OperationView{Status: "CONFIRMED"}}, nil
 }

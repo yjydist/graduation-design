@@ -10,12 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/anthropics/anthropic-sdk-go"
-	anthropicOption "github.com/anthropics/anthropic-sdk-go/option"
-	"github.com/openai/openai-go"
-	openaiOption "github.com/openai/openai-go/option"
-	"github.com/openai/openai-go/shared"
 )
 
 const (
@@ -31,6 +25,7 @@ type RunnerConfig struct {
 	BaseURL      string          `json:"baseUrl,omitempty"`
 	APIKey       string          `json:"-"`
 	Model        string          `json:"model"`
+	MaxTokens    int64           `json:"maxTokens,omitempty"`
 	MaxSteps     int             `json:"maxSteps"`
 	SystemPrompt string          `json:"systemPrompt,omitempty"`
 	HTTPClient   *http.Client    `json:"-"`
@@ -38,7 +33,7 @@ type RunnerConfig struct {
 }
 
 // LoadRunnerConfigFromEnv reads LLM_PROVIDER, LLM_BASE_URL, LLM_API_KEY, LLM_MODEL,
-// and LLM_MAX_STEPS, falling back to ANTHROPIC_AUTH_TOKEN and ANTHROPIC_BASE_URL.
+// LLM_MAX_STEPS, and LLM_MAX_TOKENS. Anthropic also supports its native environment variables.
 func LoadRunnerConfigFromEnv() RunnerConfig {
 	maxSteps := 8
 	if raw := strings.TrimSpace(os.Getenv("LLM_MAX_STEPS")); raw != "" {
@@ -46,21 +41,28 @@ func LoadRunnerConfigFromEnv() RunnerConfig {
 			maxSteps = n
 		}
 	}
+	maxTokens, err := strconv.ParseInt(strings.TrimSpace(os.Getenv("LLM_MAX_TOKENS")), 10, 64)
+	if err != nil || maxTokens < 0 {
+		maxTokens = 0
+	}
 	out := RunnerConfig{
-		Provider: strings.ToLower(strings.TrimSpace(os.Getenv("LLM_PROVIDER"))),
-		BaseURL:  strings.TrimSpace(os.Getenv("LLM_BASE_URL")),
-		APIKey:   strings.TrimSpace(os.Getenv("LLM_API_KEY")),
-		Model:    strings.TrimSpace(os.Getenv("LLM_MODEL")),
-		MaxSteps: maxSteps,
+		Provider:  strings.ToLower(strings.TrimSpace(os.Getenv("LLM_PROVIDER"))),
+		BaseURL:   strings.TrimSpace(os.Getenv("LLM_BASE_URL")),
+		APIKey:    strings.TrimSpace(os.Getenv("LLM_API_KEY")),
+		Model:     strings.TrimSpace(os.Getenv("LLM_MODEL")),
+		MaxSteps:  maxSteps,
+		MaxTokens: maxTokens,
 	}
-	if out.APIKey == "" {
-		out.APIKey = strings.TrimSpace(os.Getenv("ANTHROPIC_AUTH_TOKEN"))
+	if out.Provider == "" {
+		out.Provider = ProviderOpenAI
 	}
-	if out.BaseURL == "" {
-		out.BaseURL = strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL"))
-	}
-	if out.Provider == "" && out.BaseURL != "" && out.APIKey != "" {
-		out.Provider = ProviderAnthropic
+	if out.Provider == ProviderAnthropic {
+		if out.APIKey == "" {
+			out.APIKey = strings.TrimSpace(os.Getenv("ANTHROPIC_AUTH_TOKEN"))
+		}
+		if out.BaseURL == "" {
+			out.BaseURL = strings.TrimSpace(os.Getenv("ANTHROPIC_BASE_URL"))
+		}
 	}
 	return out
 }
@@ -72,10 +74,10 @@ type ToolSpec struct {
 	InputSchema map[string]any `json:"inputSchema,omitempty"`
 }
 
-// ToolExecutor invokes a single named tool with raw JSON arguments and returns the
+// ToolExecutor invokes a single named tool with decoded arguments and returns the
 // serialized output payload, whether the tool returned an application-level error,
 // or an invocation error.
-type ToolExecutor func(ctx context.Context, name string, argsJSON string) (outputJSON string, isError bool, err error)
+type ToolExecutor func(ctx context.Context, name string, args map[string]any) (outputJSON string, isError bool, err error)
 
 // ToolTrace records a single sanitized tool invocation produced during an LLM loop.
 type ToolTrace struct {
@@ -168,233 +170,86 @@ func RunDialogue(
 	return runModel(ctx, norm, userPrompt, nil, nil)
 }
 
+// providerStep owns one conversation and translates provider messages and tool results.
+type providerStep interface {
+	Next(context.Context) (modelTurn, error)
+	AddToolResults([]toolResult)
+}
+
+type toolCall struct {
+	ID        string
+	Name      string
+	Arguments string
+}
+
+type modelTurn struct {
+	Model string
+	Text  string
+	Calls []toolCall
+}
+
+type toolResult struct {
+	ID      string
+	Content string
+	IsError bool
+}
+
 func runModel(
 	ctx context.Context,
-	norm RunnerConfig,
+	cfg RunnerConfig,
 	userPrompt string,
 	tools []ToolSpec,
 	exec ToolExecutor,
 ) (*RunResult, error) {
 	started := time.Now()
-	var (
-		res *RunResult
-		err error
-	)
-	switch norm.Provider {
+	var provider providerStep
+	switch cfg.Provider {
 	case ProviderOpenAI:
-		res, err = runOpenAILoop(ctx, norm, userPrompt, tools, exec)
+		provider = newOpenAIStep(cfg, userPrompt, tools)
 	case ProviderAnthropic:
-		res, err = runAnthropicLoop(ctx, norm, userPrompt, tools, exec)
+		provider = newAnthropicStep(cfg, userPrompt, tools)
 	default:
-		return nil, fmt.Errorf("unsupported LLM provider %q", norm.Provider)
-	}
-	if err != nil {
-		return res, errors.New(SanitizeText(err.Error(), norm.APIKey))
-	}
-	res.TotalDurationMs = time.Since(started).Milliseconds()
-	res.FinalText = SanitizeText(res.FinalText, norm.APIKey)
-	return res, nil
-}
-
-func runOpenAILoop(
-	ctx context.Context,
-	cfg RunnerConfig,
-	userPrompt string,
-	toolSpecs []ToolSpec,
-	exec ToolExecutor,
-) (*RunResult, error) {
-	opts := []openaiOption.RequestOption{
-		openaiOption.WithAPIKey(cfg.APIKey),
-	}
-	if cfg.BaseURL != "" {
-		opts = append(opts, openaiOption.WithBaseURL(cfg.BaseURL))
-	}
-	if cfg.HTTPClient != nil {
-		opts = append(opts, openaiOption.WithHTTPClient(cfg.HTTPClient))
-	}
-	client := openai.NewClient(opts...)
-
-	tools := make([]openai.ChatCompletionToolParam, 0, len(toolSpecs))
-	for _, t := range toolSpecs {
-		fn := shared.FunctionDefinitionParam{
-			Name:       t.Name,
-			Parameters: shared.FunctionParameters(normalizedSchemaMap(t.InputSchema)),
-		}
-		if t.Description != "" {
-			fn.Description = openai.String(t.Description)
-		}
-		tools = append(tools, openai.ChatCompletionToolParam{Function: fn})
+		return nil, fmt.Errorf("unsupported LLM provider %q", cfg.Provider)
 	}
 
-	messages := make([]openai.ChatCompletionMessageParamUnion, 0, 2)
-	if strings.TrimSpace(cfg.SystemPrompt) != "" {
-		messages = append(messages, openai.SystemMessage(cfg.SystemPrompt))
-	}
-	messages = append(messages, openai.UserMessage(userPrompt))
-
-	res := &RunResult{
-		Provider:       ProviderOpenAI,
-		RequestedModel: cfg.Model,
-	}
-
+	res := &RunResult{Provider: cfg.Provider, RequestedModel: cfg.Model}
 	for step := 1; step <= cfg.MaxSteps; step++ {
 		res.Steps = step
-		t0 := time.Now()
-		resp, err := client.Chat.Completions.New(ctx, openai.ChatCompletionNewParams{
-			Model:    shared.ChatModel(cfg.Model),
-			Messages: messages,
-			Tools:    tools,
-		})
-		res.LLMLatencyMs += time.Since(t0).Milliseconds()
+		turnStarted := time.Now()
+		turn, err := provider.Next(ctx)
+		res.LLMLatencyMs += time.Since(turnStarted).Milliseconds()
+		model := SanitizeText(turn.Model, cfg.APIKey)
+		if strings.TrimSpace(model) != "" {
+			res.ResponseModels = append(res.ResponseModels, model)
+		}
 		if err != nil {
-			return res, fmt.Errorf("openai chat completions step %d: %w", step, err)
+			return res, SanitizeError(fmt.Errorf("%s step %d: %w", cfg.Provider, step, err), cfg.APIKey)
 		}
-		model := SanitizeText(string(resp.Model), cfg.APIKey)
 		if strings.TrimSpace(model) == "" {
-			return res, fmt.Errorf("openai step %d returned no model identifier", step)
+			return res, fmt.Errorf("%s step %d returned no model identifier", cfg.Provider, step)
 		}
-		res.ResponseModels = append(res.ResponseModels, model)
-		if len(resp.Choices) == 0 {
-			return res, fmt.Errorf("openai chat completions step %d returned zero choices", step)
-		}
-
-		msg := resp.Choices[0].Message
-		if len(msg.ToolCalls) == 0 {
-			res.FinalText = msg.Content
+		if len(turn.Calls) == 0 {
+			res.FinalText = SanitizeText(turn.Text, cfg.APIKey)
+			res.TotalDurationMs = time.Since(started).Milliseconds()
 			return res, nil
 		}
 		if exec == nil {
 			return res, errors.New("dialogue returned a tool call")
 		}
 
-		messages = append(messages, msg.ToParam())
-		for _, tc := range msg.ToolCalls {
-			trace, contentStr := executeTool(ctx, exec, step, tc.Function.Name, tc.Function.Arguments, cfg.APIKey)
+		results := make([]toolResult, 0, len(turn.Calls))
+		for _, call := range turn.Calls {
+			trace, content := executeTool(ctx, exec, step, call.Name, call.Arguments, cfg.APIKey)
 			res.ToolCallsCount++
 			res.ToolTraces = append(res.ToolTraces, trace)
 			if cfg.OnToolTrace != nil {
 				cfg.OnToolTrace(trace)
 			}
-			messages = append(messages, openai.ToolMessage(contentStr, tc.ID))
+			results = append(results, toolResult{ID: call.ID, Content: content, IsError: trace.IsError})
 		}
+		provider.AddToolResults(results)
 	}
-	return res, fmt.Errorf("openai agent loop exceeded maxSteps (%d)", cfg.MaxSteps)
-}
-
-func runAnthropicLoop(
-	ctx context.Context,
-	cfg RunnerConfig,
-	userPrompt string,
-	toolSpecs []ToolSpec,
-	exec ToolExecutor,
-) (*RunResult, error) {
-	opts := []anthropicOption.RequestOption{
-		anthropicOption.WithAPIKey(cfg.APIKey),
-	}
-	if cfg.BaseURL != "" {
-		opts = append(opts, anthropicOption.WithBaseURL(cfg.BaseURL))
-	}
-	if cfg.HTTPClient != nil {
-		opts = append(opts, anthropicOption.WithHTTPClient(cfg.HTTPClient))
-	}
-	client := anthropic.NewClient(opts...)
-
-	tools := make([]anthropic.ToolUnionParam, 0, len(toolSpecs))
-	for _, t := range toolSpecs {
-		schemaMap := normalizedSchemaMap(t.InputSchema)
-		required, _ := toStringSlice(schemaMap["required"])
-		tp := anthropic.ToolParam{
-			Name: t.Name,
-			InputSchema: anthropic.ToolInputSchemaParam{
-				Properties: schemaMap["properties"],
-				Required:   required,
-			},
-		}
-		if t.Description != "" {
-			tp.Description = anthropic.String(t.Description)
-		}
-		tools = append(tools, anthropic.ToolUnionParam{OfTool: &tp})
-	}
-
-	messages := []anthropic.MessageParam{
-		anthropic.NewUserMessage(anthropic.NewTextBlock(userPrompt)),
-	}
-
-	var systemBlocks []anthropic.TextBlockParam
-	if strings.TrimSpace(cfg.SystemPrompt) != "" {
-		systemBlocks = []anthropic.TextBlockParam{{Text: cfg.SystemPrompt}}
-	}
-
-	res := &RunResult{
-		Provider:       ProviderAnthropic,
-		RequestedModel: cfg.Model,
-	}
-
-	for step := 1; step <= cfg.MaxSteps; step++ {
-		res.Steps = step
-		t0 := time.Now()
-		resp, err := client.Messages.New(ctx, anthropic.MessageNewParams{
-			Model:     anthropic.Model(cfg.Model),
-			MaxTokens: 2048,
-			System:    systemBlocks,
-			Messages:  messages,
-			Tools:     tools,
-		})
-		res.LLMLatencyMs += time.Since(t0).Milliseconds()
-		if err != nil {
-			return res, fmt.Errorf("anthropic messages step %d: %w", step, err)
-		}
-
-		model := SanitizeText(string(resp.Model), cfg.APIKey)
-		if strings.TrimSpace(model) == "" {
-			return res, fmt.Errorf("anthropic step %d returned no model identifier", step)
-		}
-		res.ResponseModels = append(res.ResponseModels, model)
-
-		var toolUses []anthropic.ContentBlockUnion
-		var textParts []string
-		for _, block := range resp.Content {
-			switch block.Type {
-			case "tool_use":
-				toolUses = append(toolUses, block)
-			case "text":
-				if block.Text != "" {
-					textParts = append(textParts, block.Text)
-				}
-			}
-		}
-
-		if len(toolUses) == 0 {
-			res.FinalText = strings.Join(textParts, "\n")
-			return res, nil
-		}
-		if exec == nil {
-			return res, errors.New("dialogue returned a tool call")
-		}
-
-		messages = append(messages, resp.ToParam())
-		toolResults := make([]anthropic.ContentBlockParamUnion, 0, len(toolUses))
-		for _, tu := range toolUses {
-			rawArgs := "{}"
-			if len(tu.Input) > 0 {
-				var compact any
-				if json.Unmarshal(tu.Input, &compact) == nil {
-					if b, err := json.Marshal(compact); err == nil {
-						rawArgs = string(b)
-					}
-				}
-			}
-			trace, contentStr := executeTool(ctx, exec, step, tu.Name, rawArgs, cfg.APIKey)
-			res.ToolCallsCount++
-			res.ToolTraces = append(res.ToolTraces, trace)
-			if cfg.OnToolTrace != nil {
-				cfg.OnToolTrace(trace)
-			}
-			toolResults = append(toolResults, anthropic.NewToolResultBlock(tu.ID, contentStr, trace.IsError))
-		}
-		messages = append(messages, anthropic.NewUserMessage(toolResults...))
-	}
-	return res, fmt.Errorf("anthropic agent loop exceeded maxSteps (%d)", cfg.MaxSteps)
+	return res, fmt.Errorf("%s agent loop exceeded maxSteps (%d)", cfg.Provider, cfg.MaxSteps)
 }
 
 func executeTool(
@@ -407,28 +262,32 @@ func executeTool(
 ) (ToolTrace, string) {
 	args := map[string]any{}
 	trimmedArgs := strings.TrimSpace(rawArgsJSON)
-	if trimmedArgs == "" {
-		trimmedArgs = "{}"
-	} else if err := json.Unmarshal([]byte(trimmedArgs), &args); err != nil {
-		msg := SanitizeText("invalid tool JSON arguments: "+err.Error(), apiKey)
-		trace := ToolTrace{
-			Step:     step,
-			ToolName: name,
-			RawText:  msg,
-			IsError:  true,
+	if trimmedArgs != "" {
+		if err := json.Unmarshal([]byte(trimmedArgs), &args); err != nil {
+			msg := SanitizeText("invalid tool JSON arguments: "+err.Error(), apiKey)
+			trace := ToolTrace{
+				Step:     step,
+				ToolName: name,
+				RawText:  msg,
+				IsError:  true,
+			}
+			errJSON, _ := json.Marshal(map[string]any{"error": msg})
+			return trace, string(errJSON)
 		}
-		errJSON, _ := json.Marshal(map[string]any{"error": msg})
-		return trace, string(errJSON)
 	}
+	if args == nil {
+		args = map[string]any{}
+	}
+	traceArgs := SanitizeMap(args, apiKey)
 
 	t0 := time.Now()
-	outputJSON, isErr, err := exec(ctx, name, trimmedArgs)
+	outputJSON, isErr, err := exec(ctx, name, args)
 	durMs := time.Since(t0).Milliseconds()
 
 	trace := ToolTrace{
 		Step:       step,
 		ToolName:   name,
-		Arguments:  SanitizeMap(args, apiKey),
+		Arguments:  traceArgs,
 		DurationMs: durMs,
 	}
 	if err != nil {

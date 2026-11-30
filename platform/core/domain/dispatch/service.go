@@ -1,4 +1,4 @@
-package procurement
+package dispatch
 
 import (
 	"context"
@@ -6,27 +6,25 @@ import (
 	"errors"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
-
-	"grad/platform/core/dao"
+	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/domain/wallet"
 	"grad/platform/core/ledger/fabric"
-	"grad/protocol"
+	"grad/platform/internal/walletmodel"
+	m "grad/platform/internal/workbenchmodel"
 	preg "grad/protocol/registry"
 )
 
 // DispatchConfig configures the Domain B dispatch & execution coordinator.
 type DispatchConfig struct {
-	DB          *pgxpool.Pool
+	Store       DispatchStore
 	Deployment  *fabric.Deployment
 	DomainID    string
 	DelegateDID string
 	ActorB1     GrantRecipient
-	Grants      *GrantOperations
+	Grants      *domreg.GrantOperations
 	Wallet      *wallet.WalletContext
 	Executor    ExecuteRunner
-	Peers       PeerClient
+	Peers       ContextProvider
 	Now         func() time.Time
 }
 
@@ -38,7 +36,7 @@ type DispatchService struct {
 
 // NewDispatchService constructs a DispatchService for Domain B.
 func NewDispatchService(cfg DispatchConfig) (*DispatchService, error) {
-	if cfg.DB == nil || cfg.Deployment == nil || cfg.Deployment.DeploymentID == "" {
+	if cfg.Store == nil || cfg.Deployment == nil || cfg.Deployment.DeploymentID == "" {
 		return nil, errors.New("dispatch service requires database and deployment")
 	}
 	if cfg.DomainID == "" {
@@ -93,13 +91,11 @@ func (s *DispatchService) AcceptDispatch(ctx context.Context, req DispatchReques
 		return DispatchStatusView{}, false, preg.NewError(preg.ErrCodeBindingMismatch, "dispatch does not match delivered G2")
 	}
 	pending := DispatchStatusView{Receipt: receipt, Status: RunPending}
-	tag, err := s.cfg.DB.Exec(ctx, `INSERT INTO workbench_dispatch(deployment_id,run_id,task_id,status,body,result)
-		SELECT $1,$2,$3,$4,$5,$6 WHERE clock_timestamp() < to_timestamp($7)
-		ON CONFLICT DO NOTHING`, s.deploymentID(), run.RunID, run.TaskID, RunPending, run, pending, run.Task.ExpiresAt)
+	created, err := s.cfg.Store.AddDispatch(ctx, run, pending)
 	if err != nil {
 		return DispatchStatusView{}, false, err
 	}
-	if tag.RowsAffected() == 0 {
+	if !created {
 		if view, found, err := s.checkDispatchReplay(ctx, run, req.Delivery.Digest); found || err != nil {
 			return view, found, err
 		}
@@ -109,8 +105,8 @@ func (s *DispatchService) AcceptDispatch(ctx context.Context, req DispatchReques
 }
 
 func (s *DispatchService) checkDispatchReplay(ctx context.Context, run Run, receipt string) (DispatchStatusView, bool, error) {
-	existing, result, err := s.storedDispatch(ctx, run.RunID)
-	if errors.Is(err, pgx.ErrNoRows) {
+	existing, result, err := s.cfg.Store.Dispatch(ctx, run.RunID)
+	if errors.Is(err, ErrNotFound) {
 		return DispatchStatusView{}, false, nil
 	}
 	if err != nil {
@@ -127,21 +123,13 @@ func (s *DispatchService) checkDispatchReplay(ctx context.Context, run Run, rece
 	return result, true, nil
 }
 
-func (s *DispatchService) storedDispatch(ctx context.Context, id string) (Run, DispatchStatusView, error) {
-	var run Run
-	var result DispatchStatusView
-	err := s.cfg.DB.QueryRow(ctx, `SELECT body,result FROM workbench_dispatch WHERE deployment_id=$1 AND run_id=$2`,
-		s.deploymentID(), id).Scan(&run, &result)
-	return run, result, err
-}
-
 // GetDispatchStatus reads Domain B's persisted dispatch projection and bounded execution traces.
 func (s *DispatchService) GetDispatchStatus(ctx context.Context, runID string) (DispatchStatusView, error) {
 	if !preg.IsDigest(runID) {
 		return DispatchStatusView{}, preg.NewError(preg.ErrCodeInvalidSchema, "invalid workbench run ID")
 	}
-	_, result, err := s.storedDispatch(ctx, runID)
-	if errors.Is(err, pgx.ErrNoRows) {
+	_, result, err := s.cfg.Store.Dispatch(ctx, runID)
+	if errors.Is(err, ErrNotFound) {
 		return DispatchStatusView{}, ErrNotFound
 	}
 	if err != nil {
@@ -157,49 +145,45 @@ func (s *DispatchService) GetDispatchStatus(ctx context.Context, runID string) (
 
 // ProcessPending advances up to 50 pending or unknown dispatches in fair next_attempt_at order.
 func (s *DispatchService) ProcessPending(ctx context.Context) error {
-	rows, err := s.cfg.DB.Query(ctx, `SELECT run_id FROM workbench_dispatch
-		WHERE deployment_id=$1 AND status IN ('PENDING','OUTCOME_UNKNOWN')
-		AND next_attempt_at <= statement_timestamp() ORDER BY next_attempt_at,run_id LIMIT 50`, s.deploymentID())
+	ids, err := s.cfg.Store.PendingDispatches(ctx)
 	if err != nil {
 		return err
 	}
-	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		return err
-	}
+	var dispatchErr error
 	for _, id := range ids {
-		if err := s.executeDispatch(ctx, id); err != nil && ctx.Err() != nil {
-			return err
+		if err := s.executeDispatch(ctx, id); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			dispatchErr = errors.Join(dispatchErr, err)
 		}
+	}
+	return dispatchErr
+}
+
+const dispatchLeaseDuration = 4 * time.Minute
+
+func (s *DispatchService) executeDispatch(ctx context.Context, id string) error {
+	claim, err := s.cfg.Store.ClaimDispatch(ctx, id, true, dispatchLeaseDuration)
+	if err != nil || claim.Token == "" {
+		return err
+	}
+	attempt, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	outcome := s.executeB1(attempt, claim.Run)
+	claim.View.Status, claim.View.Code = outcome.Status, outcome.Code
+	claim.View.Traces = nil
+	err = s.cfg.Store.SaveDispatch(ctx, id, claim.Token, claim.View)
+	if err != nil {
+		return s.releaseClaim(ctx, id, claim.Token, err)
 	}
 	return nil
 }
 
-func (s *DispatchService) executeDispatch(ctx context.Context, id string) error {
-	_, err := s.withDispatchLock(ctx, id, func(ctx context.Context, conn *pgxpool.Conn) error {
-		var run Run
-		var result DispatchStatusView
-		err := conn.QueryRow(ctx, `UPDATE workbench_dispatch SET next_attempt_at=clock_timestamp()
-			WHERE deployment_id=$1 AND run_id=$2 AND status IN ('PENDING','OUTCOME_UNKNOWN')
-			AND next_attempt_at <= statement_timestamp() RETURNING body,result`,
-			s.deploymentID(), id).Scan(&run, &result)
-		if err != nil {
-			return err
-		}
-		attempt, cancel := context.WithTimeout(ctx, 3*time.Minute)
-		defer cancel()
-		result.Status, result.Code = s.executeB1(attempt, run)
-		result.Traces = nil
-		_, err = conn.Exec(ctx, `UPDATE workbench_dispatch SET status=$3,result=$4 WHERE deployment_id=$1 AND run_id=$2`,
-			s.deploymentID(), id, result.Status, result)
-		return err
-	})
-	return err
-}
-
-func (s *DispatchService) withDispatchLock(ctx context.Context, id string, fn func(context.Context, *pgxpool.Conn) error) (bool, error) {
-	lock := s.deploymentID() + "/workbench/dispatch/" + id
-	return dao.TryWithSessionAdvisoryLock(ctx, s.cfg.DB, lock, fn)
+func (s *DispatchService) releaseClaim(ctx context.Context, id, token string, workErr error) error {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	return errors.Join(workErr, s.cfg.Store.ReleaseDispatch(cleanup, id, token))
 }
 
 func (s *DispatchService) b1Binding(run Run, scope string, verify func(context.Context, wallet.ExecutionBinding) error) wallet.ExecutionBinding {
@@ -249,31 +233,37 @@ func (s *DispatchService) loadB1(ctx context.Context, run Run, ensureContext boo
 	}))
 }
 
-func (s *DispatchService) executeB1(ctx context.Context, run Run) (string, string) {
+// ExecutionOutcome is the business disposition of a bound execution attempt.
+type ExecutionOutcome struct {
+	Status string
+	Code   string
+}
+
+func (s *DispatchService) executeB1(ctx context.Context, run Run) ExecutionOutcome {
 	// Recover an existing intent before considering a new model invocation.
 	ops, err := s.loadB1(ctx, run, false)
 	if err != nil {
-		return RunPending, statusCode(err)
+		return ExecutionOutcome{Status: RunPending, Code: statusCode(err)}
 	}
-	if status, code, found := s.orderIntentWithOps(ctx, run, ops); found {
-		return status, code
+	if outcome := s.orderIntentWithOps(ctx, run, ops); outcome.Status != "" {
+		return outcome
 	}
 	if s.now().Unix() >= run.Task.ExpiresAt {
-		return RunFailed, preg.ErrCodeTaskInactive
+		return ExecutionOutcome{Status: RunFailed, Code: preg.ErrCodeTaskInactive}
 	}
 	if err := s.localGrant(ctx, run.GrantID("G2")); err != nil {
 		if code := preg.CodeOf(err); code == preg.ErrCodeGrantInactive || code == preg.ErrCodeAncestorInactive {
-			return RunFailed, code
+			return ExecutionOutcome{Status: RunFailed, Code: code}
 		}
-		return RunPending, statusCode(err)
+		return ExecutionOutcome{Status: RunPending, Code: statusCode(err)}
 	}
 	if s.cfg.Peers != nil {
 		if err := s.cfg.Peers.EnsureContext(ctx, run.TaskID); err != nil {
-			return RunPending, statusCode(err)
+			return ExecutionOutcome{Status: RunPending, Code: statusCode(err)}
 		}
 	}
 	if s.cfg.Executor == nil {
-		return RunPending, preg.ErrCodeStateUnavailable
+		return ExecutionOutcome{Status: RunPending, Code: preg.ErrCodeStateUnavailable}
 	}
 	var traceErr error
 	res, modelErr := s.cfg.Executor.RunExecute(ctx, ops, ExecuteRunInput{
@@ -292,26 +282,23 @@ func (s *DispatchService) executeB1(ctx context.Context, run Run) (string, strin
 		},
 	})
 	if err := s.storeModelRun(ctx, run.RunID, res); err != nil || traceErr != nil {
-		return RunPending, preg.ErrCodeStateUnavailable
+		return ExecutionOutcome{Status: RunPending, Code: preg.ErrCodeStateUnavailable}
 	}
-	if status, code, found := s.orderIntentWithOps(ctx, run, ops); found {
-		return status, code
+	if outcome := s.orderIntentWithOps(ctx, run, ops); outcome.Status != "" {
+		return outcome
 	}
 	// A denied quote can be final even though the wallet has no order intent.
-	for _, trace := range boundedTraces(res.Traces) {
-		if trace.ToolName == "request_quote" && trace.Output["decision"] == "DENY" {
-			code, _ := trace.Output["errorCode"].(string)
-			if code != "" && code != preg.ErrCodeStateUnavailable && code != preg.ErrCodeStateStale &&
-				code != preg.ErrCodeContextStale {
-				return RunDenied, code
-			}
-			return RunPending, code
+	if quote, denied := ops.QuoteDenial(); denied {
+		code := quote.ErrorCode
+		if code != "" && code != preg.ErrCodeStateUnavailable && code != preg.ErrCodeStateStale && code != preg.ErrCodeContextStale {
+			return ExecutionOutcome{Status: RunDenied, Code: code}
 		}
+		return ExecutionOutcome{Status: RunPending, Code: code}
 	}
 	if modelErr != nil {
-		return RunPending, "MODEL_REQUEST_FAILED"
+		return ExecutionOutcome{Status: RunPending, Code: "MODEL_REQUEST_FAILED"}
 	}
-	return RunStopped, ""
+	return ExecutionOutcome{Status: RunStopped, Code: ""}
 }
 
 // InvokeBoundQuote executes request_quote under the run's server-owned B1 binding.
@@ -336,88 +323,70 @@ func invokeBoundOperation[In, Out any](
 	if !preg.IsDigest(runID) {
 		return zero, preg.NewError(preg.ErrCodeInvalidSchema, "invalid workbench run ID")
 	}
-	var out Out
-	acquired, err := s.withDispatchLock(ctx, runID, func(ctx context.Context, conn *pgxpool.Conn) error {
-		var run Run
-		var status string
-		err := conn.QueryRow(ctx, `SELECT body,status FROM workbench_dispatch WHERE deployment_id=$1 AND run_id=$2`,
-			s.deploymentID(), runID).Scan(&run, &status)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
-		}
-		if err != nil {
-			return err
-		}
-		if status != RunPending && status != RunDecided {
-			return preg.NewError(preg.ErrCodeInvalidState, "dispatch is outside its execution stage")
-		}
-		ops, err := s.loadB1(ctx, run, true)
-		if err != nil {
-			return err
-		}
-		out, err = invoke(ops, ctx, input)
-		trace := ToolTrace{ToolName: tool, IsError: err != nil}
-		if err != nil {
-			trace.Output = map[string]any{"code": statusCode(err)}
-		} else {
-			raw, marshalErr := json.Marshal(out)
-			if marshalErr != nil {
-				return marshalErr
-			}
-			if decodeErr := json.Unmarshal(raw, &trace.Output); decodeErr != nil {
-				return decodeErr
-			}
-		}
-		if traceErr := s.StoreTrace(ctx, runID, trace); traceErr != nil {
-			return traceErr
-		}
-		return err
-	})
+	claim, err := s.cfg.Store.ClaimDispatch(ctx, runID, false, dispatchLeaseDuration)
 	if err != nil {
 		return zero, err
 	}
-	if !acquired {
+	if claim.Token == "" {
 		return zero, preg.NewError(preg.ErrCodeStateChanged, "dispatch is executing")
+	}
+	attempt, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	out, err := invokeClaimedOperation(s, attempt, claim, tool, invoke, input)
+	if err := s.releaseClaim(ctx, runID, claim.Token, err); err != nil {
+		return zero, err
 	}
 	return out, nil
 }
 
-// OrderIntent inspects and reconciles any existing B1 order intent for run.
-func (s *DispatchService) OrderIntent(ctx context.Context, run Run) (status, code string, found bool) {
-	ops, err := s.loadB1(ctx, run, false)
-	if err != nil {
-		return RunPending, statusCode(err), false
+func invokeClaimedOperation[In, Out any](s *DispatchService, ctx context.Context, claim m.DispatchClaim, tool string,
+	invoke func(*wallet.BoundOperations, context.Context, In) (Out, error), input In) (Out, error) {
+	var zero Out
+	status, run := claim.View.Status, claim.Run
+	runID := run.RunID
+	if status != RunPending && status != RunDecided {
+		return zero, preg.NewError(preg.ErrCodeInvalidState, "dispatch is outside its execution stage")
 	}
-	return s.orderIntentWithOps(ctx, run, ops)
+	ops, err := s.loadB1(ctx, run, true)
+	if err != nil {
+		return zero, err
+	}
+	out, err := invoke(ops, ctx, input)
+	trace := ToolTrace{ToolName: tool, IsError: err != nil}
+	if err != nil {
+		trace.Output = map[string]any{"code": statusCode(err)}
+	} else {
+		raw, marshalErr := json.Marshal(out)
+		if marshalErr != nil {
+			return zero, marshalErr
+		}
+		if decodeErr := json.Unmarshal(raw, &trace.Output); decodeErr != nil {
+			return zero, decodeErr
+		}
+	}
+	if traceErr := s.StoreTrace(ctx, runID, trace); traceErr != nil {
+		return zero, traceErr
+	}
+	return out, err
 }
 
-func (s *DispatchService) orderIntentWithOps(ctx context.Context, run Run, ops *wallet.BoundOperations) (status, code string, found bool) {
-	action, err := s.cfg.Wallet.GetClientActionByKey(ctx, s.cfg.ActorB1.DID, run.TaskID, protocol.ActionOrderCreate, ops.OrderKey())
-	if errors.Is(err, dao.ErrNotFound) {
-		return "", "", false
-	}
+func (s *DispatchService) orderIntentWithOps(ctx context.Context, run Run, ops *wallet.BoundOperations) ExecutionOutcome {
+	action, found, err := ops.OrderIntent(ctx)
 	if err != nil {
-		return RunPending, preg.ErrCodeStateUnavailable, true
+		return ExecutionOutcome{Status: RunPending, Code: preg.ErrCodeStateUnavailable}
+	}
+	if !found {
+		return ExecutionOutcome{}
 	}
 	switch action.Status {
-	case wallet.ActionStatusCompleted, wallet.ActionStatusReconciled:
-		return RunDecided, action.Outcome, true
-	case wallet.ActionStatusFailed:
-		traces, err := s.ExecutionTraces(ctx, run.RunID)
-		if err != nil {
-			return RunPending, preg.ErrCodeStateUnavailable, true
-		}
-		for i := len(traces) - 1; i >= 0; i-- {
-			if traces[i].ToolName == "create_order" {
-				code, _ = traces[i].Output["errorCode"].(string)
-				break
-			}
-		}
-		return RunDenied, code, true
+	case walletmodel.ActionStatusCompleted, walletmodel.ActionStatusReconciled:
+		return ExecutionOutcome{Status: RunDecided, Code: action.Outcome}
+	case walletmodel.ActionStatusFailed:
+		return ExecutionOutcome{Status: RunDenied, Code: action.FailureCode}
 	default:
 		out, err := ops.ReconcileOrder(ctx, wallet.ReconcileOrderInput{})
 		if err != nil {
-			return RunUnknown, statusCode(err), true
+			return ExecutionOutcome{Status: RunUnknown, Code: statusCode(err)}
 		}
 		trace := ToolTrace{
 			ToolName: "reconcile_order",
@@ -431,12 +400,12 @@ func (s *DispatchService) orderIntentWithOps(ctx context.Context, run Run, ops *
 			},
 		}
 		if err := s.StoreTrace(ctx, run.RunID, trace); err != nil {
-			return RunUnknown, preg.ErrCodeStateUnavailable, true
+			return ExecutionOutcome{Status: RunUnknown, Code: preg.ErrCodeStateUnavailable}
 		}
-		if out.ActionStatus == wallet.ActionStatusReconciled || out.ActionStatus == wallet.ActionStatusCompleted {
-			return RunDecided, out.Outcome, true
+		if out.ActionStatus == walletmodel.ActionStatusReconciled || out.ActionStatus == walletmodel.ActionStatusCompleted {
+			return ExecutionOutcome{Status: RunDecided, Code: out.Outcome}
 		}
-		return RunUnknown, out.ErrorCode, true
+		return ExecutionOutcome{Status: RunUnknown, Code: out.ErrorCode}
 	}
 }
 
@@ -445,12 +414,7 @@ func (s *DispatchService) RunProbe(ctx context.Context, req ProbeRequest) (Probe
 	if !preg.IsDigest(req.RunID) || !preg.IsDigest(req.Key) {
 		return ProbeResponse{}, preg.NewError(preg.ErrCodeInvalidSchema, "invalid probe binding")
 	}
-	var run Run
-	err := s.cfg.DB.QueryRow(ctx, `SELECT body FROM workbench_dispatch WHERE deployment_id=$1 AND run_id=$2`,
-		s.deploymentID(), req.RunID).Scan(&run)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return ProbeResponse{}, ErrNotFound
-	}
+	run, _, err := s.cfg.Store.Dispatch(ctx, req.RunID)
 	if err != nil {
 		return ProbeResponse{}, err
 	}
@@ -513,19 +477,12 @@ func (s *DispatchService) RunProbe(ctx context.Context, req ProbeRequest) (Probe
 
 // StoreTrace persists a sanitized bounded tool trace for runID.
 func (s *DispatchService) StoreTrace(ctx context.Context, runID string, trace ToolTrace) error {
-	_, err := s.cfg.DB.Exec(ctx, `INSERT INTO workbench_tool_trace(deployment_id,domain_id,run_id,body) VALUES($1,$2,$3,$4)`,
-		s.deploymentID(), s.cfg.DomainID, runID, BoundedTrace(trace))
-	return err
+	return s.cfg.Store.AddTrace(ctx, runID, m.BoundedTrace(trace))
 }
 
 // ExecutionTraces reads Domain B's persisted bounded tool traces for runID in sequence order.
 func (s *DispatchService) ExecutionTraces(ctx context.Context, runID string) ([]ToolTrace, error) {
-	rows, err := s.cfg.DB.Query(ctx, `SELECT body FROM workbench_tool_trace WHERE deployment_id=$1 AND domain_id=$2 AND run_id=$3 ORDER BY seq`,
-		s.deploymentID(), s.cfg.DomainID, runID)
-	if err != nil {
-		return nil, err
-	}
-	return pgx.CollectRows(rows, pgx.RowTo[ToolTrace])
+	return s.cfg.Store.Traces(ctx, runID)
 }
 
 func (s *DispatchService) storeModelRun(ctx context.Context, runID string, result ModelRunResult) error {
@@ -550,65 +507,4 @@ func statusCode(err error) string {
 		return preg.ErrCodeStateUnavailable
 	}
 	return code
-}
-
-// BoundedTrace sanitizes trace so only allowlisted tool names and bounded business references are persisted.
-func BoundedTrace(trace ToolTrace) ToolTrace {
-	out := ToolTrace{
-		Step:       trace.Step,
-		ToolName:   trace.ToolName,
-		IsError:    trace.IsError,
-		DurationMs: trace.DurationMs,
-	}
-	switch out.ToolName {
-	case "inspect_wallet", "delegate_grant", "request_quote", "create_order", "reconcile_order", "model_result":
-	default:
-		out.ToolName = "unknown_tool"
-	}
-	out.Output = make(map[string]any)
-	for _, key := range []string{
-		"decision", "decisionId", "quoteId", "orderId", "caseId", "outcome", "anchored", "actionStatus",
-		"totalAmountMinor", "currency", "errorCode", "code", "statusCode", "historicalStatus",
-		"provider", "requestedModel", "responseModel",
-	} {
-		if value, ok := trace.Output[key]; ok {
-			switch v := value.(type) {
-			case string:
-				if len(v) <= 200 {
-					out.Output[key] = v
-				}
-			case bool, float64, int, int64:
-				out.Output[key] = v
-			}
-		}
-	}
-	var key string
-	var reference any
-	switch out.ToolName {
-	case "delegate_grant":
-		key = "grantId"
-		grant, _ := trace.Output["grant"].(map[string]any)
-		reference = grant[key]
-	case "create_order":
-		key = "actionId"
-		reference = trace.Output[key]
-	case "reconcile_order":
-		key = "decisionId"
-		reference = trace.Output["creationDecisionId"]
-	}
-	if id, ok := reference.(string); ok && id != "" && len(id) <= 200 {
-		out.Output[key] = id
-	}
-	return out
-}
-
-func boundedTraces(traces []ToolTrace) []ToolTrace {
-	if len(traces) == 0 {
-		return nil
-	}
-	out := make([]ToolTrace, 0, len(traces))
-	for _, trace := range traces {
-		out = append(out, BoundedTrace(trace))
-	}
-	return out
 }

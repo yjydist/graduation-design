@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"grad/platform/core/domain/auth"
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/ledger/fabric"
 	"grad/protocol"
@@ -21,8 +22,8 @@ type FabricAuthority struct {
 
 var _ AuthorityReader = FabricAuthority{}
 
-func (a FabricAuthority) VerifyPrincipal(ctx context.Context, principal Principal) error {
-	if !ValidPrincipal(principal, principal.DomainID) {
+func (a FabricAuthority) VerifyPrincipal(ctx context.Context, principal auth.Principal) error {
+	if !auth.ValidPrincipal(principal, principal.DomainID) {
 		return principalForbidden()
 	}
 	peer, err := a.Instance.ReadPeer()
@@ -54,7 +55,7 @@ func (a FabricAuthority) VerifyPrincipal(ctx context.Context, principal Principa
 	if !identityMatches(domainIdentity, a.Deployment.DeploymentID, domain.ID, domain.DID, domain.Admin) || domainIdentity.Kind != preg.EntityDomain {
 		return principalForbidden()
 	}
-	if principal.Role == RoleAdmin || principal.Role == RoleAuditor {
+	if principal.Role == auth.RoleAdmin || principal.Role == auth.RoleAuditor {
 		if principal.SubjectID == domain.DID && principal.Management == domain.Admin {
 			return nil
 		}
@@ -68,7 +69,7 @@ func (a FabricAuthority) VerifyPrincipal(ctx context.Context, principal Principa
 		return principalForbidden()
 	}
 	buyer := a.Deployment.Bootstrap.TaskCreator
-	if principal.Role == RoleBuyer && id.Kind == preg.EntityUser && buyer.Domain == domain.ID && buyer.Subject == id.ID && buyer.Management == id.Management {
+	if principal.Role == auth.RoleBuyer && id.Kind == preg.EntityUser && buyer.Domain == domain.ID && buyer.Subject == id.ID && buyer.Management == id.Management {
 		return nil
 	}
 	return principalForbidden()
@@ -90,7 +91,7 @@ func principalForbidden() error {
 	return preg.NewError(preg.ErrCodeIdentityManagementForbidden, "local principal inactive or does not match registry")
 }
 
-func (a FabricAuthority) ReadPurchasingAuthority(ctx context.Context, principal Principal) (PurchasingAuthority, error) {
+func (a FabricAuthority) ReadPurchasingAuthority(ctx context.Context, principal auth.Principal) (PurchasingAuthority, error) {
 	var view PurchasingAuthority
 	peer, err := a.Instance.ReadPeer()
 	if err != nil {
@@ -101,7 +102,7 @@ func (a FabricAuthority) ReadPurchasingAuthority(ctx context.Context, principal 
 	if err != nil {
 		return view, authorityReadError(err)
 	}
-	if principal.Role != RoleAdmin || domain.ID != principal.DomainID || domain.DID != principal.SubjectID ||
+	if principal.Role != auth.RoleAdmin || domain.ID != principal.DomainID || domain.DID != principal.SubjectID ||
 		domain.DeploymentID != a.Deployment.DeploymentID || domain.Status != preg.Active || domain.Admin != principal.Management {
 		return view, principalForbidden()
 	}
@@ -128,8 +129,8 @@ func (a FabricAuthority) ReadPurchasingAuthority(ctx context.Context, principal 
 	return view, nil
 }
 
-func (a FabricAuthority) CheckPurchasingAuthority(ctx context.Context, principal Principal, subject string) error {
-	if principal.Role != RoleAdmin {
+func (a FabricAuthority) CheckPurchasingAuthority(ctx context.Context, principal auth.Principal, subject string) error {
+	if principal.Role != auth.RoleAdmin {
 		return principalForbidden()
 	}
 	peer, err := a.Instance.ReadPeer()
@@ -140,7 +141,7 @@ func (a FabricAuthority) CheckPurchasingAuthority(ctx context.Context, principal
 	return a.checkPurchasingAuthority(ctx, peer, principal, subject)
 }
 
-func (a FabricAuthority) checkPurchasingAuthority(ctx context.Context, peer *fabric.PeerClient, principal Principal, subject string) error {
+func (a FabricAuthority) checkPurchasingAuthority(ctx context.Context, peer *fabric.PeerClient, principal auth.Principal, subject string) error {
 	id, err := fabric.ReadLedgerRecord[preg.Identity](ctx, peer, "identity", subject)
 	if err != nil && !fabric.IsMissingRecord(err) {
 		return err
@@ -170,7 +171,7 @@ func NewAuthorityService(deploymentID string, authority AuthorityReader, reg *do
 }
 
 // VerifyPrincipal validates that principal is active and authorized by the current registry.
-func (s *AuthorityService) VerifyPrincipal(ctx context.Context, principal Principal) error {
+func (s *AuthorityService) VerifyPrincipal(ctx context.Context, principal auth.Principal) error {
 	if s == nil || s.authority == nil {
 		return ErrUnavailable
 	}
@@ -178,11 +179,11 @@ func (s *AuthorityService) VerifyPrincipal(ctx context.Context, principal Princi
 }
 
 // ReadPurchasingAuthority returns the domain's current purchasing authority configuration.
-func (s *AuthorityService) ReadPurchasingAuthority(ctx context.Context, principal Principal) (PurchasingAuthority, error) {
+func (s *AuthorityService) ReadPurchasingAuthority(ctx context.Context, principal auth.Principal) (PurchasingAuthority, error) {
 	if s == nil || s.authority == nil {
 		return PurchasingAuthority{}, ErrUnavailable
 	}
-	if principal.Role != RoleAdmin {
+	if principal.Role != auth.RoleAdmin {
 		return PurchasingAuthority{}, principalForbidden()
 	}
 	return s.authority.ReadPurchasingAuthority(ctx, principal)
@@ -191,7 +192,7 @@ func (s *AuthorityService) ReadPurchasingAuthority(ctx context.Context, principa
 // SetPurchasingAuthority validates and submits an idempotent SetPurchasingAuthority management operation.
 func (s *AuthorityService) SetPurchasingAuthority(
 	ctx context.Context,
-	principal Principal,
+	principal auth.Principal,
 	idempotencyKey string,
 	expectedRevision uint64,
 	authority *string,
@@ -199,7 +200,7 @@ func (s *AuthorityService) SetPurchasingAuthority(
 	if s == nil || s.authority == nil || s.registry == nil {
 		return nil, ErrUnavailable
 	}
-	if principal.Role != RoleAdmin {
+	if principal.Role != auth.RoleAdmin {
 		return nil, principalForbidden()
 	}
 	if expectedRevision == 0 || expectedRevision > uint64(protocol.MaxSafeInt) ||
@@ -236,7 +237,7 @@ func (s *AuthorityService) SetPurchasingAuthority(
 
 // GetOperation returns an operation owned by principal's management identity, hiding foreign
 // or unauthorized operations as OPERATION_UNKNOWN.
-func (s *AuthorityService) GetOperation(ctx context.Context, principal Principal, opID string) (*domreg.OperationView, error) {
+func (s *AuthorityService) GetOperation(ctx context.Context, principal auth.Principal, opID string) (*domreg.OperationView, error) {
 	if s == nil || s.registry == nil {
 		return nil, ErrUnavailable
 	}

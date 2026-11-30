@@ -90,7 +90,7 @@ func DelegationFromAnchor(g registry.Grant) DelegationEvidence {
 func (s *Service) ReadDecision(ctx context.Context, id, actor string, auditor bool) (*DecisionRecord, error) {
 	rec, err := s.store.GetDecision(ctx, id, actor, auditor)
 	if errors.Is(err, gatewaymodel.ErrNotFound) {
-		return nil, registry.WrapError(protocol.ErrCodeInvalidSchema, "decision not found", ErrDecisionNotFound)
+		return nil, ErrDecisionNotFound
 	}
 	if err != nil {
 		return nil, registry.WrapError(protocol.ErrCodeStateUnavailable, "read scoped decision", err)

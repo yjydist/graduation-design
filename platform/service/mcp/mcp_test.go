@@ -22,9 +22,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"grad/platform/adapter/gatewayclient"
+	"grad/platform/core/dao"
 	"grad/platform/core/domain/wallet"
 	"grad/platform/internal/httpx"
 	"grad/platform/internal/mtls"
+	"grad/platform/internal/walletmodel"
 	svcmcp "grad/platform/service/mcp"
 	"grad/protocol"
 	"grad/protocol/registry"
@@ -492,9 +495,12 @@ func newTestFixture(t *testing.T) *testFixture {
 		SupplierID:      supplierID,
 		DefaultTaskSpec: spec,
 		Currency:        "CNY",
-		HTTPHandler:     gwHandler,
-		RecoveryClient:  mtls.NewLocalClient(gwHandler, mtls.Identity{Role: "B_RECOVERY", DID: "did:web:a.local:services:recovery"}),
-		AuditClient:     mtls.NewLocalClient(gwHandler, mtls.Identity{Role: "C_AUDITOR", DID: "did:web:c.local:auditors:c1"}),
+		ActionRepo:      dao.NewMemoryActionRepository(depID, func() time.Time { return now }),
+		Gateway: gatewayclient.New(gatewayclient.Config{
+			Handler:        gwHandler,
+			RecoveryClient: mtls.NewLocalClient(gwHandler, mtls.Identity{Role: "B_RECOVERY", DID: "did:web:a.local:services:recovery"}),
+			AuditClient:    mtls.NewLocalClient(gwHandler, mtls.Identity{Role: "C_AUDITOR", DID: "did:web:c.local:auditors:c1"}),
+		}),
 		ReceiptDelivery: func(ctx context.Context, receipt protocol.OrderOutcomeReceipt) (*protocol.OrderOutcomeReceiptResponse, error) {
 			return w.ApplyOrderOutcomeReceipt(ctx, receipt)
 		},
@@ -741,7 +747,7 @@ func runFullSixToolWorkflow(t *testing.T, label string, fx *testFixture, sess *s
 		"amountMinor": 80000, "idempotencyKey": "mcp-ok-" + label,
 	}, &ordOK)
 	assert.Equal(t, "ALLOW", ordOK.Decision)
-	assert.Equal(t, wallet.ActionStatusCompleted, ordOK.ActionStatus)
+	assert.Equal(t, walletmodel.ActionStatusCompleted, ordOK.ActionStatus)
 	assert.NotEmpty(t, ordOK.OrderID)
 
 	var ordOver wallet.CreateOrderOutput
@@ -752,7 +758,7 @@ func runFullSixToolWorkflow(t *testing.T, label string, fx *testFixture, sess *s
 	}, &ordOver)
 	assert.Equal(t, "DENY", ordOver.Decision)
 	assert.Equal(t, protocol.ErrCodeAmountLimitExceeded, ordOver.ErrorCode)
-	assert.Equal(t, wallet.ActionStatusFailed, ordOver.ActionStatus)
+	assert.Equal(t, walletmodel.ActionStatusFailed, ordOver.ActionStatus)
 
 	// 5. replace_grant revokes G2 and delivers G2' to B2.
 	g2PrimeID := protocol.DigestBytes([]byte("mcp-g2-b2-" + label))
@@ -786,7 +792,7 @@ func runFullSixToolWorkflow(t *testing.T, label string, fx *testFixture, sess *s
 		"amountMinor": 80000, "idempotencyKey": lostKey,
 	}, &lostOrd)
 	assert.Equal(t, "UNKNOWN", lostOrd.Decision)
-	assert.Equal(t, wallet.ActionStatusOutcomeUnknown, lostOrd.ActionStatus)
+	assert.Equal(t, walletmodel.ActionStatusOutcomeUnknown, lostOrd.ActionStatus)
 	assert.Equal(t, int64(1), lostOrd.SendRevision)
 
 	var recOut wallet.ReconcileOrderOutput
@@ -796,20 +802,24 @@ func runFullSixToolWorkflow(t *testing.T, label string, fx *testFixture, sess *s
 	assert.Equal(t, "CREATED", recOut.Outcome)
 	assert.Equal(t, "MATCHED", recOut.HistoricalStatus)
 	assert.Equal(t, int64(2), recOut.SendRevision)
-	assert.Equal(t, wallet.ActionStatusReconciled, recOut.ActionStatus)
+	assert.Equal(t, walletmodel.ActionStatusReconciled, recOut.ActionStatus)
 	assert.NotEmpty(t, recOut.OrderID)
 }
 
 func TestNewMCPServerInMemoryAndPipeTransports(t *testing.T) {
 	t.Run("InMemory", func(t *testing.T) {
 		fx := newTestFixture(t)
-		sess := connectInMemory(t, svcmcp.NewMCPServer(fx.wallet))
+		srv, err := svcmcp.NewMCPServer(fx.wallet)
+		require.NoError(t, err)
+		sess := connectInMemory(t, srv)
 		runFullSixToolWorkflow(t, "inmem", fx, sess)
 	})
 
 	t.Run("IOPipe", func(t *testing.T) {
 		fx := newTestFixture(t)
-		sess := connectOverIOPipe(t, svcmcp.NewMCPServer(fx.wallet))
+		srv, err := svcmcp.NewMCPServer(fx.wallet)
+		require.NoError(t, err)
+		sess := connectOverIOPipe(t, srv)
 		runFullSixToolWorkflow(t, "pipe", fx, sess)
 	})
 
@@ -869,7 +879,9 @@ func TestNewBoundMCPServerStageRestrictionsAndSanitizedErrors(t *testing.T) {
 			})
 			require.NoError(t, err)
 
-			delegateSess := tc.connect(t, svcmcp.NewBoundMCPServer(delegateOps))
+			delegateSrv, err := svcmcp.NewBoundMCPServer(delegateOps)
+			require.NoError(t, err)
+			delegateSess := tc.connect(t, delegateSrv)
 			assert.ElementsMatch(t, []string{"inspect_wallet", "delegate_grant"}, listToolNames(t, delegateSess))
 
 			// Calling out-of-stage tools fails at MCP layer.
@@ -932,7 +944,9 @@ func TestNewBoundMCPServerStageRestrictionsAndSanitizedErrors(t *testing.T) {
 			})
 			require.NoError(t, err)
 
-			execSess := tc.connect(t, svcmcp.NewBoundMCPServer(execOps))
+			execSrv, err := svcmcp.NewBoundMCPServer(execOps)
+			require.NoError(t, err)
+			execSess := tc.connect(t, execSrv)
 			assert.ElementsMatch(t, []string{
 				"inspect_wallet", "request_quote", "create_order", "reconcile_order",
 			}, listToolNames(t, execSess))
@@ -998,7 +1012,7 @@ func TestNewBoundMCPServerStageRestrictionsAndSanitizedErrors(t *testing.T) {
 			var unk wallet.CreateOrderOutput
 			require.NoError(t, json.Unmarshal(raw, &unk))
 			assert.Equal(t, "UNKNOWN", unk.Decision)
-			assert.Equal(t, wallet.ActionStatusOutcomeUnknown, unk.ActionStatus)
+			assert.Equal(t, walletmodel.ActionStatusOutcomeUnknown, unk.ActionStatus)
 
 			res, err = execSess.CallTool(ctx, &sdkmcp.CallToolParams{
 				Name: "reconcile_order",
@@ -1015,7 +1029,7 @@ func TestNewBoundMCPServerStageRestrictionsAndSanitizedErrors(t *testing.T) {
 			require.NoError(t, json.Unmarshal(raw, &rec))
 			assert.Equal(t, "CREATED", rec.Outcome)
 			assert.Equal(t, "MATCHED", rec.HistoricalStatus)
-			assert.Equal(t, wallet.ActionStatusReconciled, rec.ActionStatus)
+			assert.Equal(t, walletmodel.ActionStatusReconciled, rec.ActionStatus)
 			assert.NotEmpty(t, rec.OrderID)
 
 			// Re-calling create_order after reconciliation returns idempotent ALLOW matching direct BoundOperations.
@@ -1031,4 +1045,13 @@ func TestNewBoundMCPServerStageRestrictionsAndSanitizedErrors(t *testing.T) {
 			assert.Equal(t, direct, viaMCP)
 		})
 	}
+}
+
+func TestMCPServerConstructionFailsClosed(t *testing.T) {
+	_, err := svcmcp.NewMCPServer(nil)
+	require.Error(t, err)
+	_, err = svcmcp.NewBoundMCPServer(nil)
+	require.Error(t, err)
+	_, err = svcmcp.NewBoundMCPServer(&wallet.BoundOperations{})
+	require.ErrorContains(t, err, "unsupported wallet execution stage")
 }

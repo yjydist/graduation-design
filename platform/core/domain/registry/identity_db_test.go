@@ -10,15 +10,18 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
+	"errors"
 	"math/big"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"grad/platform/core/dao"
 	"grad/platform/core/ledger/fabric"
 	"grad/platform/internal/testutil"
 	"grad/protocol"
@@ -75,7 +78,7 @@ func TestRegistrationChallengeDualProofFlow(t *testing.T) {
 	mgmtPriv, mgmtCert, mgmtCertDER := makeSelfSignedUserCert(t, "User5@a.local", now)
 	wrongPriv, _, wrongCertDER := makeSelfSignedUserCert(t, "User8@a.local", now)
 
-	rc := NewRegistrationCoordinator(pool)
+	rc := NewRegistrationCoordinator(dao.NewRegistryStore(pool))
 	chal, _, err := rc.IssueRegistrationChallenge(ctx, dep, IssueChallengeRequest{
 		DomainID:          "A",
 		SubjectID:         did,
@@ -158,7 +161,24 @@ func TestRegistrationChallengeDualProofFlow(t *testing.T) {
 	// Positive: valid dual proof consumes challenge and records CONFIRMED operations row.
 	opKey := "reg-valid-pa"
 	opID := ManagementOperationID(depID, caller, "RegisterIdentity", opKey)
-	err = rc.AcceptRegistrationBundle(ctx, opKey, caller, validBundle, "AMsp", []*x509.Certificate{mgmtCert}, docBytes, now.Unix(), func(_ context.Context, key string) (*fabric.Operation, error) {
+	lostConfirmation := errors.New("registration response lost")
+	err = rc.AcceptRegistrationBundle(ctx, opKey, caller, validBundle, "AMsp", []*x509.Certificate{mgmtCert}, docBytes, now.Unix(),
+		func(attempt context.Context, key string) (*fabric.Operation, error) {
+			assert.Equal(t, opID, key)
+			// Another transaction can lock the challenge while submission is in flight.
+			var challengeID string
+			err := pool.QueryRow(attempt, `SELECT challenge_id FROM registration_challenges
+				WHERE challenge_id=$1 FOR UPDATE NOWAIT`, chal.ChallengeID).Scan(&challengeID)
+			require.NoError(t, err)
+			assert.Equal(t, chal.ChallengeID, challengeID)
+			err = rc.AcceptRegistrationBundle(attempt, "other-key", caller, validBundle, "AMsp", []*x509.Certificate{mgmtCert}, docBytes, now.Unix(), nil)
+			assert.True(t, preg.HasCode(err, preg.ErrCodeChallengeReplay))
+			return nil, lostConfirmation
+		})
+	require.ErrorIs(t, err, lostConfirmation)
+	checkNotConsumed()
+
+	err = rc.AcceptRegistrationBundle(ctx, opKey, caller, validBundle, "AMsp", []*x509.Certificate{mgmtCert}, docBytes, now.Unix()+61, func(_ context.Context, key string) (*fabric.Operation, error) {
 		require.Equal(t, opID, key)
 		return &fabric.Operation{Key: key, Status: "CONFIRMED",
 			TxID:   preg.Digest([]byte("tx-" + opID)),
@@ -227,6 +247,7 @@ func (b *recoveryTestBackend) SubmitAsync(
 }
 
 type recoveryServiceFixture struct {
+	pool            *pgxpool.Pool
 	svc             *Service
 	backend         *recoveryTestBackend
 	caller          preg.Management
@@ -261,7 +282,7 @@ func newRecoveryServiceFixture(t *testing.T) *recoveryServiceFixture {
 	digest, err := doc.Digest()
 	require.NoError(t, err)
 
-	rc := NewRegistrationCoordinator(pool)
+	rc := NewRegistrationCoordinator(dao.NewRegistryStore(pool))
 	// Reject TTL > 300s.
 	_, _, err = rc.IssueRecoveryChallenge(t.Context(), dep, IssueRecoveryChallengeRequest{
 		DomainID:              "A",
@@ -301,7 +322,8 @@ func newRecoveryServiceFixture(t *testing.T) *recoveryServiceFixture {
 	caller := preg.Management{MSPID: "AMsp", CertificateSHA256: strings.Repeat("b", 64)}
 	backend := &recoveryTestBackend{caller: caller, certificate: cert, calls: make(chan json.RawMessage, 4)}
 	return &recoveryServiceFixture{
-		svc:     NewService(pool, depID, preg.Management{}, backend),
+		pool:    pool,
+		svc:     NewService(dao.NewRegistryStore(pool), depID, preg.Management{}, backend),
 		backend: backend,
 		caller:  caller,
 		bundle:  bundle,
@@ -364,10 +386,10 @@ func TestRecoveryAcceptRejectsMissingProofTamperingAndReplay(t *testing.T) {
 			case "wrong-registrar":
 				caller.CertificateSHA256 = strings.Repeat("c", 64)
 			case "expired":
-				_, err := f.svc.db.Exec(t.Context(), `UPDATE recovery_challenges SET expires_at=1 WHERE deployment_id=$1`, f.svc.deploymentID)
+				_, err := f.pool.Exec(t.Context(), `UPDATE recovery_challenges SET expires_at=1 WHERE deployment_id=$1`, f.svc.deploymentID)
 				require.NoError(t, err)
 				defer func() {
-					_, _ = f.svc.db.Exec(context.Background(), `UPDATE recovery_challenges SET expires_at=$2 WHERE deployment_id=$1`, f.svc.deploymentID, f.bundle.Challenge.ExpiresAt)
+					_, _ = f.pool.Exec(context.Background(), `UPDATE recovery_challenges SET expires_at=$2 WHERE deployment_id=$1`, f.svc.deploymentID, f.bundle.Challenge.ExpiresAt)
 				}()
 			}
 			if tc.name == "unissued" || tc.name == "changed-subject" || tc.name == "changed-version" || tc.name == "changed-deployment" {
@@ -380,11 +402,11 @@ func TestRecoveryAcceptRejectsMissingProofTamperingAndReplay(t *testing.T) {
 			assert.True(t, preg.HasCode(err, tc.wantCode), "got err=%v want code=%s", err, tc.wantCode)
 
 			var count int
-			require.NoError(t, f.svc.db.QueryRow(t.Context(), `SELECT COUNT(*) FROM operations WHERE deployment_id=$1`, f.svc.deploymentID).Scan(&count))
+			require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT COUNT(*) FROM operations WHERE deployment_id=$1`, f.svc.deploymentID).Scan(&count))
 			assert.Equal(t, 0, count)
 
 			var consumed bool
-			require.NoError(t, f.svc.db.QueryRow(t.Context(), `SELECT consumed FROM recovery_challenges WHERE deployment_id=$1`, f.svc.deploymentID).Scan(&consumed))
+			require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT consumed FROM recovery_challenges WHERE deployment_id=$1`, f.svc.deploymentID).Scan(&consumed))
 			assert.False(t, consumed)
 		})
 	}
@@ -398,6 +420,7 @@ func TestRecoveryAcceptRejectsMissingProofTamperingAndReplay(t *testing.T) {
 	f.backend.certificate = originalCert
 
 	// Valid recovery bundle -> accepted and derived RecoverIdentityInput dispatched.
+	testutil.RunWorker(t, f.svc.RunRecovery)
 	view, err := f.accept(t, "valid", f.caller, f.bundle)
 	require.NoError(t, err)
 	require.NotNil(t, view)
@@ -431,13 +454,13 @@ func TestRecoveryCrashResumeConcurrencyRollbackAndTamperFailClosed(t *testing.T)
 
 		var status string
 		var consumed bool
-		require.NoError(t, f.svc.db.QueryRow(t.Context(),
+		require.NoError(t, f.pool.QueryRow(t.Context(),
 			`SELECT o.status, c.consumed FROM operations o JOIN recovery_challenges c ON c.consumed_by_operation_id=o.operation_id WHERE o.operation_id=$1`,
 			view.OperationID).Scan(&status, &consumed))
 		assert.Equal(t, "PENDING", status)
 		assert.True(t, consumed)
 
-		restarted := NewService(f.svc.db, f.svc.deploymentID, preg.Management{}, f.backend)
+		restarted := NewService(dao.NewRegistryStore(f.pool), f.svc.deploymentID, preg.Management{}, f.backend)
 		require.NoError(t, restarted.ResumePending(t.Context()))
 		<-f.backend.calls
 
@@ -447,7 +470,7 @@ func TestRecoveryCrashResumeConcurrencyRollbackAndTamperFailClosed(t *testing.T)
 		assert.Equal(t, "test-original-recovery", result.TxID)
 
 		// Unapproved/legacy pending RecoverIdentity row without challenge link must fail closed.
-		_, err = f.svc.db.Exec(t.Context(), `INSERT INTO operations(
+		_, err = f.pool.Exec(t.Context(), `INSERT INTO operations(
 			deployment_id, operation_key, operation_id, caller_msp_id, caller_fingerprint,
 			method, tx_id, block_no, block_hash, stage, status, validation_code, failure_code, payload_hash, request_json, delivered, updated_at
 		) SELECT deployment_id, 'legacy', operation_id||'-legacy', caller_msp_id, caller_fingerprint,
@@ -479,10 +502,10 @@ func TestRecoveryCrashResumeConcurrencyRollbackAndTamperFailClosed(t *testing.T)
 		mutation.PublicKey = "changed-after-approval"
 		changed, err := json.Marshal(mutation)
 		require.NoError(t, err)
-		_, err = f.svc.db.Exec(t.Context(), `UPDATE operations SET request_json=$2 WHERE operation_id=$1`, view.OperationID, changed)
+		_, err = f.pool.Exec(t.Context(), `UPDATE operations SET request_json=$2 WHERE operation_id=$1`, view.OperationID, changed)
 		require.NoError(t, err)
 
-		restarted := NewService(f.svc.db, f.svc.deploymentID, preg.Management{}, f.backend)
+		restarted := NewService(dao.NewRegistryStore(f.pool), f.svc.deploymentID, preg.Management{}, f.backend)
 		require.NoError(t, restarted.ResumePending(t.Context()))
 
 		result, err := restarted.GetOperation(t.Context(), view.OperationID)
@@ -532,7 +555,7 @@ func TestRecoveryCrashResumeConcurrencyRollbackAndTamperFailClosed(t *testing.T)
 		f := newRecoveryServiceFixture(t)
 		existing, err := f.svc.Accept(t.Context(), "other", f.caller, "RotateIdentity", json.RawMessage(`{"expectedRevision":1}`), false)
 		require.NoError(t, err)
-		_, err = f.svc.db.Exec(t.Context(), `UPDATE operations SET operation_id=$2 WHERE operation_id=$1`, existing.OperationID, ManagementOperationID(f.svc.deploymentID, f.caller, "RecoverIdentity", "blocked"))
+		_, err = f.pool.Exec(t.Context(), `UPDATE operations SET operation_id=$2 WHERE operation_id=$1`, existing.OperationID, ManagementOperationID(f.svc.deploymentID, f.caller, "RecoverIdentity", "blocked"))
 		require.NoError(t, err)
 
 		raw, err := json.Marshal(f.bundle)
@@ -542,10 +565,10 @@ func TestRecoveryCrashResumeConcurrencyRollbackAndTamperFailClosed(t *testing.T)
 		assert.True(t, preg.HasCode(err, preg.ErrCodeStateUnavailable))
 
 		var consumed bool
-		require.NoError(t, f.svc.db.QueryRow(t.Context(), `SELECT consumed FROM recovery_challenges WHERE deployment_id=$1`, f.svc.deploymentID).Scan(&consumed))
+		require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT consumed FROM recovery_challenges WHERE deployment_id=$1`, f.svc.deploymentID).Scan(&consumed))
 		assert.False(t, consumed)
 
-		_, err = f.svc.db.Exec(t.Context(), `DELETE FROM operations WHERE deployment_id=$1`, f.svc.deploymentID)
+		_, err = f.pool.Exec(t.Context(), `DELETE FROM operations WHERE deployment_id=$1`, f.svc.deploymentID)
 		require.NoError(t, err)
 
 		view, err := f.svc.Accept(t.Context(), "blocked", f.caller, "RecoverIdentity", raw, false)

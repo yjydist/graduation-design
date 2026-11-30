@@ -45,7 +45,7 @@ var (
 
 	// ErrDecisionNotFound indicates that a requested decision record does not exist
 	// or is outside the caller's authorized scope.
-	ErrDecisionNotFound = errors.New("decision not found")
+	ErrDecisionNotFound = registry.NewError("NOT_FOUND", "decision not found")
 )
 
 // DecisionError wraps a domain rejection error together with the persisted DENY

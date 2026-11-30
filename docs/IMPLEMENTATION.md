@@ -29,7 +29,7 @@ C 在同一份授权视图中核对主体密钥, 祖先授权和任务. Fabric �
 | --- | --- | --- |
 | `grad/protocol` | `protocol/` | 纯协议核 (零 HTTP/TLS 传输依赖): 规范化编解码 (`encoding/json/jsontext`), 跨边界线协议 DTO (`wire.go`), P-256/ES256 (`crypto/ecdsa`, `go-jose/v4`), 抽象 `DIDResolver` 与深拷贝 `ArchivedDIDResolver`, VC/SD-JWT/委托/证据包与固定高度校验; 子包 `grad/protocol/registry` 保持零第三方依赖并统一提供严格 JSON 解码器, 实体/角色常量与单层 `AliasCodes` 错误语义 |
 | `grad/chaincode` | `chaincode/` | Fabric Go 链码 `authregistry`, 仅依赖 `grad/protocol/registry` 与 `fabric-chaincode-go/v2` |
-| `grad/platform` | `platform/` | 按五层架构组织: L2 数据访问与迁移 (`core/dao`), 账本状态源与部署编排 (`core/ledger`, `core/ledger/{fabric,central,provision}`) 及无 HTTP 耦合领域逻辑 (`core/domain/{policy,registry,gateway,wallet,procurement,evidence}`), L3 入站服务 (`service/api/{gateway,registry,workbench,interdomain}`, `service/mcp`), L4 智能体 (`agent/{llm,orchestrator}`), 顶层装配 (`bootstrap`) 与 L5 进程入口 (`cmd/ledgerctl`, `cmd/workbench`), 并由 `arch_test.go` 强制校验分层边界 |
+| `grad/platform` | `platform/` | 按五层架构组织: L2 数据访问与迁移 (`core/dao`), 账本状态源与部署编排 (`core/ledger`, `core/ledger/{fabric,central,provision}`) 及基于领域端口的业务逻辑 (`core/domain/{policy,auth,registry,gateway,wallet,procurement,dispatch,evidence}`), L3 入站服务 (`service/api/{gateway,registry,workbench,interdomain}`, `service/mcp`), L4 智能体 (`agent/{llm,orchestrator}`), 出站适配 (`adapter`), 协议种子 (`seed`), 顶层装配与工作台制备 (`bootstrap`, `bootstrap/prepare`) 及 L5 进程入口 (`cmd/ledgerctl`, `cmd/workbench`), 并由 `arch_test.go` 强制校验分层边界 |
 | `grad/experiments` | `experiments/` | 论文实验底座 (`harness`), 统一 `exp` CLI (`cmd/exp`), 基线与各编号实验驱动, 仅依赖 `grad/protocol` 与 `grad/platform` 公开 API |
 
 平台运行时遵循五层单向依赖架构原则 (L5 -> L4 -> L3 -> L2 -> L1, 并行共享纯协议核 `grad/protocol`):
@@ -39,6 +39,8 @@ C 在同一份授权视图中核对主体密钥, 祖先授权和任务. Fabric �
 - **L3 服务接口层**: 入站 REST/mTLS HTTP API 服务与标准 MCP 工具服务, 只负责协议编解码, 认证鉴权并调用 L2 领域逻辑.
 - **L4 Agent 推理层**: LLM 客户端与任务编排智能体, 严格通过标准 MCP 协议调用 L3 工具, 不直接访问私钥, 数据库或 Fabric 网关.
 - **L5 应用层**: A/B/C 共用浏览器工作台前端 (`web/`) 与命令行/进程入口 (`workbench`, `ledgerctl`).
+
+L2 领域仓储由 `core/dao` 实现. 钱包 HTTP 客户端, Fabric 委托状态读取与密码哈希由 `adapter/` 提供, 经 `bootstrap/` 注入领域端口. L3 HTTP 包共享 `internal/httpx` 并独立调用 L2, MCP 输入 Schema 由 L3 定义. L4 的 OpenAI 与 Anthropic 共用有界工具循环, 支持注入已连接的 MCP 客户端会话. `arch_test.go` 阻断领域生产代码导入数据库驱动, HTTP, 文件系统或具体适配器, 阻断 API 包之间横向导入, 生产代码引用测试辅助及 CLI 直连 `core/`.
 
 各层核心组件与选型如下:
 
@@ -50,7 +52,7 @@ C 在同一份授权视图中核对主体密钥, 祖先授权和任务. Fabric �
 | 域服务与接口 | Go `net/http`, 域间 mTLS, `cobra` | T 与 A/B/C 独立服务及管理/核账通道, 按客户端证书绑定角色; `ledgerctl` 与 `exp` 统一命令行入口 |
 | 应用身份与编码 | did:web, VC v2, SD-JWT, ES256/P-256 (`crypto/ecdsa`), `go-jose/v4`, `encoding/json/jsontext`, JCS | 验证原始签名字节, 严格 I-JSON 与 RFC 8785 规范 JSON 摘要, T 签域认证, IA/IB/IC 签本域 VC, 业务方签委托和请求挑战 |
 | 策略与订单 | 内嵌 OPA/Rego v1 (`opa`) 和 PostgreSQL | C 在锁后用当前环境求值, 事务消费挑战并记录报价或订单 |
-| 智能体运行时 | `modelcontextprotocol/go-sdk` + `openai-go` / `anthropic-sdk-go` | A₁/B₁/B₂ 通过 `ledgerctl mcp` 暴露的 MCP 工具 (`inspect_wallet`, `delegate_grant`, `replace_grant`, `request_quote`, `create_order`, `reconcile_order`) 接入可配置 LLM API (`LLM_PROVIDER`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`), 与模型部署, 私钥及协议签名解耦 |
+| 智能体运行时 | `modelcontextprotocol/go-sdk` + `openai-go` / `anthropic-sdk-go` | A₁/B₁/B₂ 通过 `ledgerctl mcp` 暴露的 MCP 工具 (`inspect_wallet`, `delegate_grant`, `replace_grant`, `request_quote`, `create_order`, `reconcile_order`) 接入可配置 LLM API (`LLM_PROVIDER`, `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`, `LLM_MAX_STEPS`, `LLM_MAX_TOKENS`), 默认使用 OpenAI 兼容协议, 与模型部署, 私钥及协议签名解耦 |
 | 浏览器工作台 | 原生 JavaScript 模块, Caddy HTTPS 代理, Go `net/http`, OpenAPI | A/B/C 使用共用前端镜像和独立后端镜像, 以 `/api/v1` 连接本域会话, 管理交易, 采购运行及证据视图. 各域持久化自己的账号和运行记录, A1/B1 的 MCP 工具按任务与执行阶段授权 |
 | 测试与实验测量 | Docker Compose, `mise`, `testify`, `testcontainers-go/modules/postgres`, `renameio/v2`, `csvutil` | 三层测试 (`test:unit`, `test:db`, `ledger:verify`) 及实验原子落盘与表格导出 |
 
@@ -89,7 +91,7 @@ flowchart TB
 ```
 
 1. A/B/C 分别运行一个 Peer 并加入同一业务通道. MSP 限制通道准入, TLS 保护连接. A/B/C 及独立运维方分别控制四个排序身份, 区块签名取三者. 日常链码背书取 A/B/C 任意两个 Peer, 链码生命周期及关键应用通道政策由三域共同批准. T 以独立 TMsp 客户端提交及查询, 业务域仍是 A/B/C 三个. 后续业务服务端口为 8101/8102/8103, 第二个 C 网关为 8104, T 为 8100. 见[1 技术栈与五层架构基线](#1-技术栈与五层架构基线).
-2. 三域核对同一公开引导清单. 清单固定通道, T 的 RootRecord, 初始化客户端, A 域/U 的任务创建资格, C 的资源绑定和 instanceId. 仓库采用四模块 Go 工作区 (`protocol/`, `chaincode/`, `platform/`, `experiments/`), 链码从独立模块 `chaincode/` 编译并通过 CCaaS 打包, 源码摘要仅覆盖 `chaincode/go.mod`, `chaincode/go.sum`, `chaincode/registry/*.go` 与 `protocol/registry/*.go` (不含测试文件). 各组织安装的链码包由 `platform/core/ledger` 与 `platform/cmd/ledgerctl` 绑定清单摘要, 初始化证书和链码构建摘要. 初始化入口核对调用者和完整摘要, 读取未占用的根键, 原子写入根, 实例参数和任务创建资格. 根 DID 文档随信任材料分发并核对摘要, 固定根变更需要新部署.
+2. 三域核对同一公开引导清单. 清单固定通道, T 的 RootRecord, 初始化客户端, A 域/U 的任务创建资格, C 的资源绑定和 instanceId. 仓库采用四模块 Go 工作区 (`protocol/`, `chaincode/`, `platform/`, `experiments/`), 链码从独立模块 `chaincode/` 编译并通过 CCaaS 打包, 源码摘要仅覆盖 `chaincode/go.mod`, `chaincode/go.sum`, `chaincode/registry/*.go` 与 `protocol/registry/*.go` (不含测试文件). 各组织安装的链码包由 `platform/core/ledger/provision` 经 `bootstrap.Ledger` 绑定清单摘要, 初始化证书和链码构建摘要. 初始化入口核对调用者和完整摘要, 读取未占用的根键, 原子写入根, 实例参数和任务创建资格. 根 DID 文档随信任材料分发并核对摘要, 固定根变更需要新部署.
 3. 实例标识为随机 32 字节的无前缀小写 hex. deploymentId 绑定 channelId, 创世块头哈希, 链码名, instanceId 和 schemaVersion. 通道已提交定义提供版本, sequence 和策略. 各组织安装 package ID 另随构建和清单摘要锁定. 启动核对信任材料, 实际通道与配置, 链码定义, 根和任务资格, 再续读原检查点. 通道配置或链码定义出现未批准的变更时停止在线检查. 见[3.4 部署绑定与管理证明](#34-部署绑定与管理证明).
 4. T 核实企业域身份及域 DID, 管理员, 注册机构和 IA/IB/IC 的控制权. 挑战绑定部署, 域, DID, 管理证书绑定, 申请范围和期限, 应用密钥版本与文档摘要, 一次性 nonce 和会话. 域及身份机构各证明应用密钥和管理证书私钥控制权, 管理员和注册机构各证明自己的管理证书私钥. T 消费挑战, 以 T 管理证书提交引导交易, 域初态 PENDING, 只登记域与其身份机构.
 5. 首份认证引用已经 CONFIRMED 的引导操作, 并匹配批准的域, 机构, 范围及期限. T 用根应用密钥签 DomainAuthorityCredential, 用根管理证书登记结构字段和摘要. 首份认证将域置为 ACTIVE 并设置当前认证指针. 后续业务认证续发或变更须重新核实双证明, 原子替换认证和指针, 保留 ACTIVE/SUSPENDED, REVOKED 为终态. 原正文先持久化, 原交易 VALID 后复核当前资格和实际期限, 然后投递. 收件人核对签名, 摘要和当前指针并按原 ID 保存.
@@ -116,7 +118,7 @@ Fabric 为每次调用验证客户端签名. 链码从该 X.509 客户端证书�
 
 有资格要求的管理操作按提案时间 t 检查 `t - (w + epsilon) >= nbf` 且 `t + (w + epsilon) < exp`. 三个 Peer 启用同一时间窗口 w, 校时误差界为 epsilon. 子区间还须结构上包含于上级批准区间内. 已背书交易可以晚于业务期限通过提交校验, 交付和业务定案仍以可信实际时钟重验全部期限与当前资格. 有权调用者可撤销已经到期的记录.
 
-账本登记可共享的结构字段, 原文摘要, 状态和版本. 提案参数, 公开写集及事件同样遵守该披露边界, 链码错误码统一输出规范码字符串 (不带 `D0:` 历史前缀). 凭证正文, 披露盐, 签名委托, 策略正文和报价留在受控链下存储. 服务端核对原签名和正文, C 核验逐维包含及金额约束. `platform/bootstrap` 负责生成可验证的协议夹具并执行种子登记与受控交付同步 (`fixtures.json` 统一使用 `procurementTaskSpec`, 移除历史 `synthetic` 与 `m2TaskSpec` 字段, C 服务凭证键统一为 `"C"`, 资源 URI 严格使用规范前缀), 私钥隔离存储在 `<instance>/private/`, 公开目录仅包含证书, DID 文档与可验证签名材料.
+账本登记可共享的结构字段, 原文摘要, 状态和版本. 提案参数, 公开写集及事件同样遵守该披露边界, 链码错误码统一输出规范码字符串 (不带 `D0:` 历史前缀). 凭证正文, 披露盐, 签名委托, 策略正文和报价留在受控链下存储. 服务端核对原签名和正文, C 核验逐维包含及金额约束. `platform/seed` 负责生成可验证的协议夹具并执行种子登记与受控交付同步 (`fixtures.json` 统一使用 `procurementTaskSpec`, 移除历史 `synthetic` 与 `m2TaskSpec` 字段, C 服务凭证键统一为 `"C"`, 资源 URI 严格使用规范前缀), 私钥隔离存储在 `<instance>/private/`, 公开目录仅包含证书, DID 文档与可验证签名材料.
 
 #### 2.2.1 提交确认与恢复
 
@@ -134,7 +136,7 @@ Fabric 为每次调用验证客户端签名. 链码从该 X.509 客户端证书�
 
 新请求在受理前发现版本冲突返回 409 STATE_CHANGED. 已受理请求返回 202 和原 operationId. 查询为 200, 并返回原操作的 PENDING, CONFIRMED 或 FAILED. 原因以原提案响应或原区块校验码为准, 事后模拟没有取证效力. 只有确认 VALID 且交付时资格及期限仍有效才开放材料. 见[6.2 REST 接口](#62-rest-接口)与[4 证据交付与网关执行](#4-证据交付与网关执行).
 
-管理 HTTP 服务 (`platform/service/api/registry`) 与管理领域服务 (`platform/core/domain/registry`) 使用与 `platform/cmd/ledgerctl` (`ledgerctl invoke` / `operation`) 及 `platform/bootstrap` 共用的原交易日志 (`platform/core/ledger/fabric` 的 `fabric.Journal`). 宿主通过 `core/domain/registry` 的 `NewFabricService` 或 `NewFabricServiceWithDB` (以及 `bootstrap.StartFabricGatewayStack`) 装配真实 Fabric 后端, 经 `service/api/registry` 挂载经过客户端证书验证的 Handler, 并运行 `RunRecovery` 消费持久化待定请求. 请求的规范输入与调用者随受理事务保存; HTTP 202 后推进原提案, 背书和提交, 进程恢复仍以同一操作键读取原签名字节与 txID. 原提交结果及交付状态持久化, 已确认结果不被迟到的 PENDING 或重复提交覆盖. 管理证书指纹映射到宿主持有的签名身份, 不使用调用者自报头选择管理账户.
+管理 HTTP 服务 (`platform/service/api/registry`) 和 `ledgerctl invoke` / `operation` 共用 `fabric.Journal`. 宿主将管理后端, 仓储及 CA 读取器注入 `registry.Service`, 运行 `RunRecovery` 消费持久化待定请求. 管理证书指纹匹配宿主持有的签名身份. 请求的规范输入与认证调用者随受理事务保存. 注册双证明在短事务中认领挑战, 在事务外预检和准备原签名提案, 再按认领令牌提交挑战和操作. 普通管理操作返回 202 后由后台推进. 原交易日志以持久化租约串行化原提案与交易字节的写入, 在与 Peer 通信前归还数据库连接. 部署和种子命令续期持久化工作租约, 在 Fabric 调用与本地准备期间释放数据库连接. 进程恢复仍使用同一操作键, 原签名字节与 txID. 已确认结果保留原提交及交付事实, 迟到结果不覆盖终态.
 
 ### 2.3 身份状态与管理账户恢复
 
@@ -275,7 +277,7 @@ taskSpec 固定为下列七字段, 全部必填, 两个集合按升序签入. �
 | 公钥指纹 | 按 RFC 7638 对 crv/kty/x/y 四字段的规范 JSON UTF-8 求 SHA-256, 用无填充 base64url 表示, 不对整个 DID 文档求指纹 |
 | appKeyId 与版本 | appKeyId 为以 subjectId 加片段组成的绝对 DID URL, 对应 verificationMethod.id, controller 等于 subjectId. 每次换钥/恢复使用新 appKeyId, appKeyVersion 从 1 递增, 旧 keyId 不复用; 方法必须具有所需 authentication/assertionMethod 用途 |
 
-DID 主机提供 application/did+json, 其受控 HTTPS/mTLS 传输适配与本地 TestCA 位于 `platform/internal/didweb`, 协议核仅依赖纯抽象 `DIDResolver` 接口与并发安全深拷贝的 `ArchivedDIDResolver`. T 预置副本与在线解析文档采用同一摘要规则, 每个副本按摘要保存. 验证只取登记 keyId 对应的 JsonWebKey/publicKeyJwk, 拒绝悬空或重复的 `authentication`/`assertionMethod` 引用, 不跟随任意外部密钥引用. 验签始终使用收到的原始 JWS 字节; DID 文档使用 JCS 不改变域认证, 凭证和委托以原始 compact 字节锚定的规则. [JCS](https://www.rfc-editor.org/rfc/rfc8785.html), [JWK 指纹](https://www.rfc-editor.org/rfc/rfc7638.html).
+DID 主机提供 application/did+json, 其受控 HTTPS/mTLS 传输适配与本地 CA 位于 `platform/internal/didweb`, 协议核仅依赖纯抽象 `DIDResolver` 接口与并发安全深拷贝的 `ArchivedDIDResolver`. T 预置副本与在线解析文档采用同一摘要规则, 每个副本按摘要保存. 验证只取登记 keyId 对应的 JsonWebKey/publicKeyJwk, 拒绝悬空或重复的 `authentication`/`assertionMethod` 引用, 不跟随任意外部密钥引用. 验签始终使用收到的原始 JWS 字节; DID 文档使用 JCS 不改变域认证, 凭证和委托以原始 compact 字节锚定的规则. [JCS](https://www.rfc-editor.org/rfc/rfc8785.html), [JWK 指纹](https://www.rfc-editor.org/rfc/rfc7638.html).
 
 两种凭证的 @context 精确取下列数组, 次序固定. 第二项是项目的内联扩展上下文, @vocab 为自定义类型和属性提供固定命名空间, 包括部署预配置的合成属性; 该命名空间是标识符, 不作为请求时下载入口. 封装字段与业务声明的区分仍由本协议 schema 决定, 不由 @vocab 推导签发权限. type 中的业务类型与 credentialTypes 逐字比较, 不接受语义别名替换.
 
@@ -494,7 +496,7 @@ sequenceDiagram
 | 最终求值 | 在所有可能等锁的操作后, 锁定并比对当前视图检查点, 检查挑战, 报价归属和总价. 使用所选块的已核验事实, 锁住的当前环境副本及实际核验时间重新构造完整 OPA 输入, 重算新鲜度及有效截止并求值. 只有此次返回 true 才可放行, 不复用初验 allow |
 | 定案 | 锁后取 `clock_timestamp()` 作为秒级 `decision_at` 并同步记录亚秒级 `decision_at_ns`, 检查原探针单调期限, 当前环境时效, 挑战及全部业务期限. 已消费挑战直接报 CHALLENGE_REPLAY. 若检查点变化则回滚并整次重验 |
 | 提交 | 新允许决定将挑战消费, 决策, 原始证据 (`decision_evidence`), 唯一业务键及报价/订单一并提交; 提交成功后触发可选的 `DecisionObserver` 亚秒时序观测接口. 同键同摘要且重新授权成功返回原业务 ID 和新决策. 同键异摘要冲突. 已证明持有者的业务拒绝只记决策和消费. 临时故障回滚 |
-| 回应 | 收到数据库提交确认才返回终态结果. 所有错误统一通过 `httpx` 返回 `{requestId,code,decisionId,message}`. 丢失提交响应记 COMMIT_UNKNOWN. B 保持原键并按订单核账规程处理 |
+| 回应 | 收到数据库提交确认才返回终态结果. 所有错误统一通过 `httpx` 返回 `{requestId,code,decisionId,message}`. 未取得提交确认时 B 按未知结果保留原键并进入核账 |
 
 订单请求的字段和摘要见[3.3 请求与可复算向量](#33-请求与可复算向量). 提交结果未知时按[7 订单核账](#7-订单核账)恢复.
 
@@ -624,7 +626,10 @@ IA 证明 A 域 U/A₁/PA 身份, IB 证明 B 域 B₁身份, IC 证明 C 资源
 | certification_outbox, certification_receipts | T 保存原认证 JWS 和原操作的提交证据, 按 (deploymentId,domainId,certificationId,recipient) 唯一投递; 各域保存已核验认证正文, 不能用缓存覆盖新块的认证状态 |
 | operations, grant_outbox, wallet_receipts | 按部署与操作键协调并发, 保存调用者绑定和输入摘要, 原签名提案/txID, 首次广播前已签交易, 原阶段和校验码, 区块号/哈希及交易位置. PENDING/CONFIRMED 的 failureCode 为 null, 具体失败绑定原提案或原块, 通用码为 ENDORSEMENT_REJECTED 或 COMMIT_INVALID. 原交易 VALID 且交付时资格/期限有效才开放原包. 发件和收件按 (deploymentId,recipient,grantId) 唯一 |
 | fabric_head, fabric_block, fabric_version, fabric_current | 按 deploymentId 隔离, VALID 写集及含删除的历史按 blockNumber/txIndex 保存, 当前值及检查点同事务提交. 读取按只读 REPEATABLE READ 固定同一高度 |
-| client_actions, reconciliation_checks | B 按意图保存代次与全部挑战, C 按 (caseId,checkNo) 追加核账结果与待投回执 |
+| client_actions, reconciliation_checks | B 按意图保存代次, 全部挑战及已有的确定失败码, C 按 (caseId,checkNo) 追加核账结果与待投回执 |
+| registration_submission_leases, fabric_operation_leases | 按注册挑战或原交易操作键认领, 记录令牌与失效时间. 已接管的旧令牌不能提交原写集 |
+| workbench_runs, workbench_dispatch | A 域运行与 B 域执行租约按各自记录独立认领, 长耗时调用在事务外执行, 短事务凭租约令牌推进状态 |
+| order_outcome_delivery_leases | 按原回执复合键认领. 归还连接后发起 HTTP 投递, 确认事务核对令牌, 失败或过期后保留原序号供重投 |
 
 C0 将 Fabric 区块与探针字段留空, 记录中心化一致快照的 revision. 业务键与决策记录只在本地事务提交时生效. 私钥, 账号盐和完整披露不进访问日志.
 
@@ -660,7 +665,9 @@ C 数据库按部署隔离. `bootstrap.PrepareGatewayDatabase` 执行嵌入式�
 
 ### 6.2 REST 接口
 
-管理接口只供 T 认证服务, 域服务和已登录管理员使用, 采用 HTTPS, 域间 mTLS 及服务端角色校验; 浏览器写操作须防 CSRF. 服务端按已认证的登录主体选择已登记的 Fabric 管理证书. 测试密钥仅用于可重置的本地验收实例.
+管理接口只供 T 认证服务, 域服务和已登录管理员使用, 采用 HTTPS, 域间 mTLS 及服务端角色校验. 浏览器写操作须防 CSRF. 服务端按已认证的登录主体选择已登记的 Fabric 管理证书. 真实 mTLS 证书须提供唯一有效角色 OU, DID URI 和 MSP URI, 缺项或重复 MSP URI 时拒绝认证.
+
+各 HTTP API 共用有界严格 JSON 解码. 要求 `Content-Type: application/json`, 请求体最大 256 KiB, 未知路由和非法方法返回统一 JSON 错误信封. 响应头和信封使用同一 `X-Request-Id`.
 
 | 方法和路径 (均在 /v1 下) | 请求要点 | 结果及约束 |
 | --- | --- | --- |
@@ -733,38 +740,39 @@ T 和各域采用相同操作键和提交规则. 域认证更新走 T 接口, �
 | --- | --- | --- |
 | 400 | INVALID_SCHEMA / INVALID_DISCLOSURE | 格式, 缺失字段, 非法披露或非规范数值 |
 | 401 | SIGNATURE_INVALID / HOLDER_MISMATCH | 签名或持有者公钥绑定失败 |
-| 401 | CHALLENGE_EXPIRED / REQUEST_BINDING_MISMATCH | 挑战过期或被替换 |
+| 401 | CHALLENGE_EXPIRED / CHALLENGE_MISMATCH | 挑战过期或绑定不符 |
 | 401 | CHALLENGE_UNKNOWN | 本部署无此 challengeId |
 | 413 / 415 | PAYLOAD_TOO_LARGE / UNSUPPORTED_MEDIA_TYPE | 请求体超过上限或请求体类型错误, 在验签前返回 |
-| 403 | IDENTITY_UNTRUSTED / CREDENTIAL_INACTIVE / KEY_VERSION_STALE | 身份来源, 凭证或密钥状态无效 |
+| 403 | IDENTITY_INACTIVE / CREDENTIAL_STATUS_INVALID / KEY_VERSION_STALE | 身份来源, 凭证或密钥状态无效 |
 | 403 | DOMAIN_INACTIVE / DOMAIN_CERTIFICATION_INVALID / ISSUER_SCOPE_INVALID | 域非 ACTIVE, 或域认证不受预置 T 认可/非当前/撤销/到期/字段不符, 或域机构越界签发 |
 | 403 | TRUST_MANAGEMENT_FORBIDDEN | 非 T 角色试图准入域, 变更认证范围或管理域状态 |
-| 403 | IDENTITY_MANAGEMENT_FORBIDDEN / IDENTITY_RECOVERY_PROOF_INVALID | 无权变更身份状态或恢复管理证书绑定 / 恢复挑战的账号核实, 绑定或新钥双证明无效 |
+| 403 | IDENTITY_MANAGEMENT_FORBIDDEN / IDENTITY_RECOVERY_FORBIDDEN / RECOVERY_PROOF_INVALID | 无权变更身份状态或恢复管理证书绑定 / 恢复挑战的账号核实, 绑定或新钥双证明无效 |
 | 409 | IDENTITY_STATE_CONFLICT | 身份状态转换非法, 或试图轮换/恢复已撤销身份 |
 | 403 | GRANT_INACTIVE / GRANT_MANAGEMENT_FORBIDDEN | 访问所用叶子已暂停或撤销 / 调用者无权变更该授权 |
 | 409 | TASK_STATE_CONFLICT | 新的取消操作不满足 ACTIVE 到 CANCELLED 的转换前提 |
 | 409 | GRANT_STATE_CONFLICT | 管理操作的目标状态转换非法或授权已到期 |
 | 403 | DELEGATION_EXPANSION / PATH_INVALID / ANCESTOR_INACTIVE | 子权限扩张, 链拼接或祖先失效 |
-| 403 | TASK_MISMATCH / TASK_INACTIVE / GRANT_EXPIRED | 任务或时间约束失败 |
+| 403 | TASK_INACTIVE / GRANT_EXPIRED | 任务或时间约束失败 |
 | 403 | POLICY_DENIED / SUPPLIER_POLICY_DENIED | 动态策略或 C 准入/销售策略明确拒绝 |
 | 403 | ROOT_AUTHORITY_INVALID / AUTHORIZATION_MODE_MISMATCH | 根来源/采购授权机构无效, 或请求/任务/路径模式不一致 |
-| 403 | DID_DOCUMENT_MISMATCH / DID_KEY_PURPOSE_INVALID | 文档与当前锚不符, 或 kid 不具备要求用途 |
+| 401 | DID_DOCUMENT_MISMATCH | 文档与当前锚不符 |
+| 403 | DID_KEY_PURPOSE_INVALID | kid 不具备要求用途 |
 | 403 | TASK_SCOPE_MISMATCH | 商品/数量/供应商超出已锚定任务范围 |
 | 403 | LINK_PROOF_INVALID / LINK_APPROVAL_FORBIDDEN | 关联认证/持有证明无效, 或审批者不是对应端所属域注册机构 |
 | 409 | CHALLENGE_REPLAY / IDEMPOTENCY_CONFLICT / STATE_CHANGED | 并发重放, 同键不同请求或状态竞争 |
 | 409 | LINK_PROPOSAL_MISMATCH / LINK_STATE_CONFLICT | 关联提案摘要不符, 重复关联/审批, 版本变化或超出可审批期限 |
-| 403 | REGISTRATION_PROOF_INVALID / MATERIAL_FORBIDDEN | 注册双证明或域内归属无效 / 调用方或收件人不符合已批准的交付范围 |
+| 403 | REGISTRATION_PROOF_INVALID / UNAUTHORIZED | 注册双证明或域内归属无效 / 调用方或收件人不符合已批准的交付范围 |
 | 409 | DELIVERY_CONFLICT / MATERIAL_INVALID | 同一收件键的包摘要冲突 / 登记已可见但正文, 路径或引用不能通过核验 |
 | 503 | MATERIAL_NOT_SYNCED | 指定块的登记或锚定材料尚不可用, 含有效认证对应正文暂缺; 不写钱包收件回执 |
 | 403 | AUDIT_FORBIDDEN | 已登录但不是 C 审计员, 不能按业务键核账 |
 | 403 | AMOUNT_LIMIT_EXCEEDED | 可信总额与请求一致但超过任一祖先或叶子上限 |
 | 403 | QUOTE_SCOPE_MISMATCH | 报价不存在, 不属于当前任务/主体或商品等字段不匹配 |
 | 409 | AMOUNT_MISMATCH / QUOTE_EXPIRED | 可信报价与提交业务不一致 |
-| 409 | PRICE_UNAVAILABLE | 已通过任务和准入校验, 新询价在 C 目录无对应价格行 |
+| 503 | PRICE_UNAVAILABLE | 已通过任务和准入校验, 新询价在 C 目录无对应价格行 |
 | 503 | STATE_STALE | 当前视图缺少本实例已应用的有效探针, 或到达原探针期限 |
-| 503 | STATE_UNAVAILABLE / CONTEXT_STALE / POLICY_UNAVAILABLE | 视图未就绪或缺失可信状态, 环境过期, 或所需策略不可用 |
-| 503 | STORE_UNAVAILABLE / COMMIT_UNKNOWN | 数据库不可用或锁等待超时并已回滚 / 已发送 COMMIT 但未取得确定结果 |
-| 500 | POLICY_EVALUATION_ERROR / INTERNAL_ERROR | 内部错误; 不得退化成允许 |
+| 503 | STATE_UNAVAILABLE / CONTEXT_STALE | 视图, 数据库或所需策略不可用, 缺失可信状态或环境过期 |
+| 404 | NOT_FOUND / OPERATION_UNKNOWN | 对象或可查原操作不存在 |
+| 500 | INTERNAL_ERROR | 未编码内部错误 |
 
 只有已确认提交的终态决策返回 decisionId. 未证明持有者, 挑战已用或过期, 暂时不可判定和提交结果不明均返回 decisionId=null. 不返回原挑战对应的订单或原决策 ID. 拒绝体没有 quote/order. 传输中断时客户端可能连 requestId 都收不到, 可按本地已持久化的 challengeId 对账.
 
@@ -781,7 +789,7 @@ T 和各域采用相同操作键和提交规则. 域认证更新走 T 接口, �
 | `/runs`, `/runs/{runId}`, `/runs/{runId}/suspend`, `/runs/{runId}/resume` | 采购员 U 查询自己的运行和脱敏轨迹, 用管理操作键暂停或恢复本任务的 G1. |
 | `/runs/{runId}/evidence`, `/decisions/{decisionId}` | 按任务归属读取可分享证据. 完整决策限实际请求主体或授权审计者. |
 
-对话 `message` 最多 4000 个 Unicode 码点, 草稿 `description` 最多 512 个 Unicode 码点. 草稿, 运行和委托证据的 `mode` 使用 `RESOURCE_PREAUTHORIZED` (RP) 或 `BUYER_MANDATE` (BM).
+对话 `message` 最多 4000 个 Unicode 码点, 草稿 `description` 最多 512 个 Unicode 码点. 草稿自当前时间起最多有效 24 小时. A 域将领域目录默认价格及期限约束注入模型提示, 编辑和对话草稿统一由 `Draft.Validate` 校验. 草稿, 运行和委托证据的 `mode` 使用 `RESOURCE_PREAUTHORIZED` (RP) 或 `BUYER_MANDATE` (BM).
 
 运行详情中的脱敏轨迹保留转委托的 `output.grantId`, 下单的 `output.actionId` 及核账所得原网关决定的 `output.decisionId`. `step` 从 1 开始记录模型轮次, 域间 HTTP, 演示探针和后台自动核账的 `step` 为 0.
 
@@ -815,11 +823,11 @@ flowchart TB
 
 ### 7.1 B 如何排除重复下单
 
-B 在发送 execute **之前**持久化 intentId, 原请求, H, k, challengeId 和发送代次, 将意图标记为 OUTCOME_UNKNOWN (`platform/core/domain/wallet` 与 `platform/core/dao`, 表 `client_actions` 和 `order_outcome_receipts`, 见 `platform/core/dao/005_agent.sql`). 停发和最终网络发送由同一意图行锁串行处理, 发送方持锁到该次网络调用结束. 停发时递增 sendRevision (>= 2), 固定完整尝试清单, 拒绝迟到的旧工作进程申请新发送. 已绑定 caseId 的意图也拒绝读取当前 sendRevision 的新工作进程, 内存钱包遵循同一规则. 未知订单不得改价格或换键补发. 询价响应也需核对主体, 任务, 商品和总价才可推进订单.
+B 在发送 execute **之前**持久化 intentId, 原请求, H, k, challengeId 和发送代次, 将意图标记为 OUTCOME_UNKNOWN (`platform/core/domain/wallet` 与 `platform/core/dao`, 表 `client_actions` 和 `order_outcome_receipts`, 见 `platform/core/dao/005_agent.sql`). 发送前以短事务核对意图代次并释放数据库锁, 同一钱包内按意图串行执行网络发送. 停发时递增 sendRevision (>= 2), 固定完整尝试清单并拒绝旧代次申请后续发送. 已认领的在途请求由 C 核账统一判定. 已绑定 caseId 的意图也拒绝读取当前 sendRevision 的新工作进程, 内存钱包遵循同一规则. 未知订单不得改价格或换键补发. 询价响应也需核对主体, 任务, 商品和总价才可推进订单.
 
 ### 7.2 C 如何确认业务事实
 
-C 业务网关 (`platform/core/domain/gateway` 与 `platform/service/api/gateway`, 表 `order_outcome_cases`, `order_outcome_audits`, `order_outcome_outbox` 和 `decision_evidence`, 见 `platform/core/dao/004_gateway.sql`) 与 B 侧意图存储严格解耦, 不读写 `client_actions` 或 `order_outcome_receipts`. B 恢复服务用绑定角色的 mTLS 向 C 提交 {caseId,sendRevision,deploymentId,request,requestHash,challengeIds} (`POST /v1/internal/order-outcome-cases`), 其中 `sendRevision >= 2` 表示 B 已完成停发. C 验证发送域与 actor, 同一 caseId 的内容不可改. 仅 C 审计员能执行对账 (`POST /v1/audit/order-outcomes`). 服务身份从已验证 mTLS 客户端证书的 DID URI 与角色 OU 取得, 或由宿主在可信进程内通道 (`platform/internal/mtls`) 安装; X-Caller-* 请求头不能授予或覆盖身份. B 恢复服务, C 审计员与 C 回执服务分别使用宿主配置的认证客户端, MCP 工具参数不能选择服务身份. 在主库按 actor/taskId/H 枚举所有相关挑战, 与 B 的清单取并集并按 ID 排序加锁. 在所有行取得锁之后重新读取业务键与订单.
+C 业务网关 (`platform/core/domain/gateway` 与 `platform/service/api/gateway`, 表 `order_outcome_cases`, `order_outcome_audits`, `order_outcome_outbox` 和 `decision_evidence`, 见 `platform/core/dao/004_gateway.sql`) 与 B 侧意图存储严格解耦, 不读写 `client_actions` 或 `order_outcome_receipts`. B 恢复服务用绑定角色的 mTLS 向 C 提交 {caseId,sendRevision,deploymentId,request,requestHash,challengeIds} (`POST /v1/internal/order-outcome-cases`), 其中 `sendRevision >= 2` 表示 B 已完成停发. C 验证发送域与 actor, 同一 caseId 的内容不可改. C 审计员通过 `POST /v1/audit/order-outcomes` 执行对账. 工作台的 B 恢复服务可对原已登记的 B1 案件请求 C 核账, C 以实际认证的恢复角色及原案件绑定核准调用. 服务身份从已验证 mTLS 客户端证书的 DID URI 与角色 OU 取得, 或由宿主在可信进程内通道 (`platform/internal/mtls`) 安装; X-Caller-* 请求头不能授予或覆盖身份. B 恢复服务, C 审计员与 C 回执服务分别使用宿主配置的认证客户端, MCP 工具参数不能选择服务身份. 在主库按 actor/taskId/H 枚举所有相关挑战, 与 B 的清单取并集并按 ID 排序加锁. 在所有行取得锁之后重新读取业务键与订单.
 
 | 证据 | 可给出的业务结论 |
 | --- | --- |

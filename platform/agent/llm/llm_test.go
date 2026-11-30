@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/openai/openai-go"
+
 	"grad/platform/agent/llm"
 )
 
@@ -77,6 +79,7 @@ func TestLoadRunnerConfigFromEnv(t *testing.T) {
 		t.Setenv("LLM_API_KEY", "sk-explicit-key")
 		t.Setenv("LLM_MODEL", "gpt-test")
 		t.Setenv("LLM_MAX_STEPS", "6")
+		t.Setenv("LLM_MAX_TOKENS", "1536")
 		t.Setenv("ANTHROPIC_AUTH_TOKEN", "")
 		t.Setenv("ANTHROPIC_BASE_URL", "")
 
@@ -93,13 +96,16 @@ func TestLoadRunnerConfigFromEnv(t *testing.T) {
 		if cfg.Model != "gpt-test" {
 			t.Fatalf("model = %q", cfg.Model)
 		}
+		if cfg.MaxTokens != 1536 {
+			t.Fatalf("maxTokens = %d, want 1536", cfg.MaxTokens)
+		}
 		if cfg.MaxSteps != 6 {
 			t.Fatalf("maxSteps = %d, want 6", cfg.MaxSteps)
 		}
 	})
 
 	t.Run("anthropic env fallback and invalid maxSteps default", func(t *testing.T) {
-		t.Setenv("LLM_PROVIDER", "")
+		t.Setenv("LLM_PROVIDER", "anthropic")
 		t.Setenv("LLM_BASE_URL", "")
 		t.Setenv("LLM_API_KEY", "")
 		t.Setenv("LLM_MODEL", "claude-test")
@@ -121,6 +127,20 @@ func TestLoadRunnerConfigFromEnv(t *testing.T) {
 			t.Fatalf("maxSteps = %d, want default 8", cfg.MaxSteps)
 		}
 	})
+
+	t.Run("openai default ignores anthropic environment", func(t *testing.T) {
+		t.Setenv("LLM_PROVIDER", "")
+		t.Setenv("LLM_BASE_URL", "")
+		t.Setenv("LLM_API_KEY", "")
+		t.Setenv("ANTHROPIC_AUTH_TOKEN", "ant-secret-token")
+		t.Setenv("ANTHROPIC_BASE_URL", "https://anthropic.example.test")
+
+		cfg := llm.LoadRunnerConfigFromEnv()
+		if cfg.Provider != llm.ProviderOpenAI || cfg.APIKey != "" || cfg.BaseURL != "" {
+			t.Fatal("the default OpenAI runner must use its own configuration")
+		}
+	})
+
 }
 
 func TestRunToolLoopOpenAI(t *testing.T) {
@@ -138,7 +158,8 @@ func TestRunToolLoopOpenAI(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Messages []struct {
+			MaxTokens int64 `json:"max_completion_tokens"`
+			Messages  []struct {
 				Role    string `json:"role"`
 				Content any    `json:"content"`
 			} `json:"messages"`
@@ -151,6 +172,10 @@ func TestRunToolLoopOpenAI(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
+		}
+
+		if body.MaxTokens != 1536 {
+			t.Errorf("openai max_completion_tokens = %d, want 1536", body.MaxTokens)
 		}
 
 		mu.Lock()
@@ -237,23 +262,24 @@ func TestRunToolLoopOpenAI(t *testing.T) {
 	}
 
 	var traced []llm.ToolTrace
-	exec := func(_ context.Context, name, argsJSON string) (string, bool, error) {
+	exec := func(_ context.Context, name string, args map[string]any) (string, bool, error) {
 		switch name {
 		case "lookup_price":
 			return fmt.Sprintf(`{"price":80000,"rawToken":"%s"}`, jws), false, nil
 		case "submit_order":
 			return `{"orderId":"ord-1","status":"CONFIRMED"}`, false, nil
 		default:
-			return "", true, fmt.Errorf("unexpected tool %s with %s", name, argsJSON)
+			return "", true, fmt.Errorf("unexpected tool %s with %v", name, args)
 		}
 	}
 
 	res, err := llm.RunToolLoop(t.Context(), llm.RunnerConfig{
-		Provider: llm.ProviderOpenAI,
-		BaseURL:  srv.URL + "/v1",
-		APIKey:   apiKey,
-		Model:    "oai-requested",
-		MaxSteps: 6,
+		Provider:  llm.ProviderOpenAI,
+		MaxTokens: 1536,
+		BaseURL:   srv.URL + "/v1",
+		APIKey:    apiKey,
+		Model:     "oai-requested",
+		MaxSteps:  6,
 		OnToolTrace: func(tr llm.ToolTrace) {
 			traced = append(traced, tr)
 		},
@@ -304,7 +330,8 @@ func TestRunToolLoopAnthropic(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Tools []struct {
+			MaxTokens int64 `json:"max_tokens"`
+			Tools     []struct {
 				Name        string `json:"name"`
 				InputSchema struct {
 					Required []string `json:"required"`
@@ -320,6 +347,10 @@ func TestRunToolLoopAnthropic(t *testing.T) {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
+		}
+
+		if body.MaxTokens != 3072 {
+			t.Errorf("anthropic max_tokens = %d, want 3072", body.MaxTokens)
 		}
 
 		mu.Lock()
@@ -375,12 +406,13 @@ func TestRunToolLoopAnthropic(t *testing.T) {
 	}
 
 	res, err := llm.RunToolLoop(t.Context(), llm.RunnerConfig{
-		Provider: llm.ProviderAnthropic,
-		BaseURL:  srv.URL,
-		APIKey:   apiKey,
-		Model:    "ant-requested",
-		MaxSteps: 4,
-	}, "Anthropic system prompt", "Check cap", tools, func(_ context.Context, name, _ string) (string, bool, error) {
+		Provider:  llm.ProviderAnthropic,
+		MaxTokens: 3072,
+		BaseURL:   srv.URL,
+		APIKey:    apiKey,
+		Model:     "ant-requested",
+		MaxSteps:  4,
+	}, "Anthropic system prompt", "Check cap", tools, func(_ context.Context, name string, _ map[string]any) (string, bool, error) {
 		if name != "check_cap" {
 			t.Fatalf("unexpected tool %q", name)
 		}
@@ -479,7 +511,7 @@ func TestRunToolLoopErrorHandlingAndMaxSteps(t *testing.T) {
 			BaseURL:  srv.URL + "/v1",
 			APIKey:   apiKey,
 			Model:    "m",
-		}, "sys", "go", []llm.ToolSpec{{Name: "t1"}, {Name: "t2"}}, func(_ context.Context, name, _ string) (string, bool, error) {
+		}, "sys", "go", []llm.ToolSpec{{Name: "t1"}, {Name: "t2"}}, func(_ context.Context, name string, _ map[string]any) (string, bool, error) {
 			execCalls++
 			if name == "t1" {
 				t.Fatalf("executor should not be called on malformed JSON args")
@@ -526,7 +558,7 @@ func TestRunToolLoopErrorHandlingAndMaxSteps(t *testing.T) {
 			APIKey:   "sk-loop",
 			Model:    "m",
 			MaxSteps: 2,
-		}, "sys", "loop", []llm.ToolSpec{{Name: "ping"}}, func(_ context.Context, _, _ string) (string, bool, error) {
+		}, "sys", "loop", []llm.ToolSpec{{Name: "ping"}}, func(_ context.Context, _ string, _ map[string]any) (string, bool, error) {
 			return `{"ok":true}`, false, nil
 		})
 		if err == nil || !strings.Contains(err.Error(), "exceeded maxSteps (2)") {
@@ -558,7 +590,7 @@ func TestRunToolLoopErrorHandlingAndMaxSteps(t *testing.T) {
 			APIKey:   "sk-loop",
 			Model:    "m",
 			MaxSteps: 2,
-		}, "sys", "loop", []llm.ToolSpec{{Name: "ping"}}, func(_ context.Context, _, _ string) (string, bool, error) {
+		}, "sys", "loop", []llm.ToolSpec{{Name: "ping"}}, func(_ context.Context, _ string, _ map[string]any) (string, bool, error) {
 			return `{"ok":true}`, false, nil
 		})
 		if err == nil || !strings.Contains(err.Error(), "exceeded maxSteps (2)") {
@@ -592,6 +624,11 @@ func TestRunToolLoopErrorHandlingAndMaxSteps(t *testing.T) {
 		}, "sys", "hello")
 		if err == nil {
 			t.Fatalf("expected error on HTTP 400")
+		}
+		var sanitized *llm.SanitizedError
+		var providerError *openai.Error
+		if !errors.As(err, &sanitized) || !errors.As(err, &providerError) || providerError.StatusCode != http.StatusBadRequest {
+			t.Fatalf("error lost the provider cause: %v", err)
 		}
 		if strings.Contains(err.Error(), apiKey) {
 			t.Fatalf("error leaked api key: %v", err)

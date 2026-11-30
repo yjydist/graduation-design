@@ -1,7 +1,6 @@
 package platform_test
 
 import (
-	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
@@ -27,20 +26,22 @@ const (
 	layerCoreDAO      archLayer = "core/dao"
 	layerCoreLedger   archLayer = "core/ledger"
 	layerCoreDomain   archLayer = "core/domain"
+	layerAdapter      archLayer = "adapter"
 	layerServiceAPI   archLayer = "service/api"
 	layerServiceMCP   archLayer = "service/mcp"
 	layerAgent        archLayer = "agent"
 	layerBootstrap    archLayer = "bootstrap"
+	layerPrepare      archLayer = "bootstrap/prepare"
+	layerSeed         archLayer = "seed"
 	layerCmd          archLayer = "cmd"
 	layerLegacyOrUnkn archLayer = "legacy/unknown"
 )
 
 type archFileSpec struct {
-	RelPath         string   // path relative to platform/, slash-separated
-	PkgRel          string   // package dir relative to platform/, "" for root
-	IsTest          bool     // true if *_test.go
-	Imports         []string // quoted import paths stripped of quotes
-	HTTPServerCalls []string // forbidden net/http server/router selectors
+	RelPath string   // path relative to platform/, slash-separated
+	PkgRel  string   // package dir relative to platform/, "" for root
+	IsTest  bool     // true if *_test.go
+	Imports []string // quoted import paths stripped of quotes
 }
 
 // classifyPackage maps a directory path relative to platform/ (slash-separated)
@@ -58,12 +59,18 @@ func classifyPackage(pkgRel string) archLayer {
 		return layerCoreLedger
 	case pkgRel == "core/domain" || strings.HasPrefix(pkgRel, "core/domain/"):
 		return layerCoreDomain
+	case pkgRel == "adapter" || strings.HasPrefix(pkgRel, "adapter/"):
+		return layerAdapter
 	case pkgRel == "service/api" || strings.HasPrefix(pkgRel, "service/api/"):
 		return layerServiceAPI
 	case pkgRel == "service/mcp" || strings.HasPrefix(pkgRel, "service/mcp/"):
 		return layerServiceMCP
 	case pkgRel == "agent" || strings.HasPrefix(pkgRel, "agent/"):
 		return layerAgent
+	case hasImportPrefix(pkgRel, "bootstrap/prepare"):
+		return layerPrepare
+	case hasImportPrefix(pkgRel, "seed"):
+		return layerSeed
 	case pkgRel == "bootstrap" || strings.HasPrefix(pkgRel, "bootstrap/"):
 		return layerBootstrap
 	case pkgRel == "cmd" || strings.HasPrefix(pkgRel, "cmd/"):
@@ -105,20 +112,6 @@ var (
 	opaPrefixes = []string{
 		"github.com/open-policy-agent/opa",
 	}
-	// forbiddenHTTPServerSelectors detects inbound HTTP server/router coupling
-	// inside L2 core/domain packages. Outbound HTTP clients (http.Client,
-	// http.NewRequestWithContext, etc.) in core/domain/wallet are explicitly
-	// permitted and excluded from this list.
-	forbiddenHTTPServerSelectors = map[string]bool{
-		"ServeMux":          true,
-		"NewServeMux":       true,
-		"Handle":            true,
-		"HandleFunc":        true,
-		"ListenAndServe":    true,
-		"ListenAndServeTLS": true,
-		"Server":            true,
-		"ResponseWriter":    true,
-	}
 )
 
 // checkFileArchitecture validates a single parsed Go file against the
@@ -142,8 +135,21 @@ func checkFileArchitecture(f archFileSpec) []string {
 			addViolation("forbidden reverse dependency on " + imp)
 		}
 		// Global rule: production code outside internal/testutil must not import net/http/httptest.
-		if !f.IsTest && f.PkgRel != "internal/testutil" && imp == "net/http/httptest" {
+		if !f.IsTest && !hasImportPrefix(f.PkgRel, "internal/testutil") && imp == "net/http/httptest" {
 			addViolation("production code must not import " + imp)
+		}
+
+		if !f.IsTest && hasImportPrefix(imp, platformModule+"/internal/testutil") {
+			addViolation("production code must not import test support " + imp)
+		}
+		if hasImportPrefix(imp, platformModule+"/seed") {
+			switch layer {
+			case layerBootstrap, layerPrepare, layerSeed:
+			default:
+				if !f.IsTest && !hasImportPrefix(f.PkgRel, "internal/testutil") {
+					addViolation("only composition and test support may import seed: " + imp)
+				}
+			}
 		}
 
 		switch layer {
@@ -199,6 +205,12 @@ func checkFileArchitecture(f archFileSpec) []string {
 			}
 
 		case layerCoreDomain:
+			if !f.IsTest && (hasAnyPrefix(imp, pgxPrefixes...) || hasAnyPrefix(imp,
+				"net/http", "os", platformModule+"/internal/httpx",
+				platformModule+"/core/dao", platformModule+"/adapter",
+			)) {
+				addViolation("L2 core/domain production code must use a domain port instead of " + imp)
+			}
 			if hasAnyPrefix(imp,
 				platformModule+"/service",
 				platformModule+"/agent",
@@ -222,7 +234,20 @@ func checkFileArchitecture(f archFileSpec) []string {
 				addViolation("L2 core/domain/wallet must not import " + imp)
 			}
 
+		case layerAdapter:
+			if hasAnyPrefix(imp,
+				platformModule+"/service",
+				platformModule+"/agent",
+				platformModule+"/bootstrap",
+				platformModule+"/cmd",
+			) {
+				addViolation("outbound adapter must not import " + imp)
+			}
+
 		case layerServiceAPI:
+			if hasImportPrefix(imp, platformModule+"/service/api") {
+				addViolation("L3 service/api packages must not import peers: " + imp)
+			}
 			if hasAnyPrefix(imp,
 				platformModule+"/agent",
 				platformModule+"/bootstrap",
@@ -294,13 +319,19 @@ func checkFileArchitecture(f archFileSpec) []string {
 				addViolation("bootstrap must not import " + imp)
 			}
 
+		case layerSeed:
+			if hasAnyPrefix(imp, platformModule+"/bootstrap", platformModule+"/cmd",
+				platformModule+"/service", platformModule+"/agent", platformModule+"/adapter") {
+				addViolation("seed must not import runtime or command packages: " + imp)
+			}
+
+		case layerPrepare:
+			if hasAnyPrefix(imp, platformModule+"/bootstrap", platformModule+"/cmd", platformModule+"/agent") {
+				addViolation("workbench preparation must not import runtime or command packages: " + imp)
+			}
+
 		case layerCmd:
-			// L5 cmd entrypoints must wire via bootstrap (and public ledger instance helpers)
-			// rather than directly coupling to DAO, domain internals, or infrastructure SDKs.
-			if hasAnyPrefix(imp,
-				platformModule+"/core/dao",
-				platformModule+"/core/domain",
-			) {
+			if hasImportPrefix(imp, platformModule+"/core") {
 				addViolation("L5 cmd must wire through bootstrap instead of importing " + imp)
 			}
 			if hasAnyPrefix(imp, pgxPrefixes...) ||
@@ -309,13 +340,6 @@ func checkFileArchitecture(f archFileSpec) []string {
 				hasAnyPrefix(imp, opaPrefixes...) {
 				addViolation("L5 cmd must not directly import infrastructure or LLM SDK " + imp)
 			}
-		}
-	}
-
-	// L2 core/domain production files must never register inbound HTTP routes or handlers.
-	if layer == layerCoreDomain && !f.IsTest {
-		for _, sel := range f.HTTPServerCalls {
-			addViolation("L2 core/domain must not use inbound HTTP server construct " + sel)
 		}
 	}
 
@@ -354,60 +378,25 @@ func scanPlatformFiles(root string) ([]archFileSpec, error) {
 			pkgRel = ""
 		}
 
-		parsed, err := parser.ParseFile(fset, path, nil, 0)
+		parsed, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
 		if err != nil {
 			return err
 		}
 
 		var imports []string
-		httpAliases := map[string]bool{}
 		for _, spec := range parsed.Imports {
 			unquoted, err := strconv.Unquote(spec.Path.Value)
 			if err != nil {
 				return err
 			}
 			imports = append(imports, unquoted)
-			if unquoted == "net/http" {
-				alias := "http"
-				if spec.Name != nil {
-					alias = spec.Name.Name
-				}
-				if alias != "_" && alias != "." {
-					httpAliases[alias] = true
-				}
-			}
-		}
-
-		var serverCalls []string
-		if len(httpAliases) > 0 {
-			seen := map[string]bool{}
-			ast.Inspect(parsed, func(n ast.Node) bool {
-				sel, ok := n.(*ast.SelectorExpr)
-				if !ok {
-					return true
-				}
-				ident, ok := sel.X.(*ast.Ident)
-				if !ok || !httpAliases[ident.Name] {
-					return true
-				}
-				if forbiddenHTTPServerSelectors[sel.Sel.Name] {
-					call := "http." + sel.Sel.Name
-					if !seen[call] {
-						seen[call] = true
-						serverCalls = append(serverCalls, call)
-					}
-				}
-				return true
-			})
-			sort.Strings(serverCalls)
 		}
 
 		specs = append(specs, archFileSpec{
-			RelPath:         relSlash,
-			PkgRel:          pkgRel,
-			IsTest:          strings.HasSuffix(d.Name(), "_test.go"),
-			Imports:         imports,
-			HTTPServerCalls: serverCalls,
+			RelPath: relSlash,
+			PkgRel:  pkgRel,
+			IsTest:  strings.HasSuffix(d.Name(), "_test.go"),
+			Imports: imports,
 		})
 		return nil
 	})
@@ -424,11 +413,12 @@ func scanPlatformFiles(root string) ([]archFileSpec, error) {
 func TestArchRulesEngine(t *testing.T) {
 	t.Parallel()
 
-	cases := []struct {
+	type testCase struct {
 		name      string
 		spec      archFileSpec
 		wantError bool
-	}{
+	}
+	cases := []testCase{
 		{
 			name: "agent importing core/domain is rejected",
 			spec: archFileSpec{
@@ -512,25 +502,6 @@ func TestArchRulesEngine(t *testing.T) {
 					"grad/platform/core/domain/wallet",
 					"grad/protocol",
 				},
-			},
-			wantError: false,
-		},
-		{
-			name: "core/domain registering http.ServeMux is rejected",
-			spec: archFileSpec{
-				RelPath:         "core/domain/gateway/service.go",
-				PkgRel:          "core/domain/gateway",
-				Imports:         []string{"net/http"},
-				HTTPServerCalls: []string{"http.ServeMux"},
-			},
-			wantError: true,
-		},
-		{
-			name: "core/domain/wallet outbound http client is allowed",
-			spec: archFileSpec{
-				RelPath: "core/domain/wallet/client.go",
-				PkgRel:  "core/domain/wallet",
-				Imports: []string{"net/http", "grad/protocol", "grad/platform/core/dao"},
 			},
 			wantError: false,
 		},
@@ -670,18 +641,46 @@ func TestArchRulesEngine(t *testing.T) {
 			wantError: true,
 		},
 		{
-			name: "cmd importing bootstrap and core/ledger is allowed",
+			name: "cmd importing bootstrap is allowed",
 			spec: archFileSpec{
 				RelPath: "cmd/ledgerctl/main.go",
 				PkgRel:  "cmd/ledgerctl",
 				Imports: []string{
 					"grad/platform/bootstrap",
-					"grad/platform/core/ledger",
 					"grad/protocol/registry",
 				},
 			},
 			wantError: false,
 		},
+	}
+
+	restrictedImports := []struct {
+		dir string
+		imp string
+	}{
+		{"core/domain/wallet", "net/http"},
+		{"core/domain/procurement", "github.com/jackc/pgx/v5"},
+		{"core/domain/registry", "github.com/jackc/pgx/v5/pgxpool"},
+		{"core/domain/gateway", "grad/platform/internal/httpx"},
+		{"core/domain/registry", "os"},
+		{"core/domain/auth", "grad/platform/core/dao"},
+		{"core/domain/wallet", "grad/platform/adapter/gatewayclient"},
+		{"service/api/interdomain", "grad/platform/service/api/gateway"},
+		{"bootstrap", "grad/platform/internal/testutil"},
+		{"bootstrap", "grad/platform/internal/testutil/fabricfixture"},
+		{"cmd/ledgerctl", "grad/platform/core/ledger/fabric"},
+		{"seed", "grad/platform/bootstrap"},
+		{"bootstrap/prepare", "grad/platform/bootstrap"},
+	}
+	for _, restriction := range restrictedImports {
+		cases = append(cases, testCase{
+			name: restriction.dir + " importing " + restriction.imp + " is rejected",
+			spec: archFileSpec{
+				RelPath: restriction.dir + "/file.go", PkgRel: restriction.dir,
+				Imports: []string{restriction.imp},
+			},
+			wantError: true,
+		})
 	}
 
 	for _, tc := range cases {

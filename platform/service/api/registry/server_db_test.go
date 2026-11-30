@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"grad/platform/core/dao"
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/ledger/fabric"
 	"grad/platform/internal/httpx"
@@ -72,9 +73,12 @@ func TestServerDBBackedManagementAndOperationAPI(t *testing.T) {
 	sameDomainAuditor := preg.Management{MSPID: "BMsp", CertificateSHA256: strings.Repeat("b", 64)}
 	otherDomainAuditor := preg.Management{MSPID: "AMsp", CertificateSHA256: strings.Repeat("c", 64)}
 
-	svc := domreg.NewService(pool, depID, rootMgmt, backend)
+	svc := domreg.NewService(dao.NewRegistryStore(pool), depID, rootMgmt, backend)
+	testutil.RunWorker(t, svc.RunRecovery)
 	svc.SetOperationAuditors([]preg.Management{sameDomainAuditor, otherDomainAuditor})
-	h := NewServer(svc).Handler()
+	srv, err := NewServer(svc)
+	require.NoError(t, err)
+	h := srv.Handler()
 
 	// 1. Stale expectedRevision -> 409 STATE_CHANGED.
 	req := httptest.NewRequest(http.MethodPost, "/v1/management/RotateIdentity", strings.NewReader(`{"id":"did:web:b.local:u","expectedRevision":1}`))
@@ -100,7 +104,7 @@ func TestServerDBBackedManagementAndOperationAPI(t *testing.T) {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://c.local/v1/management/RotateIdentity", bytes.NewReader(inA))
 	require.NoError(t, err)
 	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("Idempotency-Key", "run1/op-db-1")
+	httpReq.Header.Set("Idempotency-Key", "run1-op-db-1")
 	resp, err := client.Do(httpReq)
 	require.NoError(t, err)
 	defer resp.Body.Close()
@@ -111,7 +115,7 @@ func TestServerDBBackedManagementAndOperationAPI(t *testing.T) {
 
 	select {
 	case key := <-backend.calls:
-		assert.Equal(t, "run1/op-db-1", key)
+		assert.Equal(t, "run1-op-db-1", key)
 	case <-time.After(2 * time.Second):
 		t.Fatal("accepted HTTP operation was never dispatched")
 	}
@@ -119,7 +123,7 @@ func TestServerDBBackedManagementAndOperationAPI(t *testing.T) {
 	// 4. Exact idempotency replay -> 202 original operationId; different payload -> 409 IDEMPOTENCY_CONFLICT.
 	req = httptest.NewRequest(http.MethodPost, "/v1/management/RotateIdentity", bytes.NewReader(inA))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Idempotency-Key", "run1/op-db-1")
+	req.Header.Set("Idempotency-Key", "run1-op-db-1")
 	req = req.WithContext(mtls.WithIdentity(req.Context(), mtls.Identity{Role: "MANAGEMENT", MSPID: owner.MSPID, Fingerprint: owner.CertificateSHA256}))
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -130,7 +134,7 @@ func TestServerDBBackedManagementAndOperationAPI(t *testing.T) {
 
 	req = httptest.NewRequest(http.MethodPost, "/v1/management/RotateIdentity", strings.NewReader(`{"id":"did:web:b.local:u","expectedRevision":2,"keyId":"k3"}`))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Idempotency-Key", "run1/op-db-1")
+	req.Header.Set("Idempotency-Key", "run1-op-db-1")
 	req = req.WithContext(mtls.WithIdentity(req.Context(), mtls.Identity{Role: "MANAGEMENT", MSPID: owner.MSPID, Fingerprint: owner.CertificateSHA256}))
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)

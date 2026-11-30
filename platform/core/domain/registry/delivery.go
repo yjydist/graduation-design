@@ -3,15 +3,11 @@ package registry
 import (
 	"context"
 	"crypto/ecdsa"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
-
-	"grad/platform/core/dao"
+	"grad/platform/internal/registrymodel"
 	"grad/protocol"
 	preg "grad/protocol/registry"
 )
@@ -78,68 +74,66 @@ func BuildAccessTrustPaths(certJWSByDomain map[string]string, snap *protocol.Sna
 	return out, nil
 }
 
+// DeliveryStore persists verified material and preserves grant bindings on duplicate writes.
+type DeliveryStore interface {
+	PublishedGrant(context.Context, registrymodel.GrantKey) (registrymodel.GrantMaterial, error)
+	ReceivedGrant(context.Context, registrymodel.GrantKey) (registrymodel.GrantMaterial, error)
+	PublishCertification(context.Context, registrymodel.CertificationPublication) error
+	PublishedCertification(context.Context, registrymodel.CertificationKey) (registrymodel.CertificationMaterial, error)
+	ReceiveCertification(context.Context, registrymodel.CertificationKey, registrymodel.CertificationMaterial, int64) error
+	HasCertification(context.Context, string, string) (bool, error)
+	SyncedCertification(context.Context, string, string, string, string) (string, error)
+	PublishGrant(context.Context, registrymodel.GrantPublication) error
+	ReceiveGrant(context.Context, registrymodel.GrantKey, registrymodel.GrantMaterial, int64) error
+}
+
 // DeliveryService implements controlled outbox/receipt synchronization for domain certifications
 // and grant delivery packages against synchronized ledger snapshots.
 type DeliveryService struct {
-	db           *pgxpool.Pool
+	store        DeliveryStore
 	deploymentID string
 }
 
-// NewDeliveryService creates a DeliveryService bound to db and deploymentID.
-func NewDeliveryService(db *pgxpool.Pool, deploymentID string) *DeliveryService {
-	return &DeliveryService{db: db, deploymentID: deploymentID}
-}
-
-type certOutboxRow struct {
-	CertJWS    string `db:"cert_jws"`
-	CertDigest string `db:"cert_digest"`
-}
-
-type certJWSRow struct {
-	CertJWS string `db:"cert_jws"`
-}
-
-type grantDigestRow struct {
-	PackageDigest string `db:"package_digest"`
-}
-
-type grantPackageRow struct {
-	PackageJSON []byte `db:"package_json"`
+func NewDeliveryService(store DeliveryStore, deploymentID string) *DeliveryService {
+	return &DeliveryService{store: store, deploymentID: deploymentID}
 }
 
 // PublishedGrant loads an immutable package from the issuer's outbox.
 func (ds *DeliveryService) PublishedGrant(ctx context.Context, recipient, grantID string) (GrantDeliveryPackage, string, error) {
-	return ds.storedGrant(ctx, "grant_outbox", recipient, grantID)
+	if ds == nil || ds.store == nil || ds.deploymentID == "" {
+		return GrantDeliveryPackage{}, "", preg.NewError(preg.ErrCodeStateUnavailable, "bound delivery store required")
+	}
+	key := registrymodel.GrantKey{DeploymentID: ds.deploymentID, Recipient: recipient, ID: grantID}
+	material, err := ds.store.PublishedGrant(ctx, key)
+	if err != nil {
+		return GrantDeliveryPackage{}, "", err
+	}
+	return decodeStoredGrant(key, material)
 }
 
 // ReceivedGrant loads material that has already passed recipient-side verification.
 func (ds *DeliveryService) ReceivedGrant(ctx context.Context, recipient, grantID string) (GrantDeliveryPackage, string, error) {
-	return ds.storedGrant(ctx, "wallet_receipts", recipient, grantID)
+	if ds == nil || ds.store == nil || ds.deploymentID == "" {
+		return GrantDeliveryPackage{}, "", preg.NewError(preg.ErrCodeStateUnavailable, "bound delivery store required")
+	}
+	key := registrymodel.GrantKey{DeploymentID: ds.deploymentID, Recipient: recipient, ID: grantID}
+	material, err := ds.store.ReceivedGrant(ctx, key)
+	if err != nil {
+		return GrantDeliveryPackage{}, "", err
+	}
+	return decodeStoredGrant(key, material)
 }
 
-func (ds *DeliveryService) storedGrant(ctx context.Context, table, recipient, grantID string) (GrantDeliveryPackage, string, error) {
+func decodeStoredGrant(key registrymodel.GrantKey, material registrymodel.GrantMaterial) (GrantDeliveryPackage, string, error) {
 	var pkg GrantDeliveryPackage
-	if ds == nil || ds.db == nil || ds.deploymentID == "" {
-		return pkg, "", preg.NewError(preg.ErrCodeStateUnavailable, "bound delivery store required")
-	}
-	var raw []byte
-	var digest string
-	err := ds.db.QueryRow(ctx, `SELECT package_json, package_digest FROM `+table+
-		` WHERE deployment_id=$1 AND recipient=$2 AND grant_id=$3`, ds.deploymentID, recipient, grantID).Scan(&raw, &digest)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return pkg, "", preg.NewError(preg.ErrCodeMaterialNotSynced, "grant material has not been delivered")
-	}
-	if err != nil {
-		return pkg, "", err
-	}
-	if err := protocol.DecodeStrictJSON(raw, &pkg); err != nil {
+	if err := protocol.DecodeStrictJSON(material.JSON, &pkg); err != nil {
 		return GrantDeliveryPackage{}, "", err
 	}
-	_, actual, err := pkg.Digest()
+	_, digest, err := pkg.Digest()
 	if err != nil {
 		return GrantDeliveryPackage{}, "", err
 	}
-	if actual != digest || pkg.DeploymentID != ds.deploymentID || pkg.Recipient != recipient || pkg.GrantID != grantID {
+	if digest != material.Digest || pkg.DeploymentID != key.DeploymentID || pkg.Recipient != key.Recipient || pkg.GrantID != key.ID {
 		return GrantDeliveryPackage{}, "", preg.NewError(preg.ErrCodeDeliveryConflict, "stored grant package binding differs")
 	}
 	return pkg, digest, nil
@@ -159,7 +153,7 @@ func (ds *DeliveryService) PublishDomainCertification(
 	origValid bool,
 	now int64,
 ) error {
-	if ds == nil || ds.db == nil {
+	if ds == nil || ds.store == nil {
 		return preg.NewError(preg.ErrCodeStateUnavailable, "delivery store not configured")
 	}
 	if snap == nil {
@@ -175,17 +169,14 @@ func (ds *DeliveryService) PublishDomainCertification(
 	if err != nil {
 		return err
 	}
-	_, err = ds.db.Exec(ctx, `INSERT INTO certification_outbox(
-		deployment_id, domain_id, certification_id, recipient, cert_jws, cert_digest,
-		root_key_version, tx_id, block_no, created_at
-	) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-	ON CONFLICT(deployment_id, domain_id, certification_id, recipient) DO UPDATE SET
-		cert_jws=EXCLUDED.cert_jws, cert_digest=EXCLUDED.cert_digest,
-		root_key_version=EXCLUDED.root_key_version, tx_id=EXCLUDED.tx_id, block_no=EXCLUDED.block_no`,
-		snap.DeploymentID, domainID, cert.ID, recipient, certJWS, cert.Digest,
-		cert.RootKeyVersion, txID, blockNo, now,
-	)
-	return err
+	return ds.store.PublishCertification(ctx, registrymodel.CertificationPublication{
+		CertificationKey:      registrymodel.CertificationKey{DeploymentID: snap.DeploymentID, DomainID: domainID, ID: cert.ID, Recipient: recipient},
+		CertificationMaterial: registrymodel.CertificationMaterial{JWS: certJWS, Digest: cert.Digest},
+		RootKeyVersion:        cert.RootKeyVersion,
+		TxID:                  txID,
+		BlockNumber:           blockNo,
+		PublishedAt:           now,
+	})
 }
 
 // SyncCertificationReceipt pulls the raw domain certification JWS from certification_outbox,
@@ -199,7 +190,7 @@ func (ds *DeliveryService) SyncCertificationReceipt(
 	rootPub *ecdsa.PublicKey,
 	now int64,
 ) (string, error) {
-	if ds == nil || ds.db == nil {
+	if ds == nil || ds.store == nil {
 		return "", preg.NewError(preg.ErrCodeStateUnavailable, "delivery store not configured")
 	}
 	if snap == nil {
@@ -215,108 +206,43 @@ func (ds *DeliveryService) SyncCertificationReceipt(
 		return "", preg.NewError(preg.ErrCodeDomainCertificationInvalid, fmt.Sprintf("certification %q inactive or expired", dom.Certification))
 	}
 
-	rows, err := ds.db.Query(ctx, `SELECT cert_jws, cert_digest FROM certification_outbox
-		WHERE deployment_id=$1 AND domain_id=$2 AND certification_id=$3 AND recipient=$4`,
-		snap.DeploymentID, domainID, certAnchor.ID, recipient)
+	key := registrymodel.CertificationKey{DeploymentID: snap.DeploymentID, DomainID: domainID, ID: certAnchor.ID, Recipient: recipient}
+	outbox, err := ds.store.PublishedCertification(ctx, key)
 	if err != nil {
 		return "", err
 	}
-	outbox, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[certOutboxRow])
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", preg.NewError(preg.ErrCodeMaterialNotSynced,
-			fmt.Sprintf("certification %s for domain %s not synced in outbox for %s", certAnchor.ID, domainID, recipient))
-	}
-	if err != nil {
-		return "", err
-	}
-	if outbox.CertDigest != certAnchor.Digest {
+	if outbox.Digest != certAnchor.Digest {
 		return "", preg.NewError(preg.ErrCodeDomainCertificationInvalid, "outbox certification digest mismatches ledger anchor")
 	}
-	if _, err := verifyDomainCertAgainstSnap(snap, domainID, outbox.CertJWS, rootPub, now); err != nil {
+	if _, err := verifyDomainCertAgainstSnap(snap, domainID, outbox.JWS, rootPub, now); err != nil {
 		return "", err
 	}
-	if _, err := ds.db.Exec(ctx, `INSERT INTO certification_receipts(
-		deployment_id, domain_id, certification_id, recipient, cert_jws, cert_digest, received_at
-	) VALUES($1,$2,$3,$4,$5,$6,$7)
-	ON CONFLICT(deployment_id, domain_id, certification_id, recipient) DO UPDATE SET
-		cert_jws=EXCLUDED.cert_jws, cert_digest=EXCLUDED.cert_digest, received_at=EXCLUDED.received_at`,
-		snap.DeploymentID, domainID, certAnchor.ID, recipient, outbox.CertJWS, outbox.CertDigest, now,
-	); err != nil {
+	if err := ds.store.ReceiveCertification(ctx, key, outbox, now); err != nil {
 		return "", err
 	}
-	return outbox.CertJWS, nil
+	return outbox.JWS, nil
 }
 
 // HasSyncedCertification reports whether a synced domain certification JWS exists in
 // certification_receipts or certification_outbox for domainID under this service's deployment.
 // Its signature directly satisfies gateway.CertificationChecker.
 func (ds *DeliveryService) HasSyncedCertification(ctx context.Context, domainID string) (bool, error) {
-	if ds == nil || ds.db == nil {
+	if ds == nil || ds.store == nil {
 		return false, preg.NewError(preg.ErrCodeStateUnavailable, "delivery store not configured")
 	}
 	if domainID == "" {
 		return false, nil
 	}
-	queryTable := func(table string) (bool, error) {
-		var (
-			rows pgx.Rows
-			err  error
-		)
-		if ds.deploymentID != "" {
-			rows, err = ds.db.Query(ctx, `SELECT cert_jws FROM `+table+`
-				WHERE deployment_id=$1 AND domain_id=$2 LIMIT 1`, ds.deploymentID, domainID)
-		} else {
-			rows, err = ds.db.Query(ctx, `SELECT cert_jws FROM `+table+`
-				WHERE domain_id=$1 LIMIT 1`, domainID)
-		}
-		if err != nil {
-			return false, err
-		}
-		row, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[certJWSRow])
-		if errors.Is(err, pgx.ErrNoRows) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		return row.CertJWS != "", nil
-	}
-	if ok, err := queryTable("certification_receipts"); err != nil || ok {
-		return ok, err
-	}
-	return queryTable("certification_outbox")
+	return ds.store.HasCertification(ctx, ds.deploymentID, domainID)
 }
 
 // SyncedCertificationJWS verifies that a valid domain certification JWS exists in
 // certification_receipts (or certification_outbox) matching the exact anchor digest.
 func (ds *DeliveryService) SyncedCertificationJWS(ctx context.Context, deploymentID, domainID, certID, certDigest string) (string, error) {
-	if ds == nil || ds.db == nil {
+	if ds == nil || ds.store == nil {
 		return "", preg.NewError(preg.ErrCodeStateUnavailable, "delivery store not configured")
 	}
-	queryTable := func(table string) (string, error) {
-		rows, err := ds.db.Query(ctx, `SELECT cert_jws FROM `+table+`
-			WHERE deployment_id=$1 AND domain_id=$2 AND certification_id=$3 AND cert_digest=$4 LIMIT 1`,
-			deploymentID, domainID, certID, certDigest)
-		if err != nil {
-			return "", err
-		}
-		row, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[certJWSRow])
-		if err != nil {
-			return "", err
-		}
-		return row.CertJWS, nil
-	}
-	jws, err := queryTable("certification_receipts")
-	if errors.Is(err, pgx.ErrNoRows) {
-		jws, err = queryTable("certification_outbox")
-	}
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", preg.NewError(preg.ErrCodeMaterialNotSynced, fmt.Sprintf("domain %s certification %s JWS not synced", domainID, certID))
-	}
-	if err != nil {
-		return "", err
-	}
-	return jws, nil
+	return ds.store.SyncedCertification(ctx, deploymentID, domainID, certID, certDigest)
 }
 
 // PublishGrantOutbox verifies grant delivery materials against snap, confirms synced grantor
@@ -334,48 +260,30 @@ func (ds *DeliveryService) PublishGrantOutbox(
 	origValid bool,
 	now int64,
 ) (string, error) {
-	if ds == nil || ds.db == nil {
+	if ds == nil || ds.store == nil {
 		return "", preg.NewError(preg.ErrCodeStateUnavailable, "delivery store not configured")
 	}
 	if !origValid {
 		return "", preg.NewError(preg.ErrCodeMaterialInvalid, "original grant transaction is not VALID")
 	}
-	if err := ds.verifyGrantDeliveryPackage(ctx, snap, pkg, rootPub, grantorCredIssuerPub, grantorPub, now); err != nil {
+	if err := ds.verifyGrantDeliveryPackage(ctx, snap, pkg, rootPub, grantorCredIssuerPub, grantorPub, deliveryProofs{}, now); err != nil {
 		return "", err
 	}
+	return ds.publishVerifiedGrant(ctx, pkg, txID, blockNo, now)
+}
+
+func (ds *DeliveryService) publishVerifiedGrant(ctx context.Context, pkg GrantDeliveryPackage, txID string, blockNo, now int64) (string, error) {
 	canon, pkgDigest, err := pkg.Digest()
 	if err != nil {
 		return "", err
 	}
 
-	err = dao.RunInTx(ctx, ds.db, func(tx dao.Tx) error {
-		lockKey, _ := protocol.MarshalJCS([]string{"grant_outbox", pkg.DeploymentID, pkg.Recipient, pkg.GrantID})
-		if err := tx.AdvisoryXactLock(ctx, string(lockKey)); err != nil {
-			return err
-		}
-		rows, err := tx.Query(ctx, `SELECT package_digest FROM grant_outbox
-			WHERE deployment_id=$1 AND recipient=$2 AND grant_id=$3 FOR UPDATE`,
-			pkg.DeploymentID, pkg.Recipient, pkg.GrantID)
-		if err != nil {
-			return err
-		}
-		existing, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[grantDigestRow])
-		if err == nil {
-			if existing.PackageDigest == pkgDigest {
-				return nil
-			}
-			return preg.NewError(preg.ErrCodeDeliveryConflict,
-				fmt.Sprintf("grant_outbox conflict for (%s, %s, %s): existing %s != %s", pkg.DeploymentID, pkg.Recipient, pkg.GrantID, existing.PackageDigest, pkgDigest))
-		}
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return err
-		}
-
-		_, err = tx.Exec(ctx, `INSERT INTO grant_outbox(
-			deployment_id, recipient, grant_id, package_json, package_digest, tx_id, block_no, created_at
-		) VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
-			pkg.DeploymentID, pkg.Recipient, pkg.GrantID, canon, pkgDigest, txID, blockNo, now)
-		return err
+	err = ds.store.PublishGrant(ctx, registrymodel.GrantPublication{
+		GrantKey:      registrymodel.GrantKey{DeploymentID: pkg.DeploymentID, Recipient: pkg.Recipient, ID: pkg.GrantID},
+		GrantMaterial: registrymodel.GrantMaterial{JSON: canon, Digest: pkgDigest},
+		TxID:          txID,
+		BlockNumber:   blockNo,
+		PublishedAt:   now,
 	})
 	if err != nil {
 		return "", err
@@ -398,35 +306,27 @@ func (ds *DeliveryService) DeliverGrantReceipt(
 	grantorPub *ecdsa.PublicKey,
 	now int64,
 ) (*GrantDeliveryPackage, string, error) {
-	if ds == nil || ds.db == nil {
+	if ds == nil || ds.store == nil {
 		return nil, "", preg.NewError(preg.ErrCodeStateUnavailable, "delivery store not configured")
 	}
+	key := registrymodel.GrantKey{DeploymentID: deploymentID, Recipient: recipient, ID: grantID}
 	var pkg GrantDeliveryPackage
 	if overridePkg != nil {
 		pkg = *overridePkg
 	} else {
-		rows, err := ds.db.Query(ctx, `SELECT package_json FROM grant_outbox
-			WHERE deployment_id=$1 AND recipient=$2 AND grant_id=$3`,
-			deploymentID, recipient, grantID)
+		material, err := ds.store.PublishedGrant(ctx, key)
 		if err != nil {
 			return nil, "", err
 		}
-		outbox, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[grantPackageRow])
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, "", preg.NewError(preg.ErrCodeMaterialNotSynced,
-				fmt.Sprintf("grant %s package not synced in grant_outbox for %s", grantID, recipient))
-		}
+		pkg, _, err = decodeStoredGrant(key, material)
 		if err != nil {
-			return nil, "", err
-		}
-		if err := protocol.DecodeStrictJSON(outbox.PackageJSON, &pkg); err != nil {
 			return nil, "", err
 		}
 	}
 	if pkg.DeploymentID != deploymentID || pkg.Recipient != recipient || pkg.GrantID != grantID {
 		return nil, "", preg.NewError(preg.ErrCodeBindingMismatch, "delivery package key mismatches target receipt key")
 	}
-	if err := ds.verifyGrantDeliveryPackage(ctx, snap, pkg, rootPub, grantorCredIssuerPub, grantorPub, now); err != nil {
+	if err := ds.verifyGrantDeliveryPackage(ctx, snap, pkg, rootPub, grantorCredIssuerPub, grantorPub, deliveryProofs{}, now); err != nil {
 		return nil, "", err
 	}
 	canon, pkgDigest, err := pkg.Digest()
@@ -434,39 +334,20 @@ func (ds *DeliveryService) DeliverGrantReceipt(
 		return nil, "", err
 	}
 
-	err = dao.RunInTx(ctx, ds.db, func(tx dao.Tx) error {
-		lockKey, _ := protocol.MarshalJCS([]string{"wallet_receipts", deploymentID, recipient, grantID})
-		if err := tx.AdvisoryXactLock(ctx, string(lockKey)); err != nil {
-			return err
-		}
-		rows, err := tx.Query(ctx, `SELECT package_digest FROM wallet_receipts
-			WHERE deployment_id=$1 AND recipient=$2 AND grant_id=$3 FOR UPDATE`,
-			deploymentID, recipient, grantID)
-		if err != nil {
-			return err
-		}
-		existing, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[grantDigestRow])
-		if err == nil {
-			if existing.PackageDigest == pkgDigest {
-				return nil
-			}
-			return preg.NewError(preg.ErrCodeDeliveryConflict,
-				fmt.Sprintf("wallet_receipts conflict for (%s, %s, %s): existing %s != %s", deploymentID, recipient, grantID, existing.PackageDigest, pkgDigest))
-		}
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return err
-		}
-
-		_, err = tx.Exec(ctx, `INSERT INTO wallet_receipts(
-			deployment_id, recipient, grant_id, package_json, package_digest, received_at
-		) VALUES($1,$2,$3,$4,$5,$6)`,
-			deploymentID, recipient, grantID, canon, pkgDigest, now)
-		return err
-	})
+	err = ds.receiveVerifiedGrant(ctx, key, registrymodel.GrantMaterial{JSON: canon, Digest: pkgDigest}, now)
 	if err != nil {
 		return nil, "", err
 	}
 	return &pkg, pkgDigest, nil
+}
+
+func (ds *DeliveryService) receiveVerifiedGrant(ctx context.Context, key registrymodel.GrantKey, material registrymodel.GrantMaterial, now int64) error {
+	return ds.store.ReceiveGrant(ctx, key, material, now)
+}
+
+type deliveryProofs struct {
+	grant      *protocol.ParsedGrant
+	credential *protocol.VerifiedIdentityCredential
 }
 
 func (ds *DeliveryService) verifyGrantDeliveryPackage(
@@ -476,6 +357,7 @@ func (ds *DeliveryService) verifyGrantDeliveryPackage(
 	rootPub *ecdsa.PublicKey,
 	grantorCredIssuerPub *ecdsa.PublicKey,
 	grantorPub *ecdsa.PublicKey,
+	proofs deliveryProofs,
 	now int64,
 ) error {
 	if snap == nil || pkg.DeploymentID != snap.DeploymentID {
@@ -551,9 +433,12 @@ func (ds *DeliveryService) verifyGrantDeliveryPackage(
 	}
 
 	// Verify grantor's Grant JWS.
-	pg, err := protocol.ParseAndVerifyGrant(pkg.GrantJWS, grantorPub, grantorID.KeyID)
-	if err != nil {
-		return err
+	pg := proofs.grant
+	if pg == nil {
+		pg, err = protocol.ParseAndVerifyGrant(pkg.GrantJWS, grantorPub, grantorID.KeyID)
+		if err != nil {
+			return err
+		}
 	}
 	if pg.Digest != grant.Digest || pg.Claims.ID != grant.ID || pg.Claims.TaskID != grant.Task ||
 		pg.Claims.Issuer != grant.Issuer || pg.Claims.Grantee != grant.Grantee {
@@ -561,9 +446,12 @@ func (ds *DeliveryService) verifyGrantDeliveryPackage(
 	}
 
 	// Verify grantor's minimal SD-JWT presentation.
-	vc, err := protocol.VerifySDJWTCredential(pkg.ServicePresentation, grantorCredIssuerPub, "", grantorID.PublicKey, false)
-	if err != nil {
-		return err
+	vc := proofs.credential
+	if vc == nil {
+		vc, err = protocol.VerifySDJWTCredential(pkg.ServicePresentation, grantorCredIssuerPub, "", grantorID.PublicKey, false)
+		if err != nil {
+			return err
+		}
 	}
 	credAnchor, ok := snap.Credentials[vc.Claims.ID]
 	if !ok || credAnchor.Status != preg.Active || credAnchor.Digest != vc.AnchorDigest ||

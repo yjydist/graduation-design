@@ -34,6 +34,7 @@ import (
 	"grad/platform/core/ledger"
 	"grad/platform/core/ledger/fabric"
 	"grad/platform/core/ledger/provision"
+	platformseed "grad/platform/seed"
 	apigw "grad/platform/service/api/gateway"
 	"grad/protocol"
 	"grad/protocol/registry"
@@ -364,11 +365,11 @@ func runE6(ctx context.Context, cfg e6Config) (retErr error) {
 		eventMu.Unlock()
 	}()
 
-	inst, err := bootstrap.OpenInstance(cfg.dir)
+	inst, err := platformseed.OpenInstance(cfg.dir)
 	if err != nil {
 		return fmt.Errorf("open Fabric instance: %w", err)
 	}
-	d, err := bootstrap.DeployInstance(ctx, inst, false)
+	d, err := platformseed.DeployInstance(ctx, inst, false)
 	if err != nil {
 		return fmt.Errorf("deploy registry chaincode: %w", err)
 	}
@@ -379,18 +380,18 @@ func runE6(ctx context.Context, cfg e6Config) (retErr error) {
 	defer db.Close()
 
 	setup := e6ProcurementSetup(d.DeploymentID, runID, cfg.seed)
-	seedReport, err := bootstrap.SeedProcurement(ctx, inst, db, d, setup)
+	seedReport, err := platformseed.SeedProcurement(ctx, inst, db, d, setup)
 	if err != nil {
 		return fmt.Errorf("seed procurement fixtures: %w", err)
 	}
-	fx := seedReport.Fixtures()
+	fx := seedReport.Fixtures
 	if err := inst.ApplyCommittedRegistry(ctx, db, d); err != nil {
 		return fmt.Errorf("apply committed registry: %w", err)
 	}
 	if err := bootstrap.PrepareGatewayDatabase(ctx, db, d.DeploymentID, defaultSupplierID); err != nil {
 		return fmt.Errorf("ensure gateway schema: %w", err)
 	}
-	if err := bootstrap.SyncSeedDeliveries(ctx, inst, db, d, seedReport); err != nil {
+	if err := platformseed.SyncSeedDeliveries(ctx, inst, db, d, seedReport); err != nil {
 		return fmt.Errorf("sync seed deliveries: %w", err)
 	}
 	didServer, resolver, err := bootstrap.StartRegistryDIDResolver(inst, d)
@@ -513,7 +514,7 @@ func runE6(ctx context.Context, cfg e6Config) (retErr error) {
 			Store:            dao.NewGatewayRepository(db, d.DeploymentID),
 			ReceiptStore:     dao.NewGatewayReceipts(db),
 			State:            &observingStateSource{StateSource: provider},
-			CertChecker:      domreg.NewDeliveryService(db, d.DeploymentID),
+			CertChecker:      domreg.NewDeliveryService(dao.NewRegistryStore(db), d.DeploymentID),
 			DIDs:             resolver,
 			Policy:           bundle,
 			SignatureCache:   sigCache,
@@ -1049,7 +1050,7 @@ func enrichProbeRecords(ctx context.Context, db *pgxpool.Pool, deploymentID, g1I
 	return nil
 }
 
-func loadProbeMaterial(inst *fabric.Instance, deploymentID string, fx *bootstrap.Fixtures, task registry.Task, g0, g1, g2 registry.Grant, quoteID string) (*probeMaterial, error) {
+func loadProbeMaterial(inst *fabric.Instance, deploymentID string, fx *platformseed.Fixtures, task registry.Task, g0, g1, g2 registry.Grant, quoteID string) (*probeMaterial, error) {
 	b1 := fx.Identities["B1"]
 	b1Priv, err := provision.LoadECPrivateKeyPEM(inst.PrivatePath("app", "B1.key.pem"))
 	if err != nil {
@@ -1137,17 +1138,17 @@ func loadProbeMaterial(inst *fabric.Instance, deploymentID string, fx *bootstrap
 	}, nil
 }
 
-func e6ProcurementSetup(deploymentID, runID string, seed int) bootstrap.ProcurementSetup {
-	ids := func(mode string) bootstrap.ProcurementPathIDs {
+func e6ProcurementSetup(deploymentID, runID string, seed int) platformseed.ProcurementSetup {
+	ids := func(mode string) platformseed.ProcurementPathIDs {
 		ns := fmt.Sprintf("%s/e6/%s/%d/%s/", deploymentID, runID, seed, mode)
-		return bootstrap.ProcurementPathIDs{
+		return platformseed.ProcurementPathIDs{
 			Task: registry.Digest([]byte(ns + "task")),
 			G0:   registry.Digest([]byte(ns + "G0")),
 			G1:   registry.Digest([]byte(ns + "G1")),
 			G2:   registry.Digest([]byte(ns + "G2")),
 		}
 	}
-	return bootstrap.ProcurementSetup{
+	return platformseed.ProcurementSetup{
 		Spec: protocol.TaskSpec{
 			SupplierID:  defaultSupplierID,
 			ProductID:   domgw.DefaultProductID,

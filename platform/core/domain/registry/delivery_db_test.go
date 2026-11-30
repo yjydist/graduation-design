@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"grad/platform/core/dao"
 	"grad/platform/internal/testutil"
 	"grad/protocol"
 	preg "grad/protocol/registry"
@@ -418,8 +419,8 @@ func TestCertificationOutboxReceiptAndHasSyncedCertification(t *testing.T) {
 	pool := testutil.OpenMigratedPool(t)
 	ctx := t.Context()
 	f := newDeliveryFixture(t)
-	ds := NewDeliveryService(pool, f.depID)
-	otherDepDS := NewDeliveryService(pool, preg.Digest([]byte("other-deployment")))
+	ds := NewDeliveryService(dao.NewRegistryStore(pool), f.depID)
+	otherDepDS := NewDeliveryService(dao.NewRegistryStore(pool), preg.Digest([]byte("other-deployment")))
 
 	// Unsynced before publish.
 	synced, err := ds.HasSyncedCertification(ctx, "C")
@@ -470,7 +471,7 @@ func TestGrantOutboxAndWalletReceiptDedupConflictAndSyncGuard(t *testing.T) {
 	pool := testutil.OpenMigratedPool(t)
 	ctx := t.Context()
 	f := newDeliveryFixture(t)
-	ds := NewDeliveryService(pool, f.depID)
+	ds := NewDeliveryService(dao.NewRegistryStore(pool), f.depID)
 
 	// Guard 1: missing synced C domain certification -> MATERIAL_NOT_SYNCED, zero wallet_receipts written.
 	_, err := ds.PublishGrantOutbox(ctx, f.snap, f.rpPkg, &f.rootKey.PublicKey, &f.icKey.PublicKey, &f.cKey.PublicKey, "tx-g0", 6, true, f.now)

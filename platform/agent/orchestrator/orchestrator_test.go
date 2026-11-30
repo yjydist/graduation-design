@@ -327,7 +327,7 @@ func TestRunAgentTaskAndMCPSessionOpenAIAndAnthropic(t *testing.T) {
 	})
 }
 
-func TestRunDraftDialogueAndSuggestDraft(t *testing.T) {
+func TestSuggestDraft(t *testing.T) {
 	t.Parallel()
 
 	makeServer := func(reply string) *httptest.Server {
@@ -343,24 +343,21 @@ func TestRunDraftDialogueAndSuggestDraft(t *testing.T) {
 		}))
 	}
 
-	t.Run("RunDraftDialogue returns final text", func(t *testing.T) {
-		t.Parallel()
-		srv := makeServer("Draft ready.")
-		defer srv.Close()
-
-		text, err := orchestrator.RunDraftDialogue(t.Context(), llm.RunnerConfig{
-			Provider: llm.ProviderOpenAI,
-			BaseURL:  srv.URL + "/v1",
-			APIKey:   "sk-draft",
-			Model:    "m",
-		}, "", "Prepare a draft")
-		if err != nil {
-			t.Fatalf("RunDraftDialogue failed: %v", err)
+	spec := orchestrator.DraftPromptSpec{
+		SupplierID: "example-supplier", Currency: "USD", DefaultProductID: "example-product",
+		Catalog:         []orchestrator.DraftCatalogItem{{ProductID: "example-product", UnitPriceMinor: 1799}},
+		DefaultQuantity: 1, DefaultMode: protocol.ModeResourcePreauthorized, DefaultAmountMinor: 1800,
+		DefaultMinutes: 30, MaxMinutes: 75,
+	}
+	system, user := orchestrator.BuildDraftPrompt("Buy one", "", spec)
+	for _, fragment := range []string{"example-supplier", "example-product", "1799", "USD", "1800", "75 minutes"} {
+		if !strings.Contains(system, fragment) {
+			t.Fatalf("prompt is missing configured value %q: %s", fragment, system)
 		}
-		if text != "Draft ready." {
-			t.Fatalf("got %q, want %q", text, "Draft ready.")
-		}
-	})
+	}
+	if user != "Previous draft: null\nBuyer message: Buy one" {
+		t.Fatalf("unexpected user prompt: %q", user)
+	}
 
 	t.Run("SuggestDraft parses plain JSON and normalizes RP", func(t *testing.T) {
 		t.Parallel()
@@ -372,7 +369,7 @@ func TestRunDraftDialogueAndSuggestDraft(t *testing.T) {
 			BaseURL:  srv.URL + "/v1",
 			APIKey:   "sk-draft",
 			Model:    "m",
-		}, "Buy 2 units of P1", "", "urn:grad:supplier:C", "urn:grad:product:P1", "CNY")
+		}, "Buy 2 units of P1", "", spec)
 		if err != nil {
 			t.Fatalf("SuggestDraft failed: %v", err)
 		}
@@ -394,7 +391,7 @@ func TestRunDraftDialogueAndSuggestDraft(t *testing.T) {
 			BaseURL:  srv.URL + "/v1",
 			APIKey:   "sk-draft",
 			Model:    "m",
-		}, "Switch to P2 BM", `{"productId":"urn:grad:product:P1"}`, "urn:grad:supplier:C", "urn:grad:product:P1", "CNY")
+		}, "Switch to P2 BM", `{"productId":"urn:grad:product:P1"}`, spec)
 		if err != nil {
 			t.Fatalf("SuggestDraft failed: %v", err)
 		}
@@ -403,7 +400,7 @@ func TestRunDraftDialogueAndSuggestDraft(t *testing.T) {
 		}
 	})
 
-	t.Run("SuggestDraft rejects malformed or out-of-range responses", func(t *testing.T) {
+	t.Run("SuggestDraft rejects malformed responses", func(t *testing.T) {
 		t.Parallel()
 		badPayloads := []struct {
 			name    string
@@ -411,9 +408,7 @@ func TestRunDraftDialogueAndSuggestDraft(t *testing.T) {
 		}{
 			{"non-json", "not json"},
 			{"unknown field", `{"productId":"urn:grad:product:P1","quantity":1,"mode":"RP","maxAmountMinor":100000,"durationMinutes":60,"description":"d","reply":"r","extra":1}`},
-			{"duration too high", `{"productId":"urn:grad:product:P1","quantity":1,"mode":"RP","maxAmountMinor":100000,"durationMinutes":601,"description":"d","reply":"r"}`},
 			{"empty reply", `{"productId":"urn:grad:product:P1","quantity":1,"mode":"RP","maxAmountMinor":100000,"durationMinutes":60,"description":"d","reply":""}`},
-			{"invalid mode", `{"productId":"urn:grad:product:P1","quantity":1,"mode":"INVALID","maxAmountMinor":100000,"durationMinutes":60,"description":"d","reply":"r"}`},
 		}
 		for _, tc := range badPayloads {
 			t.Run(tc.name, func(t *testing.T) {
@@ -425,7 +420,7 @@ func TestRunDraftDialogueAndSuggestDraft(t *testing.T) {
 					BaseURL:  srv.URL + "/v1",
 					APIKey:   "sk-draft",
 					Model:    "m",
-				}, "Buy P1", "", "", "", "")
+				}, "Buy P1", "", spec)
 				if !registry.HasCode(err, protocol.ErrCodeInvalidSchema) {
 					t.Fatalf("case %s: expected ErrCodeInvalidSchema, got %v", tc.name, err)
 				}
@@ -507,7 +502,7 @@ func TestRunDelegateTask(t *testing.T) {
 		MaxAmountMinor:    100000,
 		RemainingDepth:    0,
 	}
-	res, err := orchestrator.RunDelegateTask(t.Context(), mcpSrv, llm.RunnerConfig{
+	res, err := orchestrator.RunDelegateTask(t.Context(), orchestrator.MCPConnection{Server: mcpSrv}, llm.RunnerConfig{
 		Provider: llm.ProviderOpenAI,
 		BaseURL:  oaiSrv.URL + "/v1",
 		APIKey:   "sk-del",
@@ -632,7 +627,20 @@ func TestRunExecuteTask(t *testing.T) {
 		MaxAmountMinor:    100000,
 		IdempotencyKey:    "idem-exec-1",
 	}
-	res, err := orchestrator.RunExecuteTask(t.Context(), mcpSrv, llm.RunnerConfig{
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	serverSession, err := mcpSrv.Connect(t.Context(), serverTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverSession.Close()
+	client := mcp.NewClient(&mcp.Implementation{Name: "execute-test", Version: "v1"}, nil)
+	session, err := client.Connect(t.Context(), clientTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	res, err := orchestrator.RunExecuteTask(t.Context(), orchestrator.MCPConnection{Session: session}, llm.RunnerConfig{
 		Provider: llm.ProviderAnthropic,
 		BaseURL:  antSrv.URL,
 		APIKey:   "sk-exec",

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	platformrt "grad/platform/bootstrap"
+	"grad/platform/core/dao"
 	domgw "grad/platform/core/domain/gateway"
 	"grad/platform/core/domain/policy"
 	domreg "grad/platform/core/domain/registry"
@@ -556,7 +557,7 @@ func (e *e1Trial) renewB(label string, keyVersion uint64, expiry int64) (string,
 	if err != nil {
 		return "", err
 	}
-	ds := domreg.NewDeliveryService(e.db, e.d.DeploymentID)
+	ds := domreg.NewDeliveryService(dao.NewRegistryStore(e.db), e.d.DeploymentID)
 	for _, actor := range []string{"C", "A1", "B1"} {
 		recipient := e.f.Identities[actor].ID
 		if err := ds.PublishDomainCertification(e.ctx, snap.Snapshot, recipient, "B", jws, rootPub, op.TxID, int64(op.Commit.Number), true, time.Now().Unix()); err != nil {
@@ -736,7 +737,7 @@ func (e *e1Trial) renewAuthority() error {
 			return err
 		}
 		if out.Decision != "ALLOW" || out.QuoteID == "" || out.TotalAmountMinor != 80000 {
-			return fmt.Errorf("re-issued leaf materials returned %d %s", out.StatusCode, out.ErrorCode)
+			return fmt.Errorf("re-issued leaf materials returned %s (%s)", out.Decision, out.ErrorCode)
 		}
 		return nil
 	})

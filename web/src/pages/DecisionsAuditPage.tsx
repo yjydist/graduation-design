@@ -1,18 +1,15 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
   FileCheck2,
   GitBranch,
   RefreshCw,
   Scale,
-  Search,
   ShieldCheck,
 } from "lucide-react";
-import { backendApi } from "@/api/backend";
-import { formatApiError, type FormattedApiError } from "@/api/http";
 import type { Decision } from "@/api/types";
 import { EmptyState } from "@/components/patterns/EmptyState";
 import { ErrorState } from "@/components/patterns/ErrorState";
+import { IdLookupForm } from "@/components/patterns/IdLookupForm";
 import { KeyValueList } from "@/components/patterns/KeyValueList";
 import { PageHeader } from "@/components/patterns/PageHeader";
 import { StatusBadge } from "@/components/patterns/StatusBadge";
@@ -25,9 +22,10 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
+import { statusBadgeProps } from "@/domain/status";
+import { useAuth } from "@/features/auth/useAuth";
+import { useAsyncResource } from "@/hooks/useAsyncResource";
 import {
   EMPTY_PLACEHOLDER,
   formatInteger,
@@ -40,51 +38,11 @@ export function DecisionsAuditPage() {
   const { decisionId: routeDecisionId } = useParams<{ decisionId?: string }>();
   const navigate = useNavigate();
 
-  const [queryInput, setQueryInput] = useState(routeDecisionId ?? "");
-  const [queryError, setQueryError] = useState<string | null>(null);
-  const [decision, setDecision] = useState<Decision | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<FormattedApiError | null>(null);
-
-  useEffect(() => {
-    setQueryInput(routeDecisionId ?? "");
-    setQueryError(null);
-  }, [routeDecisionId]);
-
-  const loadDecision = useCallback(async (id: string) => {
-    setLoading(true);
-    setError(null);
-    try {
-      const record = await backendApi.getDecision(id);
-      setDecision(record);
-    } catch (err) {
-      setDecision(null);
-      setError(formatApiError(err));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!routeDecisionId) {
-      setDecision(null);
-      setError(null);
-      setLoading(false);
-      return;
-    }
-    void loadDecision(routeDecisionId);
-  }, [routeDecisionId, loadDecision]);
-
-  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const trimmed = queryInput.trim();
-    if (!trimmed) {
-      setQueryError("请输入有效的决定 ID 后查询。");
-      return;
-    }
-    setQueryError(null);
-    navigate(`/decisions/${encodeURIComponent(trimmed)}`);
-  };
+  const { backendApi } = useAuth();
+  const { data: decision, loading, refreshing, error, refresh } = useAsyncResource<Decision>(
+    routeDecisionId ?? null,
+    (signal, id) => backendApi.getDecision(id, signal),
+  );
 
   return (
     <div className="space-y-6">
@@ -97,16 +55,16 @@ export function DecisionsAuditPage() {
               type="button"
               variant="outline"
               size="sm"
-              disabled={loading}
-              onClick={() => void loadDecision(routeDecisionId)}
+              disabled={loading || refreshing}
+              onClick={refresh}
               className="h-9 gap-1.5 rounded-lg"
             >
               <RefreshCw
-                className={cn("size-4", loading && "animate-spin")}
+                className={cn("size-4", (loading || refreshing) && "animate-spin")}
                 strokeWidth={2}
                 aria-hidden="true"
               />
-              <span>重新读取</span>
+              <span>{refreshing ? "正在读取..." : "重新读取"}</span>
             </Button>
           )
         }
@@ -122,58 +80,35 @@ export function DecisionsAuditPage() {
           </CardDescription>
         </CardHeader>
         <CardContent>
-          <form
-            onSubmit={handleSubmit}
-            noValidate
-            className="max-w-2xl space-y-1.5"
-          >
-            <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
-              <div className="min-w-0 flex-1 space-y-1.5">
-                <Label htmlFor="decision-id-input" className="text-sm font-medium">
-                  决定 ID（decisionId）{" "}
-                  <span className="text-destructive" aria-hidden="true">
-                    *
-                  </span>
-                </Label>
-                <Input
-                  id="decision-id-input"
-                  name="decisionId"
-                  required
-                  aria-required="true"
-                  aria-invalid={Boolean(queryError)}
-                  aria-describedby={queryError ? "decision-id-error" : undefined}
-                  value={queryInput}
-                  onChange={(e) => {
-                    setQueryInput(e.target.value);
-                    if (queryError) setQueryError(null);
-                  }}
-                  placeholder="输入完整的决定 ID"
-                  autoComplete="off"
-                  autoCapitalize="none"
-                  spellCheck={false}
-                  className={cn(
-                    "h-9 rounded-lg font-mono text-xs",
-                    queryError && "border-destructive",
-                  )}
-                />
-              </div>
-              <Button type="submit" className="h-9 shrink-0 gap-1.5 rounded-lg">
-                <Search className="size-4" strokeWidth={2} aria-hidden="true" />
-                <span>读取完整决定</span>
-              </Button>
-            </div>
-            {queryError && (
-              <p
-                id="decision-id-error"
-                role="alert"
-                className="text-xs text-destructive"
-              >
-                {queryError}
-              </p>
-            )}
-          </form>
+          <IdLookupForm
+            key={routeDecisionId}
+            id="decision-id"
+            name="decisionId"
+            label="决定 ID (decisionId)"
+            initialId={routeDecisionId}
+            placeholder="输入完整的决定 ID"
+            submitLabel="读取完整决定"
+            requiredMessage="请输入有效的决定 ID 后查询."
+            onLookup={(id) => {
+              if (id === routeDecisionId) refresh();
+              else navigate(`/decisions/${encodeURIComponent(id)}`);
+            }}
+            className="max-w-2xl"
+          />
         </CardContent>
       </Card>
+
+      {error && !error.sessionInvalidated && !error.cancelled && (
+        <ErrorState
+          title="决策记录读取失败"
+          message={error.message}
+          code={error.code}
+          requestId={error.requestId}
+          decisionId={error.decisionId}
+          onRetry={refresh}
+          retrying={refreshing}
+        />
+      )}
 
       {loading ? (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
@@ -190,18 +125,6 @@ export function DecisionsAuditPage() {
             </Card>
           ))}
         </div>
-      ) : error ? (
-        <ErrorState
-          title="决策记录读取失败"
-          message={error.message}
-          code={error.code}
-          requestId={error.requestId}
-          onRetry={
-            routeDecisionId
-              ? () => void loadDecision(routeDecisionId)
-              : undefined
-          }
-        />
       ) : decision ? (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
           <Card>
@@ -216,7 +139,7 @@ export function DecisionsAuditPage() {
                   定案摘要与原因
                 </CardTitle>
               </div>
-              <StatusBadge status={decision.outcome} />
+              <StatusBadge {...statusBadgeProps("decision", decision.outcome)} />
             </CardHeader>
             <CardContent>
               <KeyValueList
@@ -485,7 +408,7 @@ export function DecisionsAuditPage() {
             </CardContent>
           </Card>
         </div>
-      ) : (
+      ) : !error ? (
         <Card>
           <CardContent className="p-0">
             <EmptyState
@@ -495,7 +418,7 @@ export function DecisionsAuditPage() {
             />
           </CardContent>
         </Card>
-      )}
+      ) : null}
     </div>
   );
 }

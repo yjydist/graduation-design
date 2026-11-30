@@ -11,6 +11,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"grad/platform/core/domain/gateway"
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/internal/httpx"
 	preg "grad/protocol/registry"
@@ -29,6 +30,14 @@ func TestBrowserOpenAPIAndErrorEnvelope(t *testing.T) {
 	var contract struct {
 		OpenAPI string                                `json:"openapi"`
 		Paths   map[string]map[string]json.RawMessage `json:"paths"`
+		Catalog struct {
+			Products []struct {
+				ProductID      string `json:"productId"`
+				Name           string `json:"name"`
+				Currency       string `json:"currency"`
+				UnitPriceMinor int64  `json:"unitPriceMinor"`
+			} `json:"products"`
+		} `json:"x-workbench-catalog"`
 	}
 	require.NoError(t, json.Unmarshal(doc.Body.Bytes(), &contract))
 	require.Equal(t, "3.1.0", contract.OpenAPI)
@@ -42,6 +51,15 @@ func TestBrowserOpenAPIAndErrorEnvelope(t *testing.T) {
 		}
 	}
 	require.Empty(t, contract.Paths)
+	defaultPrices := gateway.DefaultCatalogPrices("")
+	require.Len(t, contract.Catalog.Products, len(defaultPrices))
+	for i, price := range defaultPrices {
+		product := contract.Catalog.Products[i]
+		require.Equal(t, price.ProductID, product.ProductID)
+		require.Equal(t, price.Currency, product.Currency)
+		require.Equal(t, price.UnitPriceMinor, product.UnitPriceMinor)
+		require.NotEmpty(t, product.Name)
+	}
 
 	var raw map[string]any
 	require.NoError(t, json.Unmarshal(doc.Body.Bytes(), &raw))
@@ -50,6 +68,7 @@ func TestBrowserOpenAPIAndErrorEnvelope(t *testing.T) {
 	schemas := components["schemas"].(map[string]any)
 	schema := schemas["ErrorEnvelope"].(map[string]any)
 	properties := schema["properties"].(map[string]any)
+	errorCodes := schemas["ErrorCode"].(map[string]any)["enum"].([]any)
 
 	for _, tc := range []struct {
 		method, path, body, contentType, code string
@@ -63,6 +82,7 @@ func TestBrowserOpenAPIAndErrorEnvelope(t *testing.T) {
 		{http.MethodPost, "/session/login", `{"username":"u","password":"example","role":"ADMIN"}`, "application/json", "INVALID_SCHEMA", http.StatusBadRequest, ""},
 	} {
 		t.Run(tc.code, func(t *testing.T) {
+			require.Contains(t, errorCodes, tc.code)
 			req := httptest.NewRequest(tc.method, apiPrefix+tc.path, strings.NewReader(tc.body))
 			req.Header.Set(httpx.HeaderRequestID, "req-test-browser")
 			req.Header.Set("Content-Type", tc.contentType)

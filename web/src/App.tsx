@@ -3,11 +3,13 @@ import { CSPProvider } from "@base-ui/react/csp-provider";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
 import { Building2, ListChecks, MessageSquare, Scale } from "lucide-react";
 import { AppShell } from "@/components/app/AppShell";
+import { ErrorBoundary } from "@/components/app/ErrorBoundary";
 import type { NavItemConfig } from "@/components/app/Sidebar";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { AuthProvider, useAuth } from "@/features/auth/AuthContext";
+import { AuthProvider } from "@/features/auth/AuthContext";
+import { useAuth } from "@/features/auth/useAuth";
 import { ChatPage } from "@/pages/ChatPage";
 import { DecisionsAuditPage } from "@/pages/DecisionsAuditPage";
 import { ForbiddenPage } from "@/pages/ForbiddenPage";
@@ -15,18 +17,9 @@ import { LoginPage } from "@/pages/LoginPage";
 import { ManagementPage } from "@/pages/ManagementPage";
 import { RunDetailPage } from "@/pages/RunDetailPage";
 import { RunsListPage } from "@/pages/RunsListPage";
-import { resolveRoleLabel } from "@/lib/domain-labels";
 
 function WorkbenchRouter() {
-  const {
-    domainId,
-    ready,
-    session,
-    initializing,
-    loggingOut,
-    logout,
-    hasAction,
-  } = useAuth();
+  const { domainId, session, initializing, hasAction } = useAuth();
 
   const navItems = useMemo<NavItemConfig[]>(() => {
     const items: NavItemConfig[] = [];
@@ -69,7 +62,7 @@ function WorkbenchRouter() {
     if (hasAction("procure")) return "/runs";
     if (hasAction("managePurchasingAuthority")) return "/management";
     if (hasAction("auditDecisions")) return "/decisions";
-    return "/management";
+    return "/forbidden";
   }, [hasAction]);
 
   if (initializing) {
@@ -91,15 +84,7 @@ function WorkbenchRouter() {
   }
 
   return (
-    <AppShell
-      navItems={navItems}
-      domainId={domainId}
-      ready={ready}
-      roleLabel={resolveRoleLabel(session.role)}
-      subjectId={session.subjectId}
-      loggingOut={loggingOut}
-      onLogout={() => void logout()}
-    >
+    <AppShell navItems={navItems} domainId={domainId}>
       <Routes>
         <Route path="/" element={<Navigate to={homePath} replace />} />
         <Route path="/login" element={<Navigate to={homePath} replace />} />
@@ -142,14 +127,16 @@ function WorkbenchRouter() {
 export function App() {
   return (
     <CSPProvider disableStyleElements>
-      <BrowserRouter>
-        <TooltipProvider>
-          <AuthProvider>
-            <WorkbenchRouter />
-            <Toaster />
-          </AuthProvider>
-        </TooltipProvider>
-      </BrowserRouter>
+      <ErrorBoundary>
+        <BrowserRouter>
+          <TooltipProvider>
+            <AuthProvider>
+              <WorkbenchRouter />
+              <Toaster />
+            </AuthProvider>
+          </TooltipProvider>
+        </BrowserRouter>
+      </ErrorBoundary>
     </CSPProvider>
   );
 }

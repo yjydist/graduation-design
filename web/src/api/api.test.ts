@@ -1,27 +1,27 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  ApiError,
-  formatApiError,
-  setCsrfTokenProvider,
-  setUnauthorizedHandler,
-} from "./http";
-import { backendApi } from "./backend";
-import { agentApi, classifyToolTrace } from "./agent";
+import { createBackendApi } from "./backend";
+import { createAgentApi } from "./agent";
+import { ApiClient, ApiError } from "./client";
+import { formatApiError } from "@/lib/api-error";
 
 describe("HTTP client, CSRF propagation, and ErrorEnvelope decoding", () => {
   const fetchMock = vi.fn<typeof fetch>();
+  const onUnauthorized = vi.fn();
+  const client = new ApiClient({
+    csrfToken: "csrf_token_example_43_chars_0123456789abcde",
+    onExpired: onUnauthorized,
+  });
+  const backendApi = createBackendApi(client);
+  const agentApi = createAgentApi(client);
 
   beforeEach(() => {
     vi.stubGlobal("fetch", fetchMock);
-    setCsrfTokenProvider(() => "csrf_token_example_43_chars_0123456789abcde");
-    setUnauthorizedHandler(null);
   });
 
   afterEach(() => {
     vi.unstubAllGlobals();
     fetchMock.mockReset();
-    setCsrfTokenProvider(() => null);
-    setUnauthorizedHandler(null);
+    onUnauthorized.mockReset();
   });
 
   it("injects X-CSRF-Token and Idempotency-Key on mutating L3 management calls", async () => {
@@ -133,9 +133,6 @@ describe("HTTP client, CSRF propagation, and ErrorEnvelope decoding", () => {
   });
 
   it("decodes ErrorEnvelope with X-Request-Id fallback and invokes unauthorized handler on 401", async () => {
-    const onUnauthorized = vi.fn();
-    setUnauthorizedHandler(onUnauthorized);
-
     fetchMock.mockResolvedValueOnce(
       new Response(
         JSON.stringify({
@@ -197,37 +194,4 @@ describe("HTTP client, CSRF propagation, and ErrorEnvelope decoding", () => {
     expect(res).toBeNull();
   });
 
-  it("classifies step 0 service calls vs step >= 1 model turns and OUTCOME_UNKNOWN traces", () => {
-    const serviceTrace = classifyToolTrace({
-      step: 0,
-      toolName: "reconcile_order",
-      output: {
-        actionStatus: "OUTCOME_UNKNOWN",
-        actionId: "act-99",
-        decisionId: "dec-77",
-        grant: { grantId: "grant-g2" },
-      },
-      isError: false,
-      durationMs: 145,
-    });
-
-    expect(serviceTrace.originKind).toBe("service");
-    expect(serviceTrace.isOutcomeUnknown).toBe(true);
-    expect(serviceTrace.displayStatus).toBe("OUTCOME_UNKNOWN");
-    expect(serviceTrace.grantId).toBe("grant-g2");
-    expect(serviceTrace.actionId).toBe("act-99");
-    expect(serviceTrace.decisionId).toBe("dec-77");
-
-    const modelTrace = classifyToolTrace({
-      step: 2,
-      toolName: "submit_order",
-      output: { decision: "DENY", decisionId: "dec-88", orderId: "" },
-      isError: true,
-      durationMs: 310,
-    });
-
-    expect(modelTrace.originKind).toBe("model");
-    expect(modelTrace.isOutcomeUnknown).toBe(false);
-    expect(modelTrace.displayStatus).toBe("DENY");
-  });
 });

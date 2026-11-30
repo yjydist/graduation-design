@@ -1,14 +1,11 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
-import { Blocks, FileSearch, Search } from "lucide-react";
-import { toast } from "sonner";
-import { backendApi } from "@/api/backend";
-import { formatApiError } from "@/api/http";
+import { useEffect } from "react";
+import { Blocks, FileSearch } from "lucide-react";
 import type { Operation } from "@/api/types";
 import { EmptyState } from "@/components/patterns/EmptyState";
 import { ErrorState } from "@/components/patterns/ErrorState";
+import { IdLookupForm } from "@/components/patterns/IdLookupForm";
 import { KeyValueList } from "@/components/patterns/KeyValueList";
 import { StatusBadge } from "@/components/patterns/StatusBadge";
-import { Button } from "@/components/ui/button";
 import {
   Card,
   CardContent,
@@ -16,11 +13,13 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
+import { settleIdempotencyKey } from "@/domain/idempotency";
+import { statusBadgeProps } from "@/domain/status";
+import { useAuth } from "@/features/auth/useAuth";
+import { usePollingResource } from "@/hooks/usePollingResource";
 import { EMPTY_PLACEHOLDER, formatInteger } from "@/lib/format";
-import { cn } from "@/lib/utils";
+import { notify } from "@/lib/notify";
 
 export interface OperationTrackerProps {
   operationId?: string;
@@ -40,89 +39,42 @@ export function OperationTracker({
   onSelectOperation,
   onConfirmed,
 }: OperationTrackerProps) {
-  const [lookupInput, setLookupInput] = useState(operationId ?? "");
-  const [lookupError, setLookupError] = useState<string | null>(null);
-  const [operation, setOperation] = useState<Operation | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<{
-    message: string;
-    code?: string;
-    requestId?: string;
-  } | null>(null);
-
-  const prevStatusRef = useRef<string | null>(null);
-
-  useEffect(() => {
-    setLookupInput(operationId ?? "");
-    setLookupError(null);
-  }, [operationId]);
-
-  const loadOperation = useCallback(
-    async (opId: string, silent = false) => {
-      if (!silent) {
-        setLoading(true);
-      }
-      setError(null);
-      try {
-        const op = await backendApi.getOperation(opId);
-        setOperation(op);
-        if (prevStatusRef.current === "PENDING" && op.status === "CONFIRMED") {
-          toast.success("链上交易已确认，本域采购权威登记已更新。", {
-            duration: 3000,
-          });
+  const { backendApi } = useAuth();
+  const {
+    data: operation,
+    loading,
+    refreshing,
+    error,
+    refresh,
+  } = usePollingResource<Operation>(
+    operationId ?? null,
+    (signal, id) => backendApi.getOperation(id, signal),
+    {
+      intervalMs: 2500,
+      shouldPoll: (current) => current.status === "PENDING",
+      onSettled(current) {
+        if (current.status === "CONFIRMED") {
+          notify.success("链上交易已确认, 本域采购权威登记已更新.");
           onConfirmed?.();
-        } else if (
-          prevStatusRef.current === "PENDING" &&
-          op.status === "FAILED"
-        ) {
-          toast.error("链上交易确认失败", {
-            description:
-              op.failureCode || op.validationCode || "请检查失败码与登记版本。",
-            duration: 6000,
-          });
+        } else if (current.status === "FAILED") {
+          notify.error(
+            "链上交易确认失败",
+            new Error(current.failureCode || current.validationCode || "请检查失败码与登记版本."),
+          );
         }
-        prevStatusRef.current = op.status;
-      } catch (err) {
-        setOperation(null);
-        setError(formatApiError(err));
-      } finally {
-        setLoading(false);
-      }
+      },
     },
-    [onConfirmed],
   );
 
   useEffect(() => {
-    prevStatusRef.current = null;
-    if (!operationId) {
-      setOperation(null);
-      setError(null);
-      setLoading(false);
-      return;
-    }
-    void loadOperation(operationId);
-  }, [operationId, refreshToken, loadOperation]);
+    if (refreshToken > 0) refresh();
+  }, [refresh, refreshToken]);
 
   useEffect(() => {
-    if (!operationId || operation?.status !== "PENDING") {
-      return;
+    if (operation && operation.status !== "PENDING") {
+      settleIdempotencyKey(operation.operationId);
     }
-    const timer = window.setInterval(() => {
-      void loadOperation(operationId, true);
-    }, 2500);
-    return () => window.clearInterval(timer);
-  }, [operationId, operation?.status, loadOperation]);
-
-  const handleLookupSubmit = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const trimmed = lookupInput.trim();
-    if (!trimmed) {
-      setLookupError("请输入有效的操作 ID 后查询。");
-      return;
-    }
-    setLookupError(null);
-    onSelectOperation(trimmed);
-  };
+  }, [operation]);
 
   return (
     <Card>
@@ -135,60 +87,30 @@ export function OperationTracker({
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-5">
-        <form
-          onSubmit={handleLookupSubmit}
-          noValidate
-          className="space-y-1.5"
-        >
-          <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
-            <div className="min-w-0 flex-1 space-y-1.5">
-              <Label htmlFor="operation-id-input" className="text-sm font-medium">
-                操作 ID{" "}
-                <span className="text-destructive" aria-hidden="true">
-                  *
-                </span>
-              </Label>
-              <Input
-                id="operation-id-input"
-                name="operationId"
-                required
-                aria-required="true"
-                aria-invalid={Boolean(lookupError)}
-                aria-describedby={lookupError ? "operation-id-error" : undefined}
-                value={lookupInput}
-                onChange={(e) => {
-                  setLookupInput(e.target.value);
-                  if (lookupError) setLookupError(null);
-                }}
-                placeholder="输入原操作 ID（operationId）"
-                autoComplete="off"
-                autoCapitalize="none"
-                spellCheck={false}
-                className={cn(
-                  "h-9 rounded-lg font-mono text-xs",
-                  lookupError && "border-destructive",
-                )}
-              />
-            </div>
-            <Button
-              type="submit"
-              variant="secondary"
-              className="h-9 shrink-0 gap-1.5 rounded-lg"
-            >
-              <Search className="size-4" strokeWidth={2} aria-hidden="true" />
-              <span>查询原交易</span>
-            </Button>
-          </div>
-          {lookupError && (
-            <p
-              id="operation-id-error"
-              role="alert"
-              className="text-xs text-destructive"
-            >
-              {lookupError}
-            </p>
-          )}
-        </form>
+        <IdLookupForm
+          key={operationId}
+          id="operation-id"
+          name="operationId"
+          label="操作 ID"
+          initialId={operationId}
+          placeholder="输入原操作 ID (operationId)"
+          submitLabel="查询原交易"
+          requiredMessage="请输入有效的操作 ID 后查询."
+          variant="secondary"
+          onLookup={(id) => id === operationId ? refresh() : onSelectOperation(id)}
+        />
+
+        {error && !error.sessionInvalidated && !error.cancelled && (
+          <ErrorState
+            title="操作记录查询失败"
+            message={error.message}
+            code={error.code}
+            requestId={error.requestId}
+            decisionId={error.decisionId}
+            onRetry={refresh}
+            retrying={refreshing}
+          />
+        )}
 
         {loading ? (
           <div className="space-y-3 rounded-lg border border-border p-4">
@@ -197,16 +119,6 @@ export function OperationTracker({
             <Skeleton className="h-4 w-5/6" />
             <Skeleton className="h-4 w-2/3" />
           </div>
-        ) : error ? (
-          <ErrorState
-            title="操作记录查询失败"
-            message={error.message}
-            code={error.code}
-            requestId={error.requestId}
-            onRetry={
-              operationId ? () => void loadOperation(operationId) : undefined
-            }
-          />
         ) : operation ? (
           <div className="space-y-4 rounded-xl border border-border bg-muted p-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
@@ -220,12 +132,12 @@ export function OperationTracker({
                   {operation.method || "链上登记操作"}
                 </span>
               </div>
-              <StatusBadge status={operation.status} />
+              <StatusBadge {...statusBadgeProps("operation", operation.status)} />
             </div>
 
-            {operation.status === "PENDING" && (
+            {(refreshing || (operation.status === "PENDING" && !error)) && (
               <p className="text-xs text-muted-foreground">
-                正在每 2.5 秒自动轮询 Fabric 入块确认结果…
+                {refreshing ? "正在读取 Fabric 入块状态..." : "正在跟踪 Fabric 入块确认结果."}
               </p>
             )}
 
@@ -290,13 +202,13 @@ export function OperationTracker({
               ]}
             />
           </div>
-        ) : (
+        ) : !error ? (
           <EmptyState
             icon={<FileSearch className="size-5" strokeWidth={2} />}
             title="尚未查询操作记录"
             description="在左侧提交 PA 资格变更后将自动追踪，或在上方输入已有操作 ID 核对链上交易。"
           />
-        )}
+        ) : null}
       </CardContent>
     </Card>
   );

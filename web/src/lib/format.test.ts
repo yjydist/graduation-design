@@ -1,67 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
   EMPTY_PLACEHOLDER,
-  MAX_CHAT_MESSAGE_CODEPOINTS,
-  MAX_DRAFT_DESCRIPTION_CODEPOINTS,
-  countCodePoints,
   formatInteger,
   formatIsoTimestamp,
   formatMinorAmount,
   formatOrEmpty,
   formatPercent,
   formatUnixSeconds,
-  isWithinCodePointLimit,
   truncateMiddle,
-  validateChatMessage,
-  validateDraftDescription,
 } from "./format";
-
-describe("Unicode code point counting and validation", () => {
-  it("counts ASCII, CJK, and surrogate-pair emoji by Unicode code points", () => {
-    expect(countCodePoints("")).toBe(0);
-    expect(countCodePoints("hello")).toBe(5);
-    expect(countCodePoints("采购一件P1")).toBe(6);
-    // Single emoji uses 2 UTF-16 code units but 1 Unicode code point.
-    expect("🚀".length).toBe(2);
-    expect(countCodePoints("🚀")).toBe(1);
-    expect(countCodePoints("采购🚀A1")).toBe(5);
-  });
-
-  it("enforces exact 4000-codepoint chat message boundary", () => {
-    const exactEmoji = "🚀".repeat(MAX_CHAT_MESSAGE_CODEPOINTS);
-    expect(exactEmoji.length).toBe(8000);
-    expect(isWithinCodePointLimit(exactEmoji, MAX_CHAT_MESSAGE_CODEPOINTS)).toBe(
-      true,
-    );
-    const okResult = validateChatMessage(`  ${exactEmoji}  `);
-    expect(okResult.ok).toBe(true);
-    if (okResult.ok) {
-      expect(okResult.count).toBe(MAX_CHAT_MESSAGE_CODEPOINTS);
-    }
-
-    const overLimit = `${exactEmoji}a`;
-    const failResult = validateChatMessage(overLimit);
-    expect(failResult.ok).toBe(false);
-    if (!failResult.ok) {
-      expect(failResult.count).toBe(MAX_CHAT_MESSAGE_CODEPOINTS + 1);
-    }
-
-    expect(validateChatMessage("   ").ok).toBe(false);
-  });
-
-  it("enforces exact 512-codepoint draft description boundary", () => {
-    const exact = "购".repeat(MAX_DRAFT_DESCRIPTION_CODEPOINTS);
-    expect(validateDraftDescription(exact).ok).toBe(true);
-
-    const exactWithEmoji = "📦".repeat(MAX_DRAFT_DESCRIPTION_CODEPOINTS);
-    expect(exactWithEmoji.length).toBe(1024);
-    expect(validateDraftDescription(exactWithEmoji).ok).toBe(true);
-
-    const over = `${exactWithEmoji}1`;
-    expect(validateDraftDescription(over).ok).toBe(false);
-    expect(validateDraftDescription("").ok).toBe(false);
-  });
-});
 
 describe("Currency, number, timestamp, and empty formatting", () => {
   it("formats minor amounts cleanly with currency symbol and tabular precision", () => {

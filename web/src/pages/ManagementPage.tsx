@@ -1,16 +1,12 @@
 import {
   useCallback,
-  useEffect,
   useMemo,
   useState,
   type FormEvent,
 } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import { Building2, Hash, Loader2, RefreshCw, Server, Shield } from "lucide-react";
-import { toast } from "sonner";
-import { backendApi } from "@/api/backend";
-import { formatApiError, getOrCreateIdempotencyKey } from "@/api/http";
-import type { PurchasingAuthority } from "@/api/types";
+import type { DomainId, SetPurchasingAuthorityInput } from "@/api/types";
 import { ConfirmDialog } from "@/components/patterns/ConfirmDialog";
 import { EmptyState } from "@/components/patterns/EmptyState";
 import { ErrorState } from "@/components/patterns/ErrorState";
@@ -34,117 +30,95 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useAuth } from "@/features/auth/AuthContext";
+import { withIdempotencyKey } from "@/domain/idempotency";
+import { useAuth } from "@/features/auth/useAuth";
 import { OperationTracker } from "@/features/management/OperationTracker";
+import { useActionRequest } from "@/hooks/useActionRequest";
+import { useAsyncResource } from "@/hooks/useAsyncResource";
 import { DOMAIN_LABELS } from "@/lib/domain-labels";
 import { EMPTY_PLACEHOLDER, formatInteger } from "@/lib/format";
+import { notify } from "@/lib/notify";
 import { cn } from "@/lib/utils";
 
 const CLEAR_SENTINEL = "__CLEAR_PA__";
 
+interface AuthorityChange {
+  domainId: DomainId;
+  previousAuthority: string | null;
+  input: SetPurchasingAuthorityInput;
+}
+
 export function ManagementPage() {
   const { operationId: routeOpId } = useParams<{ operationId?: string }>();
   const navigate = useNavigate();
-  const { session, ready } = useAuth();
+  const { session, ready, backendApi } = useAuth();
+  const sessionKey = session ? `${session.domainId}:${session.subjectId}` : null;
+  const {
+    data: authority,
+    loading: authorityLoading,
+    refreshing: authorityRefreshing,
+    error: authorityError,
+    refresh: refreshAuthority,
+  } = useAsyncResource(sessionKey, (signal) => backendApi.getPurchasingAuthority(signal));
+  const { begin, finish } = useActionRequest(sessionKey);
 
-  const [authority, setAuthority] = useState<PurchasingAuthority | null>(null);
-  const [authorityLoading, setAuthorityLoading] = useState(true);
-  const [authorityError, setAuthorityError] = useState<{
-    message: string;
-    code?: string;
-    requestId?: string;
-  } | null>(null);
-
-  const [selectedService, setSelectedService] = useState<string>("");
-  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [selection, setSelection] = useState<{ revision: number; serviceId: string }>();
+  const [confirmation, setConfirmation] = useState<AuthorityChange | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [opRefreshToken, setOpRefreshToken] = useState(0);
 
-  const loadAuthority = useCallback(async (silent = false) => {
-    if (!silent) {
-      setAuthorityLoading(true);
-    }
-    setAuthorityError(null);
-    try {
-      const data = await backendApi.getPurchasingAuthority();
-      setAuthority(data);
-      setSelectedService((prev) => {
-        if (
-          data.purchasingAuthority &&
-          data.eligibleServiceIds.includes(data.purchasingAuthority)
-        ) {
-          return data.purchasingAuthority;
-        }
-        if (prev && data.eligibleServiceIds.includes(prev)) {
-          return prev;
-        }
-        return (
-          data.eligibleServiceIds[0] ??
-          (data.purchasingAuthority ? CLEAR_SENTINEL : "")
-        );
-      });
-    } catch (err) {
-      setAuthorityError(formatApiError(err));
-    } finally {
-      setAuthorityLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadAuthority();
-  }, [loadAuthority]);
-
   const handleOpenConfirm = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!authority || !selectedService) {
-      toast.error("请先选择一个合资格的本域服务或清除操作。", {
-        duration: 6000,
-      });
-      return;
-    }
-    setConfirmOpen(true);
+    if (!authority || !selectedService) return;
+    setConfirmation({
+      domainId: authority.domainId,
+      previousAuthority: authority.purchasingAuthority,
+      input: {
+        expectedRevision: authority.expectedRevision,
+        purchasingAuthority: selectedService === CLEAR_SENTINEL ? null : selectedService,
+      },
+    });
   };
 
   const handleConfirmAuthority = async () => {
-    if (!authority || !session || !selectedService) return;
+    if (!confirmation || !session) return;
+    const signal = begin();
+    if (!signal) return;
+
     setSubmitting(true);
     try {
-      const targetAuthority =
-        selectedService === CLEAR_SENTINEL ? null : selectedService;
-      const body = {
-        expectedRevision: authority.expectedRevision,
-        purchasingAuthority: targetAuthority,
-      };
-      const idempotencyKey = getOrCreateIdempotencyKey(
-        session.domainId,
-        session.subjectId,
-        "authority",
-        authority.domainId,
-        body,
+      const operation = await withIdempotencyKey(
+        {
+          domainId: session.domainId,
+          subjectId: session.subjectId,
+          action: "authority",
+          targetId: confirmation.domainId,
+          payload: confirmation.input,
+        },
+        (key) => backendApi.setPurchasingAuthority(confirmation.input, key, signal),
+        (accepted) => accepted.status === "PENDING" ? accepted.operationId : undefined,
       );
-      const result = await backendApi.setPurchasingAuthority(
-        body,
-        idempotencyKey,
-      );
-      setConfirmOpen(false);
-      toast.success("已受理资格变更操作，正在跟踪链上入块状态。", {
-        duration: 3000,
-      });
-      navigate(`/management/${encodeURIComponent(result.operationId)}`);
-    } catch (err) {
-      const formatted = formatApiError(err);
-      toast.error("提交资格变更失败", {
-        description: formatted.message,
-        duration: 6000,
-      });
+      if (signal.aborted) return;
+
+      setConfirmation(null);
+      if (operation.status === "CONFIRMED") {
+        notify.success("链上交易已确认, 本域采购权威登记已更新.");
+        refreshAuthority();
+      } else if (operation.status === "PENDING") {
+        notify.success("已受理资格变更操作, 正在跟踪链上入块状态.");
+      }
+      if (operation.operationId === routeOpId) {
+        setOpRefreshToken((token) => token + 1);
+      } else {
+        navigate(`/management/${encodeURIComponent(operation.operationId)}`);
+      }
+    } catch (error) {
+      if (!signal.aborted) notify.error("提交资格变更失败", error);
     } finally {
-      setSubmitting(false);
+      finish(signal);
+      if (!signal.aborted) setSubmitting(false);
     }
   };
-
-  const handleOperationConfirmed = useCallback(() => {
-    void loadAuthority(true);
-  }, [loadAuthority]);
 
   const handleSelectOperation = useCallback(
     (opId: string) => {
@@ -171,7 +145,16 @@ export function ManagementPage() {
     return options;
   }, [authority]);
 
+  const defaultService = serviceOptions.find(
+    ({ value }) => value === authority?.purchasingAuthority,
+  )?.value ?? serviceOptions[0]?.value ?? "";
+  const selectedService = selection && selection.revision === authority?.expectedRevision &&
+    serviceOptions.some(({ value }) => value === selection.serviceId)
+    ? selection.serviceId
+    : defaultService;
+
   const isClearing = selectedService === CLEAR_SENTINEL;
+  const isConfirmingClear = confirmation?.input.purchasingAuthority === null;
   const hasAnyChoice = serviceOptions.length > 0;
 
   return (
@@ -184,22 +167,34 @@ export function ManagementPage() {
             type="button"
             variant="outline"
             size="sm"
-            disabled={authorityLoading}
+            disabled={authorityLoading || authorityRefreshing}
             onClick={() => {
-              void loadAuthority();
+              refreshAuthority();
               if (routeOpId) setOpRefreshToken((n) => n + 1);
             }}
             className="h-9 gap-1.5 rounded-lg"
           >
             <RefreshCw
-              className={cn("size-4", authorityLoading && "animate-spin")}
+              className={cn("size-4", (authorityLoading || authorityRefreshing) && "animate-spin")}
               strokeWidth={2}
               aria-hidden="true"
             />
-            <span>刷新状态</span>
+            <span>{authorityRefreshing ? "正在刷新..." : "刷新状态"}</span>
           </Button>
         }
       />
+
+      {authorityError && !authorityError.sessionInvalidated && !authorityError.cancelled && (
+        <ErrorState
+          title="无法读取本域采购权威状态"
+          message={authorityError.message}
+          code={authorityError.code}
+          requestId={authorityError.requestId}
+          decisionId={authorityError.decisionId}
+          onRetry={refreshAuthority}
+          retrying={authorityRefreshing}
+        />
+      )}
 
       {authorityLoading ? (
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -214,14 +209,6 @@ export function ManagementPage() {
             </div>
           ))}
         </div>
-      ) : authorityError ? (
-        <ErrorState
-          title="无法读取本域采购权威状态"
-          message={authorityError.message}
-          code={authorityError.code}
-          requestId={authorityError.requestId}
-          onRetry={() => void loadAuthority()}
-        />
       ) : authority ? (
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <StatCard
@@ -275,13 +262,7 @@ export function ManagementPage() {
                   <Skeleton className="h-9 w-full" />
                   <Skeleton className="h-9 w-36" />
                 </div>
-              ) : !authority ? (
-                <EmptyState
-                  icon={<Shield className="size-5" strokeWidth={2} />}
-                  title="尚未获取到本域登记信息"
-                  description="请点击页面右上角刷新状态，或检查本域账本连接。"
-                />
-              ) : !hasAnyChoice ? (
+              ) : !authority ? null : !hasAnyChoice ? (
                 <EmptyState
                   icon={<Server className="size-5" strokeWidth={2} />}
                   title="暂无可指定的本域服务"
@@ -321,7 +302,10 @@ export function ManagementPage() {
                     <Select
                       items={serviceOptions}
                       value={selectedService}
-                      onValueChange={(value) => setSelectedService(value ?? "")}
+                      onValueChange={(value) => setSelection({
+                        revision: authority.expectedRevision,
+                        serviceId: value ?? "",
+                      })}
                       disabled={submitting}
                     >
                       <SelectTrigger
@@ -373,22 +357,22 @@ export function ManagementPage() {
             operationId={routeOpId}
             refreshToken={opRefreshToken}
             onSelectOperation={handleSelectOperation}
-            onConfirmed={handleOperationConfirmed}
+            onConfirmed={refreshAuthority}
           />
         </div>
       </div>
 
       <ConfirmDialog
-        open={confirmOpen}
-        onOpenChange={setConfirmOpen}
-        variant={isClearing ? "destructive" : "default"}
-        title={isClearing ? "清除本域当前采购权威？" : "提交本域采购权威变更？"}
+        open={confirmation !== null}
+        onOpenChange={(open) => { if (!open) setConfirmation(null); }}
+        variant={isConfirmingClear ? "destructive" : "default"}
+        title={isConfirmingClear ? "清除本域当前采购权威?" : "提交本域采购权威变更?"}
         description={
-          isClearing
-            ? `将清除 ${authority?.domainId ?? ""} 域当前采购权威「${authority?.purchasingAuthority ?? ""}」（版本 ${authority?.expectedRevision ?? ""}）。清除后，依赖本域 BM 采购权威签发的委托校验将不再放行。`
-            : `将 ${authority?.domainId ?? ""} 域采购权威更新为「${selectedService}」（基于当前登记版本 ${authority?.expectedRevision ?? ""}）。操作将提交至 Fabric 通道并永久记账。`
+          !confirmation ? "" : isConfirmingClear
+            ? `将清除 ${confirmation.domainId} 域当前采购权威 "${confirmation.previousAuthority}" (版本 ${confirmation.input.expectedRevision}). 清除后, 依赖本域 BM 采购权威签发的委托校验将不再放行.`
+            : `将 ${confirmation.domainId} 域采购权威更新为 "${confirmation.input.purchasingAuthority}" (基于当前登记版本 ${confirmation.input.expectedRevision}). 操作将提交至 Fabric 通道并永久记账.`
         }
-        confirmLabel={isClearing ? "清除采购权威" : "提交资格变更"}
+        confirmLabel={isConfirmingClear ? "清除采购权威" : "提交资格变更"}
         cancelLabel="放弃修改"
         loading={submitting}
         onConfirm={handleConfirmAuthority}

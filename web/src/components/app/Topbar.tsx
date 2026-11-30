@@ -12,25 +12,12 @@ import {
 import { DomainBadge } from "@/components/app/DomainBadge";
 import { ThemeToggle } from "@/components/app/ThemeToggle";
 
-export interface TopbarProps {
-  domainId: "A" | "B" | "C" | null;
-  ready: boolean | null;
-  roleLabel: string;
-  subjectId: string;
-  loggingOut: boolean;
-  onLogout: () => void;
-  onOpenMobileMenu: () => void;
-}
+import { useAuth } from "@/features/auth/useAuth";
+import { resolveRoleLabel } from "@/lib/domain-labels";
 
-export function Topbar({
-  domainId,
-  ready,
-  roleLabel,
-  subjectId,
-  loggingOut,
-  onLogout,
-  onOpenMobileMenu,
-}: TopbarProps) {
+export function Topbar({ onOpenMobileMenu }: { onOpenMobileMenu: () => void }) {
+  const { domainId, ready, session, loggingOut, logout } = useAuth();
+  const roleLabel = resolveRoleLabel(session?.role);
   return (
     <header className="sticky top-0 z-30 flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border bg-background px-4 md:px-6 lg:px-8">
       <div className="flex min-w-0 items-center gap-2.5">
@@ -70,7 +57,7 @@ export function Topbar({
                   {roleLabel}
                 </p>
                 <p className="break-all font-mono text-xs font-normal text-muted-foreground">
-                  {subjectId}
+                  {session?.subjectId}
                 </p>
               </DropdownMenuLabel>
             </DropdownMenuGroup>
@@ -78,7 +65,7 @@ export function Topbar({
             <DropdownMenuItem
               variant="destructive"
               disabled={loggingOut}
-              onClick={onLogout}
+              onClick={() => void logout()}
               className="gap-2"
             >
               {loggingOut ? (

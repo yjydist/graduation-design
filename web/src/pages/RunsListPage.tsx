@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import {
   MessageSquarePlus,
@@ -6,14 +6,13 @@ import {
   RefreshCw,
   ShoppingBag,
 } from "lucide-react";
-import { backendApi } from "@/api/backend";
-import { formatApiError } from "@/api/http";
 import type { Run } from "@/api/types";
 import {
   DataTable,
   type DataTableColumn,
 } from "@/components/patterns/DataTable";
 import { EmptyState } from "@/components/patterns/EmptyState";
+import { ErrorState } from "@/components/patterns/ErrorState";
 import { FilterBar } from "@/components/patterns/FilterBar";
 import { PageHeader } from "@/components/patterns/PageHeader";
 import { StatusBadge } from "@/components/patterns/StatusBadge";
@@ -31,6 +30,9 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { RUN_STATUS_OPTIONS, statusBadgeProps } from "@/domain/status";
+import { useAuth } from "@/features/auth/useAuth";
+import { useAsyncResource } from "@/hooks/useAsyncResource";
 import {
   MODE_LABELS,
   resolveModeLabel,
@@ -44,15 +46,11 @@ import {
 import { cn } from "@/lib/utils";
 
 const ALL_FILTER = "__ALL__";
+const NO_RUNS: Run[] = [];
 
 const STATUS_FILTER_OPTIONS = [
   { value: ALL_FILTER, label: "全部状态" },
-  { value: "PENDING", label: "待确认 / 处理中" },
-  { value: "DECIDED", label: "已定案" },
-  { value: "GATEWAY_DENIED", label: "网关拒绝" },
-  { value: "OUTCOME_UNKNOWN", label: "业务结果未知" },
-  { value: "MODEL_STOPPED", label: "模型已停止" },
-  { value: "FAILED", label: "失败" },
+  ...RUN_STATUS_OPTIONS,
 ] as const;
 
 const MODE_FILTER_OPTIONS = [
@@ -70,34 +68,17 @@ const MODE_FILTER_OPTIONS = [
 export function RunsListPage() {
   const navigate = useNavigate();
 
-  const [runs, setRuns] = useState<Run[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<{
-    message: string;
-    code?: string;
-    requestId?: string;
-  } | null>(null);
+  const { backendApi } = useAuth();
+  const { data, loading, refreshing, error, refresh } = useAsyncResource(
+    "runs",
+    (signal) => backendApi.listRuns(signal),
+  );
+  const runs = data ?? NO_RUNS;
+  const visibleError = error && !error.sessionInvalidated && !error.cancelled ? error : null;
 
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<string>(ALL_FILTER);
   const [modeFilter, setModeFilter] = useState<string>(ALL_FILTER);
-
-  const loadRuns = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      const list = await backendApi.listRuns();
-      setRuns(list);
-    } catch (err) {
-      setError(formatApiError(err));
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void loadRuns();
-  }, [loadRuns]);
 
   const hasActiveFilters =
     search.trim().length > 0 ||
@@ -183,7 +164,7 @@ export function RunsListPage() {
       {
         key: "status",
         header: "运行状态",
-        cell: (run) => <StatusBadge status={run.status} />,
+        cell: (run) => <StatusBadge {...statusBadgeProps("run", run.status)} />,
       },
       {
         key: "confirmedAt",
@@ -246,16 +227,16 @@ export function RunsListPage() {
               type="button"
               variant="outline"
               size="sm"
-              disabled={loading}
-              onClick={() => void loadRuns()}
+              disabled={loading || refreshing}
+              onClick={refresh}
               className="h-9 gap-1.5 rounded-lg"
             >
               <RefreshCw
-                className={cn("size-4", loading && "animate-spin")}
+                className={cn("size-4", (loading || refreshing) && "animate-spin")}
                 strokeWidth={2}
                 aria-hidden="true"
               />
-              <span>刷新列表</span>
+              <span>{refreshing ? "正在刷新..." : "刷新列表"}</span>
             </Button>
             {!isTrueEmpty && (
               <Button
@@ -329,14 +310,27 @@ export function RunsListPage() {
         </Select>
       </FilterBar>
 
+      {data !== null && visibleError && (
+        <ErrorState
+          title="采购运行刷新失败"
+          message={visibleError.message}
+          code={visibleError.code}
+          requestId={visibleError.requestId}
+          decisionId={visibleError.decisionId}
+          onRetry={refresh}
+          retrying={refreshing}
+        />
+      )}
+
       <DataTable
         caption="已确认的采购运行列表"
         columns={columns}
         rows={filteredRuns}
         rowKey={(run) => run.runId}
         loading={loading}
-        error={error}
-        onRetry={() => void loadRuns()}
+        error={data === null ? visibleError : null}
+        onRetry={refresh}
+        retrying={refreshing}
         emptyState={
           hasActiveFilters ? (
             <EmptyState

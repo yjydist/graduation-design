@@ -1,6 +1,4 @@
 export const EMPTY_PLACEHOLDER = "—";
-export const MAX_CHAT_MESSAGE_CODEPOINTS = 4000;
-export const MAX_DRAFT_DESCRIPTION_CODEPOINTS = 512;
 
 const decimalFormatter = new Intl.NumberFormat("en-US", {
   minimumFractionDigits: 2,
@@ -10,53 +8,6 @@ const decimalFormatter = new Intl.NumberFormat("en-US", {
 const integerFormatter = new Intl.NumberFormat("en-US", {
   maximumFractionDigits: 0,
 });
-
-/**
- * Counts Unicode code points (matching Go utf8.RuneCountInString / OpenAPI maxLength).
- */
-export function countCodePoints(input: string): number {
-  return Array.from(input).length;
-}
-
-export function isWithinCodePointLimit(input: string, max: number): boolean {
-  return countCodePoints(input) <= max;
-}
-
-export type TextValidationResult =
-  | { ok: true; value: string; count: number }
-  | { ok: false; count: number; error: string };
-
-export function validateChatMessage(raw: string): TextValidationResult {
-  const value = raw.trim();
-  const count = countCodePoints(value);
-  if (count === 0) {
-    return { ok: false, count: 0, error: "请输入采购需求后再发送。" };
-  }
-  if (count > MAX_CHAT_MESSAGE_CODEPOINTS) {
-    return {
-      ok: false,
-      count,
-      error: `采购需求超出上限（当前 ${integerFormatter.format(count)} / ${integerFormatter.format(MAX_CHAT_MESSAGE_CODEPOINTS)} 个字符）。`,
-    };
-  }
-  return { ok: true, value, count };
-}
-
-export function validateDraftDescription(raw: string): TextValidationResult {
-  const value = raw.trim();
-  const count = countCodePoints(value);
-  if (count === 0) {
-    return { ok: false, count: 0, error: "任务说明不能为空。" };
-  }
-  if (count > MAX_DRAFT_DESCRIPTION_CODEPOINTS) {
-    return {
-      ok: false,
-      count,
-      error: `任务说明须为 1 至 ${MAX_DRAFT_DESCRIPTION_CODEPOINTS} 个字符（当前 ${count} 个）。`,
-    };
-  }
-  return { ok: true, value, count };
-}
 
 /**
  * Formats an integer minor-unit amount (cents) into a currency string.

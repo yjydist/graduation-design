@@ -6,22 +6,12 @@ import { Topbar } from "@/components/app/Topbar";
 export interface AppShellProps {
   navItems: NavItemConfig[];
   domainId: "A" | "B" | "C" | null;
-  ready: boolean | null;
-  roleLabel: string;
-  subjectId: string;
-  loggingOut: boolean;
-  onLogout: () => void;
   children: ReactNode;
 }
 
 export function AppShell({
   navItems,
   domainId,
-  ready,
-  roleLabel,
-  subjectId,
-  loggingOut,
-  onLogout,
   children,
 }: AppShellProps) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -64,12 +54,6 @@ export function AppShell({
 
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <Topbar
-          domainId={domainId}
-          ready={ready}
-          roleLabel={roleLabel}
-          subjectId={subjectId}
-          loggingOut={loggingOut}
-          onLogout={onLogout}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
         />
         <main

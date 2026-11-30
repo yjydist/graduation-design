@@ -38,16 +38,21 @@
 
 ```text
 src/
+  api/          # HTTP 传输, 会话客户端, OpenAPI 生成 DTO 与路由
+  domain/       # 无 React 依赖的证据, 校验, 轨迹与状态规则
+  hooks/        # 异步资源, 取消与串行轮询
+  features/     # 按业务域组织的视图与流程
+  pages/        # 路由入口, 页面布局与组合
   components/
-    ui/         # shadcn 原语；优先通过 variant/size/className 组合，修改源码需在说明中注明原因
-    app/        # 应用壳：AppShell / Sidebar / Topbar / NavItem
-    patterns/   # 业务通用模式：PageHeader / DataTable / EmptyState / StatCard / FormSection / ConfirmDialog / FilterBar / SettingsSection / AuthLayout
+    ui/         # shadcn 原语, 优先通过 variant/size/className 组合
+    app/        # 应用壳 (AppShell, Sidebar, Topbar, NavItem)
+    patterns/   # 通用交互 (DataTable, ErrorState 等)
   styles/
-    globals.css # @import "tailwindcss"; tokens; @theme inline
-  lib/
-    utils.ts    # cn()
-  pages/        # 页面只做布局与组合，不写基础样式
+    globals.css  # Tailwind 和语义 Token
+  lib/          # 格式化, 样式类合并与通知
 ```
+
+`api/` 只负责同源 HTTP 和错误信封. `domain/` 负责领域规则, `hooks/` 在切参或卸载时取消请求, `features/` 与 `pages/` 组合这些能力和通用组件. 通用组件接收显式标签和语义样式. 修改 `platform/service/api/workbench/openapi.json` 后, 在 `web/` 运行 `npm run api:generate` 更新生成契约, 再运行 `mise run web:test` 核对.
 
 **开发新 UI 时的决策顺序**：
 1. 优先复用 `src/components/ui` 和 `src/components/patterns` 已有组件。

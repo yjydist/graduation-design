@@ -1,12 +1,12 @@
 import { useState, type FormEvent } from "react";
 import { AlertCircle, Loader2, LogIn, RefreshCw } from "lucide-react";
-import { toast } from "sonner";
-import { formatApiError } from "@/api/http";
+import { formatApiError, formatErrorReferences } from "@/lib/api-error";
+import { notify } from "@/lib/notify";
 import { AuthLayout } from "@/components/patterns/AuthLayout";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { useAuth } from "@/features/auth/AuthContext";
+import { useAuth } from "@/features/auth/useAuth";
 import { resolveRoleLabel } from "@/lib/domain-labels";
 import { cn } from "@/lib/utils";
 
@@ -45,22 +45,12 @@ export function LoginPage() {
     try {
       const next = await login({ username: trimmedUser, password });
       setPassword("");
-      toast.success(
-        `已登录 ${next.domainId} 域工作台（${resolveRoleLabel(next.role)}）。`,
-        { duration: 3000 },
-      );
+      notify.success(`已登录 ${next.domainId} 域工作台 (${resolveRoleLabel(next.role)}).`);
     } catch (err) {
       const formatted = formatApiError(err);
       setFieldError(formatted.message);
-      setRequestMeta(
-        [formatted.code, formatted.requestId].filter(Boolean).join(" · ") ||
-          null,
-      );
+      setRequestMeta(formatErrorReferences(formatted) || null);
       setPassword("");
-      toast.error("登录失败", {
-        description: formatted.message,
-        duration: 6000,
-      });
     } finally {
       setSubmitting(false);
     }

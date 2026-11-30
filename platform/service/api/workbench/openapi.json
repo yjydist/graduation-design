@@ -3,6 +3,13 @@
   "info": {"title":"三域采购工作台浏览器 API","version":"1.0.0","description":"浏览器只访问本域工作台. 签名主体, 部署和角色由服务端会话与固定配置绑定. JSON 请求体必须为 application/json, 上限 256 KiB. 所有响应回传 X-Request-Id, 未知路由和非法方法使用相同的 JSON 错误信封."},
   "servers": [{"url":"/api/v1"}],
   "security": [{"sessionA":[]},{"sessionB":[]},{"sessionC":[]}],
+  "x-workbench-catalog": {
+    "description": "演示目录的默认单价, 真实成交金额以供应商报价为准.",
+    "products": [
+      {"productId":"urn:grad:product:P1","name":"P1 标准采购品","unitPriceMinor":80000,"currency":"CNY"},
+      {"productId":"urn:grad:product:P2","name":"P2 越额对照品","unitPriceMinor":120000,"currency":"CNY"}
+    ]
+  },
   "paths": {
     "/openapi.json": {
       "get": {
@@ -368,10 +375,30 @@
         "required": ["requestId","code","decisionId","message"],
         "properties": {
           "requestId": {"type":"string","minLength":1},
-          "code": {"type":"string","minLength":1},
+          "code": {"$ref":"#/components/schemas/ErrorCode"},
           "decisionId": {"anyOf":[{"type":"string"},{"type":"null"}]},
           "message": {"type":"string","minLength":1}
         }
+      },
+      "ErrorCode": {
+        "type": "string",
+        "enum": [
+            "ALREADY_REVOKED","AMOUNT_LIMIT_EXCEEDED","AMOUNT_MISMATCH","ANCESTOR_INACTIVE","AUDIT_FORBIDDEN",
+            "AUTHORIZATION_MODE_MISMATCH","BINDING_MISMATCH","CHALLENGE_EXPIRED","CHALLENGE_MISMATCH","CHALLENGE_REPLAY",
+            "CHALLENGE_UNKNOWN","COMMIT_INVALID","CONTEXT_STALE","CREDENTIAL_STATUS_INVALID","CSRF_INVALID",
+            "DELEGATION_EXPANSION","DELIVERY_CONFLICT","DID_DOCUMENT_MISMATCH","DID_KEY_PURPOSE_INVALID","DOMAIN_CERTIFICATION_INVALID",
+            "DOMAIN_INACTIVE","DRAFT_VERSION_CONFLICT","ENDORSEMENT_REJECTED","GRANT_CHAIN_INVALID","GRANT_EXPIRED",
+            "GRANT_INACTIVE","GRANT_STATE_CONFLICT","HOLDER_MISMATCH","IDEMPOTENCY_CONFLICT","IDENTITY_INACTIVE",
+            "IDENTITY_MANAGEMENT_FORBIDDEN","IDENTITY_RECOVERY_FORBIDDEN","IDENTITY_STATE_CONFLICT","ID_ALREADY_USED","INTERNAL_ERROR",
+            "INVALID_DISCLOSURE","INVALID_SCHEMA","INVALID_STATE","INVALID_STRUCTURE","ISSUER_SCOPE_INVALID",
+            "KEY_VERSION_STALE","LINK_APPROVAL_FORBIDDEN","LINK_PROOF_INVALID","LINK_PROPOSAL_MISMATCH","LINK_STATE_CONFLICT",
+            "LOGIN_FAILED","MATERIAL_INVALID","MATERIAL_NOT_SYNCED","METHOD_NOT_ALLOWED","MISSING_DEPENDENCY",
+            "NOT_FOUND","OPERATION_UNKNOWN","PATH_INVALID","PAYLOAD_TOO_LARGE","POLICY_DENIED",
+            "PRICE_UNAVAILABLE","PURCHASING_AUTHORITY_INVALID","QUOTE_EXPIRED","QUOTE_SCOPE_MISMATCH","RECOVERY_PROOF_INVALID",
+            "REGISTRATION_PROOF_INVALID","ROOT_AUTHORITY_INVALID","SESSION_REQUIRED","SIGNATURE_INVALID","STATE_CHANGED",
+            "STATE_STALE","STATE_UNAVAILABLE","SUPPLIER_POLICY_DENIED","TASK_INACTIVE","TASK_SCOPE_MISMATCH",
+            "TASK_STATE_CONFLICT","TRUST_MANAGEMENT_FORBIDDEN","UNAUTHORIZED","UNSUPPORTED_MEDIA_TYPE"
+        ]
       },
       "Ready": {
         "type": "object",
@@ -472,47 +499,37 @@
         "type": "string",
         "enum": ["RESOURCE_PREAUTHORIZED", "BUYER_MANDATE"]
       },
-      "Draft": {
+      "ProductId": {
+        "type": "string",
+        "enum": ["urn:grad:product:P1","urn:grad:product:P2"]
+      },
+      "DraftFields": {
         "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "draftId",
-          "version",
-          "productId",
-          "quantity",
-          "mode",
-          "maxAmountMinor",
-          "expiresAt",
-          "delegateDid",
-          "description"
-        ],
+        "required": ["version","productId","quantity","mode","maxAmountMinor","expiresAt","delegateDid","description"],
         "properties": {
-          "draftId": {"type":"string","minLength":1},
           "version": {"type":"integer","minimum":1,"maximum":9007199254740991},
-          "productId": {"type":"string","enum":["urn:grad:product:P1","urn:grad:product:P2"]},
+          "productId": {"$ref":"#/components/schemas/ProductId"},
           "quantity": {"type":"integer","minimum":1,"maximum":9007199254740991},
           "mode": {"$ref":"#/components/schemas/AuthorizationMode"},
           "maxAmountMinor": {"type":"integer","minimum":1,"maximum":9007199254740991},
           "expiresAt": {"type":"integer","format":"int64","description":"Unix timestamp in seconds."},
-          "delegateDid": {"type":"string","pattern":"^did:web:.+$"},
+          "delegateDid": {"type":"string","pattern":"^did:web:\\S+$"},
           "description": {"type":"string","minLength":1,"maxLength":512,"description":"长度按 Unicode 码点计数."}
         }
       },
+      "Draft": {
+        "allOf": [
+          {"$ref":"#/components/schemas/DraftFields"},
+          {"type":"object","required":["draftId"],"properties":{"draftId":{"type":"string","minLength":1}}}
+        ],
+        "unevaluatedProperties": false
+      },
       "DraftEdit": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["version","productId","quantity","mode","maxAmountMinor","expiresAt","delegateDid","description"],
-        "properties": {
-          "draftId": {"type":"string","minLength":1},
-          "version": {"type":"integer","minimum":1,"maximum":9007199254740991},
-          "productId": {"type":"string","enum":["urn:grad:product:P1","urn:grad:product:P2"]},
-          "quantity": {"type":"integer","minimum":1,"maximum":9007199254740991},
-          "mode": {"$ref":"#/components/schemas/AuthorizationMode"},
-          "maxAmountMinor": {"type":"integer","minimum":1,"maximum":9007199254740991},
-          "expiresAt": {"type":"integer","format":"int64","description":"Unix timestamp in seconds."},
-          "delegateDid": {"type":"string","pattern":"^did:web:.+$"},
-          "description": {"type":"string","minLength":1,"maxLength":512,"description":"长度按 Unicode 码点计数."}
-        }
+        "allOf": [
+          {"$ref":"#/components/schemas/DraftFields"},
+          {"type":"object","properties":{"draftId":{"type":"string","minLength":1}}}
+        ],
+        "unevaluatedProperties": false
       },
       "DraftVersion": {
         "type": "object",
@@ -525,8 +542,8 @@
         "additionalProperties": false,
         "required": ["stage","status","at"],
         "properties": {
-          "stage": {"type":"string","minLength":1},
-          "status": {"type":"string","minLength":1},
+          "stage": {"type":"string","enum":["REGISTER_TASK","DELIVER_G0","DELIVER_G1","EXECUTE","SuspendGrant","ResumeGrant"]},
+          "status": {"type":"string","enum":["PENDING","CONFIRMED","DELIVERED","FAILED","MODEL_STOPPED","GATEWAY_DENIED","OUTCOME_UNKNOWN","DECIDED"]},
           "operationId": {"type":"string","minLength":1},
           "txId": {"type":"string","minLength":1},
           "validationCode": {"type":"string","minLength":1},
@@ -566,8 +583,8 @@
           "steps": {"type":"array","items":{"$ref":"#/components/schemas/RunStep"}},
           "traces": {"anyOf":[{"type":"array","items":{"$ref":"#/components/schemas/ToolTrace"}},{"type":"null"}]},
           "grantRevision": {"type":"integer","minimum":1},
-          "grantStatus": {"type":"string","minLength":1},
-          "allowedActions": {"type":"array","items":{"type":"string"}}
+          "grantStatus": {"type":"string","enum":["ACTIVE","SUSPENDED"]},
+          "allowedActions": {"type":"array","items":{"type":"string","enum":["suspend","resume"]}}
         }
       },
       "RunList": {

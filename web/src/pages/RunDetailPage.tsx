@@ -1,30 +1,12 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { useParams } from "react-router-dom";
-import {
-  AlertTriangle,
-  Bot,
-  Cpu,
-  PauseCircle,
-  PlayCircle,
-  RefreshCw,
-  Terminal,
-} from "lucide-react";
-import { toast } from "sonner";
-import { classifyToolTrace } from "@/api/agent";
-import { backendApi } from "@/api/backend";
-import {
-  formatApiError,
-  getOrCreateIdempotencyKey,
-  type FormattedApiError,
-} from "@/api/http";
-import type { Run, RunEvidence, RunStep, ToolTrace } from "@/api/types";
+import { AlertTriangle, PauseCircle, PlayCircle, RefreshCw } from "lucide-react";
+import type { Run, RunAction, RunEvidence } from "@/api/types";
 import { ConfirmDialog } from "@/components/patterns/ConfirmDialog";
-import { EmptyState } from "@/components/patterns/EmptyState";
 import { ErrorState } from "@/components/patterns/ErrorState";
 import { KeyValueList } from "@/components/patterns/KeyValueList";
 import { PageHeader } from "@/components/patterns/PageHeader";
 import { StatusBadge } from "@/components/patterns/StatusBadge";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -35,8 +17,17 @@ import {
 } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { useAuth } from "@/features/auth/AuthContext";
+import { resolveProductLabel } from "@/domain/catalog";
+import { settleIdempotencyKey, withIdempotencyKey } from "@/domain/idempotency";
+import { pendingGrantOperationId, settledGrantOperationIds, shouldPollRun } from "@/domain/run";
+import { statusBadgeProps } from "@/domain/status";
+import { useAuth } from "@/features/auth/useAuth";
 import { RunEvidencePanel } from "@/features/evidence/RunEvidencePanel";
+import { RunStepsList } from "@/features/procurement/RunStepsList";
+import { ToolTracesList } from "@/features/procurement/ToolTracesList";
+import { useActionRequest } from "@/hooks/useActionRequest";
+import { usePollingResource } from "@/hooks/usePollingResource";
+import { formatApiError, type FormattedApiError } from "@/lib/api-error";
 import { resolveModeLabel, resolveStageLabel } from "@/lib/domain-labels";
 import {
   EMPTY_PLACEHOLDER,
@@ -45,405 +36,104 @@ import {
   formatUnixSeconds,
   truncateMiddle,
 } from "@/lib/format";
+import { notify } from "@/lib/notify";
 import { cn } from "@/lib/utils";
 
-const ACTIVE_STEP_STATUSES = new Set([
-  "pending",
-  "accepted",
-  "submitted",
-  "running",
-  "waiting",
-]);
-
-/**
- * Determines whether the run detail view should keep background polling active.
- * Polls only when the run is non-terminal (PENDING / OUTCOME_UNKNOWN) or has an
- * in-flight ledger step (e.g. a newly submitted G1 suspend/resume operation),
- * stopping automatically once finalized or when the backend returns an error.
- */
-// eslint-disable-next-line react-refresh/only-export-components
-export function shouldPollRun(run: Run | null, hasError: boolean): boolean {
-  if (!run || hasError) {
-    return false;
-  }
-  if (run.status === "PENDING" || run.status === "OUTCOME_UNKNOWN") {
-    return true;
-  }
-  return run.steps.some((step) =>
-    ACTIVE_STEP_STATUSES.has(step.status.trim().toLowerCase()),
-  );
+interface RunDetailData {
+  run: Run;
+  evidence: RunEvidence | null;
+  evidenceError: FormattedApiError | null;
 }
 
-function RunStepsList({ steps }: { steps: RunStep[] }) {
-  if (!steps.length) {
-    return (
-      <p className="py-4 text-sm text-muted-foreground">
-        尚未产生链上登记或交付步骤，请稍候自动刷新。
-      </p>
-    );
-  }
+const POLL_INTERVAL_MS = 2500;
 
-  return (
-    <ol className="space-y-3">
-      {steps.map((step, index) => (
-        <li
-          key={`${step.stage}-${step.at}-${index}`}
-          className="space-y-3 rounded-lg border border-border bg-background p-4"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <span className="text-sm font-semibold text-foreground">
-                {resolveStageLabel(step.stage)}
-              </span>
-              <span className="text-xs tabular-nums text-muted-foreground">
-                {formatUnixSeconds(step.at)}
-              </span>
-            </div>
-            <StatusBadge status={step.status} />
-          </div>
-
-          <KeyValueList
-            columns={2}
-            items={[
-              ...(step.operationId
-                ? [
-                    {
-                      label: "操作 ID",
-                      value: step.operationId,
-                      mono: true,
-                      copyText: step.operationId,
-                    },
-                  ]
-                : []),
-              ...(step.txId
-                ? [
-                    {
-                      label: "原交易 txId",
-                      value: step.txId,
-                      mono: true,
-                      copyText: step.txId,
-                    },
-                  ]
-                : []),
-              ...(step.grantId
-                ? [
-                    {
-                      label: "委托 ID",
-                      value: step.grantId,
-                      mono: true,
-                      copyText: step.grantId,
-                    },
-                  ]
-                : []),
-              ...(step.validationCode
-                ? [
-                    {
-                      label: "入块校验码",
-                      value: step.validationCode,
-                      mono: true,
-                    },
-                  ]
-                : []),
-              ...(step.code
-                ? [{ label: "结果码", value: step.code, mono: true }]
-                : []),
-            ]}
-          />
-        </li>
-      ))}
-    </ol>
-  );
-}
-
-function ToolTracesList({ traces }: { traces: ToolTrace[] | null }) {
-  if (!traces || traces.length === 0) {
-    return (
-      <EmptyState
-        icon={<Terminal className="size-5" strokeWidth={2} />}
-        title="暂无工具调用轨迹"
-        description="当 A1 转委托与 B1 发起询价、下单或后台自动核账后，已脱敏轨迹将实时呈现在此处。"
-      />
-    );
-  }
-
-  return (
-    <ol className="space-y-3">
-      {traces.map((trace, index) => {
-        const info = classifyToolTrace(trace);
-        const facts = [
-          {
-            label: "调用来源",
-            value:
-              info.originKind === "service"
-                ? "服务调用（step: 0，域间 HTTP / 探针 / 自动核账）"
-                : `模型轮次（step: ${trace.step}）`,
-          },
-          {
-            label: "耗时",
-            value: `${formatInteger(trace.durationMs)} ms`,
-          },
-          ...(info.grantId
-            ? [
-                {
-                  label: "原委托 ID（grantId）",
-                  value: info.grantId,
-                  mono: true,
-                  copyText: info.grantId,
-                },
-              ]
-            : []),
-          ...(info.actionId
-            ? [
-                {
-                  label: "原意图 ID（actionId）",
-                  value: info.actionId,
-                  mono: true,
-                  copyText: info.actionId,
-                },
-              ]
-            : []),
-          ...(info.decisionId
-            ? [
-                {
-                  label: "原决定 ID（decisionId）",
-                  value: info.decisionId,
-                  mono: true,
-                  copyText: info.decisionId,
-                },
-              ]
-            : []),
-          ...(info.operationId
-            ? [
-                {
-                  label: "操作 ID",
-                  value: info.operationId,
-                  mono: true,
-                  copyText: info.operationId,
-                },
-              ]
-            : []),
-          ...(info.txId
-            ? [
-                {
-                  label: "原交易 txId",
-                  value: info.txId,
-                  mono: true,
-                  copyText: info.txId,
-                },
-              ]
-            : []),
-          ...(info.quoteId
-            ? [
-                {
-                  label: "报价 ID",
-                  value: info.quoteId,
-                  mono: true,
-                  copyText: info.quoteId,
-                },
-              ]
-            : []),
-          ...(info.orderId
-            ? [
-                {
-                  label: "订单 ID",
-                  value: info.orderId,
-                  mono: true,
-                  copyText: info.orderId,
-                },
-              ]
-            : []),
-          ...(info.totalAmountMinor !== undefined
-            ? [
-                {
-                  label: "涉及金额",
-                  value: formatMinorAmount(info.totalAmountMinor),
-                },
-              ]
-            : []),
-          ...(info.errorCode
-            ? [{ label: "错误码", value: info.errorCode, mono: true }]
-            : []),
-          ...(info.code
-            ? [{ label: "结果码", value: info.code, mono: true }]
-            : []),
-          ...(info.provider
-            ? [{ label: "模型协议", value: info.provider }]
-            : []),
-          ...(info.requestedModel
-            ? [
-                {
-                  label: "请求模型",
-                  value: info.requestedModel,
-                  mono: true,
-                },
-              ]
-            : []),
-          ...(info.responseModel
-            ? [
-                {
-                  label: "返回模型",
-                  value: info.responseModel,
-                  mono: true,
-                },
-              ]
-            : []),
-        ];
-
-        return (
-          <li
-            key={`${trace.step}-${trace.toolName}-${index}`}
-            className="space-y-3 rounded-lg border border-border bg-background p-4"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <Badge
-                  variant={
-                    info.originKind === "service" ? "secondary" : "outline"
-                  }
-                  className="gap-1 text-xs"
-                >
-                  {info.originKind === "service" ? (
-                    <Cpu className="size-3.5" aria-hidden="true" />
-                  ) : (
-                    <Bot className="size-3.5 text-brand" aria-hidden="true" />
-                  )}
-                  <span>{info.originLabel}</span>
-                </Badge>
-                <span className="font-mono text-sm font-semibold text-foreground">
-                  {info.displayName}
-                </span>
-              </div>
-              <StatusBadge status={info.displayStatus} />
-            </div>
-
-            {info.isOutcomeUnknown && (
-              <div
-                role="status"
-                className="flex items-start gap-2 rounded-lg border border-warning bg-muted px-3 py-2 text-xs leading-5 text-warning-text"
-              >
-                <AlertTriangle
-                  className="mt-0.5 size-4 shrink-0"
-                  aria-hidden="true"
-                />
-                <span>
-                  业务结果未知（OUTCOME_UNKNOWN / UNKNOWN）：请依据下方原委托 ID、意图 ID 与决定 ID 核对后台自动核账与 C 网关最终状态。
-                </span>
-              </div>
-            )}
-
-            <KeyValueList columns={2} items={facts} />
-          </li>
-        );
-      })}
-    </ol>
-  );
+function visibleError(error: FormattedApiError | null): FormattedApiError | null {
+  return error?.sessionInvalidated || error?.cancelled ? null : error;
 }
 
 export function RunDetailPage() {
   const { runId } = useParams<{ runId: string }>();
-  const { session } = useAuth();
-
-  const [run, setRun] = useState<Run | null>(null);
-  const [runLoading, setRunLoading] = useState(true);
-  const [runError, setRunError] = useState<FormattedApiError | null>(null);
-
-  const [evidence, setEvidence] = useState<RunEvidence | null>(null);
-  const [evidenceLoading, setEvidenceLoading] = useState(true);
-  const [evidenceError, setEvidenceError] = useState<FormattedApiError | null>(
-    null,
+  return runId ? (
+    <RunDetail key={runId} runId={runId} />
+  ) : (
+    <ErrorState message="未找到对应采购运行记录." />
   );
+}
 
-  const [pendingAction, setPendingAction] = useState<
-    "suspend" | "resume" | null
-  >(null);
+function RunDetail({ runId }: { runId: string }) {
+  const { backendApi, hasAction, session } = useAuth();
+  const request = useActionRequest(runId);
+  const runResource = usePollingResource<RunDetailData>(
+    runId,
+    async (signal, id) => {
+      const [run, evidence] = await Promise.allSettled([
+        backendApi.getRun(id, signal),
+        backendApi.getRunEvidence(id, signal),
+      ]);
+      if (run.status === "rejected") throw run.reason;
+      return {
+        run: run.value,
+        evidence: evidence.status === "fulfilled" ? evidence.value : null,
+        evidenceError: evidence.status === "rejected"
+          ? visibleError(formatApiError(evidence.reason))
+          : null,
+      };
+    },
+    { intervalMs: POLL_INTERVAL_MS, shouldPoll: ({ run }) => shouldPollRun(run) },
+  );
+  const confirmedRun = runResource.data?.run ?? null;
+  const runError = visibleError(runResource.error);
+  const [pendingAction, setPendingAction] = useState<RunAction | null>(null);
   const [actionLoading, setActionLoading] = useState(false);
 
-  const loadAll = useCallback(
-    async (silent = false) => {
-      if (!runId) return;
-      if (!silent) {
-        setRunLoading(true);
-        setEvidenceLoading(true);
-      }
-      const [runRes, evRes] = await Promise.allSettled([
-        backendApi.getRun(runId),
-        backendApi.getRunEvidence(runId),
-      ]);
-
-      if (runRes.status === "fulfilled") {
-        setRun(runRes.value);
-        setRunError(null);
-      } else {
-        setRunError(formatApiError(runRes.reason));
-      }
-      setRunLoading(false);
-
-      if (evRes.status === "fulfilled") {
-        setEvidence(evRes.value);
-        setEvidenceError(null);
-      } else {
-        setEvidenceError(formatApiError(evRes.reason));
-      }
-      setEvidenceLoading(false);
-    },
-    [runId],
-  );
-
   useEffect(() => {
-    void loadAll(false);
-  }, [loadAll]);
-
-  const pollingEnabled = shouldPollRun(run, Boolean(runError));
-
-  useEffect(() => {
-    if (!runId || !pollingEnabled) return;
-    const timer = window.setInterval(() => {
-      void loadAll(true);
-    }, 2500);
-    return () => window.clearInterval(timer);
-  }, [runId, pollingEnabled, loadAll]);
+    if (confirmedRun) settledGrantOperationIds(confirmedRun).forEach(settleIdempotencyKey);
+  }, [confirmedRun]);
 
   const handleGrantAction = async () => {
-    if (!run || !session || !pendingAction) return;
+    if (!confirmedRun || !session || !pendingAction) return;
+    if (!confirmedRun.allowedActions?.includes(pendingAction)) {
+      setPendingAction(null);
+      return;
+    }
+    const signal = request.begin();
+    if (!signal) return;
+    const actionLabel = pendingAction === "suspend" ? "暂停" : "恢复";
     setActionLoading(true);
     try {
-      const idempotencyKey = getOrCreateIdempotencyKey(
-        session.domainId,
-        session.subjectId,
-        pendingAction,
-        run.runId,
-        run.grantRevision ?? 1,
-      );
-      const updated =
-        pendingAction === "suspend"
-          ? await backendApi.suspendRunGrant(run.runId, idempotencyKey)
-          : await backendApi.resumeRunGrant(run.runId, idempotencyKey);
-      setRun(updated);
-      setPendingAction(null);
-      toast.success(
-        pendingAction === "suspend"
-          ? "已提交暂停 G1 委托操作，正在等待链上确认。"
-          : "已提交恢复 G1 委托操作，正在等待链上确认。",
-        { duration: 3000 },
-      );
-      void loadAll(true);
-    } catch (err) {
-      const formatted = formatApiError(err);
-      toast.error(
-        pendingAction === "suspend" ? "暂停 G1 失败" : "恢复 G1 失败",
+      const updated = await withIdempotencyKey(
         {
-          description: formatted.message,
-          duration: 6000,
+          domainId: session.domainId,
+          subjectId: session.subjectId,
+          action: pendingAction,
+          targetId: confirmedRun.runId,
+          payload: confirmedRun.grantRevision ?? null,
         },
+        (key) => pendingAction === "suspend"
+          ? backendApi.suspendRunGrant(confirmedRun.runId, key, signal)
+          : backendApi.resumeRunGrant(confirmedRun.runId, key, signal),
+        (response) => pendingGrantOperationId(response, pendingAction),
       );
+      if (signal.aborted) return;
+      runResource.update((previous) => ({
+        run: updated,
+        evidence: previous?.evidence ?? null,
+        evidenceError: previous?.evidenceError ?? null,
+      }));
+      setPendingAction(null);
+      notify.success(`已提交${actionLabel} G1 委托操作.`);
+      runResource.refresh();
+    } catch (error) {
+      if (!signal.aborted) notify.error(`${actionLabel} G1 失败`, error);
     } finally {
-      setActionLoading(false);
+      request.finish(signal);
+      if (!signal.aborted) setActionLoading(false);
     }
   };
 
-  const allowedActions = run?.allowedActions ?? [];
-  const canSuspend = allowedActions.includes("suspend");
-  const canResume = allowedActions.includes("resume");
+  const run = confirmedRun;
+  const canSuspend = run?.allowedActions?.includes("suspend");
+  const canResume = run?.allowedActions?.includes("resume");
 
   return (
     <div className="space-y-6">
@@ -451,7 +141,7 @@ export function RunDetailPage() {
         title="采购运行详情"
         description={
           run
-            ? `任务 ${truncateMiddle(run.taskId, 12, 8)} · ${run.task.productId} × ${run.task.quantity}`
+            ? `任务 ${truncateMiddle(run.taskId, 12, 8)} / ${resolveProductLabel(run.task.productId)} x ${run.task.quantity}`
             : "核对运行状态、链上步骤、已脱敏工具轨迹与五类业务证据。"
         }
         breadcrumbs={[
@@ -464,16 +154,16 @@ export function RunDetailPage() {
               type="button"
               variant="outline"
               size="sm"
-              disabled={runLoading}
-              onClick={() => void loadAll(false)}
+              disabled={runResource.loading || runResource.refreshing}
+              onClick={runResource.refresh}
               className="h-9 gap-1.5 rounded-lg"
             >
               <RefreshCw
-                className={cn("size-4", runLoading && "animate-spin")}
+                className={cn("size-4", runResource.refreshing && "animate-spin")}
                 strokeWidth={2}
                 aria-hidden="true"
               />
-              <span>立即刷新</span>
+              <span>{runResource.refreshing ? "正在刷新..." : "立即刷新"}</span>
             </Button>
             {canSuspend && (
               <Button
@@ -510,7 +200,7 @@ export function RunDetailPage() {
         }
       />
 
-      {runLoading ? (
+      {runResource.loading && (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           <div className="space-y-4 lg:col-span-8">
             <Skeleton className="h-10 w-64" />
@@ -521,15 +211,19 @@ export function RunDetailPage() {
             <Skeleton className="h-56 w-full rounded-xl" />
           </div>
         </div>
-      ) : runError || !run ? (
+      )}
+      {runError && (
         <ErrorState
           title="无法加载采购运行详情"
-          message={runError?.message ?? "未找到对应采购运行记录。"}
-          code={runError?.code}
-          requestId={runError?.requestId}
-          onRetry={() => void loadAll(false)}
+          message={runError.message}
+          code={runError.code}
+          requestId={runError.requestId}
+          decisionId={runError.decisionId}
+          onRetry={runResource.refresh}
+          retrying={runResource.refreshing}
         />
-      ) : (
+      )}
+      {run && (
         <>
           {run.status === "OUTCOME_UNKNOWN" && (
             <div
@@ -568,11 +262,12 @@ export function RunDetailPage() {
 
                 <TabsContent value="evidence">
                   <RunEvidencePanel
-                    evidence={evidence}
-                    loading={evidenceLoading}
-                    error={evidenceError}
-                    onRetry={() => void loadAll(false)}
+                    evidence={runResource.data?.evidence ?? null}
+                    loading={false}
+                    error={runResource.data?.evidenceError ?? null}
+                    onRetry={runResource.refresh}
                     taskMaxAmountMinor={run.task.maxAmountMinor}
+                    canAuditDecisions={hasAction("auditDecisions")}
                   />
                 </TabsContent>
 
@@ -617,7 +312,7 @@ export function RunDetailPage() {
                   <CardTitle className="text-base font-semibold">
                     运行状态
                   </CardTitle>
-                  <StatusBadge status={run.status} />
+                  <StatusBadge {...statusBadgeProps("run", run.status)} />
                 </CardHeader>
                 <CardContent>
                   <KeyValueList
@@ -642,7 +337,7 @@ export function RunDetailPage() {
                       {
                         label: "G1 委托状态",
                         value: run.grantStatus ? (
-                          <StatusBadge status={run.grantStatus} />
+                          <StatusBadge {...statusBadgeProps("grant", run.grantStatus)} />
                         ) : (
                           EMPTY_PLACEHOLDER
                         ),
@@ -721,13 +416,13 @@ export function RunDetailPage() {
         variant={pendingAction === "suspend" ? "destructive" : "default"}
         title={
           pendingAction === "suspend"
-            ? "暂停本次运行的 G1 委托？"
-            : "恢复本次运行的 G1 委托？"
+            ? "暂停本次运行的 G1 委托?"
+            : "恢复本次运行的 G1 委托?"
         }
         description={
           pendingAction === "suspend"
-            ? `将提交 Fabric 暂停操作以挂起运行「${run?.runId ?? ""}」的 G1 委托（当前版本 ${run?.grantRevision ?? 1}）。C 网关采用该区块后，所有基于该 G1 及其子委托 G2 的新请求均会被拒绝。`
-            : `将恢复运行「${run?.runId ?? ""}」的 G1 委托（当前版本 ${run?.grantRevision ?? 1}）。恢复后原委托截止期限保持不变，子委托 G2 随祖先恢复生效。`
+            ? `将提交 Fabric 暂停操作以挂起运行"${run?.runId ?? ""}"的 G1 委托 (当前版本 ${run?.grantRevision ?? EMPTY_PLACEHOLDER}).C 网关采用该区块后, 所有基于该 G1 及其子委托 G2 的新请求均会被拒绝.`
+            : `将恢复运行"${run?.runId ?? ""}"的 G1 委托 (当前版本 ${run?.grantRevision ?? EMPTY_PLACEHOLDER}).恢复后原委托截止期限保持不变, 子委托 G2 随祖先恢复生效.`
         }
         confirmLabel={pendingAction === "suspend" ? "暂停 G1 委托" : "恢复 G1 委托"}
         cancelLabel="暂不变更"

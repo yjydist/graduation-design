@@ -10,7 +10,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { ErrorState } from "@/components/patterns/ErrorState";
+import { ErrorState, type ErrorStateProps } from "@/components/patterns/ErrorState";
 import { cn } from "@/lib/utils";
 
 export interface DataTableColumn<T> {
@@ -31,8 +31,9 @@ export interface DataTableProps<T> {
   rows: T[];
   rowKey: (row: T) => string;
   loading?: boolean;
-  error?: { message: string; code?: string; requestId?: string } | null;
+  error?: Pick<ErrorStateProps, "message" | "code" | "requestId" | "decisionId"> | null;
   onRetry?: () => void;
+  retrying?: boolean;
   emptyState: ReactNode;
   selectedRowKey?: string | null;
   compact?: boolean;
@@ -48,6 +49,7 @@ export function DataTable<T>({
   loading = false,
   error = null,
   onRetry,
+  retrying,
   emptyState,
   selectedRowKey = null,
   compact = false,
@@ -57,6 +59,12 @@ export function DataTable<T>({
   const [sortKey, setSortKey] = useState<string | null>(null);
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
   const [page, setPage] = useState(1);
+  const [previousRows, setPreviousRows] = useState(rows);
+
+  if (previousRows !== rows) {
+    setPreviousRows(rows);
+    setPage(1);
+  }
 
   const sortedRows = useMemo(() => {
     if (!sortKey) return rows;
@@ -96,10 +104,9 @@ export function DataTable<T>({
   if (error) {
     return (
       <ErrorState
-        message={error.message}
-        code={error.code}
-        requestId={error.requestId}
+        {...error}
         onRetry={onRetry}
+        retrying={retrying}
         className={className}
       />
     );

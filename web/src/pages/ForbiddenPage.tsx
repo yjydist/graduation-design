@@ -11,7 +11,7 @@ export function ForbiddenPage({ homePath }: { homePath: string }) {
       headingAs="h1"
       title="当前账号无权访问此页面"
       description="操作权限由本域会话角色与链上登记决定。请返回当前账号获准使用的工作区。"
-      action={
+      action={homePath !== "/forbidden" && (
         <Button
           type="button"
           size="sm"
@@ -20,7 +20,7 @@ export function ForbiddenPage({ homePath }: { homePath: string }) {
         >
           返回可用页面
         </Button>
-      }
+      )}
     />
   );
 }

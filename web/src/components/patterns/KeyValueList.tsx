@@ -1,6 +1,6 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Check, Copy } from "lucide-react";
-import { toast } from "sonner";
+import { notify } from "@/lib/notify";
 import { Button } from "@/components/ui/button";
 import { EMPTY_PLACEHOLDER } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -15,22 +15,36 @@ export interface KeyValueItem {
 export interface KeyValueListProps {
   items: KeyValueItem[];
   columns?: 1 | 2 | 3;
+  omitEmpty?: boolean;
   className?: string;
 }
 
 function CopyButton({ text, label }: { text: string; label: string }) {
   const [copied, setCopied] = useState(false);
 
+  const resetTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const copyRequest = useRef<AbortController | null>(null);
+
+  useEffect(() => () => {
+    copyRequest.current?.abort();
+    clearTimeout(resetTimer.current);
+  }, []);
+
   const handleCopy = async () => {
+    copyRequest.current?.abort();
+    const currentCopy = new AbortController();
+    copyRequest.current = currentCopy;
     try {
       await navigator.clipboard.writeText(text);
+      if (currentCopy.signal.aborted) return;
       setCopied(true);
-      toast.success(`已复制${label}。`, { duration: 3000 });
-      window.setTimeout(() => setCopied(false), 1800);
+      notify.success(`已复制${label}.`);
+      clearTimeout(resetTimer.current);
+      resetTimer.current = setTimeout(() => setCopied(false), 1800);
     } catch {
-      toast.error("复制失败：浏览器未授予剪贴板权限。请手动选中复制。", {
-        duration: 6000,
-      });
+      if (!currentCopy.signal.aborted) {
+        notify.error("复制失败. 请手动选中并复制.");
+      }
     }
   };
 
@@ -55,6 +69,7 @@ function CopyButton({ text, label }: { text: string; label: string }) {
 export function KeyValueList({
   items,
   columns = 2,
+  omitEmpty = false,
   className,
 }: KeyValueListProps) {
   const gridClass = {
@@ -70,6 +85,7 @@ export function KeyValueList({
           item.value === null ||
           item.value === undefined ||
           item.value === "";
+        if (isEmpty && omitEmpty) return null;
         return (
           <div key={item.label} className="min-w-0 space-y-1">
             <dt className="text-xs font-medium text-muted-foreground">

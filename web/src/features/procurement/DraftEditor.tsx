@@ -1,11 +1,9 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useReducer, type ComponentProps, type FormEvent, type ReactNode } from "react";
 import { CheckCircle2, Loader2, Save } from "lucide-react";
-import { toast } from "sonner";
-import { agentApi } from "@/api/agent";
-import { formatApiError } from "@/api/http";
-import type { AuthorizationMode, Draft, Run } from "@/api/types";
+import type { Draft, Run } from "@/api/types";
 import { ConfirmDialog } from "@/components/patterns/ConfirmDialog";
 import { DisabledReasonTooltip } from "@/components/patterns/DisabledReasonTooltip";
+import { ErrorState } from "@/components/patterns/ErrorState";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -25,25 +23,31 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { MODE_LABELS, PRODUCT_LABELS } from "@/lib/domain-labels";
+import { PRODUCT_CATALOG, resolveCatalogProduct, resolveProductLabel } from "@/domain/catalog";
 import {
   MAX_DRAFT_DESCRIPTION_CODEPOINTS,
   countCodePoints,
+  validateDraft,
+} from "@/domain/validation";
+import { useAuth } from "@/features/auth/useAuth";
+import { useActionRequest } from "@/hooks/useActionRequest";
+import { formatApiError } from "@/lib/api-error";
+import { MODE_LABELS } from "@/lib/domain-labels";
+import {
+  EMPTY_PLACEHOLDER,
   formatMinorAmount,
   formatUnixSeconds,
   fromDatetimeLocalValue,
-  toDatetimeLocalValue,
-  validateDraftDescription,
 } from "@/lib/format";
+import { notify } from "@/lib/notify";
 import { cn } from "@/lib/utils";
+import { createDraftForm, isDraftDirty, reduceDraftForm, type DraftFormField } from "./draftFormState";
 
 export interface DraftEditorProps {
   draft: Draft;
   onUpdated: (draft: Draft) => void;
   onConfirmed: (run: Run) => void;
 }
-
-const KNOWN_PRODUCTS = ["urn:grad:product:P1", "urn:grad:product:P2"] as const;
 
 const MODE_OPTIONS = [
   {
@@ -56,178 +60,132 @@ const MODE_OPTIONS = [
   },
 ] as const;
 
-type DraftFieldKey =
-  | "quantity"
-  | "maxAmountMinor"
-  | "expiresAt"
-  | "delegateDid"
-  | "description";
+const PRODUCT_OPTIONS: Array<{ value: string; label: string }> =
+  PRODUCT_CATALOG.map(({ productId }) => ({
+    value: productId,
+    label: resolveProductLabel(productId),
+  }));
 
-type DraftFieldErrors = Partial<Record<DraftFieldKey, string>>;
-
-export function DraftEditor({
-  draft,
-  onUpdated,
-  onConfirmed,
-}: DraftEditorProps) {
-  const [productId, setProductId] = useState<string>(draft.productId);
-  const [quantity, setQuantity] = useState<string>(String(draft.quantity));
-  const [mode, setMode] = useState<AuthorizationMode>(draft.mode);
-  const [maxAmountMinor, setMaxAmountMinor] = useState<string>(
-    String(draft.maxAmountMinor),
+/** Keeps edits on the draft revision they were made against. */
+export function DraftEditor(props: DraftEditorProps) {
+  return (
+    <DraftEditorForm key={JSON.stringify([props.draft.draftId, props.draft.version])} {...props} />
   );
-  const [expiresAtLocal, setExpiresAtLocal] = useState<string>(() =>
-    toDatetimeLocalValue(draft.expiresAt),
-  );
-  const [delegateDid, setDelegateDid] = useState<string>(draft.delegateDid);
-  const [description, setDescription] = useState<string>(draft.description);
+}
 
-  const [dirty, setDirty] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [confirmOpen, setConfirmOpen] = useState(false);
-  const [confirming, setConfirming] = useState(false);
-  const [formError, setFormError] = useState<string | null>(null);
-  const [fieldErrors, setFieldErrors] = useState<DraftFieldErrors>({});
-
-  useEffect(() => {
-    setProductId(draft.productId);
-    setQuantity(String(draft.quantity));
-    setMode(draft.mode);
-    setMaxAmountMinor(String(draft.maxAmountMinor));
-    setExpiresAtLocal(toDatetimeLocalValue(draft.expiresAt));
-    setDelegateDid(draft.delegateDid);
-    setDescription(draft.description);
-    setDirty(false);
-    setFormError(null);
-    setFieldErrors({});
-  }, [draft]);
-
-  const clearFieldError = (field: DraftFieldKey) => {
-    setFieldErrors((prev) => {
-      if (!prev[field]) return prev;
-      const next = { ...prev };
-      delete next[field];
-      return next;
-    });
+function DraftEditorForm({ draft, onUpdated, onConfirmed }: DraftEditorProps) {
+  const { agentApi } = useAuth();
+  const request = useActionRequest(draft.draftId);
+  const [form, dispatch] = useReducer(reduceDraftForm, draft, createDraftForm);
+  const { fields, fieldErrors, formError, confirmOpen } = form;
+  const { productId, quantity, mode, maxAmountMinor, expiresAtLocal, delegateDid, description } = fields;
+  const saving = form.pending === "save";
+  const confirming = form.pending === "confirm";
+  const dirty = isDraftDirty(form);
+  const editField = (field: DraftFormField, value: string) => {
+    if (field === "mode") {
+      if (value === "RESOURCE_PREAUTHORIZED" || value === "BUYER_MANDATE") {
+        dispatch({ kind: "edit", field, value });
+      }
+      return;
+    }
+    dispatch({ kind: "edit", field, value });
   };
 
-  const productOptions = useMemo(() => {
-    const options: Array<{ value: string; label: string }> = KNOWN_PRODUCTS.map(
-      (pid) => ({
-        value: pid,
-        label: PRODUCT_LABELS[pid] ?? pid,
-      }),
-    );
-    if (
-      productId &&
-      !KNOWN_PRODUCTS.includes(productId as (typeof KNOWN_PRODUCTS)[number])
-    ) {
-      options.push({ value: productId, label: productId });
-    }
-    return options;
-  }, [productId]);
+  const productOptions = resolveCatalogProduct(productId)
+    ? PRODUCT_OPTIONS
+    : [...PRODUCT_OPTIONS, { value: productId, label: productId }];
 
   const descCount = countCodePoints(description);
   const descOverLimit = descCount > MAX_DRAFT_DESCRIPTION_CODEPOINTS;
   const descInvalid = descOverLimit || Boolean(fieldErrors.description);
   const parsedAmount = Number(maxAmountMinor);
-  const parsedQty = Number(quantity);
 
   const saveDisabledReason =
     saving || confirming
       ? null
       : descOverLimit
-        ? `任务说明超出 ${MAX_DRAFT_DESCRIPTION_CODEPOINTS} 个字符上限，请精简后再保存。`
+        ? `任务说明超出 ${MAX_DRAFT_DESCRIPTION_CODEPOINTS} 个字符上限, 请精简后再保存.`
         : !dirty
-          ? "当前草稿尚无未保存的修改。"
+          ? "当前草稿尚无未保存的修改."
           : null;
 
   const confirmDisabledReason =
     saving || confirming
       ? null
       : dirty
-        ? "请先保存草稿修改，再确认并启动派单。"
+        ? "请先保存草稿修改, 再确认并启动派单."
         : null;
+
+  const validateForm = () => {
+    const check = validateDraft({
+      productId,
+      quantity,
+      mode,
+      maxAmountMinor,
+      expiresAt: fromDatetimeLocalValue(expiresAtLocal),
+      delegateDid,
+      description,
+    });
+    if (!check.ok) dispatch({ kind: "invalid", errors: check.errors });
+    return check;
+  };
+
+  const handleRequestError = (error: unknown, signal: AbortSignal) => {
+    if (signal.aborted) return;
+    const formatted = formatApiError(error);
+    dispatch({
+      kind: "error",
+      error: formatted.sessionInvalidated || formatted.cancelled ? null : formatted,
+    });
+  };
 
   const handleSave = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    setFormError(null);
+    if (!dirty) return;
+    const check = validateForm();
+    if (!check.ok) return;
 
-    const nextErrors: DraftFieldErrors = {};
-    const descCheck = validateDraftDescription(description);
-    if (!descCheck.ok) {
-      nextErrors.description = descCheck.error;
-    }
-    if (!Number.isInteger(parsedQty) || parsedQty < 1) {
-      nextErrors.quantity = "采购数量须为大于等于 1 的整数。";
-    }
-    if (!Number.isInteger(parsedAmount) || parsedAmount < 1) {
-      nextErrors.maxAmountMinor = "单笔上限（分）须为大于等于 1 的整数。";
-    }
-    const expiresUnix = fromDatetimeLocalValue(expiresAtLocal);
-    if (!expiresUnix || expiresUnix <= 0) {
-      nextErrors.expiresAt = "请选择有效的截止时间。";
-    }
-    const trimmedDid = delegateDid.trim();
-    if (!trimmedDid.startsWith("did:web:") || trimmedDid.length <= 8) {
-      nextErrors.delegateDid = "受托者 DID 须为有效的 did:web: 标识。";
-    }
-
-    if (Object.keys(nextErrors).length > 0 || !descCheck.ok || !expiresUnix) {
-      setFieldErrors(nextErrors);
-      setFormError("请先修正表单中标出的无效参数后再保存。");
-      return;
-    }
-    setFieldErrors({});
-
-    setSaving(true);
+    const signal = request.begin();
+    if (!signal) return;
+    dispatch({ kind: "pending", action: "save" });
     try {
-      const updated = await agentApi.updateDraft(draft.draftId, {
-        version: draft.version,
-        productId: productId.trim(),
-        quantity: parsedQty,
-        mode,
-        maxAmountMinor: parsedAmount,
-        expiresAt: expiresUnix,
-        delegateDid: trimmedDid,
-        description: descCheck.value,
-      });
+      const updated = await agentApi.updateDraft(
+        draft.draftId,
+        { ...check.fields, version: draft.version },
+        signal,
+      );
+      if (signal.aborted) return;
+      dispatch({ kind: "saved", draft: updated });
       onUpdated(updated);
-      setDirty(false);
-      toast.success(`已保存草稿修改（版本 v${updated.version}）。`, {
-        duration: 3000,
-      });
-    } catch (err) {
-      const formatted = formatApiError(err);
-      setFormError(formatted.message);
-      toast.error("保存草稿失败", {
-        description: formatted.message,
-        duration: 6000,
-      });
+      notify.success(`已保存草稿修改 (版本 v${updated.version}).`);
+    } catch (error) {
+      handleRequestError(error, signal);
     } finally {
-      setSaving(false);
+      request.finish(signal);
     }
   };
 
+  const openConfirmation = () => {
+    if (!dirty && validateForm().ok) dispatch({ kind: "confirmation", open: true });
+  };
+
   const handleConfirm = async () => {
-    setConfirming(true);
+    if (dirty || !validateForm().ok) return;
+    const signal = request.begin();
+    if (!signal) return;
+    dispatch({ kind: "pending", action: "confirm" });
     try {
-      const run = await agentApi.confirmDraft(draft.draftId, draft.version);
-      setConfirmOpen(false);
-      toast.success(`已确认草稿 v${draft.version}，正式采购流程已启动。`, {
-        duration: 3000,
-      });
+      const run = await agentApi.confirmDraft(draft.draftId, draft.version, signal);
+      if (signal.aborted) return;
+      dispatch({ kind: "pending", action: null });
+      dispatch({ kind: "confirmation", open: false });
+      notify.success(`已确认草稿 v${draft.version}, 正式采购流程已启动.`);
       onConfirmed(run);
-    } catch (err) {
-      const formatted = formatApiError(err);
-      setFormError(formatted.message);
-      setConfirmOpen(false);
-      toast.error("确认派单失败", {
-        description: formatted.message,
-        duration: 6000,
-      });
+    } catch (error) {
+      handleRequestError(error, signal);
     } finally {
-      setConfirming(false);
+      request.finish(signal);
     }
   };
 
@@ -274,15 +232,17 @@ export function DraftEditor({
               <Select
                 items={productOptions}
                 value={productId}
-                onValueChange={(val) => {
-                  if (val) {
-                    setProductId(val);
-                    setDirty(true);
-                  }
+                onValueChange={(value) => {
+                  if (value) editField("productId", value);
                 }}
                 disabled={saving || confirming}
               >
-                <SelectTrigger id="draft-product" className="h-9 w-full rounded-lg">
+                <SelectTrigger
+                  id="draft-product"
+                  aria-invalid={Boolean(fieldErrors.productId)}
+                  aria-describedby={fieldErrors.productId ? "draft-product-error" : undefined}
+                  className="h-9 w-full rounded-lg"
+                >
                   <SelectValue placeholder="选择商品" />
                 </SelectTrigger>
                 <SelectContent>
@@ -293,46 +253,26 @@ export function DraftEditor({
                   ))}
                 </SelectContent>
               </Select>
-            </div>
-
-            <div className="space-y-1.5">
-              <Label htmlFor="draft-quantity" className="text-sm font-medium">
-                数量 <span className="text-destructive" aria-hidden="true">*</span>
-              </Label>
-              <Input
-                id="draft-quantity"
-                type="number"
-                inputMode="numeric"
-                min={1}
-                step={1}
-                required
-                aria-required="true"
-                aria-invalid={Boolean(fieldErrors.quantity)}
-                aria-describedby={
-                  fieldErrors.quantity ? "draft-quantity-error" : undefined
-                }
-                value={quantity}
-                onChange={(e) => {
-                  setQuantity(e.target.value);
-                  clearFieldError("quantity");
-                  setDirty(true);
-                }}
-                disabled={saving || confirming}
-                className={cn(
-                  "h-9 rounded-lg tabular-nums",
-                  fieldErrors.quantity && "border-destructive",
-                )}
-              />
-              {fieldErrors.quantity && (
-                <p
-                  id="draft-quantity-error"
-                  role="alert"
-                  className="text-xs text-destructive"
-                >
-                  {fieldErrors.quantity}
+              {fieldErrors.productId && (
+                <p id="draft-product-error" role="alert" className="text-xs text-destructive">
+                  {fieldErrors.productId}
                 </p>
               )}
             </div>
+
+            <DraftInputField
+              id="draft-quantity"
+              label="数量"
+              type="number"
+              inputMode="numeric"
+              min={1}
+              step={1}
+              value={quantity}
+              onChange={(event) => editField("quantity", event.target.value)}
+              disabled={saving || confirming}
+              className="tabular-nums"
+              issue={fieldErrors.quantity}
+            />
 
             <div className="space-y-1.5">
               <Label htmlFor="draft-mode" className="text-sm font-medium">
@@ -341,14 +281,8 @@ export function DraftEditor({
               <Select
                 items={MODE_OPTIONS}
                 value={mode}
-                onValueChange={(val) => {
-                  if (
-                    val === "RESOURCE_PREAUTHORIZED" ||
-                    val === "BUYER_MANDATE"
-                  ) {
-                    setMode(val);
-                    setDirty(true);
-                  }
+                onValueChange={(value) => {
+                  if (value) editField("mode", value);
                 }}
                 disabled={saving || confirming}
               >
@@ -365,136 +299,51 @@ export function DraftEditor({
               </Select>
             </div>
 
-            <div className="space-y-1.5">
-              <Label htmlFor="draft-amount" className="text-sm font-medium">
-                单笔上限（分）{" "}
-                <span className="text-destructive" aria-hidden="true">*</span>
-              </Label>
-              <Input
-                id="draft-amount"
-                type="number"
-                inputMode="numeric"
-                min={1}
-                step={1}
-                required
-                aria-required="true"
-                aria-invalid={Boolean(fieldErrors.maxAmountMinor)}
-                aria-describedby={
-                  fieldErrors.maxAmountMinor
-                    ? "draft-amount-error"
-                    : "draft-amount-hint"
-                }
-                value={maxAmountMinor}
-                onChange={(e) => {
-                  setMaxAmountMinor(e.target.value);
-                  clearFieldError("maxAmountMinor");
-                  setDirty(true);
-                }}
-                disabled={saving || confirming}
-                className={cn(
-                  "h-9 rounded-lg tabular-nums",
-                  fieldErrors.maxAmountMinor && "border-destructive",
-                )}
-              />
-              {fieldErrors.maxAmountMinor ? (
-                <p
-                  id="draft-amount-error"
-                  role="alert"
-                  className="text-xs text-destructive"
-                >
-                  {fieldErrors.maxAmountMinor}
-                </p>
-              ) : (
-                <p
-                  id="draft-amount-hint"
-                  className="text-xs tabular-nums text-muted-foreground"
-                >
-                  折合金额：
-                  {Number.isFinite(parsedAmount) && parsedAmount > 0
-                    ? formatMinorAmount(parsedAmount)
-                    : "—"}
-                </p>
-              )}
-            </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <Label htmlFor="draft-expires" className="text-sm font-medium">
-              委托截止时间（本地时间）{" "}
-              <span className="text-destructive" aria-hidden="true">*</span>
-            </Label>
-            <Input
-              id="draft-expires"
-              type="datetime-local"
+            <DraftInputField
+              id="draft-amount"
+              label="单笔上限 (分)"
+              type="number"
+              inputMode="numeric"
+              min={1}
               step={1}
-              required
-              aria-required="true"
-              aria-invalid={Boolean(fieldErrors.expiresAt)}
-              aria-describedby={
-                fieldErrors.expiresAt ? "draft-expires-error" : undefined
-              }
-              value={expiresAtLocal}
-              onChange={(e) => {
-                setExpiresAtLocal(e.target.value);
-                clearFieldError("expiresAt");
-                setDirty(true);
-              }}
+              value={maxAmountMinor}
+              onChange={(event) => editField("maxAmountMinor", event.target.value)}
               disabled={saving || confirming}
-              className={cn(
-                "h-9 rounded-lg tabular-nums",
-                fieldErrors.expiresAt && "border-destructive",
-              )}
+              className="tabular-nums"
+              issue={fieldErrors.maxAmountMinor}
+              hint={
+                <>折合金额: {Number.isFinite(parsedAmount) && parsedAmount > 0
+                  ? formatMinorAmount(parsedAmount)
+                  : EMPTY_PLACEHOLDER}</>
+              }
             />
-            {fieldErrors.expiresAt && (
-              <p
-                id="draft-expires-error"
-                role="alert"
-                className="text-xs text-destructive"
-              >
-                {fieldErrors.expiresAt}
-              </p>
-            )}
           </div>
 
-          <div className="space-y-1.5">
-            <Label htmlFor="draft-delegate" className="text-sm font-medium">
-              受托者 DID{" "}
-              <span className="text-destructive" aria-hidden="true">*</span>
-            </Label>
-            <Input
-              id="draft-delegate"
-              type="text"
-              autoComplete="off"
-              spellCheck={false}
-              autoCapitalize="none"
-              required
-              aria-required="true"
-              aria-invalid={Boolean(fieldErrors.delegateDid)}
-              aria-describedby={
-                fieldErrors.delegateDid ? "draft-delegate-error" : undefined
-              }
-              value={delegateDid}
-              onChange={(e) => {
-                setDelegateDid(e.target.value);
-                clearFieldError("delegateDid");
-                setDirty(true);
-              }}
-              disabled={saving || confirming}
-              className={cn(
-                "h-9 rounded-lg font-mono text-xs",
-                fieldErrors.delegateDid && "border-destructive",
-              )}
-            />
-            {fieldErrors.delegateDid && (
-              <p
-                id="draft-delegate-error"
-                role="alert"
-                className="text-xs text-destructive"
-              >
-                {fieldErrors.delegateDid}
-              </p>
-            )}
-          </div>
+          <DraftInputField
+            id="draft-expires"
+            label="委托截止时间 (本地时间)"
+            type="datetime-local"
+            step={1}
+            value={expiresAtLocal}
+            onChange={(event) => editField("expiresAtLocal", event.target.value)}
+            disabled={saving || confirming}
+            className="tabular-nums"
+            issue={fieldErrors.expiresAt}
+          />
+
+          <DraftInputField
+            id="draft-delegate"
+            label="受托者 DID"
+            type="text"
+            autoComplete="off"
+            spellCheck={false}
+            autoCapitalize="none"
+            value={delegateDid}
+            onChange={(event) => editField("delegateDid", event.target.value)}
+            disabled={saving || confirming}
+            className="font-mono text-xs"
+            issue={fieldErrors.delegateDid}
+          />
 
           <div className="space-y-1.5">
             <div className="flex items-center justify-between gap-2">
@@ -519,11 +368,7 @@ export function DraftEditor({
               aria-invalid={descInvalid}
               aria-describedby="draft-description-hint"
               value={description}
-              onChange={(e) => {
-                setDescription(e.target.value);
-                clearFieldError("description");
-                setDirty(true);
-              }}
+              onChange={(event) => editField("description", event.target.value)}
               disabled={saving || confirming}
               className={cn(
                 "rounded-lg text-sm leading-6",
@@ -546,12 +391,13 @@ export function DraftEditor({
           </div>
 
           {formError && (
-            <div
-              role="alert"
-              className="rounded-lg border border-destructive bg-muted px-3 py-2 text-xs text-destructive"
-            >
-              {formError}
-            </div>
+            <ErrorState
+              title="无法提交采购草稿"
+              message={formError.message}
+              code={formError.code}
+              requestId={formError.requestId}
+              decisionId={formError.decisionId}
+            />
           )}
 
           <div className="flex flex-wrap items-center justify-end gap-2 pt-2">
@@ -575,7 +421,7 @@ export function DraftEditor({
               <Button
                 type="button"
                 disabled={dirty || saving || confirming}
-                onClick={() => setConfirmOpen(true)}
+                onClick={openConfirmation}
                 className="h-9 gap-1.5 rounded-lg"
               >
                 <CheckCircle2
@@ -592,14 +438,59 @@ export function DraftEditor({
 
       <ConfirmDialog
         open={confirmOpen}
-        onOpenChange={setConfirmOpen}
+        onOpenChange={(open) => dispatch({ kind: "confirmation", open })}
         title={`确认草稿 v${draft.version} 并启动采购？`}
-        description={`将以「${MODE_LABELS[draft.mode]}」模式采购 ${draft.quantity} 件 ${draft.productId}，单笔上限 ${formatMinorAmount(draft.maxAmountMinor)}，截止时间 ${formatUnixSeconds(draft.expiresAt)}。确认后将登记链上任务并签发委托。`}
+        description={`将以"${MODE_LABELS[draft.mode]}"模式采购 ${draft.quantity} 件 ${resolveProductLabel(draft.productId)}, 单笔上限 ${formatMinorAmount(draft.maxAmountMinor)}, 截止时间 ${formatUnixSeconds(draft.expiresAt)}.确认后将登记链上任务并签发委托.`}
         confirmLabel="启动采购派单"
         cancelLabel="返回核对"
         loading={confirming}
         onConfirm={handleConfirm}
       />
     </Card>
+  );
+}
+
+type DraftInputFieldProps = ComponentProps<typeof Input> & {
+  id: string;
+  label: string;
+  issue?: string;
+  hint?: ReactNode;
+};
+
+function DraftInputField({
+  id,
+  label,
+  issue,
+  hint,
+  className,
+  ...inputProps
+}: DraftInputFieldProps) {
+  const description = issue ?? hint;
+  const descriptionId = description ? `${id}-${issue ? "error" : "hint"}` : undefined;
+
+  return (
+    <div className="space-y-1.5">
+      <Label htmlFor={id} className="text-sm font-medium">
+        {label} <span className="text-destructive" aria-hidden="true">*</span>
+      </Label>
+      <Input
+        {...inputProps}
+        id={id}
+        required
+        aria-required="true"
+        aria-invalid={Boolean(issue)}
+        aria-describedby={descriptionId}
+        className={cn("h-9 rounded-lg", className, issue && "border-destructive")}
+      />
+      {description && (
+        <p
+          id={descriptionId}
+          role={issue ? "alert" : undefined}
+          className={cn("text-xs tabular-nums", issue ? "text-destructive" : "text-muted-foreground")}
+        >
+          {description}
+        </p>
+      )}
+    </div>
   );
 }

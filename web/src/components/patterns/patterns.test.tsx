@@ -1,6 +1,5 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import type { DelegationEvidence, Run } from "@/api/types";
 import { DataTable, type DataTableColumn } from "@/components/patterns/DataTable";
 import { DisabledReasonTooltip } from "@/components/patterns/DisabledReasonTooltip";
 import { EmptyState } from "@/components/patterns/EmptyState";
@@ -22,8 +21,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { resolveEffectiveCeilingMinor } from "@/features/evidence/RunEvidencePanel";
-import { shouldPollRun } from "@/pages/RunDetailPage";
 
 interface SampleRow {
   id: string;
@@ -180,18 +177,10 @@ describe("Pattern state matrix rendering", () => {
   });
 
   it("renders StatusBadge with both icon and semantic label (never color-only)", () => {
-    for (const [status, expectedLabel] of [
-      ["DECIDED", "已定案"],
-      ["GATEWAY_DENIED", "网关拒绝"],
-      ["OUTCOME_UNKNOWN", "业务结果未知"],
-      ["SUSPENDED", "已暂停"],
-      ["PENDING", "待确认"],
-    ] as const) {
-      const html = renderToStaticMarkup(<StatusBadge status={status} />);
-      expect(html).toContain("<svg");
-      expect(html).toContain('aria-hidden="true"');
-      expect(html).toContain(expectedLabel);
-    }
+    const html = renderToStaticMarkup(<StatusBadge label="已定案" tone="success" />);
+    expect(html).toContain("<svg");
+    expect(html).toContain('aria-hidden="true"');
+    expect(html).toContain("已定案");
   });
 
   it("renders em-dash placeholder instead of 0 for empty StatCard values", () => {
@@ -218,96 +207,5 @@ describe("Pattern state matrix rendering", () => {
     expect(html).toContain("focus-visible:ring-2");
     expect(html).toContain("focus-visible:ring-ring");
     expect(html).toContain("focus-visible:ring-offset-2");
-  });
-});
-
-describe("Evidence ceiling resolution and run polling rules", () => {
-  const makeGrant = (
-    overrides: Partial<DelegationEvidence> & { grantId: string; rootId: string },
-  ): DelegationEvidence => ({
-    mode: "RESOURCE_PREAUTHORIZED",
-    issuerDid: "did:web:c.example:org",
-    granteeDid: "did:web:a.example:user:u",
-    status: "ACTIVE",
-    revision: 1,
-    remainingDepth: 2,
-    nbf: 1700000000,
-    exp: 1700003600,
-    ...overrides,
-  });
-
-  it("prioritizes G2 -> G1 -> confirmed task limit -> G0 when resolving quote ceiling", () => {
-    const g0 = makeGrant({ grantId: "g0", rootId: "g0", maxAmountMinor: 500000 });
-    const g1 = makeGrant({
-      grantId: "g1",
-      parentId: "g0",
-      rootId: "g0",
-      maxAmountMinor: 100000,
-      remainingDepth: 1,
-    });
-    const g2 = makeGrant({
-      grantId: "g2",
-      parentId: "g1",
-      rootId: "g0",
-      maxAmountMinor: 85000,
-      remainingDepth: 0,
-    });
-
-    // When G2 is not yet issued, must NOT fall back from missing G2 straight to looser G0.
-    expect(resolveEffectiveCeilingMinor([g0, g1], 100000)).toBe(100000);
-    expect(resolveEffectiveCeilingMinor([g0], 100000)).toBe(100000);
-    // When G2 exists, G2 is the tightest execution bound.
-    expect(resolveEffectiveCeilingMinor([g0, g1, g2], 100000)).toBe(85000);
-    // Only fall back to G0 when neither G2, G1, nor taskMaxAmountMinor is available.
-    expect(resolveEffectiveCeilingMinor([g0], undefined)).toBe(500000);
-    expect(resolveEffectiveCeilingMinor([], undefined)).toBeUndefined();
-  });
-
-  it("polls runs only while non-terminal or while a ledger step is still pending", () => {
-    const baseRun: Run = {
-      runId: "run-1",
-      taskId: "task-1",
-      draftId: "draft-1",
-      stage: "EXECUTE",
-      status: "DECIDED",
-      confirmedAt: 1700000000,
-      task: {
-        draftId: "draft-1",
-        version: 1,
-        productId: "urn:grad:product:P1",
-        quantity: 1,
-        mode: "RESOURCE_PREAUTHORIZED",
-        maxAmountMinor: 100000,
-        expiresAt: 1700003600,
-        delegateDid: "did:web:a.example:agent:a1",
-        description: "采购 P1",
-      },
-      steps: [{ stage: "REGISTER_TASK", status: "CONFIRMED", at: 1700000001 }],
-      traces: [],
-    };
-
-    expect(shouldPollRun(null, false)).toBe(false);
-    expect(shouldPollRun(baseRun, true)).toBe(false);
-    expect(shouldPollRun(baseRun, false)).toBe(false);
-    expect(shouldPollRun({ ...baseRun, status: "PENDING" }, false)).toBe(true);
-    expect(shouldPollRun({ ...baseRun, status: "OUTCOME_UNKNOWN" }, false)).toBe(
-      true,
-    );
-    expect(
-      shouldPollRun({ ...baseRun, status: "OUTCOME_UNKNOWN" }, true),
-    ).toBe(false);
-    expect(
-      shouldPollRun(
-        {
-          ...baseRun,
-          status: "DECIDED",
-          steps: [
-            ...baseRun.steps,
-            { stage: "SuspendGrant", status: "PENDING", at: 1700000010 },
-          ],
-        },
-        false,
-      ),
-    ).toBe(true);
   });
 });

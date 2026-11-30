@@ -1,17 +1,15 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useState, type FormEvent } from "react";
+import { useLocation, useNavigate, useParams } from "react-router-dom";
 import {
   Bot,
   FileText,
   Loader2,
   MessageSquarePlus,
+  RefreshCw,
   Send,
   User,
 } from "lucide-react";
-import { toast } from "sonner";
-import { agentApi } from "@/api/agent";
-import { formatApiError } from "@/api/http";
-import type { Draft, Run } from "@/api/types";
+import type { Run } from "@/api/types";
 import { DisabledReasonTooltip } from "@/components/patterns/DisabledReasonTooltip";
 import { EmptyState } from "@/components/patterns/EmptyState";
 import { ErrorState } from "@/components/patterns/ErrorState";
@@ -27,13 +25,18 @@ import {
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Textarea } from "@/components/ui/textarea";
-import { DraftEditor } from "@/features/procurement/DraftEditor";
 import {
   MAX_CHAT_MESSAGE_CODEPOINTS,
   countCodePoints,
-  formatInteger,
   validateChatMessage,
-} from "@/lib/format";
+} from "@/domain/validation";
+import { useAuth } from "@/features/auth/useAuth";
+import { DraftEditor } from "@/features/procurement/DraftEditor";
+import { useActionRequest } from "@/hooks/useActionRequest";
+import { useAsyncResource } from "@/hooks/useAsyncResource";
+import { formatApiError, type FormattedApiError } from "@/lib/api-error";
+import { formatInteger } from "@/lib/format";
+import { notify } from "@/lib/notify";
 import { cn } from "@/lib/utils";
 
 interface ChatTurn {
@@ -43,53 +46,43 @@ interface ChatTurn {
 }
 
 const EXAMPLE_PROMPTS = [
-  "使用 RP 供应商预授权模式采购 1 件 P1，单笔上限 1000 元，委托 A1 在 1 小时内执行。",
-  "使用 BM 采购权威授权模式采购 1 件 P2，单笔上限 1000 元，委托 A1 在 1 小时内执行。",
+  "使用 RP 供应商预授权模式采购 1 件 P1, 单笔上限 1000 元, 委托 A1 在 1 小时内执行.",
+  "使用 BM 采购权威授权模式采购 1 件 P2, 单笔上限 1000 元, 委托 A1 在 1 小时内执行.",
 ];
 
 export function ChatPage() {
-  const { draftId: routeDraftId } = useParams<{ draftId?: string }>();
+  const { draftId } = useParams<{ draftId?: string }>();
+  const location = useLocation();
   const navigate = useNavigate();
+  const { agentApi } = useAuth();
+  const request = useActionRequest(location.key);
+  const draftResource = useAsyncResource(
+    draftId ? `${draftId}:${location.key}` : null,
+    (signal) => {
+      if (!draftId) throw new Error("Missing draft ID");
+      return agentApi.getDraft(draftId, signal);
+    },
+  );
+  const { data: draft, error } = draftResource;
+  const draftError = error?.sessionInvalidated || error?.cancelled ? null : error;
 
-  const [messages, setMessages] = useState<ChatTurn[]>([]);
-  const [inputText, setInputText] = useState("");
-  const [sending, setSending] = useState(false);
-  const [inputError, setInputError] = useState<string | null>(null);
-
-  const [draft, setDraft] = useState<Draft | null>(null);
-  const [draftLoading, setDraftLoading] = useState(false);
-  const [draftError, setDraftError] = useState<{
-    message: string;
-    code?: string;
-    requestId?: string;
+  const [conversation, setConversation] = useState<{
+    draftId: string;
+    turns: ChatTurn[];
   } | null>(null);
-
-  const loadDraft = useCallback(async (id: string) => {
-    setDraftLoading(true);
-    setDraftError(null);
-    try {
-      const loaded = await agentApi.getDraft(id);
-      setDraft(loaded);
-    } catch (err) {
-      setDraft(null);
-      setDraftError(formatApiError(err));
-    } finally {
-      setDraftLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    if (!routeDraftId) {
-      setDraft(null);
-      setDraftError(null);
-      setDraftLoading(false);
-      return;
-    }
-    if (draft?.draftId === routeDraftId) {
-      return;
-    }
-    void loadDraft(routeDraftId);
-  }, [routeDraftId, draft?.draftId, loadDraft]);
+  const messages = conversation && conversation.draftId === draftId ? conversation.turns : [];
+  const [inputText, setInputText] = useState("");
+  const [pendingSend, setPendingSend] = useState<{
+    locationKey: string;
+    signal: AbortSignal;
+  } | null>(null);
+  const sending = pendingSend?.locationKey === location.key && !pendingSend.signal.aborted;
+  const [inputError, setInputError] = useState<string | null>(null);
+  const [sendError, setSendError] = useState<{
+    locationKey: string;
+    error: FormattedApiError;
+  } | null>(null);
+  const visibleSendError = sendError?.locationKey === location.key ? sendError.error : null;
 
   const codePointCount = countCodePoints(inputText);
   const overLimit = codePointCount > MAX_CHAT_MESSAGE_CODEPOINTS;
@@ -99,55 +92,58 @@ export function ChatPage() {
     const check = validateChatMessage(inputText);
     if (!check.ok) {
       setInputError(check.error);
+      setSendError(null);
       return;
     }
 
-    setSending(true);
+    const signal = request.begin();
+    if (!signal) return;
+    setPendingSend({ locationKey: location.key, signal });
     setInputError(null);
+    setSendError(null);
     try {
-      const payload = routeDraftId
-        ? { message: check.value, draftId: routeDraftId }
-        : { message: check.value };
-      const result = await agentApi.sendChat(payload);
-      setMessages((prev) => [
-        ...prev,
-        { id: crypto.randomUUID(), author: "BUYER", text: check.value },
-        { id: crypto.randomUUID(), author: "A1", text: result.reply },
-      ]);
+      const reply = await agentApi.sendChat({ message: check.value, draftId }, signal);
+      if (signal.aborted) return;
+      setConversation({
+        draftId: reply.draft.draftId,
+        turns: [
+          ...messages,
+          { id: crypto.randomUUID(), author: "BUYER", text: check.value },
+          { id: crypto.randomUUID(), author: "A1", text: reply.reply },
+        ],
+      });
       setInputText("");
-      setDraft(result.draft);
-      setDraftError(null);
-      if (result.draft.draftId !== routeDraftId) {
-        navigate(`/chat/${encodeURIComponent(result.draft.draftId)}`, {
-          replace: false,
-        });
+      if (reply.draft.draftId === draftId) {
+        draftResource.replace(reply.draft);
+      } else {
+        navigate(`/chat/${encodeURIComponent(reply.draft.draftId)}`);
       }
-      toast.success(`A1 已更新草稿 v${result.draft.version}。`, {
-        duration: 3000,
-      });
-    } catch (err) {
-      const formatted = formatApiError(err);
-      setInputError(formatted.message);
-      toast.error("发送采购需求失败", {
-        description: formatted.message,
-        duration: 6000,
-      });
+      notify.success(`A1 已更新草稿 v${reply.draft.version}.`);
+    } catch (error) {
+      if (signal.aborted) return;
+      const formatted = formatApiError(error);
+      if (!formatted.sessionInvalidated && !formatted.cancelled) {
+        setSendError({ locationKey: location.key, error: formatted });
+      }
     } finally {
-      setSending(false);
+      request.finish(signal);
+      if (!signal.aborted) setPendingSend(null);
     }
   };
 
   const handleNewChat = () => {
-    setMessages([]);
-    setDraft(null);
-    setDraftError(null);
+    request.cancel();
+    setPendingSend(null);
+    setConversation(null);
     setInputText("");
     setInputError(null);
+    setSendError(null);
     navigate("/chat");
   };
 
   const handleConfirmed = (run: Run) => {
-    setMessages([]);
+    request.cancel();
+    setConversation(null);
     navigate(`/runs/${encodeURIComponent(run.runId)}`);
   };
 
@@ -157,22 +153,40 @@ export function ChatPage() {
         title="采购对话"
         description="向 A1 采购智能体描述商品、数量、预算上限与授权模式，核对结构化草稿版本后启动正式派单。"
         actions={
-          (routeDraftId || messages.length > 0) && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={handleNewChat}
-              className="h-9 gap-1.5 rounded-lg"
-            >
-              <MessageSquarePlus
-                className="size-4"
-                strokeWidth={2}
-                aria-hidden="true"
-              />
-              <span>新建对话</span>
-            </Button>
-          )
+          <>
+            {draft && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                disabled={draftResource.refreshing || sending}
+                onClick={draftResource.refresh}
+                className="h-9 gap-1.5 rounded-lg"
+              >
+                <RefreshCw
+                  className={cn("size-4", draftResource.refreshing && "animate-spin")}
+                  aria-hidden="true"
+                />
+                <span>{draftResource.refreshing ? "正在刷新草稿..." : "刷新草稿"}</span>
+              </Button>
+            )}
+            {(draftId || messages.length > 0) && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={handleNewChat}
+                className="h-9 gap-1.5 rounded-lg"
+              >
+                <MessageSquarePlus
+                  className="size-4"
+                  strokeWidth={2}
+                  aria-hidden="true"
+                />
+                <span>新建对话</span>
+              </Button>
+            )}
+          </>
         }
       />
 
@@ -206,6 +220,7 @@ export function ChatPage() {
                           onClick={() => {
                             setInputText(sample);
                             setInputError(null);
+                            setSendError(null);
                           }}
                           className="rounded-lg border border-border bg-card px-3 py-2 text-left text-xs leading-5 text-foreground transition-colors duration-150 hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
                         >
@@ -282,7 +297,8 @@ export function ChatPage() {
                     value={inputText}
                     onChange={(e) => {
                       setInputText(e.target.value);
-                      if (inputError) setInputError(null);
+                      setInputError(null);
+                      setSendError(null);
                     }}
                     disabled={sending}
                     placeholder="请说明商品（P1 或 P2）、数量、授权模式（RP 或 BM）、单笔预算上限与执行期限"
@@ -307,6 +323,16 @@ export function ChatPage() {
                         : "按 Unicode 码点计数，最多 4,000 个字符。")}
                   </p>
                 </div>
+
+                {visibleSendError && (
+                  <ErrorState
+                    title="发送采购需求失败"
+                    message={visibleSendError.message}
+                    code={visibleSendError.code}
+                    requestId={visibleSendError.requestId}
+                    decisionId={visibleSendError.decisionId}
+                  />
+                )}
 
                 <DisabledReasonTooltip
                   reason={
@@ -335,7 +361,7 @@ export function ChatPage() {
         </div>
 
         <div className="lg:col-span-6">
-          {draftLoading ? (
+          {draftResource.loading ? (
             <Card>
               <CardHeader>
                 <Skeleton className="h-5 w-36" />
@@ -350,32 +376,37 @@ export function ChatPage() {
                 <Skeleton className="h-24 w-full" />
               </CardContent>
             </Card>
-          ) : draftError ? (
-            <ErrorState
-              title="无法加载采购草稿"
-              message={draftError.message}
-              code={draftError.code}
-              requestId={draftError.requestId}
-              onRetry={
-                routeDraftId ? () => void loadDraft(routeDraftId) : undefined
-              }
-            />
-          ) : draft ? (
-            <DraftEditor
-              draft={draft}
-              onUpdated={(updated) => setDraft(updated)}
-              onConfirmed={handleConfirmed}
-            />
           ) : (
-            <Card>
-              <CardContent className="p-0">
-                <EmptyState
-                  icon={<FileText className="size-5" strokeWidth={2} />}
-                  title="还没有采购草稿"
-                  description="在左侧输入采购需求并发送给 A1，系统将在此生成可编辑与版本确认的结构化草稿。"
+            <div className="space-y-4">
+              {draftError && (
+                <ErrorState
+                  title="无法加载采购草稿"
+                  message={draftError.message}
+                  code={draftError.code}
+                  requestId={draftError.requestId}
+                  decisionId={draftError.decisionId}
+                  onRetry={draftResource.refresh}
                 />
-              </CardContent>
-            </Card>
+              )}
+              {draft && (
+                <DraftEditor
+                  draft={draft}
+                  onUpdated={draftResource.replace}
+                  onConfirmed={handleConfirmed}
+                />
+              )}
+              {!draft && !draftError && (
+                <Card>
+                  <CardContent className="p-0">
+                    <EmptyState
+                      icon={<FileText className="size-5" strokeWidth={2} />}
+                      title="还没有采购草稿"
+                      description="在左侧输入采购需求并发送给 A1, 系统将在此生成可编辑与版本确认的结构化草稿."
+                    />
+                  </CardContent>
+                </Card>
+              )}
+            </div>
           )}
         </div>
       </div>

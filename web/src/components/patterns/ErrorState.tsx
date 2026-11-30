@@ -1,5 +1,6 @@
 import { AlertCircle, RefreshCw } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { formatErrorReferences } from "@/lib/api-error";
 import { cn } from "@/lib/utils";
 
 export interface ErrorStateProps {
@@ -7,6 +8,7 @@ export interface ErrorStateProps {
   message: string;
   code?: string;
   requestId?: string;
+  decisionId?: string;
   onRetry?: () => void;
   retrying?: boolean;
   className?: string;
@@ -17,10 +19,12 @@ export function ErrorState({
   message,
   code,
   requestId,
+  decisionId,
   onRetry,
   retrying = false,
   className,
 }: ErrorStateProps) {
+  const references = formatErrorReferences({ code, requestId, decisionId });
   return (
     <div
       role="alert"
@@ -39,12 +43,8 @@ export function ErrorState({
         <div className="min-w-0 space-y-1">
           <h2 className="text-base font-semibold text-foreground">{title}</h2>
           <p className="text-sm leading-6 text-muted-foreground">{message}</p>
-          {(code || requestId) && (
-            <p className="break-all font-mono text-xs text-muted-foreground">
-              {[code ? `错误码: ${code}` : null, requestId ? `请求 ID: ${requestId}` : null]
-                .filter(Boolean)
-                .join(" · ")}
-            </p>
+          {references && (
+            <p className="break-all font-mono text-xs text-muted-foreground">{references}</p>
           )}
         </div>
       </div>

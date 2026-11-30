@@ -1,5 +1,7 @@
 package gatewaymodel
 
+import "grad/protocol"
+
 // ChallengeObservation exposes challenge lineage and consumption without its nonce.
 type ChallengeObservation struct {
 	ChallengeID string  `json:"challengeId"`
@@ -42,4 +44,19 @@ type TrustedContext struct {
 	ObservedAt     int64  `json:"observedAt"`
 	RiskLevel      string `json:"riskLevel"`
 	AccessDeadline int64  `json:"accessDeadline"`
+}
+
+// CommittedOrder adds the order's creation decision to its public payload.
+type CommittedOrder struct {
+	protocol.OrderPayload
+	CreationDecisionID string `json:"creationDecisionId"`
+}
+
+// TaskObservation is a consistent view of a task's committed gateway records.
+type TaskObservation struct {
+	Decisions    []DecisionRecord
+	Challenges   []ChallengeObservation
+	Quotes       []protocol.QuotePayload
+	Orders       []CommittedOrder
+	BusinessKeys []BusinessKeyObservation
 }

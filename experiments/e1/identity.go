@@ -1,6 +1,7 @@
-package main
+package e1
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -10,13 +11,12 @@ import (
 
 	domgw "grad/platform/core/domain/gateway"
 	"grad/platform/core/ledger/provision"
-	apigw "grad/platform/service/api/gateway"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
 
-func (e *e1Trial) bootstrap() error {
-	check, err := e.refresh(e.ctx, e.f.RPG2.ID)
+func (e *e1Trial) bootstrap(ctx context.Context) error {
+	check, err := e.refresh(ctx, e.fixtures.RPG2.ID)
 	if err != nil {
 		return err
 	}
@@ -24,7 +24,7 @@ func (e *e1Trial) bootstrap() error {
 	if err := json.Unmarshal(check.Records[registry.BootstrapKey], &actual); err != nil {
 		return err
 	}
-	if actual != e.d.Bootstrap || check.DeploymentID != e.d.DeploymentID {
+	if actual != e.deployment.Bootstrap || check.DeploymentID != e.deployment.DeploymentID {
 		return fmt.Errorf("applied bootstrap differs from the fixed deployment manifest")
 	}
 	domains := map[string]any{}
@@ -33,7 +33,7 @@ func (e *e1Trial) bootstrap() error {
 		if op == nil || op.Commit == nil || op.Commit.Code != "VALID" {
 			return fmt.Errorf("missing valid bootstrap commit for %s", id)
 		}
-		beforeRaw, err := e.rawAt("domain", id, op.Commit.Number)
+		beforeRaw, err := e.rawAt(ctx, "domain", id, op.Commit.Number)
 		if err != nil {
 			return err
 		}
@@ -41,28 +41,28 @@ func (e *e1Trial) bootstrap() error {
 		if err := json.Unmarshal(beforeRaw, &before); err != nil {
 			return err
 		}
-		after, err := currentRecord[registry.Domain](e, "domain", id)
+		after, err := currentRecord[registry.Domain](ctx, e, "domain", id)
 		if err != nil {
 			return err
 		}
 		if before.Status != registry.Pending || after.Status != registry.Active || after.Certification == "" ||
-			(id == "A" && after.PurchasingAuthority != e.f.Identities["PA"].ID) {
+			(id == "A" && after.PurchasingAuthority != e.fixtures.Identities["PA"].ID) {
 			return fmt.Errorf("incorrect pending or active state for %s", id)
 		}
 		domains[id] = map[string]any{"pending": before, "active": after, "pendingBlock": op.Commit.Number}
 	}
-	return e.save("F01", map[string]any{"root": actual.Root, "domains": domains, "checkpoint": check.Point, "manifest": e.d.Raw})
+	return e.save("F01", map[string]any{"root": actual.Root, "domains": domains, "checkpoint": check.Point, "manifest": e.deployment.Raw})
 }
 
-func (e *e1Trial) checkLinkedAccountIsolation() error {
+func (e *e1Trial) checkLinkedAccountIsolation(ctx context.Context) error {
 	mode := e.modes[0]
-	account := e.f.Identities["U-in-B"]
-	key, err := provision.LoadECPrivateKeyPEM(e.inst.PrivatePath("app", "U-in-B.key.pem"))
+	account := e.fixtures.Identities["U-in-B"]
+	key, err := provision.LoadECPrivateKeyPEM(e.instance.PrivatePath("app", "U-in-B.key.pem"))
 	if err != nil {
 		return err
 	}
 	read := func(parts ...string) (string, error) {
-		raw, err := os.ReadFile(e.inst.RegistryPath(parts...))
+		raw, err := os.ReadFile(e.instance.RegistryPath(parts...))
 		return string(raw), err
 	}
 	pres, err := read("credentials", "U-in-B.sdjwt")
@@ -83,52 +83,53 @@ func (e *e1Trial) checkLinkedAccountIsolation() error {
 		if err != nil {
 			return err
 		}
-		paths = append(paths, protocol.TrustPathEntry{Issuer: e.f.Domains[id].Issuers[0].ID, DomainCertification: jws})
+		paths = append(paths, protocol.TrustPathEntry{Issuer: e.fixtures.Domains[id].Issuers[0].ID, DomainCertification: jws})
 	}
 	req := protocol.AccessRequest{
-		SchemaVersion: registry.Schema, DeploymentID: e.d.DeploymentID, Actor: account.ID, PrincipalDomain: "A",
-		AuthorizationMode: registry.RP, TaskID: mode.task.ID, Audience: "https://c.local", Resource: registry.ResourceQuotes,
+		SchemaVersion: registry.Schema, DeploymentID: e.deployment.DeploymentID, Actor: account.ID, PrincipalDomain: "A",
+		AuthorizationMode: registry.RP, TaskID: mode.task.ID, Audience: domgw.DefaultAudience, Resource: registry.ResourceQuotes,
 		Action: registry.ActionQuoteRead, SupplierID: domgw.DefaultSupplierID, ProductID: domgw.DefaultProductID,
 		Quantity: 1, Currency: domgw.DefaultCurrency, IdempotencyKey: "e1-linked-account",
 	}
-	if _, err := e.ensureTaskContextNormal(e.server.Handler(), mode.task.ID, time.Now().Unix()); err != nil {
+	if _, err := e.ensureTaskContextNormal(ctx, mode.task.ID, time.Now().Unix()); err != nil {
 		return err
 	}
-	handler := e.observe(mode, e.server.Handler())
-	pkg, _, err := e.buildLeafExecutePackage(handler, req, e.f.ProcurementTaskSpec, key, account.KeyID, pres,
-		[]protocol.AncestorCredential{{CredentialID: mode.g0.IssuerCredential, Presentation: service}}, []string{grant}, paths, time.Now().Unix())
+	handler := e.gatewayServer.Handler()
+	pkg, _, err := e.buildLeafExecutePackage(ctx, mode, handler, req, e.fixtures.ProcurementTaskSpec, key, account.KeyID, pres,
+		[]protocol.AncestorCredential{{CredentialID: mode.rootGrant.IssuerCredential, Presentation: service}}, []string{grant}, paths, time.Now().Unix())
 	if err != nil {
 		return err
 	}
-	resp := gatewayPostExecute(handler, pkg)
-	var denied apigw.ErrorBody
-	_ = json.Unmarshal(resp.Body.Bytes(), &denied)
-	if err := e.save("F02-isolation", map[string]any{"actor": account.ID, "status": resp.Code, "code": denied.Code}); err != nil {
+	status, code, _, err := e.executePackage(ctx, mode, handler, pkg)
+	if err != nil {
 		return err
 	}
-	if resp.Code != http.StatusUnauthorized || denied.Code != protocol.ErrCodeHolderMismatch {
-		return fmt.Errorf("linked identity exercised another account's path: HTTP %d %s", resp.Code, denied.Code)
+	if err := e.save("F02-isolation", map[string]any{"actor": account.ID, "status": status, "code": code}); err != nil {
+		return err
+	}
+	if status != http.StatusUnauthorized || code != protocol.ErrCodeHolderMismatch {
+		return fmt.Errorf("linked identity exercised another account's path: HTTP %d %s", status, code)
 	}
 	return nil
 }
 
-func (e *e1Trial) trust() error {
-	root := e.d.Bootstrap.Root
+func (e *e1Trial) trust(ctx context.Context) error {
+	root := e.deployment.Bootstrap.Root
 	rootPub, err := protocol.ParseAppPublicKey(root.PublicKey)
 	if err != nil {
 		return err
 	}
 	evidence := map[string]any{}
 	for _, name := range []string{"A", "B", "C"} {
-		domain, err := currentRecord[registry.Domain](e, "domain", name)
+		domain, err := currentRecord[registry.Domain](ctx, e, "domain", name)
 		if err != nil {
 			return err
 		}
-		anchor, err := currentRecord[registry.Certification](e, "certification", domain.Certification)
+		anchor, err := currentRecord[registry.Certification](ctx, e, "certification", domain.Certification)
 		if err != nil {
 			return err
 		}
-		raw, err := os.ReadFile(e.inst.RegistryPath("certifications", name+".jws"))
+		raw, err := os.ReadFile(e.instance.RegistryPath("certifications", name+".jws"))
 		if err != nil {
 			return err
 		}
@@ -150,12 +151,12 @@ func (e *e1Trial) trust() error {
 		evidence[name] = map[string]any{"certification": anchor, "verifiedJWS": string(raw)}
 	}
 	for _, role := range []string{"PA", "U", "A1", "B1", "C"} {
-		if err := e.verifyIdentityCredential(role, e.f.Identities[role]); err != nil {
+		if err := e.verifyIdentityCredential(ctx, role, e.fixtures.Identities[role]); err != nil {
 			return err
 		}
 	}
-	ia := e.f.Domains["A"].Issuers[0]
-	_, _, _, purposeErr := e.resolver.ResolveDID(e.ctx, ia.ID, protocol.DIDResolutionExpectation{
+	ia := e.fixtures.Domains["A"].Issuers[0]
+	_, _, _, purposeErr := e.resolver.ResolveDID(ctx, ia.ID, protocol.DIDResolutionExpectation{
 		ExpectedDigest: ia.DocumentDigest, ExpectedKeyID: ia.KeyID, ExpectedKeyVersion: ia.KeyVersion,
 		ExpectedPublicKeyHex: ia.PublicKey, RequiredPurpose: protocol.KeyPurposeAuthentication,
 	})
@@ -166,27 +167,27 @@ func (e *e1Trial) trust() error {
 	return e.save("F04", evidence)
 }
 
-func (e *e1Trial) verifyIdentityCredential(role string, id registry.Identity) error {
-	anchor, err := currentRecord[registry.Credential](e, "credential", e.f.Credentials[role].ID)
+func (e *e1Trial) verifyIdentityCredential(ctx context.Context, role string, id registry.Identity) error {
+	anchor, err := currentRecord[registry.Credential](ctx, e, "credential", e.fixtures.Credentials[role].ID)
 	if err != nil {
 		return err
 	}
-	issuer, err := currentRecord[registry.Identity](e, "identity", anchor.Issuer)
+	issuer, err := currentRecord[registry.Identity](ctx, e, "identity", anchor.Issuer)
 	if err != nil {
 		return err
 	}
-	raw, err := os.ReadFile(e.inst.RegistryPath("credentials", role+".sdjwt"))
+	raw, err := os.ReadFile(e.instance.RegistryPath("credentials", role+".sdjwt"))
 	if err != nil {
 		return err
 	}
-	_, pub, _, err := e.resolver.ResolveDID(e.ctx, issuer.ID, protocol.DIDResolutionExpectation{
+	_, pub, _, err := e.resolver.ResolveDID(ctx, issuer.ID, protocol.DIDResolutionExpectation{
 		ExpectedDigest: issuer.DocumentDigest, ExpectedKeyID: issuer.KeyID,
 		ExpectedKeyVersion: issuer.KeyVersion, ExpectedPublicKeyHex: issuer.PublicKey, RequiredPurpose: protocol.KeyPurposeAssertionMethod,
 	})
 	if err != nil {
 		return err
 	}
-	_, _, _, err = e.resolver.ResolveDID(e.ctx, id.ID, protocol.DIDResolutionExpectation{
+	_, _, _, err = e.resolver.ResolveDID(ctx, id.ID, protocol.DIDResolutionExpectation{
 		ExpectedDigest: id.DocumentDigest, ExpectedKeyID: id.KeyID,
 		ExpectedKeyVersion: id.KeyVersion, ExpectedPublicKeyHex: id.PublicKey, RequiredPurpose: protocol.KeyPurposeAuthentication,
 	})
@@ -201,11 +202,11 @@ func (e *e1Trial) verifyIdentityCredential(role string, id registry.Identity) er
 	if role == "C" {
 		expectedRole = "supplier-service"
 	}
-	domain, err := currentRecord[registry.Domain](e, "domain", id.Domain)
+	domain, err := currentRecord[registry.Domain](ctx, e, "domain", id.Domain)
 	if err != nil {
 		return err
 	}
-	cert, err := currentRecord[registry.Certification](e, "certification", domain.Certification)
+	cert, err := currentRecord[registry.Certification](ctx, e, "certification", domain.Certification)
 	if err != nil {
 		return err
 	}

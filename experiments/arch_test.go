@@ -11,10 +11,16 @@ import (
 	"testing"
 )
 
-const (
-	platformInternalPrefix = "grad/platform/internal"
-	chaincodeModulePrefix  = "grad/chaincode"
-)
+var forbiddenExperimentImports = []struct {
+	prefix string
+	reason string
+}{
+	{"grad/platform/internal", "platform internal package"},
+	{"grad/chaincode", "chaincode package"},
+	{"github.com/jackc/pgx/v5", "PostgreSQL driver"},
+	{"github.com/hyperledger/fabric-protos-go-apiv2", "Fabric wire types"},
+	{"google.golang.org/protobuf", "Protobuf runtime"},
+}
 
 type expFileSpec struct {
 	RelPath string
@@ -28,11 +34,10 @@ func hasImportPrefix(imp, prefix string) bool {
 func checkExperimentsFileBoundary(f expFileSpec) []string {
 	var violations []string
 	for _, imp := range f.Imports {
-		if hasImportPrefix(imp, platformInternalPrefix) {
-			violations = append(violations, f.RelPath+": experiments must not import platform internal package "+imp)
-		}
-		if hasImportPrefix(imp, chaincodeModulePrefix) {
-			violations = append(violations, f.RelPath+": experiments must not import chaincode package "+imp)
+		for _, rule := range forbiddenExperimentImports {
+			if hasImportPrefix(imp, rule.prefix) {
+				violations = append(violations, f.RelPath+": experiments must not import "+rule.reason+" "+imp)
+			}
 		}
 	}
 	return violations
@@ -132,6 +137,37 @@ func TestExperimentsImportRulesEngine(t *testing.T) {
 				Imports: []string{"grad/chaincode/registry"},
 			},
 			wantError: true,
+		},
+		{
+			name: "database driver root and subpackages are rejected",
+			spec: expFileSpec{
+				RelPath: "baseline/driver.go",
+				Imports: []string{"github.com/jackc/pgx/v5", "github.com/jackc/pgx/v5/pgxpool"},
+			},
+			wantError: true,
+		},
+		{
+			name: "Fabric Protobuf types are rejected",
+			spec: expFileSpec{
+				RelPath: "e1/evidence.go",
+				Imports: []string{"github.com/hyperledger/fabric-protos-go-apiv2/common"},
+			},
+			wantError: true,
+		},
+		{
+			name: "Protobuf runtime is rejected even in tests",
+			spec: expFileSpec{
+				RelPath: "e1/evidence_test.go",
+				Imports: []string{"google.golang.org/protobuf/proto"},
+			},
+			wantError: true,
+		},
+		{
+			name: "public ledger observation and similar package names are allowed",
+			spec: expFileSpec{
+				RelPath: "e1/evidence.go",
+				Imports: []string{"grad/platform/core/ledger/fabric", "google.golang.org/protobuf-example"},
+			},
 		},
 	}
 

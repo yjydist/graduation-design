@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"grad/platform/core/ledger/fabric"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
@@ -91,7 +90,7 @@ func (r *baselineRun) checkRegistryReadback(ctx context.Context, expected *proto
 	readback := &baselineRegistryReadback{}
 	r.evidence.Manifest["registry_readback"] = readback
 
-	centralSnap, err := r.c0.ReadRegistry(ctx)
+	centralSnap, err := r.centralState.ReadRegistry(ctx)
 	if err != nil {
 		return fmt.Errorf("read C0 registry: %w", err)
 	}
@@ -111,7 +110,7 @@ func (r *baselineRun) checkRegistryReadback(ctx context.Context, expected *proto
 		kind, id, _ := strings.Cut(key, "/")
 		ledgerKeys[n] = registry.Key(kind, id)
 	}
-	applied, err := fabric.ReadAppliedRegistry(ctx, r.db, r.d, ledgerKeys)
+	applied, err := r.readFabricRegistry(ctx, ledgerKeys)
 	if err != nil {
 		return fmt.Errorf("read Fabric registry: %w", err)
 	}

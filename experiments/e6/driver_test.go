@@ -1,7 +1,9 @@
-package main
+package e6
 
 import (
+	"context"
 	"encoding/csv"
+	"errors"
 	"flag"
 	"os"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"grad/experiments/harness"
 	domgw "grad/platform/core/domain/gateway"
 	"grad/platform/core/ledger"
 	"grad/platform/core/ledger/fabric"
@@ -21,9 +24,9 @@ import (
 func TestRegisterAndValidateE6Flags(t *testing.T) {
 	t.Parallel()
 
-	var cfg e6Config
+	var cfg Config
 	fs := flag.NewFlagSet("e6-driver", flag.ContinueOnError)
-	registerE6Flags(fs, &cfg)
+	RegisterFlags(fs, &cfg)
 
 	err := fs.Parse([]string{
 		"-revision", "deadbeef",
@@ -41,42 +44,42 @@ func TestRegisterAndValidateE6Flags(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	modeShort, authMode, configName, err := validateE6Config(cfg)
+	selection, err := cfg.Validate()
 	require.NoError(t, err)
-	assert.Equal(t, "BM", modeShort)
-	assert.Equal(t, registry.BM, authMode)
-	assert.Equal(t, "B1", configName)
-	assert.Equal(t, 42, cfg.seed)
+	assert.Equal(t, "BM", selection.Mode)
+	assert.Equal(t, registry.BM, selection.AuthorizationMode)
+	assert.Equal(t, "B1", selection.Configuration)
+	assert.Equal(t, 42, cfg.Seed)
 
 	// Invalid mode
 	bad := cfg
-	bad.mode = "INVALID"
-	_, _, _, err = validateE6Config(bad)
+	bad.Mode = "INVALID"
+	_, err = bad.Validate()
 	require.Error(t, err)
 
 	// Invalid configuration
 	bad = cfg
-	bad.configuration = "B9"
-	_, _, _, err = validateE6Config(bad)
+	bad.Configuration = "B9"
+	_, err = bad.Validate()
 	require.Error(t, err)
 
 	// Invalid instances count
 	bad = cfg
-	bad.instances = 3
-	_, _, _, err = validateE6Config(bad)
+	bad.Instances = 3
+	_, err = bad.Validate()
 	require.Error(t, err)
 
 	// probeLifetime < probeInterval
 	bad = cfg
-	bad.probeInterval = 5 * time.Second
-	bad.probeLifetime = 2 * time.Second
-	_, _, _, err = validateE6Config(bad)
+	bad.ProbeInterval = 5 * time.Second
+	bad.ProbeLifetime = 2 * time.Second
+	_, err = bad.Validate()
 	require.Error(t, err)
 
 	// Missing dir/out
 	bad = cfg
-	bad.out = ""
-	_, _, _, err = validateE6Config(bad)
+	bad.OutputDir = ""
+	_, err = bad.Validate()
 	require.Error(t, err)
 }
 
@@ -166,15 +169,15 @@ func TestWriteRevocationsAndRequestsCSVSchema(t *testing.T) {
 	tr1.recordAdopt(fabric.AdoptEvent{BlockNumber: 20, AdoptedAt: baseTime.Add(90 * time.Millisecond)}, 20)
 	tr2 := &instanceTracker{id: "gw-2", probeRole: "probe2", timings: map[string]domgw.DecisionTiming{}}
 
-	cfg := e6Config{
-		configuration:  "B0",
-		probeInterval:  time.Second,
-		probeLifetime:  5 * time.Second,
-		detectInterval: 20 * time.Millisecond,
-	}
+	cfg := Config{Sampling: Sampling{
+		Configuration:  "B0",
+		ProbeInterval:  time.Second,
+		ProbeLifetime:  5 * time.Second,
+		DetectInterval: 20 * time.Millisecond,
+	}}
 
 	revPath := filepath.Join(outDir, "revocations.csv")
-	require.NoError(t, writeRevocationsCSV(revPath, "run-e6-1", registry.RP, cfg, rev, &tApply, []*instanceTracker{tr1, tr2}, 1000))
+	require.NoError(t, harness.WriteCSV(revPath, buildRevocationCSVRows("run-e6-1", registry.RP, cfg, rev, &tApply, []*instanceTracker{tr1, tr2}, 1000)))
 
 	revRaw, err := os.ReadFile(revPath)
 	require.NoError(t, err)
@@ -232,7 +235,7 @@ func TestWriteRevocationsAndRequestsCSVSchema(t *testing.T) {
 	}
 
 	reqPath := filepath.Join(outDir, "requests.csv")
-	require.NoError(t, writeRequestsCSV(reqPath, "run-e6-1", registry.RP, "B0", 1000, records))
+	require.NoError(t, harness.WriteCSV(reqPath, buildRequestCSVRows("run-e6-1", registry.RP, "B0", 1000, records)))
 
 	reqRaw, err := os.ReadFile(reqPath)
 	require.NoError(t, err)
@@ -259,10 +262,26 @@ func TestWriteRevocationsAndRequestsCSVSchema(t *testing.T) {
 	assert.Equal(t, "null", reqRows[2][19])
 	assert.Equal(t, "missed_probe_slot", reqRows[2][35])
 
-	acct := accountProbeRecords(records)
-	assert.Equal(t, 2, acct["planned"])
-	assert.Equal(t, 1, acct["started"])
-	assert.Equal(t, 1, acct["completed"])
-	assert.Equal(t, 1, acct["allowed"])
-	assert.Equal(t, 1, acct["missed"])
+	acct := accountProbeRows(buildRequestCSVRows("run-e6-1", registry.RP, "B0", 1000, records))
+	assert.Equal(t, 2, acct.Planned)
+	assert.Equal(t, 1, acct.Started)
+	assert.Equal(t, 1, acct.Completed)
+	assert.Equal(t, 1, acct.Allowed)
+	assert.Equal(t, 1, acct.Missed)
+}
+
+type failingDecisionObserver struct {
+	domgw.Observer
+	err error
+}
+
+func (observer failingDecisionObserver) ListDecisions(context.Context, string) ([]domgw.DecisionRecord, error) {
+	return nil, observer.err
+}
+
+func TestEnrichProbeRecordsReturnsDecisionReadError(t *testing.T) {
+	cause := errors.New("projection temporarily unavailable")
+	records := []probeSlotRecord{{DecisionID: "decision-from-http"}}
+	err := enrichProbeRecords(t.Context(), failingDecisionObserver{err: cause}, fabric.View{}, "task", "grant", records)
+	require.ErrorIs(t, err, cause)
 }

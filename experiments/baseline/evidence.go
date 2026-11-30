@@ -3,7 +3,6 @@ package baseline
 import (
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -18,89 +17,32 @@ const (
 	OrderColumns = "run_id,configuration,case_id,task_id,quote_id,idempotency_key,challenge_id,challenge_consumed,decision_id,decision_outcome,decision_code,quote_amount_minor,order_rows_before,order_rows_after,order_key_rows,order_key_status,order_id,creation_decision_id,order_status,verdict,failure_reason"
 )
 
-type nullString struct {
-	Value string
-	Valid bool
-}
+type (
+	nullString = harness.Nullable[string]
+	nullInt64  = harness.Nullable[int64]
+	nullBool   = harness.Nullable[bool]
+	nullTime   = harness.Nullable[time.Time]
+)
 
-func someString(v string) nullString { return nullString{Value: v, Valid: true} }
+var (
+	someString = harness.Some[string]
+	someInt64  = harness.Some[int64]
+	someBool   = harness.Some[bool]
+)
 
-func (n nullString) MarshalCSV() ([]byte, error) {
-	if !n.Valid {
-		return []byte("null"), nil
-	}
-	return []byte(n.Value), nil
-}
-
-func (n nullString) ptr() *string {
-	if !n.Valid {
-		return nil
-	}
-	v := n.Value
-	return &v
-}
-
-type nullInt64 struct {
-	Value int64
-	Valid bool
-}
-
-func someInt64(v int64) nullInt64 { return nullInt64{Value: v, Valid: true} }
-
-func (n nullInt64) MarshalCSV() ([]byte, error) {
-	if !n.Valid {
-		return []byte("null"), nil
-	}
-	return strconv.AppendInt(nil, n.Value, 10), nil
-}
-
-func (n nullInt64) ptr() *int64 {
-	if !n.Valid {
-		return nil
-	}
-	v := n.Value
-	return &v
-}
-
-func (n nullInt64) intPtr() *int {
-	if !n.Valid {
-		return nil
-	}
-	v := int(n.Value)
-	return &v
-}
-
-type nullBool struct {
-	Value bool
-	Valid bool
-}
-
-func someBool(v bool) nullBool { return nullBool{Value: v, Valid: true} }
-
-func (n nullBool) MarshalCSV() ([]byte, error) {
-	if !n.Valid {
-		return []byte("null"), nil
-	}
-	return strconv.AppendBool(nil, n.Value), nil
-}
-
-type nullTime struct {
-	Value time.Time
-	Valid bool
-}
-
-func someTime(v time.Time) nullTime {
-	if v.IsZero() {
+func someTime(value time.Time) nullTime {
+	if value.IsZero() {
 		return nullTime{}
 	}
-	return nullTime{Value: v.UTC(), Valid: true}
+	return harness.Some(value.UTC())
 }
 
-func (n nullTime) MarshalCSV() ([]byte, error) {
-	if !n.Valid || n.Value.IsZero() {
-		return []byte("null"), nil
+func intPointer(cell nullInt64) *int {
+	if !cell.Valid {
+		return nil
 	}
-	return []byte(n.Value.UTC().Format(time.RFC3339Nano)), nil
+	value := int(cell.Value)
+	return &value
 }
 
 // RequestRow encodes one whitelisted public row in requests.csv.
@@ -380,31 +322,30 @@ func (e *Evidence) Save() error {
 // Account tallies planned, started, dropped, completed, timeout, and outcome counts
 // so every planned action remains explainable even on failure.
 func (e *Evidence) Account() RequestAccountingSummary {
-	a := RequestAccountingSummary{Planned: len(e.Requests)}
+	var accounting harness.RequestAccounting
 	for _, row := range e.Requests {
+		latency := time.Duration(-1)
+		if row.StartedAt.Valid && row.FinishedAt.Valid {
+			latency = row.FinishedAt.Value.Sub(row.StartedAt.Value)
+		}
+		outcome := harness.OutcomeError
 		switch row.Disposition {
 		case "dropped":
-			a.Dropped++
+			outcome = harness.OutcomeDropped
 		case "timeout":
-			a.Started++
-			a.Timeout++
+			outcome = harness.OutcomeTimeout
 		case "allowed":
-			a.Started++
-			a.Completed++
-			a.Allowed++
+			outcome = harness.OutcomeAllow
 		case "denied":
-			a.Started++
-			a.Completed++
-			a.Denied++
-		case "error":
-			a.Started++
-			a.Completed++
-			a.Error++
-		default:
-			a.Started++
-			a.Completed++
-			a.Error++
+			outcome = harness.OutcomeDeny
 		}
+		accounting.Record(outcome, latency)
 	}
-	return a
+	counts := accounting.Snapshot()
+	return RequestAccountingSummary{
+		Planned: counts.Total, Started: counts.Total - counts.Dropped,
+		Completed: counts.Allow + counts.Deny + counts.Error,
+		Allowed:   counts.Allow, Denied: counts.Deny, Error: counts.Error,
+		Dropped: counts.Dropped, Timeout: counts.Timeout,
+	}
 }

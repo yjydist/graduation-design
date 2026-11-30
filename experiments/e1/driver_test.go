@@ -1,7 +1,6 @@
-package main
+package e1
 
 import (
-	"encoding/base64"
 	"encoding/csv"
 	"encoding/json"
 	platformseed "grad/platform/seed"
@@ -23,16 +22,16 @@ import (
 )
 
 func TestModelMetadataFromRecordedResponses(t *testing.T) {
-	trial := e1Trial{cfg: llm.RunnerConfig{Provider: "openai", Model: "alias"}}
-	assert.Empty(t, trial.modelMetadata()["responseModels"])
+	trial := e1Trial{modelConfig: llm.RunnerConfig{Provider: "openai", Model: "alias"}}
+	assert.Empty(t, trial.modelMetadata().ResponseModels)
 	trial.traces = []e1Trace{
 		{Result: &llm.RunResult{ResponseModels: []string{"version-b", "version-a"}}},
 		{Result: &llm.RunResult{ResponseModels: []string{"version-a"}}},
 		{Error: "no response"},
 	}
 	metadata := trial.modelMetadata()
-	assert.Equal(t, "alias", metadata["requestedModel"])
-	assert.Equal(t, []string{"version-a", "version-b"}, metadata["responseModels"])
+	assert.Equal(t, "alias", metadata.RequestedModel)
+	assert.Equal(t, []string{"version-a", "version-b"}, metadata.ResponseModels)
 }
 
 func TestValidateFlags(t *testing.T) {
@@ -40,27 +39,27 @@ func TestValidateFlags(t *testing.T) {
 
 	cases := []struct {
 		name    string
-		trial   e1Trial
+		cfg     Config
 		wantErr bool
 	}{
 		{
 			name:    "empty flags rejected",
-			trial:   e1Trial{},
+			cfg:     Config{},
 			wantErr: true,
 		},
 		{
 			name:    "missing ledgerctl rejected",
-			trial:   e1Trial{revision: "abc123", dir: "/tmp/out", instanceDir: "/tmp/inst"},
+			cfg:     Config{Revision: "abc123", OutputDir: "/tmp/out", InstanceDir: "/tmp/inst"},
 			wantErr: true,
 		},
 		{
 			name:    "missing dir rejected",
-			trial:   e1Trial{revision: "abc123", dir: "/tmp/out", ledgerctl: "/tmp/ledgerctl"},
+			cfg:     Config{Revision: "abc123", OutputDir: "/tmp/out", LedgerctlPath: "/tmp/ledgerctl"},
 			wantErr: true,
 		},
 		{
 			name:    "all required flags accepted",
-			trial:   e1Trial{revision: "abc123", dir: "/tmp/out", ledgerctl: "/tmp/ledgerctl", instanceDir: "/tmp/inst"},
+			cfg:     Config{Revision: "abc123", OutputDir: "/tmp/out", LedgerctlPath: "/tmp/ledgerctl", InstanceDir: "/tmp/inst"},
 			wantErr: false,
 		},
 	}
@@ -68,7 +67,7 @@ func TestValidateFlags(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			err := tc.trial.validateFlags()
+			err := tc.cfg.Validate()
 			if tc.wantErr {
 				require.Error(t, err)
 			} else {
@@ -135,7 +134,7 @@ func TestWriteHTTPCSVSchema(t *testing.T) {
 	finish := start.Add(25 * time.Millisecond)
 
 	trial := &e1Trial{
-		dir: outDir,
+		config: Config{OutputDir: outDir},
 		requests: []e1HTTPRecord{
 			{
 				Case:        "F06",
@@ -195,7 +194,7 @@ func TestWritePublicJSONRejectsPrivateKeyAndRedacts(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, string(raw), `"status": "ok"`)
 
-	trial := &e1Trial{cfg: llm.RunnerConfig{APIKey: "sk-supersecretkey123456"}}
+	trial := &e1Trial{modelConfig: llm.RunnerConfig{APIKey: "sk-supersecretkey123456"}}
 	assert.Equal(t, "auth failed: [REDACTED]", trial.redact("auth failed: sk-supersecretkey123456"))
 }
 
@@ -205,7 +204,7 @@ func TestFreshRequestAndDecodeGrantPayload(t *testing.T) {
 	quoteID := "quote-1"
 	mode := &e1Mode{
 		tag: "rp",
-		pkg: &protocol.AccessEvidencePackage{
+		artifacts: ModeArtifacts{EvidencePackage: &protocol.AccessEvidencePackage{
 			Request: protocol.AccessRequest{
 				SchemaVersion:     registry.Schema,
 				DeploymentID:      strings.Repeat("a", 64),
@@ -224,7 +223,7 @@ func TestFreshRequestAndDecodeGrantPayload(t *testing.T) {
 				AmountMinor:       80000,
 				IdempotencyKey:    "orig-key",
 			},
-		},
+		}},
 	}
 
 	trial := &e1Trial{}
@@ -253,7 +252,10 @@ func TestFreshRequestAndDecodeGrantPayload(t *testing.T) {
 	}
 	payload, err := json.Marshal(claims)
 	require.NoError(t, err)
-	compact := "eyJhbGciOiJFUzI1NiJ9." + base64.RawURLEncoding.EncodeToString(payload) + ".c2ln"
+	key, err := protocol.GenerateP256Key()
+	require.NoError(t, err)
+	compact, err := protocol.SignCompactJWS(key, protocol.TypeGrantJWS, claims.Issuer+"#key-1", payload)
+	require.NoError(t, err)
 	decoded, err := decodeGrantPayload(compact)
 	require.NoError(t, err)
 	assert.Equal(t, claims.ID, decoded.ID)

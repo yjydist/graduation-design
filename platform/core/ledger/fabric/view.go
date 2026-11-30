@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"strings"
 	"sync"
 	"time"
 
@@ -787,9 +788,47 @@ func (i *Instance) SyncCommittedRegistry(ctx context.Context, db *pgxpool.Pool, 
 
 // ReadAppliedRegistry returns the requested ledger records and their checkpoint in one REPEATABLE READ transaction.
 func ReadAppliedRegistry(ctx context.Context, db *pgxpool.Pool, d *Deployment, keys []string) (*ledger.RegistryReadback, error) {
+	view := View{DB: db, Deployment: d}
+	return view.readAppliedRegistry(ctx, func(reader fabricSQLReader, head Point) (map[string]json.RawMessage, error) {
+		records := make(map[string]json.RawMessage, len(keys))
+		for _, key := range keys {
+			raw, err := reader.ReadRecord(key)
+			if errors.Is(err, ledger.ErrRecordNotFound) {
+				return nil, registry.NewErrorWithAliases(
+					protocol.ErrCodeStateUnavailable, fmt.Sprintf("missing dependency %s at block %d", key, head.Number),
+					registry.ErrCodeMissingDependency,
+				)
+			}
+			if err != nil {
+				return nil, registry.WrapError(protocol.ErrCodeStateUnavailable, fmt.Sprintf("read %s", key), err)
+			}
+			records[key] = raw
+		}
+		return records, nil
+	})
+}
+
+// ReadAppliedRegistryKind returns the current records of kind and their common checkpoint.
+func (v View) ReadAppliedRegistryKind(ctx context.Context, kind string) (*ledger.RegistryReadback, error) {
+	if kind == "" || strings.Contains(kind, "/") {
+		return nil, registry.NewError(protocol.ErrCodeInvalidSchema, "registry record kind must be a single prefix")
+	}
+	return v.readAppliedRegistry(ctx, func(reader fabricSQLReader, _ Point) (map[string]json.RawMessage, error) {
+		values, err := reader.ListPrefix(kind + "/")
+		if err != nil {
+			return nil, err
+		}
+		records := make(map[string]json.RawMessage, len(values))
+		for key, raw := range values {
+			records[key] = raw
+		}
+		return records, nil
+	})
+}
+
+func (v View) readAppliedRegistry(ctx context.Context, read func(fabricSQLReader, Point) (map[string]json.RawMessage, error)) (*ledger.RegistryReadback, error) {
 	var out *ledger.RegistryReadback
-	err := dao.RunRepeatableReadTx(ctx, db, func(tx dao.Tx) error {
-		v := View{DB: db, Deployment: d}
+	err := dao.RunRepeatableReadTx(ctx, v.DB, func(tx dao.Tx) error {
 		head, err := v.Head(ctx, tx, false)
 		if err != nil {
 			return registry.WrapError(protocol.ErrCodeStateUnavailable, "query fabric_head", err)
@@ -797,29 +836,14 @@ func ReadAppliedRegistry(ctx context.Context, db *pgxpool.Pool, d *Deployment, k
 		if head == nil {
 			return registry.WrapError(protocol.ErrCodeStateUnavailable, "fabric_head missing", ledger.ErrUnavailable)
 		}
-		reader := fabricSQLReader{
-			ctx:          ctx,
-			tx:           tx,
-			deploymentID: d.DeploymentID,
-		}
-		boot, _, err := readVerifiedBootstrap(reader, d.Bootstrap, d.BootstrapDigest)
+		reader := fabricSQLReader{ctx: ctx, tx: tx, deploymentID: v.Deployment.DeploymentID}
+		boot, _, err := readVerifiedBootstrap(reader, v.Deployment.Bootstrap, v.Deployment.BootstrapDigest)
 		if err != nil {
 			return err
 		}
-		records := make(map[string]json.RawMessage, len(keys))
-		for _, key := range keys {
-			raw, err := reader.ReadRecord(key)
-			if errors.Is(err, ledger.ErrRecordNotFound) {
-				return registry.NewErrorWithAliases(
-					protocol.ErrCodeStateUnavailable,
-					fmt.Sprintf("missing dependency %s at block %d", key, head.Number),
-					registry.ErrCodeMissingDependency,
-				)
-			}
-			if err != nil {
-				return registry.WrapError(protocol.ErrCodeStateUnavailable, fmt.Sprintf("read %s", key), err)
-			}
-			records[key] = json.RawMessage(raw)
+		records, err := read(reader, *head)
+		if err != nil {
+			return err
 		}
 		out = &ledger.RegistryReadback{Number: head.Number, Hash: head.Hash, Root: boot.Root, Records: records}
 		return nil

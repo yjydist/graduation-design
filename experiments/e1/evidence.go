@@ -1,4 +1,4 @@
-package main
+package e1
 
 import (
 	"bytes"
@@ -31,43 +31,40 @@ func writePublicFile(path string, b []byte) error {
 }
 
 func (e *e1Trial) finish() (err error) {
-	if e.did != nil {
-		err = errors.Join(err, e.did.Close())
+	if e.didServer != nil {
+		err = errors.Join(err, e.didServer.Close())
 	}
 	err = errors.Join(err, e.writeHTTP(), e.save("llm-traces", e.traces))
-	if e.db == nil {
+	if e.database == nil {
 		return err
 	}
-	defer e.db.Close()
+	defer e.database.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	if e.sp != nil {
+	if e.stateProvider != nil {
 		err = errors.Join(err, e.exportBlocks(ctx))
 	}
-	if e.server != nil {
-		for _, item := range []struct{ name, table, expression string }{
-			{"quotes", "quotes", "to_jsonb(x)"}, {"orders", "orders", "to_jsonb(x)"}, {"decisions", "decisions", "to_jsonb(x)"},
-			{"challenges", "challenges", "to_jsonb(x)-'nonce'"}, {"business-keys", "business_keys", "to_jsonb(x)"},
-		} {
-			var raw json.RawMessage
-			query := "SELECT COALESCE(jsonb_agg(" + item.expression + " ORDER BY to_jsonb(x)), '[]'::jsonb) FROM " + item.table + " x WHERE deployment_id=$1"
-			if readErr := e.db.QueryRow(ctx, query, e.d.DeploymentID).Scan(&raw); readErr != nil {
-				err = errors.Join(err, readErr)
-				continue
-			}
-			err = errors.Join(err, e.save("db-"+item.name, raw))
+	if e.gatewayService != nil {
+		observation, readErr := e.gatewayService.Observations().ReadTask(ctx, "")
+		if readErr != nil {
+			err = errors.Join(err, fmt.Errorf("read committed gateway observations: %w", readErr))
+		} else {
+			err = errors.Join(err,
+				e.save("db-quotes", observation.Quotes), e.save("db-orders", observation.Orders),
+				e.save("db-decisions", observation.Decisions), e.save("db-challenges", observation.Challenges),
+				e.save("db-business-keys", observation.BusinessKeys))
 		}
 	}
 	return errors.Join(err, e.copyRunMaterials())
 }
 
 func (e *e1Trial) copyRunMaterials() error {
-	if e.inst == nil {
+	if e.instance == nil {
 		return nil
 	}
-	top := filepath.Join(e.dir, "materials")
+	top := filepath.Join(e.config.OutputDir, "materials")
 	for _, name := range []string{"network.env", "genesis.pb", "configtx.yaml", "cryptogen.yaml", "orderer-a.json", "orderer-b.json", "orderer-c.json", "orderer-d.json"} {
-		raw, err := os.ReadFile(filepath.Join(e.inst.Dir(), name))
+		raw, err := os.ReadFile(filepath.Join(e.instance.Dir(), name))
 		if err != nil {
 			return err
 		}
@@ -76,7 +73,7 @@ func (e *e1Trial) copyRunMaterials() error {
 		}
 	}
 	for _, name := range []string{"deployment.json", "approval.json", "bootstrap.json", "definition.json", "initialization.json", "fixtures.json", "context-manifest.json", "vc-v2.context.json"} {
-		raw, err := os.ReadFile(e.inst.RegistryPath(name))
+		raw, err := os.ReadFile(e.instance.RegistryPath(name))
 		if err != nil {
 			return err
 		}
@@ -85,7 +82,7 @@ func (e *e1Trial) copyRunMaterials() error {
 		}
 	}
 	for _, name := range []string{"did", "certifications", "grants", "ca"} {
-		root := e.inst.RegistryPath(name)
+		root := e.instance.RegistryPath(name)
 		err := filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
 			if err != nil {
 				return err
@@ -112,7 +109,7 @@ func (e *e1Trial) copyRunMaterials() error {
 	}
 	// Export only SHA-256 digests for SD-JWT credentials so full disclosures stay out of public evidence.
 	credDigests := map[string]string{}
-	credRoot := e.inst.RegistryPath("credentials")
+	credRoot := e.instance.RegistryPath("credentials")
 	if err := filepath.WalkDir(credRoot, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil || entry.IsDir() {
 			return err
@@ -134,13 +131,13 @@ func (e *e1Trial) copyRunMaterials() error {
 }
 
 func (e *e1Trial) exportBlocks(ctx context.Context) (err error) {
-	index, err := os.Create(filepath.Join(e.dir, "blocks.jsonl"))
+	index, err := os.Create(filepath.Join(e.config.OutputDir, "blocks.jsonl"))
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, index.Close()) }()
 	enc := json.NewEncoder(index)
-	view := fabric.View{DB: e.db, Deployment: e.dep}
+	view := fabric.View{DB: e.database, Deployment: e.fabricDeployment}
 	for applied, err := range view.ListAppliedBlocks(ctx, 0) {
 		if err != nil {
 			return err
@@ -151,10 +148,10 @@ func (e *e1Trial) exportBlocks(ctx context.Context) (err error) {
 			return fmt.Errorf("block %d transactions: %w", block.Number, err)
 		}
 		path := fmt.Sprintf("blocks/%06d.pb", block.Number)
-		if err := writePublicFile(filepath.Join(e.dir, path), applied.Raw); err != nil {
+		if err := writePublicFile(filepath.Join(e.config.OutputDir, path), applied.Raw); err != nil {
 			return err
 		}
-		if err := enc.Encode(map[string]any{"point": block.Point, "parentHash": block.Parent, "raw": path, "transactions": txs}); err != nil {
+		if err := enc.Encode(blockEvidence{Point: block.Point, ParentHash: block.Parent, Raw: path, Transactions: txs}); err != nil {
 			return err
 		}
 	}

@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -33,10 +32,10 @@ func newBaselineTestRun(t *testing.T) *baselineRun {
 	e, err := NewEvidence(baselineTestEvidenceDir(t), "test", in)
 	require.NoError(t, err)
 	return &baselineRun{
-		inputs:   in,
-		evidence: e,
-		d:        &fabric.Deployment{DeploymentID: "test"},
-		options:  Options{RequestTimeout: time.Nanosecond, Timeout: time.Minute},
+		inputs:     in,
+		evidence:   e,
+		deployment: &fabric.Deployment{DeploymentID: "test"},
+		options:    Options{RequestTimeout: time.Nanosecond, Timeout: time.Minute},
 	}
 }
 
@@ -288,6 +287,14 @@ func TestBaselineClaimsIsolatedInstanceThroughAlias(t *testing.T) {
 	assert.Equal(t, "first\n", string(marker))
 }
 
+type failingTaskObserver struct {
+	domgw.Observer
+}
+
+func (failingTaskObserver) ReadTask(context.Context, string) (domgw.TaskObservation, error) {
+	return domgw.TaskObservation{}, errors.New("task observation unavailable")
+}
+
 func TestBaselineManagedFailuresRetainPlan(t *testing.T) {
 	t.Run("preparation", func(t *testing.T) {
 		opts := Options{
@@ -332,11 +339,9 @@ func TestBaselineManagedFailuresRetainPlan(t *testing.T) {
 	})
 	t.Run("primary-query", func(t *testing.T) {
 		r := newBaselineTestRun(t)
-		pool, err := pgxpool.New(t.Context(), "postgres://invalid.invalid/unused")
-		require.NoError(t, err)
-		pool.Close()
+		observer := failingTaskObserver{}
 		row, check := &r.evidence.Requests[1], &r.evidence.Orders[0]
-		r.checkOrder(t.Context(), pool, r.inputs.Cases[0], row, check, 0, "quote")
+		r.checkOrder(t.Context(), observer, r.inputs.Cases[0], row, check, 0, "quote")
 		assert.Equal(t, "FAIL", check.Verdict)
 		assert.False(t, check.OrderRowsAfter.Valid)
 		assert.False(t, check.OrderKeyRows.Valid)
@@ -351,7 +356,7 @@ func TestBaselineQuoteExecuteFailureRetainsResponse(t *testing.T) {
 	r := newBaselineTestRun(t)
 	r.options.RequestTimeout = time.Second
 	quote, order, check := &r.evidence.Requests[0], &r.evidence.Requests[1], &r.evidence.Orders[0]
-	handler := r.observe(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	handler := harness.GatewayObserver(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		switch req.URL.Path {
 		case "/v1/auth/challenges":
 			w.WriteHeader(http.StatusCreated)
@@ -362,7 +367,7 @@ func TestBaselineQuoteExecuteFailureRetainsResponse(t *testing.T) {
 		default:
 			t.Fatalf("unexpected endpoint: %s", req.URL.Path)
 		}
-	}), func() *RequestRow { return quote })
+	}))
 
 	r.action(t.Context(), quote, nil, func(ctx context.Context) error {
 		challenge := httptest.NewRecorder()
@@ -441,11 +446,11 @@ func TestBaselineExecuteDeadlineRetainsResponse(t *testing.T) {
 	r := newBaselineTestRun(t)
 	r.options.RequestTimeout = 10 * time.Millisecond
 	row := &r.evidence.Requests[1]
-	handler := r.observe(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	handler := harness.GatewayObserver(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		<-req.Context().Done()
 		w.Header().Set("X-Request-Id", "timed-out-order")
 		w.WriteHeader(http.StatusServiceUnavailable)
-	}), func() *RequestRow { return row })
+	}))
 
 	r.action(t.Context(), row, nil, func(ctx context.Context) error {
 		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/access/execute", strings.NewReader(`{"challengeId":"challenge"}`))
@@ -485,11 +490,11 @@ func TestBaselineChallengeFailureRetainsResponse(t *testing.T) {
 			if action == protocol.ActionOrderCreate {
 				row = order
 			}
-			handler := r.observe(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			handler := harness.GatewayObserver(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 				w.Header().Set("X-Request-Id", "challenge-failure")
 				w.WriteHeader(http.StatusServiceUnavailable)
 				_, _ = w.Write([]byte(`{"code":"STATE_UNAVAILABLE","message":"private response detail"}`))
-			}), func() *RequestRow { return row })
+			}))
 
 			r.action(t.Context(), row, nil, func(ctx context.Context) error {
 				req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/auth/challenges", nil)
@@ -651,15 +656,15 @@ func TestBaselineErrorExportDoesNotIncludeSecrets(t *testing.T) {
 		assert.NotContains(t, string(raw), secret, "raw error exposed sensitive data")
 	}
 
-	findings, err := harness.ScanExports(r.evidence.Directory)
+	scan, err := exportScan.ScanExports(r.evidence.Directory)
 	require.NoError(t, err)
-	assert.Empty(t, findings)
+	assert.Empty(t, scan.Findings)
 
 	// Verify PEM private key leak is caught.
 	require.NoError(t, os.WriteFile(filepath.Join(r.evidence.Directory, "requests.csv"), []byte("-----BEGIN EC PRIVATE KEY-----\n"), 0o600))
-	findings, err = harness.ScanExports(r.evidence.Directory)
+	scan, err = exportScan.ScanExports(r.evidence.Directory)
 	require.NoError(t, err)
-	assert.NotEmpty(t, findings, "secret scan did not reject private key encoding")
+	assert.NotEmpty(t, scan.Findings, "secret scan did not reject private key encoding")
 
 	// Verify runtime disclosure salt from instance directory is caught.
 	instDir := t.TempDir()
@@ -670,9 +675,11 @@ func TestBaselineErrorExportDoesNotIncludeSecrets(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(credsDir, "B1.sdjwt"), []byte("eyJhbGciOiJFUzI1NiJ9.eyJzdWIiOiJCMCJ9.c2ln~"+disclosure+"~"), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(r.evidence.Directory, "requests.csv"), []byte("clean,"+salt+"\n"), 0o600))
 
-	findings, err = harness.ScanExports(r.evidence.Directory, harness.CollectInstanceSecrets(instDir)...)
+	secrets, err := harness.CollectInstanceSecrets(instDir)
 	require.NoError(t, err)
-	assert.NotEmpty(t, findings, "secret scan did not reject runtime disclosure salt")
+	scan, err = exportScan.ScanExports(r.evidence.Directory, secrets...)
+	require.NoError(t, err)
+	assert.NotEmpty(t, scan.Findings, "secret scan did not reject runtime disclosure salt")
 }
 
 func assertBaselineFiles(t *testing.T, dir string) {

@@ -55,26 +55,6 @@ func ReadJSON(path string, dst any) error {
 	return nil
 }
 
-// MergeJSON atomically updates a JSON object file by merging top-level keys
-// from patch into the existing object (or creating a new object if the file
-// does not exist).
-func MergeJSON(path string, patch map[string]any) error {
-	var current map[string]any
-	if err := ReadJSON(path, &current); err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		current = map[string]any{}
-	}
-	if current == nil {
-		current = map[string]any{}
-	}
-	for k, v := range patch {
-		current[k] = v
-	}
-	return WriteJSON(path, current)
-}
-
 // WriteCSV encodes rows as RFC 4180 CSV with a header row using csvutil and
 // writes the result atomically to path.
 func WriteCSV[T any](path string, rows []T) error {

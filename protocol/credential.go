@@ -557,6 +557,20 @@ func VerifySDJWTCredential(
 }
 
 func splitAndCheckSDJWT(sdJWT string, requireKBJWT bool) (string, []string, string, error) {
+	issuerJWT, disclosures, kbJWT, err := splitSDJWT(sdJWT)
+	if err != nil {
+		return "", nil, "", err
+	}
+
+	if requireKBJWT && kbJWT == "" {
+		return "", nil, "", registry.NewError(ErrCodeInvalidSchema, "leaf SD-JWT presentation must include KB-JWT")
+	}
+	if !requireKBJWT && kbJWT != "" {
+		return "", nil, "", registry.NewError(ErrCodeInvalidSchema, "ancestor credential presentation must end with '~' without KB-JWT")
+	}
+	return issuerJWT, disclosures, kbJWT, nil
+}
+func splitSDJWT(sdJWT string) (string, []string, string, error) {
 	if sdJWT == "" || len(sdJWT) > MaxJSONBytes {
 		return "", nil, "", registry.NewError(ErrCodeInvalidSchema, "SD-JWT empty or exceeds max length")
 	}
@@ -572,17 +586,40 @@ func splitAndCheckSDJWT(sdJWT string, requireKBJWT bool) (string, []string, stri
 	if len(parts) < 3 {
 		return "", nil, "", registry.NewError(ErrCodeInvalidDisclosure, "SD-JWT presentation must contain issuer JWT, disclosures, and final KB slot")
 	}
-	issuerJWT := parts[0]
-	kbJWT := parts[len(parts)-1]
-	disclosures := parts[1 : len(parts)-1]
+	return parts[0], parts[1 : len(parts)-1], parts[len(parts)-1], nil
+}
 
-	if requireKBJWT && kbJWT == "" {
-		return "", nil, "", registry.NewError(ErrCodeInvalidSchema, "leaf SD-JWT presentation must include KB-JWT")
+// ParseSDJWTDisclosures decodes disclosures in presentation order for offline
+// inspection. It does not verify signatures or bind disclosures to an issuer.
+func ParseSDJWTDisclosures(presentation string) ([]DisclosureClaim, error) {
+	_, encoded, _, err := splitSDJWT(presentation)
+	if err != nil {
+		return nil, err
 	}
-	if !requireKBJWT && kbJWT != "" {
-		return "", nil, "", registry.NewError(ErrCodeInvalidSchema, "ancestor credential presentation must end with '~' without KB-JWT")
+	disclosures := make([]DisclosureClaim, 0, len(encoded))
+	for index, disclosure := range encoded {
+		claim, err := parseDisclosure(disclosure, DisclosureDigest(disclosure), index)
+		if err != nil {
+			return nil, err
+		}
+		disclosures = append(disclosures, claim)
 	}
-	return issuerJWT, disclosures, kbJWT, nil
+	return disclosures, nil
+}
+
+func parseDisclosure(encoded, digest string, index int) (DisclosureClaim, error) {
+	rawJSON, err := DecodeStrictBase64URL(encoded)
+	if err != nil {
+		return DisclosureClaim{}, registry.WrapError(ErrCodeInvalidDisclosure, fmt.Sprintf("decode disclosure[%d]", index), err)
+	}
+	var triple []string
+	if err := DecodeStrictJSON(rawJSON, &triple); err != nil {
+		return DisclosureClaim{}, registry.WrapError(ErrCodeInvalidDisclosure, fmt.Sprintf("parse disclosure[%d] JSON", index), err)
+	}
+	if len(triple) != 3 || triple[0] == "" || triple[1] == "" || triple[2] == "" {
+		return DisclosureClaim{}, registry.NewError(ErrCodeInvalidDisclosure, fmt.Sprintf("disclosure[%d] must be 3 non-empty strings [salt, claimName, claimValue]", index))
+	}
+	return DisclosureClaim{RawDigest: digest, Salt: triple[0], Name: triple[1], Value: triple[2]}, nil
 }
 
 func verifySDJWTPayloadAndDisclosures(
@@ -656,19 +693,12 @@ func verifyDecodedSDJWTPayloadAndDisclosures(
 		}
 		usedDigests[digest] = struct{}{}
 
-		rawJSON, err := DecodeStrictBase64URL(disc)
+		claim, err := parseDisclosure(disc, digest, i)
 		if err != nil {
-			return nil, registry.WrapError(ErrCodeInvalidDisclosure, fmt.Sprintf("decode disclosure[%d]", i), err)
+			return nil, err
 		}
-		var triple []string
-		if err := DecodeStrictJSON(rawJSON, &triple); err != nil {
-			return nil, registry.WrapError(ErrCodeInvalidDisclosure, fmt.Sprintf("parse disclosure[%d] JSON", i), err)
-		}
-		if len(triple) != 3 || triple[0] == "" || triple[1] == "" || triple[2] == "" {
-			return nil, registry.NewError(ErrCodeInvalidDisclosure, fmt.Sprintf("disclosure[%d] must be 3 non-empty strings [salt, claimName, claimValue]", i))
-		}
-		claimName := triple[1]
-		claimVal := triple[2]
+		claimName := claim.Name
+		claimVal := claim.Value
 		if claimName == "id" || claimName == "_sd" {
 			return nil, registry.NewError(ErrCodeInvalidDisclosure, fmt.Sprintf("illegal selective disclosure claim name %q", claimName))
 		}

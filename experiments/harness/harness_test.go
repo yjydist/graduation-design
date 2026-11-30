@@ -20,7 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestWriteJSONReadJSONAndMergeJSON(t *testing.T) {
+func TestWriteJSONAndReadJSON(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
@@ -43,35 +43,16 @@ func TestWriteJSONReadJSONAndMergeJSON(t *testing.T) {
 	require.NoError(t, ReadJSON(path, &got))
 	assert.Equal(t, in, got)
 
-	// Merge into existing file.
-	require.NoError(t, MergeJSON(path, map[string]any{
-		"status": "PASS",
-		"stage":  "finalize",
-	}))
-
-	var merged map[string]any
-	require.NoError(t, ReadJSON(path, &merged))
-	assert.Equal(t, "run-0123456789abcdef", merged["runId"])
-	assert.Equal(t, "PASS", merged["status"])
-	assert.Equal(t, "finalize", merged["stage"])
-	assert.Equal(t, float64(3), merged["count"])
-
-	// Merge into non-existent file creates it cleanly.
-	freshPath := filepath.Join(dir, "summary.json")
-	require.NoError(t, MergeJSON(freshPath, map[string]any{"ok": true}))
-	var fresh map[string]any
-	require.NoError(t, ReadJSON(freshPath, &fresh))
-	assert.Equal(t, true, fresh["ok"])
 }
 
 func TestWriteCSVAndReadCSVRoundTrip(t *testing.T) {
 	t.Parallel()
 
 	type row struct {
-		RunID     string  `csv:"run_id"`
-		Seq       int     `csv:"seq"`
-		Disposition string `csv:"disposition"`
-		LatencyMs float64 `csv:"latency_ms"`
+		RunID       string  `csv:"run_id"`
+		Seq         int     `csv:"seq"`
+		Disposition string  `csv:"disposition"`
+		LatencyMs   float64 `csv:"latency_ms"`
 	}
 
 	dir := t.TempDir()
@@ -127,9 +108,10 @@ func TestScanExportsAndCollectInstanceSecrets(t *testing.T) {
 		// Skipped archive extension should not be scanned.
 		require.NoError(t, WriteAtomic(filepath.Join(dir, "driver-source.tar.gz"), []byte("-----BEGIN PRIVATE KEY-----"), 0o644))
 
-		findings, err := ScanExports(dir)
+		scan, err := (ScanProfile{}).ScanExports(dir)
 		require.NoError(t, err)
-		assert.Empty(t, findings)
+		assert.Empty(t, scan.Findings)
+		assert.Equal(t, 2, scan.Files)
 	})
 
 	t.Run("catches PEM private key, hex private key, API keys, salt, SD-JWT, and runtime secrets", func(t *testing.T) {
@@ -152,14 +134,15 @@ func TestScanExportsAndCollectInstanceSecrets(t *testing.T) {
 
 		require.NoError(t, WriteAtomic(filepath.Join(dir, "leak-runtime.txt"), []byte("salt leaked: cred-salt-xyz98765\n"), 0o644))
 
-		secrets := CollectInstanceSecrets(instDir)
+		secrets, err := CollectInstanceSecrets(instDir)
+		require.NoError(t, err)
 		require.NotEmpty(t, secrets)
 
-		findings, err := ScanExports(dir, secrets...)
+		scan, err := (ScanProfile{}).ScanExports(dir, secrets...)
 		require.NoError(t, err)
 
 		rulesByFile := map[string][]string{}
-		for _, f := range findings {
+		for _, f := range scan.Findings {
 			rulesByFile[f.Path] = append(rulesByFile[f.Path], f.Rule)
 		}
 		assert.Contains(t, rulesByFile["key.txt"], "private_key_pem")
@@ -257,12 +240,12 @@ func TestClaimInstanceExclusivity(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrExist)
 
 	// Releasing allows subsequent claim; release is idempotent.
-	release()
-	release()
+	require.NoError(t, release())
+	require.NoError(t, release())
 
 	release2, err := ClaimInstance(instDir, "baseline-run", "run-1111222233334444")
 	require.NoError(t, err)
-	defer release2()
+	t.Cleanup(func() { require.NoError(t, release2()) })
 
 	// Invalid claim names are rejected.
 	_, err = ClaimInstance(instDir, "../escape", "run-1")
@@ -331,6 +314,18 @@ func TestFabricNetworkCmd(t *testing.T) {
 	logBytes, err := os.ReadFile(logPath)
 	require.NoError(t, err)
 	assert.Contains(t, string(logBytes), "action=up instance="+instDir+" port=18050")
+}
+
+func TestFabricNetworkCmdRebuildPassesDirectoryAndPort(t *testing.T) {
+	repoDir := t.TempDir()
+	script := filepath.Join(repoDir, "infra", "fabric", "network.sh")
+	require.NoError(t, WriteAtomic(script, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\"\n"), 0o755))
+	instanceDir := filepath.Join(repoDir, "isolated Fabric")
+	logPath := filepath.Join(repoDir, "network-up.log")
+	require.NoError(t, FabricNetworkCmd(t.Context(), repoDir, "rebuild", instanceDir, 18050, logPath))
+	written, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	assert.Equal(t, "rebuild\n"+instanceDir+"\n18050\n", string(written))
 }
 
 func TestBuildSourceSnapshotDeterminism(t *testing.T) {

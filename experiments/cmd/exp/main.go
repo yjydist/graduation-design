@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -13,6 +14,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"grad/experiments/baseline"
+	"grad/experiments/runner"
 )
 
 func main() {
@@ -52,7 +54,7 @@ func newBaselineCmd() *cobra.Command {
 			if res != nil {
 				enc := json.NewEncoder(cmd.OutOrStdout())
 				enc.SetIndent("", "  ")
-				_ = enc.Encode(res)
+				err = errors.Join(err, enc.Encode(res))
 			}
 			return err
 		},
@@ -67,15 +69,18 @@ func newBaselineCmd() *cobra.Command {
 }
 
 func newRunCmd() *cobra.Command {
-	var opts RunOptions
+	var opts runner.Options
+	var seed int
 	cmd := &cobra.Command{
 		Use:   "run",
 		Short: "Execute an isolated E1 or E6 experiment run",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			res, err := ExecuteRun(cmd.Context(), opts, defaultRunnerDeps())
+			opts.E1.Seed, opts.E6.Seed = seed, seed
+			res, err := runner.Run(cmd.Context(), opts)
 			if res != nil && res.RunDir != "" {
-				fmt.Fprintln(cmd.OutOrStdout(), res.RunDir)
+				_, writeErr := fmt.Fprintln(cmd.OutOrStdout(), res.RunDir)
+				err = errors.Join(err, writeErr)
 			}
 			return err
 		},
@@ -86,15 +91,15 @@ func newRunCmd() *cobra.Command {
 	cmd.Flags().IntVar(&opts.BasePort, "port", 0, "base TCP port for isolated Fabric network")
 	cmd.Flags().StringVar(&opts.OutRoot, "out-root", "", "optional override for runs root directory")
 	cmd.Flags().StringVar(&opts.RunID, "run-id", "", "optional explicit run ID (must not already exist)")
-	cmd.Flags().IntVar(&opts.Seed, "seed", 0, "optional experiment seed")
-	cmd.Flags().StringVar(&opts.Mode, "mode", "", "authorization mode for E6 (RP or BM)")
-	cmd.Flags().StringVar(&opts.Configuration, "configuration", "B0", "verification configuration (B0 or B1)")
-	cmd.Flags().DurationVar(&opts.ProbeInterval, "probe-interval", time.Second, "E6 state probe send interval")
-	cmd.Flags().DurationVar(&opts.ProbeLifetime, "probe-lifetime", 5*time.Second, "E6 state probe lifetime deltaState")
-	cmd.Flags().DurationVar(&opts.DetectInterval, "detect-interval", 20*time.Millisecond, "E6 planned order probe interval")
-	cmd.Flags().DurationVar(&opts.RevokeAfter, "revoke-after", time.Second, "E6 pre-revocation baseline duration")
-	cmd.Flags().DurationVar(&opts.Duration, "duration", 12*time.Second, "E6 post-revocation probing duration")
-	cmd.Flags().IntVar(&opts.Instances, "instances", 2, "E6 number of gateway instances sharing C view")
+	cmd.Flags().IntVar(&seed, "seed", 0, "optional experiment seed")
+	cmd.Flags().StringVar(&opts.E6.Mode, "mode", "", "authorization mode for E6 (RP or BM)")
+	cmd.Flags().StringVar(&opts.E6.Configuration, "configuration", "B0", "verification configuration (B0 or B1)")
+	cmd.Flags().DurationVar(&opts.E6.ProbeInterval, "probe-interval", time.Second, "E6 state probe send interval")
+	cmd.Flags().DurationVar(&opts.E6.ProbeLifetime, "probe-lifetime", 5*time.Second, "E6 state probe lifetime deltaState")
+	cmd.Flags().DurationVar(&opts.E6.DetectInterval, "detect-interval", 20*time.Millisecond, "E6 planned order probe interval")
+	cmd.Flags().DurationVar(&opts.E6.RevokeAfter, "revoke-after", time.Second, "E6 pre-revocation baseline duration")
+	cmd.Flags().DurationVar(&opts.E6.Duration, "duration", 12*time.Second, "E6 post-revocation probing duration")
+	cmd.Flags().IntVar(&opts.E6.Instances, "instances", 2, "E6 number of gateway instances sharing C view")
 	cmd.Flags().BoolVar(&opts.PlanOnly, "plan-only", false, "write initial manifest and source snapshot then stop before build")
 	cmd.Flags().BoolVar(&opts.WorkspaceSUT, "workspace-sut", false, "build SUT from current workspace instead of git archive (records workspaceDirty)")
 	return cmd
@@ -112,9 +117,9 @@ func newAnalyzeCmd() *cobra.Command {
 			}
 			switch strings.ToUpper(strings.TrimSpace(exp)) {
 			case "E1":
-				return runAnalyzeE1(cmd.Context(), runDir, outDir, cmd.OutOrStdout())
+				return runAnalyzeE1(runDir, outDir, cmd.OutOrStdout())
 			case "E6":
-				return runAnalyzeE6(cmd.Context(), runDir, outDir, cmd.OutOrStdout())
+				return runAnalyzeE6(runDir, outDir, cmd.OutOrStdout())
 			default:
 				return fmt.Errorf("unsupported experiment %q for offline analysis", exp)
 			}

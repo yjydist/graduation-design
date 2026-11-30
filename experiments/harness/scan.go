@@ -3,8 +3,7 @@ package harness
 import (
 	"bytes"
 	"cmp"
-	"encoding/base64"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -12,6 +11,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"grad/protocol"
 )
 
 // Finding describes a single sensitive-data leak detected during export
@@ -44,11 +45,23 @@ var (
 	reCompactJWS      = regexp.MustCompile(`eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+`)
 )
 
+// ScanProfile selects public export names that must exclude all compact JWS
+// tokens. Binary and archive extensions are skipped in every profile.
+type ScanProfile struct {
+	PublicFiles []string
+}
+
+// ScanReport records findings and the number of files actually read.
+type ScanReport struct {
+	Files    int
+	Findings []Finding
+}
+
 // ScanBytes inspects an in-memory buffer for private keys, API keys, bearer
 // tokens, account/disclosure salts, raw SD-JWT disclosures, challenge nonces,
 // compact JWS tokens (on strict public exports), and caller-supplied runtime
 // secrets.
-func ScanBytes(relPath string, data []byte, extraSecrets ...string) []Finding {
+func (profile ScanProfile) ScanBytes(relPath string, data []byte, extraSecrets ...string) []Finding {
 	relPath = filepath.ToSlash(relPath)
 	var findings []Finding
 	add := func(rule, detail string) {
@@ -80,7 +93,7 @@ func ScanBytes(relPath string, data []byte, extraSecrets ...string) []Finding {
 	if reChallengeNonce.Match(data) {
 		add("challenge_nonce", "raw challenge nonce detected")
 	}
-	if isStrictPublicExport(relPath) && reCompactJWS.Match(data) {
+	if slices.Contains(profile.PublicFiles, filepath.Base(relPath)) && reCompactJWS.Match(data) {
 		add("compact_jws", "compact JWS/JWT token in public export")
 	}
 	for _, secret := range extraSecrets {
@@ -96,18 +109,18 @@ func ScanBytes(relPath string, data []byte, extraSecrets ...string) []Finding {
 	return findings
 }
 
-// ScanExports recursively scans all text/structured export files under root
-// and returns all sensitive-data findings sorted deterministically.
-func ScanExports(root string, extraSecrets ...string) ([]Finding, error) {
+// ScanExports recursively scans text and structured exports under root and
+// returns their file count and sensitive-data findings in deterministic order.
+func (profile ScanProfile) ScanExports(root string, extraSecrets ...string) (ScanReport, error) {
+	var report ScanReport
 	info, err := os.Stat(root)
 	if err != nil {
-		return nil, fmt.Errorf("harness: stat scan root %s: %w", root, err)
+		return report, fmt.Errorf("harness: stat scan root %s: %w", root, err)
 	}
 	if !info.IsDir() {
-		return nil, fmt.Errorf("harness: scan root %s is not a directory", root)
+		return report, fmt.Errorf("harness: scan root %s is not a directory", root)
 	}
 
-	var findings []Finding
 	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -127,28 +140,25 @@ func ScanExports(root string, extraSecrets ...string) ([]Finding, error) {
 		if err != nil {
 			return fmt.Errorf("harness: read %s: %w", rel, err)
 		}
-		findings = append(findings, ScanBytes(rel, raw, extraSecrets...)...)
+		report.Files++
+		report.Findings = append(report.Findings, profile.ScanBytes(rel, raw, extraSecrets...)...)
 		return nil
 	})
-	if err != nil {
-		return nil, err
-	}
-
-	slices.SortFunc(findings, func(a, b Finding) int {
+	slices.SortFunc(report.Findings, func(a, b Finding) int {
 		if c := cmp.Compare(a.Path, b.Path); c != 0 {
 			return c
 		}
 		return cmp.Compare(a.Rule, b.Rule)
 	})
-	return findings, nil
+	return report, err
 }
 
 // CollectInstanceSecrets loads runtime secrets (database password, issued
 // SD-JWT credentials, and raw disclosure salts) from an isolated Fabric
 // instance directory so callers can feed them into ScanExports.
-func CollectInstanceSecrets(instanceDir string) []string {
+func CollectInstanceSecrets(instanceDir string) ([]string, error) {
 	if instanceDir == "" {
-		return nil
+		return nil, nil
 	}
 	var secrets []string
 	seen := map[string]struct{}{}
@@ -164,44 +174,40 @@ func CollectInstanceSecrets(instanceDir string) []string {
 		secrets = append(secrets, s)
 	}
 
-	if pw, err := os.ReadFile(filepath.Join(instanceDir, "view-password")); err == nil {
-		add(string(pw))
+	password, err := os.ReadFile(filepath.Join(instanceDir, "view-password"))
+	if err == nil {
+		add(string(password))
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return secrets, fmt.Errorf("read instance database password: %w", err)
 	}
 
 	credsDir := filepath.Join(instanceDir, "registry", "credentials")
 	entries, err := os.ReadDir(credsDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return secrets, nil
+	}
 	if err != nil {
-		return secrets
+		return secrets, fmt.Errorf("list instance credentials: %w", err)
 	}
 	for _, entry := range entries {
-		if entry.IsDir() {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".sdjwt" {
 			continue
 		}
 		raw, err := os.ReadFile(filepath.Join(credsDir, entry.Name()))
 		if err != nil {
-			continue
+			return secrets, fmt.Errorf("read instance credential: %w", err)
 		}
-		text := strings.TrimSpace(string(raw))
-		if len(text) >= 24 {
-			add(text)
+		presentation := strings.TrimSpace(string(raw))
+		add(presentation)
+		disclosures, err := protocol.ParseSDJWTDisclosures(presentation)
+		if err != nil {
+			return secrets, fmt.Errorf("invalid SD-JWT disclosures in %s", entry.Name())
 		}
-		for _, part := range strings.Split(text, "~")[1:] {
-			if part == "" {
-				continue
-			}
-			decoded, err := base64.RawURLEncoding.DecodeString(part)
-			if err != nil {
-				continue
-			}
-			var disclosure []any
-			if json.Unmarshal(decoded, &disclosure) == nil && len(disclosure) > 0 {
-				if salt, ok := disclosure[0].(string); ok {
-					add(salt)
-				}
-			}
+		for _, disclosure := range disclosures {
+			add(disclosure.Salt)
 		}
 	}
-	return secrets
+	return secrets, nil
 }
 
 // RedactSecrets replaces occurrences of any non-empty secret in text with
@@ -218,18 +224,6 @@ func RedactSecrets(text string, secrets ...string) string {
 func isSkippedScanExt(ext string) bool {
 	switch strings.ToLower(ext) {
 	case ".pb", ".gz", ".png", ".pdf", ".tar", ".zip":
-		return true
-	default:
-		return false
-	}
-}
-
-func isStrictPublicExport(rel string) bool {
-	base := filepath.Base(rel)
-	switch base {
-	case "manifest.json", "summary.json", "requests.csv", "revocations.csv", "order_checks.csv",
-		"llm-traces.json", "db-challenges.json", "db-decisions.json", "db-orders.json",
-		"db-quotes.json", "db-business-keys.json", "build.log", "network-up.log", "network-down.log":
 		return true
 	default:
 		return false

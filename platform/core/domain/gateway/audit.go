@@ -409,12 +409,12 @@ func (s *Service) assessOrderOutcome(ctx context.Context, caseInfo resolvedAudit
 		Outcome: "UNKNOWN", HistoricalStatus: "NO_DECISION", AuditAt: auditAt, LockedChallengeIDs: allIDs,
 	}
 	if orderFound {
-		if !businessFound || business.Status != "COMPLETED" || business.RequestHash != caseInfo.requestHash ||
-			business.ResourceID == nil || *business.ResourceID != order.Order.OrderID || order.Order.Status != "CREATED" {
+		if !businessFound || business.Status != BusinessKeyCompleted || business.RequestHash != caseInfo.requestHash ||
+			business.ResourceID == nil || *business.ResourceID != order.Order.OrderID || order.Order.Status != OrderCreated {
 			response.HistoricalReason = "business_keys and orders state are inconsistent"
 			return assessedOrderOutcome{response: response}, nil
 		}
-		response.Outcome, response.OrderID = "CREATED", &order.Order.OrderID
+		response.Outcome, response.OrderID = OrderCreated, &order.Order.OrderID
 		return assessedOrderOutcome{response: response, creation: &order}, nil
 	}
 
@@ -465,7 +465,7 @@ func (s *Service) challengesTerminated(ctx context.Context, audit *AuditOrderOut
 		if err != nil {
 			return false, err
 		}
-		if outcome != "DENY" {
+		if outcome != DecisionDeny {
 			return false, nil
 		}
 		audit.DenialDecisionIDs = append(audit.DenialDecisionIDs, *ch.DecisionID)
@@ -524,7 +524,7 @@ func (s *Service) auditHistoricalCreation(ctx context.Context, ord OrderPayload,
 		return review, nil
 	}
 
-	if d1.Outcome != "ALLOW" || d1.Actor != ord.Actor || d1.TaskID != ord.TaskID ||
+	if d1.Outcome != DecisionAllow || d1.Actor != ord.Actor || d1.TaskID != ord.TaskID ||
 		d1.Action != protocol.ActionOrderCreate || d1.IdempotencyKey != ord.IdempotencyKey ||
 		d1.OrderID == nil || *d1.OrderID != ord.OrderID || d1.QuoteID == nil || *d1.QuoteID != ord.QuoteID {
 		return report("MISMATCH", "creation decision metadata conflicts with order")

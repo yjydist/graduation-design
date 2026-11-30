@@ -382,11 +382,11 @@ func (s *Service) executeInTx(ctx context.Context, reqID string, pre *precheckRe
 			rejection = s.evaluateExecutionPolicy(ctx, pre, decision.record)
 		}
 		if rejection != nil {
-			decision.timing.Outcome, decision.timing.Code = "DENY", rejection.code
+			decision.timing.Outcome, decision.timing.Code = DecisionDeny, rejection.code
 			return s.recordExecutionDenial(ctx, rows, decision.record, *rejection)
 		}
 		outcome.resp, err = s.recordExecutionAllow(ctx, pre, rows, decision.record)
-		decision.timing.Outcome, decision.timing.Code = "ALLOW", "ALLOW"
+		decision.timing.Outcome, decision.timing.Code = DecisionAllow, DecisionAllow
 		return err
 	})
 	if txErr != nil {
@@ -454,7 +454,7 @@ func (s *Service) lockExecution(ctx context.Context, pre *precheckResult) (execu
 	// Step 4b: For fresh order.create, lock referenced quote row IN PLACE prior to locking checkpoint.
 	var lockedQuote QuotePayload
 	quoteFound := false
-	isFreshOrder := pre.pkg.Request.Action == protocol.ActionOrderCreate && !(existingStatus == "COMPLETED" && existingResourceID != nil && *existingResourceID != "")
+	isFreshOrder := pre.pkg.Request.Action == protocol.ActionOrderCreate && !(existingStatus == BusinessKeyCompleted && existingResourceID != nil && *existingResourceID != "")
 	if isFreshOrder {
 		targetQuoteID := ""
 		if pre.pkg.Request.QuoteID != nil {
@@ -698,7 +698,7 @@ func (s *Service) recordExecutionDenial(ctx context.Context, rows executionRows,
 			return registry.WrapError(protocol.ErrCodeStateUnavailable, "cleanup placeholder business key on deny", err)
 		}
 	}
-	record.Outcome, record.Code, record.Reason, record.FailedObjectID = "DENY", rejection.code, rejection.reason, rejection.failedObject
+	record.Outcome, record.Code, record.Reason, record.FailedObjectID = DecisionDeny, rejection.code, rejection.reason, rejection.failedObject
 	return s.store.InsertDecision(ctx, record)
 }
 
@@ -714,7 +714,7 @@ func (s *Service) recordExecutionAllow(ctx context.Context, pre *precheckResult,
 	switch pre.pkg.Request.Action {
 	case protocol.ActionQuoteRead:
 		var quote QuotePayload
-		if rows.business.Status == "COMPLETED" && rows.business.ResourceID != nil && *rows.business.ResourceID != "" {
+		if rows.business.Status == BusinessKeyCompleted && rows.business.ResourceID != nil && *rows.business.ResourceID != "" {
 			var qErr error
 			quote, qErr = s.store.GetQuote(ctx, *rows.business.ResourceID, false)
 			if qErr != nil {
@@ -753,7 +753,7 @@ func (s *Service) recordExecutionAllow(ctx context.Context, pre *precheckResult,
 		quoteIDPtr = &quoteIDCopy
 	case protocol.ActionOrderCreate:
 		var order OrderPayload
-		if rows.business.Status == "COMPLETED" && rows.business.ResourceID != nil && *rows.business.ResourceID != "" {
+		if rows.business.Status == BusinessKeyCompleted && rows.business.ResourceID != nil && *rows.business.ResourceID != "" {
 			var oErr error
 			order, oErr = s.store.GetOrder(ctx, *rows.business.ResourceID)
 			if oErr != nil {
@@ -771,7 +771,7 @@ func (s *Service) recordExecutionAllow(ctx context.Context, pre *precheckResult,
 				Currency:         rows.quote.Currency,
 				TotalAmountMinor: rows.quote.TotalAmountMinor,
 				IdempotencyKey:   pre.pkg.Request.IdempotencyKey,
-				Status:           "CREATED",
+				Status:           OrderCreated,
 				CreatedAt:        decisionSec,
 			}
 			if err := s.store.InsertOrder(ctx, order, decID); err != nil {
@@ -790,7 +790,7 @@ func (s *Service) recordExecutionAllow(ctx context.Context, pre *precheckResult,
 		return ExecuteResponse{}, registry.WrapError(protocol.ErrCodeStateUnavailable, "consume challenge on allow", err)
 	}
 
-	decision.Outcome, decision.Code = "ALLOW", "ALLOW"
+	decision.Outcome, decision.Code = DecisionAllow, DecisionAllow
 	decision.QuoteID, decision.OrderID = quoteIDPtr, orderIDPtr
 	if err := s.store.InsertDecision(ctx, decision); err != nil {
 		return ExecuteResponse{}, registry.WrapError(protocol.ErrCodeStateUnavailable, "insert allow decision", err)
@@ -821,7 +821,7 @@ func (s *Service) recordExecutionAllow(ctx context.Context, pre *precheckResult,
 		return ExecuteResponse{}, registry.WrapError(protocol.ErrCodeStateUnavailable, "finalize business key", err)
 	}
 
-	return ExecuteResponse{DecisionID: decID, Code: "ALLOW", Quote: quotePayload, Order: orderPayload}, nil
+	return ExecuteResponse{DecisionID: decID, Code: DecisionAllow, Quote: quotePayload, Order: orderPayload}, nil
 }
 
 func fabricCoords(view *ledger.StateSnapshot) (int64, string) {

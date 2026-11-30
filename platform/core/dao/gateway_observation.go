@@ -32,6 +32,30 @@ const selectDecisionColumns = `
 	state_source, revision, state_read_at, state_rechecks, probe_checked_mono_ns,
 	decision_at_ns, probe_sent_at_ns, probe_deadline_ns`
 
+// ReadTask reads correlated facts at a single repeatable-read checkpoint.
+func (g *GatewayRepository) ReadTask(ctx context.Context, taskID string) (gatewaymodel.TaskObservation, error) {
+	var observation gatewaymodel.TaskObservation
+	err := g.Read(ctx, func(at context.Context) error {
+		var err error
+		if observation.Decisions, err = g.ListDecisions(at, taskID); err != nil {
+			return err
+		}
+		if observation.Challenges, err = g.ListChallenges(at, taskID); err != nil {
+			return err
+		}
+		if observation.Quotes, err = g.ListQuotes(at, taskID); err != nil {
+			return err
+		}
+		if observation.Orders, err = collectGatewayRows(at, g.query(at), pgx.RowToStructByPos[gatewaymodel.CommittedOrder], `SELECT `+orderColumns+`, decision_id
+			FROM orders WHERE deployment_id=$1 AND ($2='' OR task_id=$2) ORDER BY created_at,order_id`, g.deploymentID, taskID); err != nil {
+			return err
+		}
+		observation.BusinessKeys, err = g.ListBusinessKeys(at, taskID)
+		return err
+	})
+	return observation, err
+}
+
 func (g *GatewayRepository) ListDecisions(ctx context.Context, taskID string) ([]gatewaymodel.DecisionRecord, error) {
 	return collectGatewayRows(ctx, g.query(ctx), scanDecision, `SELECT `+selectDecisionColumns+`
         FROM decisions WHERE deployment_id=$1 AND ($2='' OR task_id=$2) ORDER BY decision_at,decision_id`, g.deploymentID, taskID)

@@ -164,7 +164,7 @@ func evalPathWithMissingLeaf(path string) (string, error) {
 // ClaimInstance creates an exclusive claim file inside instanceDir using
 // O_CREATE|O_EXCL to prevent concurrent runs from clobbering the same instance.
 // The returned release function removes the claim file idempotently.
-func ClaimInstance(instanceDir, claimName, runID string) (func(), error) {
+func ClaimInstance(instanceDir, claimName, runID string) (func() error, error) {
 	if strings.TrimSpace(instanceDir) == "" {
 		return nil, errors.New("harness: instanceDir is required")
 	}
@@ -184,17 +184,17 @@ func ClaimInstance(instanceDir, claimName, runID string) (func(), error) {
 	_, writeErr := f.WriteString(strings.TrimSpace(runID) + "\n")
 	closeErr := f.Close()
 	if err := errors.Join(writeErr, closeErr); err != nil {
-		_ = root.Remove(claimName)
-		return nil, fmt.Errorf("harness: write claim file: %w", err)
+		return nil, fmt.Errorf("harness: write claim file: %w", errors.Join(err, root.Remove(claimName)))
 	}
 
 	claimPath := filepath.Join(instanceDir, claimName)
-	var once sync.Once
-	release := func() {
-		once.Do(func() {
-			_ = os.Remove(claimPath)
-		})
-	}
+	release := sync.OnceValue(func() error {
+		err := os.Remove(claimPath)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	})
 	return release, nil
 }
 
@@ -260,8 +260,9 @@ func ParseEnvFile(path string) (map[string]string, error) {
 }
 
 // FabricNetworkCmd invokes "sh infra/fabric/network.sh <action>" inside
-// repoRoot with FABRIC_INSTANCE and optional FABRIC_BASE_PORT set, writing
-// combined stdout/stderr to logPath when non-empty.
+// repoRoot. Rebuild takes the new instance directory and base port as
+// arguments. Other actions receive them in the environment. A non-empty
+// logPath receives combined stdout and stderr.
 func FabricNetworkCmd(ctx context.Context, repoRoot, action, instanceDir string, port int, logPath string) error {
 	if strings.TrimSpace(repoRoot) == "" {
 		return errors.New("harness: repoRoot is required")
@@ -274,11 +275,18 @@ func FabricNetworkCmd(ctx context.Context, repoRoot, action, instanceDir string,
 	}
 
 	script := filepath.Join(repoRoot, "infra", "fabric", "network.sh")
-	cmd := exec.CommandContext(ctx, "sh", script, action)
+	args := []string{script, action}
+	if action == "rebuild" {
+		args = append(args, instanceDir)
+		if port > 0 {
+			args = append(args, strconv.Itoa(port))
+		}
+	}
+	cmd := exec.CommandContext(ctx, "sh", args...)
 	cmd.Dir = repoRoot
 	env := append(os.Environ(), "FABRIC_INSTANCE="+instanceDir)
 	if port > 0 {
-		env = append(env, "FABRIC_BASE_PORT="+strconv.Itoa(port))
+		env = append(env, "FABRIC_BASE_PORT="+strconv.Itoa(port), "FABRIC_PORT="+strconv.Itoa(port))
 	}
 	cmd.Env = env
 
@@ -290,11 +298,14 @@ func FabricNetworkCmd(ctx context.Context, repoRoot, action, instanceDir string,
 		if err != nil {
 			return fmt.Errorf("harness: open log %s: %w", logPath, err)
 		}
-		defer f.Close()
 		cmd.Stdout = f
 		cmd.Stderr = f
-		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("harness: fabric network %s: %w (see %s)", action, err, filepath.Base(logPath))
+		runErr := cmd.Run()
+		if runErr != nil {
+			runErr = fmt.Errorf("harness: fabric network %s: %w (see %s)", action, runErr, filepath.Base(logPath))
+		}
+		if err := errors.Join(runErr, f.Close()); err != nil {
+			return err
 		}
 		return nil
 	}

@@ -453,8 +453,8 @@ func TestWorkbenchDelegateAndExecuteAdaptersOverBoundMCP(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
-	require.NoError(t, registerFixtureActors(w, inst, fx))
-	require.NoError(t, loadFixtureGrantChains(w, inst, fx, mat))
+	require.NoError(t, registerFixtureActors(w, inst, fx, nil))
+	require.NoError(t, loadFixtureGrantChains(w, inst, fx, mat, nil))
 
 	// Collect private keys, SD-JWT presentations, and raw grants to assert zero secret leakage.
 	var secrets []string

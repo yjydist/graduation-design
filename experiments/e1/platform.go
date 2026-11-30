@@ -1,9 +1,8 @@
-package main
+package e1
 
 import (
 	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,8 +31,8 @@ type seedReport struct {
 }
 
 func (e *e1Trial) command(ctx context.Context, output any, command string, extra ...string) error {
-	args := append([]string{command, "--dir", e.instanceDir}, extra...)
-	cmd := exec.CommandContext(ctx, e.ledgerctl, args...)
+	args := append([]string{command, "--dir", e.config.InstanceDir}, extra...)
+	cmd := exec.CommandContext(ctx, e.config.LedgerctlPath, args...)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	raw, err := cmd.Output()
@@ -51,20 +50,20 @@ func (e *e1Trial) command(ctx context.Context, output any, command string, extra
 	return nil
 }
 
-func (e *e1Trial) prepareRegistry() error {
-	fx, err := platformseed.PrepareFixtures(e.inst, e.dep, nil)
+func (e *e1Trial) prepareRegistry(ctx context.Context) error {
+	fx, err := platformseed.PrepareFixtures(e.instance, e.fabricDeployment, nil)
 	if err != nil {
 		return fmt.Errorf("prepare protocol fixtures: %w", err)
 	}
-	e.f = *fx
+	e.fixtures = *fx
 
 	pending := map[string]*fabric.Operation{}
 	for _, pair := range []struct{ domain, role string }{{"A", "U"}, {"B", "B1"}, {"C", "C"}} {
 		// Use the same operation key and bytes as seed so its normal retry resumes from this step.
-		if _, err := e.invoke("seed/domain-"+pair.domain, "T", "BootstrapDomain", e.f.Domains[pair.domain], "VALID"); err != nil {
+		if _, err := e.invoke(ctx, "seed/domain-"+pair.domain, "T", "BootstrapDomain", e.fixtures.Domains[pair.domain], "VALID"); err != nil {
 			return err
 		}
-		op, err := e.invoke(e.id+"/F01-pending-"+pair.domain, "registrar"+pair.domain, "RegisterIdentity", e.f.Identities[pair.role], registry.ErrCodeInvalidState)
+		op, err := e.invoke(ctx, e.runID+"/F01-pending-"+pair.domain, "registrar"+pair.domain, "RegisterIdentity", e.fixtures.Identities[pair.role], registry.ErrCodeInvalidState)
 		if err != nil {
 			return err
 		}
@@ -74,16 +73,16 @@ func (e *e1Trial) prepareRegistry() error {
 		return err
 	}
 	var raw json.RawMessage
-	runErr := e.command(e.ctx, &raw, "seed")
+	runErr := e.command(ctx, &raw, "seed")
 	if len(raw) != 0 {
-		runErr = errors.Join(runErr, e.save("seed", raw), json.Unmarshal(raw, &e.seed))
+		runErr = errors.Join(runErr, e.save("seed", raw), json.Unmarshal(raw, &e.seedReport))
 	}
-	e.seed.Operations = append(e.seed.Operations, pending["A"], pending["B"], pending["C"])
+	e.seedReport.Operations = append(e.seedReport.Operations, pending["A"], pending["B"], pending["C"])
 	return runErr
 }
 
-func (e *e1Trial) invoke(label, role, method string, input any, expected string) (*fabric.Operation, error) {
-	file, err := os.CreateTemp(e.instanceDir, "e1-input-*.json")
+func (e *e1Trial) invoke(ctx context.Context, label, role, method string, input any, expected string) (*fabric.Operation, error) {
+	file, err := os.CreateTemp(e.config.InstanceDir, "e1-input-*.json")
 	if err != nil {
 		return nil, err
 	}
@@ -97,7 +96,7 @@ func (e *e1Trial) invoke(label, role, method string, input any, expected string)
 		return nil, err
 	}
 	var raw json.RawMessage
-	runErr := e.command(e.ctx, &raw, "invoke", "--key", label, "--role", role, "--method", method, "--input", file.Name())
+	runErr := e.command(ctx, &raw, "invoke", "--key", label, "--role", role, "--method", method, "--input", file.Name())
 	if len(raw) == 0 {
 		return nil, runErr
 	}
@@ -118,12 +117,12 @@ func (e *e1Trial) invoke(label, role, method string, input any, expected string)
 	return &op, fmt.Errorf("%s expected %s; observed %s at %s (%s)", label, expected, op.Status, op.Stage, op.Observation)
 }
 
-func (e *e1Trial) op(label, role, method string, input any, expected string) (*fabric.Operation, error) {
-	return e.invoke(e.id+"/"+label, role, method, input, expected)
+func (e *e1Trial) op(ctx context.Context, label, role, method string, input any, expected string) (*fabric.Operation, error) {
+	return e.invoke(ctx, e.runID+"/"+label, role, method, input, expected)
 }
 
 func (e *e1Trial) seedOperation(label string) *fabric.Operation {
-	for _, op := range e.seed.Operations {
+	for _, op := range e.seedReport.Operations {
 		if op != nil && op.Key == "seed/"+label {
 			return op
 		}
@@ -152,7 +151,7 @@ func (s *liveState) AssembleSnapshot(ctx context.Context, leaf string, now time.
 
 func (e *e1Trial) refresh(ctx context.Context, leaf string) (checkResult, error) {
 	if leaf == "" {
-		leaf = e.f.RPG2.ID
+		leaf = e.fixtures.RPG2.ID
 	}
 	send := time.Now()
 	var check checkResult
@@ -163,7 +162,7 @@ func (e *e1Trial) refresh(ctx context.Context, leaf string) (checkResult, error)
 	received := time.Now()
 	p := check.Probe
 	duration := p.Deadline.Sub(p.SentAt)
-	if check.DeploymentID != e.d.DeploymentID || p.TxID == "" || p.ProbeBlock > check.Number ||
+	if check.DeploymentID != e.deployment.DeploymentID || p.TxID == "" || p.ProbeBlock > check.Number ||
 		p.SentAt.Before(send) || p.SentAt.After(received) || duration != registry.ProbeLifetime ||
 		p.DeadlineMonoNs-p.SentMonoNs != duration.Nanoseconds() || !received.Before(p.Deadline) {
 		return check, registry.NewError(protocol.ErrCodeStateStale, "expired or foreign ledgerctl probe")
@@ -172,8 +171,8 @@ func (e *e1Trial) refresh(ctx context.Context, leaf string) (checkResult, error)
 	// The probe ID, relative monotonic budget and original expiry come from the subprocess.
 	p.SentAt = received.Add(p.SentAt.Sub(received))
 	p.Deadline = p.SentAt.Add(duration)
-	e.sp.SetStaticProbe(&p)
-	e.event("probe", map[string]any{"case": e.stage, "deploymentId": check.DeploymentID, "checkpoint": check.Point, "probe": p})
+	e.stateProvider.SetStaticProbe(&p)
+	e.event("probe", map[string]any{"case": e.caseName, "deploymentId": check.DeploymentID, "checkpoint": check.Point, "probe": p})
 	return check, nil
 }
 
@@ -181,11 +180,11 @@ func (e *e1Trial) currentView(ctx context.Context, leaf string) (*fabric.Consist
 	if _, err := e.refresh(ctx, leaf); err != nil {
 		return nil, err
 	}
-	return e.sp.AssembleProtocolSnapshot(ctx, leaf, time.Now())
+	return e.stateProvider.AssembleProtocolSnapshot(ctx, leaf, time.Now())
 }
 
-func (e *e1Trial) waitApplied(block uint64) error {
-	check, err := e.refresh(e.ctx, e.f.RPG2.ID)
+func (e *e1Trial) waitApplied(ctx context.Context, block uint64) error {
+	check, err := e.refresh(ctx, e.fixtures.RPG2.ID)
 	if err != nil {
 		return err
 	}
@@ -195,18 +194,18 @@ func (e *e1Trial) waitApplied(block uint64) error {
 	return nil
 }
 
-func (e *e1Trial) rawAt(kind, id string, block uint64) ([]byte, error) {
-	view := fabric.View{DB: e.db, Deployment: e.dep}
-	version, err := view.ReadAppliedVersion(e.ctx, registry.Key(kind, id), block)
+func (e *e1Trial) rawAt(ctx context.Context, kind, id string, block uint64) ([]byte, error) {
+	view := fabric.View{DB: e.database, Deployment: e.fabricDeployment}
+	version, err := view.ReadAppliedVersion(ctx, registry.Key(kind, id), block)
 	if err != nil || version == nil || version.Deleted {
 		return nil, err
 	}
 	return version.Value, nil
 }
 
-func currentRecord[T any](e *e1Trial, kind, id string) (T, error) {
+func currentRecord[T any](ctx context.Context, e *e1Trial, kind, id string) (T, error) {
 	var value T
-	raw, err := e.rawAt(kind, id, math.MaxUint64)
+	raw, err := e.rawAt(ctx, kind, id, math.MaxUint64)
 	if err != nil {
 		return value, err
 	}
@@ -216,29 +215,22 @@ func currentRecord[T any](e *e1Trial, kind, id string) (T, error) {
 	return value, json.Unmarshal(raw, &value)
 }
 
-func (e *e1Trial) absent(kind, id string) error {
-	if _, err := currentRecord[json.RawMessage](e, kind, id); errors.Is(err, ledger.ErrRecordNotFound) {
+func (e *e1Trial) absent(ctx context.Context, kind, id string) error {
+	_, err := currentRecord[json.RawMessage](ctx, e, kind, id)
+	if errors.Is(err, ledger.ErrRecordNotFound) {
 		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("check absence of %s/%s: %w", kind, id, err)
 	}
 	return fmt.Errorf("expected %s/%s absent from the Fabric view", kind, id)
 }
 
 func decodeGrantPayload(jws string) (protocol.GrantClaims, error) {
 	var claims protocol.GrantClaims
-	parts := strings.Split(jws, ".")
-	if len(parts) != 3 {
-		return claims, fmt.Errorf("invalid compact grant JWS")
-	}
-	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	parsed, err := protocol.ParseCompactJWS(jws, protocol.TypeGrantJWS)
 	if err != nil {
 		return claims, err
 	}
-	return claims, protocol.DecodeStrictJSON(raw, &claims)
-}
-
-func derefStr(value *string) string {
-	if value == nil {
-		return ""
-	}
-	return *value
+	return claims, protocol.DecodeStrictJSON(parsed.PayloadBytes, &claims)
 }

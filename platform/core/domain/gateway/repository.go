@@ -13,19 +13,22 @@ type UnitOfWork interface {
 	Read(ctx context.Context, fn func(context.Context) error) error
 }
 
+type Challenge = gatewaymodel.Challenge
+type ActionKey = gatewaymodel.ActionKey
+
 // GatewayStore persists one deployment's access decisions and supporting records.
 type GatewayStore interface {
 	UnitOfWork
 	Observer
 	Ping(context.Context) error
 	ClockEpochSeconds(context.Context) (int64, error)
-	InsertChallenge(context.Context, gatewaymodel.Challenge) error
+	InsertChallenge(context.Context, Challenge) error
 	GetChallenge(ctx context.Context, id string, lock bool) (gatewaymodel.Challenge, error)
 	ConsumeChallenge(ctx context.Context, id, decision string, consumedAt int64) error
 	LockBusinessKey(context.Context, gatewaymodel.ActionKey) (gatewaymodel.BusinessKey, error)
 	BeginBusinessKey(context.Context, gatewaymodel.ActionKey, string) (bool, error)
 	DiscardBusinessKey(context.Context, gatewaymodel.ActionKey) error
-	CompleteBusinessKey(ctx context.Context, key gatewaymodel.ActionKey, resource, decision string) error
+	CompleteBusinessKey(ctx context.Context, key ActionKey, resource, decision string) error
 	AdvanceTrustedContext(context.Context, TrustedContext) (bool, error)
 	LockTrustedContext(context.Context, string) (TrustedContext, error)
 	LockCatalogPrice(context.Context, string) (CatalogPrice, error)

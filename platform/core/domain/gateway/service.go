@@ -25,6 +25,10 @@ const (
 	// MaxExecuteBodyBytes enforces the 256 KiB payload limit on gateway JSON payloads.
 	MaxExecuteBodyBytes = 256 * 1024
 
+	// DefaultAudience and DefaultContextSourceID identify the seeded supplier endpoint and risk source.
+	DefaultAudience        = "https://c.local"
+	DefaultContextSourceID = "ctx-verifier-c"
+
 	// DefaultProductID is the seeded P1 procurement catalog identifier.
 	DefaultProductID = "urn:grad:product:P1"
 	// DefaultProductPriceMinor is the seeded P1 unit price in CNY minor units (80000 fen).
@@ -37,6 +41,14 @@ const (
 	DefaultCurrency = "CNY"
 	// DefaultSupplierID is the fallback supplier identifier used when seeding catalog prices.
 	DefaultSupplierID = "urn:grad:supplier:C"
+)
+
+// Committed access outcomes and business lifecycle states exposed by observations.
+const (
+	DecisionAllow        = "ALLOW"
+	DecisionDeny         = "DENY"
+	OrderCreated         = "CREATED"
+	BusinessKeyCompleted = "COMPLETED"
 )
 
 var (

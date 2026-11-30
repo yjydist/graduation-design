@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -28,13 +29,16 @@ import (
 )
 
 type walletOptions struct {
-	gatewayURL     string
-	receiptURL     string
-	nowFn          func() time.Time
-	httpClient     *http.Client
-	recoveryClient *http.Client
-	auditClient    *http.Client
-	receiptClient  *http.Client
+	gatewayURL       string
+	receiptURL       string
+	nowFn            func() time.Time
+	httpClient       *http.Client
+	recoveryClient   *http.Client
+	auditClient      *http.Client
+	receiptClient    *http.Client
+	gatewayDecorator func(wallet.GatewayPort) wallet.GatewayPort
+	childGrantGuard  func(wallet.AnchorChildGrantRequest) error
+	fixtureScope     *FixtureWalletScope
 }
 
 // WalletOption customizes BuildWallet wiring.
@@ -73,6 +77,29 @@ func WithAuditClient(c *http.Client) WalletOption {
 // WithReceiptClient supplies an authenticated C_AUDIT_SERVICE mTLS HTTP client.
 func WithReceiptClient(c *http.Client) WalletOption {
 	return func(o *walletOptions) { o.receiptClient = c }
+}
+
+// WithGatewayDecorator wraps the assembled wallet gateway port for in-process observation.
+func WithGatewayDecorator(decorate func(wallet.GatewayPort) wallet.GatewayPort) WalletOption {
+	return func(o *walletOptions) { o.gatewayDecorator = decorate }
+}
+
+// WithChildGrantGuard validates the host's requested grant scope before any ledger write.
+func WithChildGrantGuard(guard func(wallet.AnchorChildGrantRequest) error) WalletOption {
+	return func(o *walletOptions) { o.childGrantGuard = guard }
+}
+
+// FixtureWalletScope selects the signers and procurement chain loaded from the
+// fixture. It can omit the pre-issued leaf when the caller will delegate one.
+type FixtureWalletScope struct {
+	Actors      []string
+	Mode        string
+	IncludeLeaf bool
+}
+
+func WithFixtureWalletScope(scope FixtureWalletScope) WalletOption {
+	scope.Actors = slices.Clone(scope.Actors)
+	return func(o *walletOptions) { o.fixtureScope = &scope }
 }
 
 // BuildWallet constructs an isolated wallet.WalletContext wired with actor private keys,
@@ -124,6 +151,11 @@ func BuildWallet(
 			return nil, err
 		}
 		anchorFn = func(callCtx context.Context, req wallet.AnchorChildGrantRequest) (*wallet.AnchorChildGrantResult, error) {
+			if cfg.childGrantGuard != nil {
+				if err := cfg.childGrantGuard(req); err != nil {
+					return nil, err
+				}
+			}
 			res, err := anchorer.AnchorGrant(callCtx, domreg.AnchorGrantRequest{
 				Claims:      req.Claims,
 				RawGrantJWS: req.RawGrantJWS,
@@ -180,6 +212,14 @@ func BuildWallet(
 		receiptDelivery = gatewayclient.ReceiptDelivery(receiptClient, receiptURL)
 	}
 
+	var gateway wallet.GatewayPort = gatewayclient.New(gatewayclient.Config{
+		BaseURL: cfg.gatewayURL, Handler: handler, HTTPClient: cfg.httpClient,
+		RecoveryClient: recoveryClient, AuditClient: auditClient,
+	})
+	if cfg.gatewayDecorator != nil {
+		gateway = cfg.gatewayDecorator(gateway)
+	}
+
 	w, err = wallet.NewWalletContext(wallet.WalletConfig{
 		DeploymentID: d.DeploymentID,
 
@@ -191,11 +231,8 @@ func BuildWallet(
 		AuditorDID:      defaultAuditorDID,
 		RecoveryDID:     defaultRecoveryDID,
 
-		ActionRepo: dao.NewActionRepository(db, d.DeploymentID, cfg.nowFn),
-		Gateway: gatewayclient.New(gatewayclient.Config{
-			BaseURL: cfg.gatewayURL, Handler: handler, HTTPClient: cfg.httpClient,
-			RecoveryClient: recoveryClient, AuditClient: auditClient,
-		}),
+		ActionRepo:       dao.NewActionRepository(db, d.DeploymentID, cfg.nowFn),
+		Gateway:          gateway,
 		ReceiptDelivery:  receiptDelivery,
 		Now:              cfg.nowFn,
 		AnchorChildFunc:  anchorFn,
@@ -209,10 +246,10 @@ func BuildWallet(
 			return nil, err
 		}
 	}
-	if err := registerFixtureActors(w, inst, f); err != nil {
+	if err := registerFixtureActors(w, inst, f, cfg.fixtureScope); err != nil {
 		return nil, err
 	}
-	if err := loadFixtureGrantChains(w, inst, f, mat); err != nil {
+	if err := loadFixtureGrantChains(w, inst, f, mat, cfg.fixtureScope); err != nil {
 		return nil, err
 	}
 	return w, nil
@@ -418,10 +455,17 @@ func buildLocalReceiptDelivery(
 	}
 }
 
-func registerFixtureActors(w *wallet.WalletContext, inst *fabric.Instance, f *seed.Fixtures) error {
-	for _, role := range []string{"U", "A1", "B1", "B2", "U-in-B", "PA"} {
+func registerFixtureActors(w *wallet.WalletContext, inst *fabric.Instance, f *seed.Fixtures, scope *FixtureWalletScope) error {
+	roles := []string{"U", "A1", "B1", "B2", "U-in-B", "PA"}
+	if scope != nil {
+		roles = scope.Actors
+	}
+	for _, role := range roles {
 		id, ok := f.Identities[role]
 		if !ok {
+			if scope != nil {
+				return fmt.Errorf("unknown fixture actor %s", role)
+			}
 			continue
 		}
 		priv, err := provision.LoadECPrivateKeyPEM(inst.PrivatePath("app", role+".key.pem"))
@@ -454,7 +498,7 @@ func registerFixtureActors(w *wallet.WalletContext, inst *fabric.Instance, f *se
 	return nil
 }
 
-func loadFixtureGrantChains(w *wallet.WalletContext, inst *fabric.Instance, f *seed.Fixtures, mat *walletMaterials) error {
+func loadFixtureGrantChains(w *wallet.WalletContext, inst *fabric.Instance, f *seed.Fixtures, mat *walletMaterials, scope *FixtureWalletScope) error {
 	uCredID := f.Credentials["U"].ID
 	a1CredID := f.Credentials["A1"].ID
 
@@ -529,16 +573,28 @@ func loadFixtureGrantChains(w *wallet.WalletContext, inst *fabric.Instance, f *s
 		})
 	}
 
-	if err := addChain("rp_g0.jws", "rp_g1.jws", "rp_g2.jws",
-		protocol.AncestorCredential{CredentialID: f.Credentials["C"].ID, Presentation: mat.sdByActor["C"]},
-		mat.tpCSingle, mat.tpAC, mat.tpABC,
-	); err != nil {
-		return err
+	rpLeaf, bmLeaf := "rp_g2.jws", "bm_g2.jws"
+	if scope != nil && !scope.IncludeLeaf {
+		rpLeaf, bmLeaf = "", ""
 	}
-	return addChain("bm_g0.jws", "bm_g1.jws", "bm_g2.jws",
-		protocol.AncestorCredential{CredentialID: f.Credentials["PA"].ID, Presentation: mat.sdByActor["PA"]},
-		mat.tpASingle, mat.tpASingle, mat.tpAB,
-	)
+	if scope == nil || scope.Mode == registry.RP {
+		if err := addChain("rp_g0.jws", "rp_g1.jws", rpLeaf,
+			protocol.AncestorCredential{CredentialID: f.Credentials["C"].ID, Presentation: mat.sdByActor["C"]},
+			mat.tpCSingle, mat.tpAC, mat.tpABC,
+		); err != nil {
+			return err
+		}
+	}
+	if scope == nil || scope.Mode == registry.BM {
+		return addChain("bm_g0.jws", "bm_g1.jws", bmLeaf,
+			protocol.AncestorCredential{CredentialID: f.Credentials["PA"].ID, Presentation: mat.sdByActor["PA"]},
+			mat.tpASingle, mat.tpASingle, mat.tpAB,
+		)
+	}
+	if scope.Mode != registry.RP {
+		return fmt.Errorf("unknown fixture authorization mode %q", scope.Mode)
+	}
+	return nil
 }
 
 func decodeGrantPayload(compact string) (protocol.GrantClaims, error) {

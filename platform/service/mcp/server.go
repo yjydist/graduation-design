@@ -84,6 +84,16 @@ func NewMCPServer(w *wallet.WalletContext) (*sdkmcp.Server, error) {
 	return srv, nil
 }
 
+// WithToolContext scopes incoming calls to host-provided context values while
+// preserving each MCP call's own cancellation and deadline.
+func WithToolContext(server *sdkmcp.Server, scope func(context.Context) context.Context) {
+	server.AddReceivingMiddleware(func(next sdkmcp.MethodHandler) sdkmcp.MethodHandler {
+		return func(ctx context.Context, method string, request sdkmcp.Request) (sdkmcp.Result, error) {
+			return next(scope(ctx), method, request)
+		}
+	})
+}
+
 // NewBoundMCPServer registers the stage-restricted tool subset backed by ops with sanitized error envelopes.
 // StageDelegate exposes only inspect_wallet and delegate_grant;
 // StageExecute exposes only inspect_wallet, request_quote, create_order, and reconcile_order.

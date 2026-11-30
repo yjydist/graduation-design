@@ -5,273 +5,190 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/http"
+	"slices"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
+	"grad/experiments/harness"
+	domgw "grad/platform/core/domain/gateway"
+	"grad/protocol"
 )
 
-type decisionDBRow struct {
-	StateSource           string     `db:"state_source"`
-	Revision              *int64     `db:"revision"`
-	StateReadAt           *time.Time `db:"state_read_at"`
-	BlockNumber           *int64     `db:"block_number"`
-	BlockHash             *string    `db:"block_hash"`
-	ProbeTxID             *string    `db:"probe_tx_id"`
-	ProbeBlock            *int64     `db:"probe_block"`
-	ProbeSentAt           *int64     `db:"probe_sent_at"`
-	ProbeDeadline         *int64     `db:"probe_deadline"`
-	ProbeSentMonoNs       *int64     `db:"probe_sent_mono_ns"`
-	ProbeDeadlineMonoNs   *int64     `db:"probe_deadline_mono_ns"`
-	ProbeCheckedMonoNs    *int64     `db:"probe_checked_mono_ns"`
-	ContextVersion        *int64     `db:"context_version"`
-	ContextObservedAt     *int64     `db:"context_observed_at"`
-	ContextAccessDeadline *int64     `db:"context_access_deadline"`
-	DecisionAt            *int64     `db:"decision_at"`
-	EffectiveDeadline     *int64     `db:"effective_deadline"`
-	StateRechecks         *int64     `db:"state_rechecks"`
-	RequestID             string     `db:"request_id"`
-	ChallengeID           string     `db:"challenge_id"`
-	TaskID                string     `db:"task_id"`
-	Actor                 string     `db:"actor"`
-	IdempotencyKey        string     `db:"idempotency_key"`
-	Outcome               string     `db:"outcome"`
-	Code                  string     `db:"code"`
-	QuoteID               *string    `db:"quote_id"`
-	OrderID               *string    `db:"order_id"`
-}
-
-func fromInt64Ptr(p *int64) nullInt64 {
-	if p == nil {
-		return nullInt64{}
-	}
-	return someInt64(*p)
-}
-
-func fromStringPtr(p *string) nullString {
-	if p == nil {
-		return nullString{}
-	}
-	return someString(*p)
-}
-
-func fromTimePtr(p *time.Time) nullTime {
-	if p == nil {
+func unixTime(seconds int64) nullTime {
+	if seconds == 0 {
 		return nullTime{}
 	}
-	return someTime(*p)
+	return someTime(time.Unix(seconds, 0))
 }
 
-func fromUnixPtr(p *int64) nullTime {
-	if p == nil {
-		return nullTime{}
-	}
-	return someTime(time.Unix(*p, 0).UTC())
+func challengeMatches(row *RequestRow, challenge domgw.ChallengeObservation) bool {
+	return challenge.ConsumedAt != nil &&
+		row.DecisionID.Valid && row.DecisionID == harness.FromPointer(challenge.DecisionID) &&
+		row.RequestHash.Valid && row.RequestHash.Value == challenge.RequestHash
 }
 
-func equalNullStringPtr(n nullString, p *string) bool {
-	if !n.Valid && p == nil {
-		return true
-	}
-	if n.Valid && p != nil {
-		return n.Value == *p
-	}
-	return false
-}
-
-func (r *baselineRun) decision(ctx context.Context, db *pgxpool.Pool, row *RequestRow) error {
+func (r *baselineRun) decision(ctx context.Context, observer domgw.Observer, row *RequestRow) error {
 	if !row.DecisionID.Valid {
 		return fmt.Errorf("no decision returned")
 	}
-	rows, err := db.Query(ctx, `
-		SELECT state_source, revision, state_read_at, block_number, block_hash,
-			probe_tx_id, probe_block, probe_sent_at, probe_deadline,
-			probe_sent_mono_ns, probe_deadline_mono_ns, probe_checked_mono_ns,
-			context_version, context_observed_at, context_access_deadline,
-			decision_at, effective_deadline, state_rechecks,
-			request_id, challenge_id, task_id, actor, idempotency_key,
-			outcome, code, quote_id, order_id
-		FROM decisions
-		WHERE deployment_id=$1 AND decision_id=$2`,
-		r.d.DeploymentID, row.DecisionID.Value,
-	)
+	decisions, err := observer.ListDecisions(ctx, row.TaskID.Value)
 	if err != nil {
 		return err
 	}
-	d, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[decisionDBRow])
-	if err != nil {
-		return err
+	index := slices.IndexFunc(decisions, func(decision domgw.DecisionRecord) bool {
+		return decision.DecisionID == row.DecisionID.Value
+	})
+	if index < 0 {
+		return fmt.Errorf("decision %s missing from task observation", row.DecisionID.Value)
 	}
+	decision := decisions[index]
+	row.StateSource = someString(decision.StateSource)
+	if checkpoint := decision.CentralCheckpoint; checkpoint != nil {
+		row.Revision = harness.FromPointer(checkpoint.Revision)
+		row.StateReadAt = harness.FromPointer(checkpoint.StateReadAt)
+	}
+	if checkpoint := decision.FabricCheckpoint; checkpoint != nil {
+		row.BlockNumber = someInt64(checkpoint.BlockNumber)
+		row.BlockHash = someString(checkpoint.BlockHash)
+		row.ProbeTxID = someString(checkpoint.ProbeTxID)
+		row.ProbeBlock = someInt64(checkpoint.ProbeBlock)
+		row.ProbeSentAt = unixTime(checkpoint.ProbeSentAt)
+		row.ProbeDeadline = unixTime(checkpoint.ProbeDeadline)
+		row.ProbeSentMonoNs = someInt64(checkpoint.ProbeSentMonoNs)
+		row.ProbeDeadlineMonoNs = someInt64(checkpoint.ProbeDeadlineMonoNs)
+	}
+	row.ProbeCheckedMonoNs = harness.FromPointer(decision.ProbeCheckedMonoNs)
+	row.ContextVersion = someInt64(decision.ContextVersion)
+	row.ContextObservedAt = unixTime(decision.ContextObservedAt)
+	row.ContextAccessDeadline = unixTime(decision.ContextAccessDeadline)
+	row.DecisionAt = unixTime(decision.DecisionAt)
+	row.EffectiveDeadline = unixTime(decision.EffectiveDeadline)
+	row.StateRechecks = someInt64(int64(decision.StateRechecks))
 
-	row.StateSource = someString(d.StateSource)
-	row.Revision = fromInt64Ptr(d.Revision)
-	row.StateReadAt = fromTimePtr(d.StateReadAt)
-	row.BlockNumber = fromInt64Ptr(d.BlockNumber)
-	row.BlockHash = fromStringPtr(d.BlockHash)
-	row.ProbeTxID = fromStringPtr(d.ProbeTxID)
-	row.ProbeBlock = fromInt64Ptr(d.ProbeBlock)
-	row.ProbeSentAt = fromUnixPtr(d.ProbeSentAt)
-	row.ProbeDeadline = fromUnixPtr(d.ProbeDeadline)
-	row.ProbeSentMonoNs = fromInt64Ptr(d.ProbeSentMonoNs)
-	row.ProbeDeadlineMonoNs = fromInt64Ptr(d.ProbeDeadlineMonoNs)
-	row.ProbeCheckedMonoNs = fromInt64Ptr(d.ProbeCheckedMonoNs)
-	row.ContextVersion = fromInt64Ptr(d.ContextVersion)
-	row.ContextObservedAt = fromUnixPtr(d.ContextObservedAt)
-	row.ContextAccessDeadline = fromUnixPtr(d.ContextAccessDeadline)
-	row.DecisionAt = fromUnixPtr(d.DecisionAt)
-	row.EffectiveDeadline = fromUnixPtr(d.EffectiveDeadline)
-	row.StateRechecks = fromInt64Ptr(d.StateRechecks)
-
-	if !row.RequestID.Valid || row.RequestID.Value != d.RequestID ||
-		!row.ChallengeID.Valid || row.ChallengeID.Value != d.ChallengeID ||
-		!row.TaskID.Valid || row.TaskID.Value != d.TaskID ||
-		!row.Actor.Valid || row.Actor.Value != d.Actor ||
-		!row.IdempotencyKey.Valid || row.IdempotencyKey.Value != d.IdempotencyKey ||
-		!row.Code.Valid || row.Code.Value != d.Code {
+	if row.RequestID != someString(decision.RequestID) ||
+		row.ChallengeID != someString(decision.ChallengeID) ||
+		row.TaskID != someString(decision.TaskID) ||
+		row.Actor != someString(decision.Actor) ||
+		row.IdempotencyKey != someString(decision.IdempotencyKey) ||
+		row.Code != someString(decision.Code) {
 		return fmt.Errorf("HTTP decision association mismatch")
 	}
-	if row.Disposition == "allowed" && d.Outcome != "ALLOW" || row.Disposition == "denied" && d.Outcome != "DENY" {
+	if row.Disposition == "allowed" && decision.Outcome != domgw.DecisionAllow ||
+		row.Disposition == "denied" && decision.Outcome != domgw.DecisionDeny {
 		return fmt.Errorf("HTTP disposition differs from stored decision")
 	}
-	if row.Disposition == "allowed" && (!equalNullStringPtr(row.QuoteID, d.QuoteID) || !equalNullStringPtr(row.OrderID, d.OrderID)) {
+	if row.Disposition == "allowed" &&
+		(row.QuoteID != harness.FromPointer(decision.QuoteID) || row.OrderID != harness.FromPointer(decision.OrderID)) {
 		return fmt.Errorf("HTTP resource IDs differ from stored decision")
 	}
 
-	var consumed *int64
-	var challengeDecision *string
-	var requestHash string
-	if err := db.QueryRow(ctx,
-		`SELECT consumed_at, decision_id, request_hash FROM challenges WHERE deployment_id=$1 AND challenge_id=$2`,
-		r.d.DeploymentID, row.ChallengeID.Value,
-	).Scan(&consumed, &challengeDecision, &requestHash); err != nil {
+	challenges, err := observer.ListChallenges(ctx, row.TaskID.Value)
+	if err != nil {
 		return err
 	}
-	if consumed == nil || challengeDecision == nil || *challengeDecision != row.DecisionID.Value ||
-		!row.RequestHash.Valid || requestHash != row.RequestHash.Value {
+	index = slices.IndexFunc(challenges, func(challenge domgw.ChallengeObservation) bool {
+		return challenge.ChallengeID == row.ChallengeID.Value
+	})
+	if index < 0 || !challengeMatches(row, challenges[index]) {
 		return fmt.Errorf("challenge and decision association mismatch")
 	}
 	return nil
 }
 
-func (r *baselineRun) orderCheck(ctx context.Context, db *pgxpool.Pool, c Case, row *RequestRow, check *OrderCheckRow, before int64, quoteID string) error {
+func (r *baselineRun) orderCheck(ctx context.Context, observer domgw.Observer, planned Case, row *RequestRow, check *OrderCheckRow, before int64, quoteID string) error {
 	check.QuoteID = someString(quoteID)
 	check.ChallengeID = row.ChallengeID
 	check.DecisionID = row.DecisionID
 
-	tx, err := db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	facts, err := observer.ReadTask(ctx, row.TaskID.Value)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback(context.Background())
-
-	var after, keys, quoteAmount int64
-	if err = tx.QueryRow(ctx,
-		`SELECT count(*) FROM orders WHERE deployment_id=$1 AND task_id=$2`,
-		r.d.DeploymentID, row.TaskID.Value,
-	).Scan(&after); err != nil {
-		return err
-	}
+	after := int64(len(facts.Orders))
 	check.OrderRowsAfter = someInt64(after)
 
-	if err = tx.QueryRow(ctx,
-		`SELECT count(*) FROM business_keys WHERE deployment_id=$1 AND actor=$2 AND task_id=$3 AND action='order.create' AND idempotency_key=$4`,
-		r.d.DeploymentID, row.Actor.Value, row.TaskID.Value, row.IdempotencyKey.Value,
-	).Scan(&keys); err != nil {
-		return err
+	var matchingKeys []domgw.BusinessKeyObservation
+	for _, key := range facts.BusinessKeys {
+		if key.Actor == row.Actor.Value && key.Action == protocol.ActionOrderCreate && key.IdempotencyKey == row.IdempotencyKey.Value {
+			matchingKeys = append(matchingKeys, key)
+		}
 	}
-	check.OrderKeyRows = someInt64(keys)
+	check.OrderKeyRows = someInt64(int64(len(matchingKeys)))
 
-	var qActor, qTask string
-	if err = tx.QueryRow(ctx,
-		`SELECT total_amount_minor, actor, task_id FROM quotes WHERE deployment_id=$1 AND quote_id=$2`,
-		r.d.DeploymentID, quoteID,
-	).Scan(&quoteAmount, &qActor, &qTask); err != nil {
-		return err
+	quoteIndex := slices.IndexFunc(facts.Quotes, func(quote protocol.QuotePayload) bool {
+		return quote.QuoteID == quoteID
+	})
+	if quoteIndex < 0 {
+		return fmt.Errorf("quote %s missing from task observation", quoteID)
 	}
-	check.QuoteAmountMinor = someInt64(quoteAmount)
+	quote := facts.Quotes[quoteIndex]
+	check.QuoteAmountMinor = someInt64(quote.TotalAmountMinor)
 
-	var consumed *int64
-	var challengeDecision *string
-	var requestHash string
-	if err = tx.QueryRow(ctx,
-		`SELECT consumed_at, decision_id, request_hash FROM challenges WHERE deployment_id=$1 AND challenge_id=$2`,
-		r.d.DeploymentID, row.ChallengeID.Value,
-	).Scan(&consumed, &challengeDecision, &requestHash); err != nil {
-		return err
+	challengeIndex := slices.IndexFunc(facts.Challenges, func(challenge domgw.ChallengeObservation) bool {
+		return challenge.ChallengeID == row.ChallengeID.Value
+	})
+	if challengeIndex < 0 {
+		return fmt.Errorf("challenge %s missing from task observation", row.ChallengeID.Value)
 	}
-	check.ChallengeConsumed = someBool(consumed != nil)
+	challenge := facts.Challenges[challengeIndex]
+	check.ChallengeConsumed = someBool(challenge.ConsumedAt != nil)
 
-	if !row.DecisionID.Valid && row.FailureStage.Valid && row.FailureStage.Value == "execute" {
+	if !row.DecisionID.Valid && row.FailureStage == someString("execute") {
 		check.Verdict = "FAIL"
 		check.FailureReason = someString("order execution returned no decision")
-		return tx.Commit(ctx)
+		return nil
 	}
 
-	var outcome, code string
-	if err = tx.QueryRow(ctx,
-		`SELECT outcome, code FROM decisions WHERE deployment_id=$1 AND decision_id=$2`,
-		r.d.DeploymentID, row.DecisionID.Value,
-	).Scan(&outcome, &code); err != nil {
-		return err
+	decisionIndex := slices.IndexFunc(facts.Decisions, func(decision domgw.DecisionRecord) bool {
+		return decision.DecisionID == row.DecisionID.Value
+	})
+	if decisionIndex < 0 {
+		return fmt.Errorf("decision %s missing from task observation", row.DecisionID.Value)
 	}
-	check.DecisionOutcome = someString(outcome)
-	check.DecisionCode = someString(code)
+	decision := facts.Decisions[decisionIndex]
+	check.DecisionOutcome = someString(decision.Outcome)
+	check.DecisionCode = someString(decision.Code)
 
-	var ownOrders int64
-	if err = tx.QueryRow(ctx,
-		`SELECT count(*) FROM orders WHERE deployment_id=$1 AND actor=$2 AND task_id=$3 AND idempotency_key=$4`,
-		r.d.DeploymentID, row.Actor.Value, row.TaskID.Value, row.IdempotencyKey.Value,
-	).Scan(&ownOrders); err != nil {
-		return err
-	}
-
-	httpOK := row.HTTPStatus.Valid && row.HTTPStatus.Value == int64(c.ExpectedStatus) &&
-		row.Code.Valid && row.Code.Value == c.ExpectedCode &&
-		!row.FailureStage.Valid
-	primaryOK := quoteAmount == c.AmountMinor &&
-		row.Actor.Valid && qActor == row.Actor.Value &&
-		row.TaskID.Valid && qTask == row.TaskID.Value &&
-		consumed != nil && challengeDecision != nil &&
-		row.DecisionID.Valid && *challengeDecision == row.DecisionID.Value &&
-		row.RequestHash.Valid && requestHash == row.RequestHash.Value
-
-	if c.AmountMinor == 80000 {
-		var id, status, decision, qid string
-		var amount int64
-		if ownOrders == 1 {
-			if err = tx.QueryRow(ctx,
-				`SELECT order_id, status, decision_id, quote_id, total_amount_minor FROM orders WHERE deployment_id=$1 AND actor=$2 AND task_id=$3 AND idempotency_key=$4`,
-				r.d.DeploymentID, row.Actor.Value, row.TaskID.Value, row.IdempotencyKey.Value,
-			).Scan(&id, &status, &decision, &qid, &amount); err != nil {
-				return err
-			}
-			check.OrderID = someString(id)
-			check.OrderStatus = someString(status)
-			check.CreationDecisionID = someString(decision)
+	var matchingOrders []domgw.CommittedOrder
+	for _, order := range facts.Orders {
+		if order.Actor == row.Actor.Value && order.IdempotencyKey == row.IdempotencyKey.Value {
+			matchingOrders = append(matchingOrders, order)
 		}
-		var keyStatus, keyResource, keyDecision string
-		if keys == 1 {
-			if err = tx.QueryRow(ctx,
-				`SELECT status, resource_id, decision_id FROM business_keys WHERE deployment_id=$1 AND actor=$2 AND task_id=$3 AND action='order.create' AND idempotency_key=$4`,
-				r.d.DeploymentID, row.Actor.Value, row.TaskID.Value, row.IdempotencyKey.Value,
-			).Scan(&keyStatus, &keyResource, &keyDecision); err != nil {
-				return err
-			}
-			check.OrderKeyStatus = someString(keyStatus)
+	}
+
+	httpOK := row.HTTPStatus == someInt64(int64(planned.ExpectedStatus)) &&
+		row.Code == someString(planned.ExpectedCode) && !row.FailureStage.Valid
+	primaryOK := quote.TotalAmountMinor == planned.AmountMinor &&
+		row.Actor == someString(quote.Actor) && row.TaskID == someString(quote.TaskID) &&
+		challengeMatches(row, challenge) && decision.Code == planned.ExpectedCode
+
+	if planned.ExpectedStatus == http.StatusOK {
+		var order domgw.CommittedOrder
+		if len(matchingOrders) == 1 {
+			order = matchingOrders[0]
+			check.OrderID = someString(order.OrderID)
+			check.OrderStatus = someString(order.Status)
+			check.CreationDecisionID = someString(order.CreationDecisionID)
 		}
-		httpOK = httpOK && id != "" &&
-			row.OrderID.Valid && row.OrderID.Value == id &&
-			row.QuoteID.Valid && row.QuoteID.Value == quoteID &&
-			row.httpOrderStatus.Valid && row.httpOrderStatus.Value == "CREATED" &&
-			row.httpOrderAmountMinor.Valid && row.httpOrderAmountMinor.Value == c.AmountMinor
-		primaryOK = primaryOK && after == before+1 && keys == 1 && ownOrders == 1 &&
-			outcome == "ALLOW" && code == "ALLOW" &&
-			status == "CREATED" && decision == row.DecisionID.Value && qid == quoteID && amount == c.AmountMinor &&
-			keyStatus == "COMPLETED" && keyResource == id && keyDecision == decision
+		var key domgw.BusinessKeyObservation
+		if len(matchingKeys) == 1 {
+			key = matchingKeys[0]
+			check.OrderKeyStatus = someString(key.Status)
+		}
+		httpOK = httpOK && order.OrderID != "" &&
+			row.OrderID == someString(order.OrderID) && row.QuoteID == someString(quoteID) &&
+			row.httpOrderStatus == someString(domgw.OrderCreated) &&
+			row.httpOrderAmountMinor == someInt64(planned.AmountMinor)
+		primaryOK = primaryOK && after == before+1 && len(matchingOrders) == 1 && len(matchingKeys) == 1 &&
+			decision.Outcome == domgw.DecisionAllow && order.Status == domgw.OrderCreated &&
+			order.CreationDecisionID == row.DecisionID.Value && order.QuoteID == quoteID &&
+			order.TotalAmountMinor == planned.AmountMinor && key.Status == domgw.BusinessKeyCompleted &&
+			harness.FromPointer(key.ResourceID) == someString(order.OrderID) &&
+			harness.FromPointer(key.DecisionID) == someString(order.CreationDecisionID)
 	} else {
 		httpOK = httpOK && !row.OrderID.Valid
-		primaryOK = primaryOK && after == before && ownOrders == 0 && keys == 0 &&
-			outcome == "DENY" && code == "AMOUNT_LIMIT_EXCEEDED"
+		primaryOK = primaryOK && after == before && len(matchingOrders) == 0 && len(matchingKeys) == 0 &&
+			decision.Outcome == domgw.DecisionDeny
 	}
 
 	if httpOK && primaryOK {
@@ -281,7 +198,7 @@ func (r *baselineRun) orderCheck(ctx context.Context, db *pgxpool.Pool, c Case, 
 		check.Verdict = "FAIL"
 		check.FailureReason = someString("HTTP and primary database facts did not meet the paired case expectation")
 	}
-	return tx.Commit(ctx)
+	return nil
 }
 
 func (r *baselineRun) compare() bool {
@@ -298,8 +215,8 @@ func (r *baselineRun) compare() bool {
 		profile, _ := BaselineConfiguration(c.Configuration)
 
 		ok := check.Verdict == "PASS" &&
-			q.HTTPStatus.Valid && q.HTTPStatus.Value == 200 &&
-			q.Code.Valid && q.Code.Value == "ALLOW" &&
+			q.HTTPStatus.Valid && q.HTTPStatus.Value == http.StatusOK &&
+			q.Code.Valid && q.Code.Value == domgw.DecisionAllow &&
 			!q.FailureStage.Valid
 
 		for _, row := range []*RequestRow{q, o} {
@@ -346,10 +263,10 @@ func (r *baselineRun) compare() bool {
 			AmountMinor:    c.AmountMinor,
 			ExpectedStatus: c.ExpectedStatus,
 			ExpectedCode:   c.ExpectedCode,
-			ActualStatus:   o.HTTPStatus.intPtr(),
-			ActualCode:     o.Code.ptr(),
+			ActualStatus:   intPointer(o.HTTPStatus),
+			ActualCode:     o.Code.Pointer(),
 			OrderDelta:     orderDelta(check),
-			OrderKeyRows:   check.OrderKeyRows.ptr(),
+			OrderKeyRows:   check.OrderKeyRows.Pointer(),
 			Passed:         ok,
 		})
 	}

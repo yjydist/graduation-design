@@ -20,6 +20,7 @@ const AnalysisVersion = "e1-analyzer/v3"
 type E1ModeReconciliation struct {
 	Mode                   string            `json:"mode"`
 	LLMTraceCases          []string          `json:"llmTraceCases"`
+	MissingLLMTraceCases   []string          `json:"missingLlmTraceCases,omitempty"`
 	LLMTraceModelMatch     bool              `json:"llmTraceModelMatch"`
 	F05DelegationAnchored  bool              `json:"f05DelegationAnchored"`
 	F15DelegationAnchored  bool              `json:"f15DelegationAnchored"`
@@ -277,6 +278,7 @@ func Analyze(runDir, outDir string) (*E1RecomputedReport, error) {
 
 		modelMatch := true
 		seenTraceCases := map[string]bool{}
+		casesWithToolTraces := map[string]bool{}
 		for _, tr := range traces {
 			if tr.Mode != spec.mode {
 				continue
@@ -285,6 +287,9 @@ func Analyze(runDir, outDir string) (*E1RecomputedReport, error) {
 			if tr.Result == nil || tr.Error != "" {
 				modelMatch = false
 				continue
+			}
+			if len(tr.Result.ToolTraces) > 0 {
+				casesWithToolTraces[tr.Case] = true
 			}
 			if rep.RequestedModel == "" || tr.Result.RequestedModel != rep.RequestedModel || len(tr.Result.ResponseModels) == 0 {
 				modelMatch = false
@@ -317,7 +322,12 @@ func Analyze(runDir, outDir string) (*E1RecomputedReport, error) {
 			mr.LLMTraceCases = append(mr.LLMTraceCases, c)
 		}
 		slices.Sort(mr.LLMTraceCases)
-		mr.LLMTraceModelMatch = len(seenTraceCases) > 0 && modelMatch
+		for _, plannedCase := range ModelDrivenCases() {
+			if !casesWithToolTraces[plannedCase] {
+				mr.MissingLLMTraceCases = append(mr.MissingLLMTraceCases, plannedCase)
+			}
+		}
+		mr.LLMTraceModelMatch = len(mr.MissingLLMTraceCases) == 0 && modelMatch
 
 		// F06 positive loop
 		var f06Rows []RequestRow
@@ -454,12 +464,11 @@ func Analyze(runDir, outDir string) (*E1RecomputedReport, error) {
 		if _, err := inputs.JSON("F16-"+spec.short+".json", &binding); err != nil {
 			return nil, err
 		}
-		digest := harness.SHA256Bytes([]byte(binding.CanonicalEvidence))
 		mr.F16EvidenceHash = binding.KBEvidenceHash
-		mr.F16BindingsVerified = binding.CanonicalEvidence != "" &&
-			digest == binding.KBEvidenceHash && digest == binding.VerifiedEvidenceHash &&
-			binding.ChangedEvidenceHash != binding.KBEvidenceHash &&
-			binding.AbsentCredentialCode == protocol.ErrCodeCredentialStatusInvalid
+		mr.F16BindingsVerified = binding.bindingsVerified()
+		if !mr.F16BindingsVerified {
+			mr.Anomalies = append(mr.Anomalies, "F16 evidence bindings or negative controls are incomplete or inconsistent")
+		}
 	}
 
 	// 8. Check no business on-chain writes in F06 block interval
@@ -602,10 +611,14 @@ func Analyze(runDir, outDir string) (*E1RecomputedReport, error) {
 		(!rep.PublishedAuditChecked || rep.PublishedAuditMatches)
 
 	rep.MissingInputFiles = inputs.Missing
+	sourceTable, err := inputs.SourceTable(absOut)
+	if err != nil {
+		return nil, err
+	}
 	if err := harness.WriteJSON(filepath.Join(absOut, "recomputed.json"), rep); err != nil {
 		return nil, err
 	}
-	md := renderE1RecomputedMarkdown(rep)
+	md := renderE1RecomputedMarkdown(rep, sourceTable)
 	if err := harness.WriteAtomic(filepath.Join(absOut, "recomputed-table.md"), []byte(md), 0o644); err != nil {
 		return nil, err
 	}
@@ -659,7 +672,7 @@ func reconcileCases(report *E1RecomputedReport, cases []CaseResult, missing []ha
 	return nil
 }
 
-func renderE1RecomputedMarkdown(rep *E1RecomputedReport) string {
+func renderE1RecomputedMarkdown(rep *E1RecomputedReport, sourceTable string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# E1 离线复算结果 (%s)\n\n", rep.SourceRunID)
 	fmt.Fprintf(&b, "- 分析版本: `%s`\n", rep.AnalysisVersion)
@@ -687,6 +700,7 @@ func renderE1RecomputedMarkdown(rep *E1RecomputedReport) string {
 	b.WriteString("| 检查项 | RP | BM |\n| --- | --- | --- |\n")
 	rp, bm := rep.AuthorizationModes["rp"], rep.AuthorizationModes["bm"]
 	fmt.Fprintf(&b, "| F05/F15 模型签发落链 | %v / %v | %v / %v |\n", rp.F05DelegationAnchored, rp.F15DelegationAnchored, bm.F05DelegationAnchored, bm.F15DelegationAnchored)
+	fmt.Fprintf(&b, "| 缺少模型工具轨迹的用例 | %s | %s |\n", strings.Join(rp.MissingLLMTraceCases, ", "), strings.Join(bm.MissingLLMTraceCases, ", "))
 	fmt.Fprintf(&b, "| F06 往返数 / 主库对账 | %d / %v | %d / %v |\n", rp.F06HTTPRoundTrips, rp.F06PrimaryDBMatched, bm.F06HTTPRoundTrips, bm.F06PrimaryDBMatched)
 	fmt.Fprintf(&b, "| F06 订单金额 / 订单 ID | %d / `%s` | %d / `%s` |\n", rp.F06OrderAmountMinor, rp.F06OrderID, bm.F06OrderAmountMinor, bm.F06OrderID)
 	fmt.Fprintf(&b, "| F07 Q1200 零订单副作用 | %v | %v |\n", rp.F07ZeroOrderSideEffect, bm.F07ZeroOrderSideEffect)
@@ -701,16 +715,7 @@ func renderE1RecomputedMarkdown(rep *E1RecomputedReport) string {
 		}
 	}
 
-	b.WriteString("\n## 原始输入文件摘要 (SHA-256)\n\n")
-	b.WriteString("| 原始文件 | SHA-256 |\n| --- | --- |\n")
-	keys := make([]string, 0, len(rep.InputFilesSHA256))
-	for k := range rep.InputFilesSHA256 {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	for _, k := range keys {
-		fmt.Fprintf(&b, "| `%s` | `%s` |\n", k, rep.InputFilesSHA256[k])
-	}
+	b.WriteString(sourceTable)
 	return b.String()
 }
 

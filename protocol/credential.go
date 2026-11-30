@@ -556,6 +556,18 @@ func VerifySDJWTCredential(
 	return verifySDJWTPayloadAndDisclosures(sdJWT, parsed, disclosures, kbJWT, expectedHolderPubHex)
 }
 
+// KeyBoundSDJWTPrefix returns the original presentation bytes up to and
+// including the separator before the KB-JWT. It checks the presentation
+// framing and requires a KB-JWT slot with content. Signature verification
+// remains the responsibility of VerifySDJWTCredential and the caller.
+func KeyBoundSDJWTPrefix(presentation string) (string, error) {
+	_, _, kbJWT, err := splitAndCheckSDJWT(presentation, true)
+	if err != nil {
+		return "", err
+	}
+	return presentation[:len(presentation)-len(kbJWT)], nil
+}
+
 func splitAndCheckSDJWT(sdJWT string, requireKBJWT bool) (string, []string, string, error) {
 	issuerJWT, disclosures, kbJWT, err := splitSDJWT(sdJWT)
 	if err != nil {

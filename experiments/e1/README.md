@@ -42,7 +42,7 @@ mise run experiment:analyze -- --experiment E1 \
   --out experiments/e1/analysis/<run-id>
 ```
 
-输出包含 `recomputed.json` 与 `recomputed-table.md`, 记录分析版本 (`e1-analyzer/v2`), 源运行 ID 以及所有参与复算原始文件的 SHA-256 摘要. 原始运行目录在复算前后保持只读且摘要不变.
+输出包含 `recomputed.json` 与 `recomputed-table.md`, 记录分析版本 (`e1-analyzer/v3`), 源运行 ID 与原始文件的 SHA-256 摘要. 表内链接可打开各复算输入. 每种模式均核对 F05, F06, F07 和 F15 的模型工具轨迹, F16 核对字节变更和顺序变更的结构化拒绝结果. 原始运行目录在复算前后保持只读且摘要不变.
 
 ## 项目接口
 

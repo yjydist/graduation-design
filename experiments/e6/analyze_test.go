@@ -9,6 +9,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"grad/experiments/harness"
 )
 
 const (
@@ -172,4 +174,59 @@ func TestAnalyzeE6RejectsInvalidNullableTimestamp(t *testing.T) {
 	_, err := Analyze(runDir, t.TempDir())
 	require.ErrorContains(t, err, "decode revocations.csv")
 	require.ErrorContains(t, err, "bad-timestamp")
+}
+
+func TestAnalyzeE6RejectsRunIDMismatch(t *testing.T) {
+	const original = "run-e6-fixture"
+	const foreign = "another-run"
+	revocation := RevocationRow{RunID: original, InstanceID: "gw-1"}
+	request := RequestRow{RunID: original, InstanceID: "gw-1", Seq: 1}
+
+	for _, name := range []string{"requests.csv", "revocations.csv", "summary.json", DriverSummaryFile} {
+		t.Run(name, func(t *testing.T) {
+			dir := writeE6Fixture(t, nil, nil)
+			switch name {
+			case "requests.csv":
+				foreignRequest := request
+				foreignRequest.RunID, foreignRequest.Seq = foreign, 2
+				require.NoError(t, harness.WriteCSV(filepath.Join(dir, name), []RequestRow{request, foreignRequest}))
+			case "revocations.csv":
+				foreignRevocation := revocation
+				foreignRevocation.RunID = foreign
+				require.NoError(t, harness.WriteCSV(filepath.Join(dir, name), []RevocationRow{foreignRevocation}))
+			case "summary.json":
+				require.NoError(t, harness.WriteJSON(filepath.Join(dir, name), harness.RunConclusion{RunID: foreign}))
+			case DriverSummaryFile:
+				require.NoError(t, harness.WriteJSON(filepath.Join(dir, name), DriverSummary{RunID: foreign}))
+			}
+
+			out := t.TempDir()
+			_, err := Analyze(dir, out)
+			require.ErrorContains(t, err, name)
+			require.ErrorContains(t, err, foreign)
+			require.ErrorContains(t, err, original)
+			switch name {
+			case "requests.csv":
+				require.ErrorContains(t, err, "row 3")
+			case "revocations.csv":
+				require.ErrorContains(t, err, "row 2")
+			}
+			assert.NoFileExists(t, filepath.Join(out, "recomputed.json"))
+		})
+	}
+}
+
+func TestAnalyzeE6LinksRawRecordsFromOutput(t *testing.T) {
+	runDir := writeE6Fixture(t, nil, nil)
+	renamedDir := filepath.Join(filepath.Dir(runDir), "raw records (RP)#")
+	require.NoError(t, os.Rename(runDir, renamedDir))
+	out := filepath.Join(filepath.Dir(runDir), "derived", "report")
+	rep, err := Analyze(renamedDir, out)
+	require.NoError(t, err)
+	assert.Equal(t, "run-e6-fixture", rep.SourceRunID)
+
+	table, err := os.ReadFile(filepath.Join(out, "recomputed-table.md"))
+	require.NoError(t, err)
+	assert.Contains(t, string(table), "[`requests.csv`](<../../raw%20records%20%28RP%29%23/requests.csv>)")
+	assert.Contains(t, string(table), rep.InputFilesSHA256["requests.csv"])
 }

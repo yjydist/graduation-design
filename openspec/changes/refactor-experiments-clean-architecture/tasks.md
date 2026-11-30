@@ -18,3 +18,4 @@
 
 - [x] 4.1 抽出 `experiments/runner` 合并 `executeE1Run` 与 `executeE6Run` 的重复构建, 网络启停 (统一经 `harness.FabricNetworkCmd`), 强类型清单/汇总写入与扫描逻辑 (消除两处进程无类型 `map[string]any` 合并与 `WriteJSON`/`TeardownFabric` 错误丢弃), 将 `experiments/cmd/exp` 瘦身为薄 Cobra CLI 入口并按实验拆分选项与汇总结构体
 - [x] 4.2 从 `experiments/go.mod` 清理 `pgx/v5`, `fabric-protos-go-apiv2` 与 `google.golang.org/protobuf` 直接依赖 (`go mod tidy`), 同步更新 `experiments/AGENTS.md`, 运行 `mise run test:arch`, `mise run experiment:build`, `mise run experiment:test` 与 `mise run test:vet` 确认全量架构守卫与实验回归通过
+- [x] 4.3 修正核验发现: 校验 E6 原始记录的运行 ID, 核对 E1 每种模式下计划用例的模型轨迹与 F16 的结构化负向对照, 复用协议层 SD-JWT 拆包, 在复算表添加原始记录链接, 同步分析版本说明并回归验证

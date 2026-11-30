@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -66,6 +68,23 @@ func OpenAnalysis(runDir, outDir string) (*AnalysisInputs, string, error) {
 		return nil, "", err
 	}
 	return &AnalysisInputs{dir: absRun, Hashes: map[string]string{}}, absOut, nil
+}
+
+// SourceTable renders links to the inputs that were read, relative to the
+// resolved output directory from OpenAnalysis, with their SHA-256 digests.
+func (inputs *AnalysisInputs) SourceTable(outDir string) (string, error) {
+	relative, err := filepath.Rel(outDir, inputs.dir)
+	if err != nil {
+		return "", fmt.Errorf("link analysis inputs: %w", err)
+	}
+	var table strings.Builder
+	table.WriteString("\n## 原始输入文件摘要 (SHA-256)\n\n")
+	table.WriteString("| 原始文件 | SHA-256 |\n| --- | --- |\n")
+	for _, name := range slices.Sorted(maps.Keys(inputs.Hashes)) {
+		link := url.URL{Path: filepath.ToSlash(filepath.Join(relative, name))}
+		fmt.Fprintf(&table, "| [`%s`](<%s>) | `%s` |\n", name, link.String(), inputs.Hashes[name])
+	}
+	return table.String(), nil
 }
 
 func analysisPath(path string) (string, error) {

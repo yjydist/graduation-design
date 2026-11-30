@@ -8,12 +8,19 @@ import (
 	"grad/platform/core/domain/wallet"
 	"grad/platform/core/ledger"
 	"grad/protocol"
+	"grad/protocol/registry"
 )
 
 const (
 	DriverMetadataFile = "driver-metadata.json"
 	DriverSummaryFile  = "driver-summary.json"
 )
+
+// ModelDrivenCases returns the E1 cases that require an LLM tool session in
+// each authorization mode. The runner and offline analyzer share this plan.
+func ModelDrivenCases() []string {
+	return []string{"F05", "F06", "F07", "F15"}
+}
 
 // CaseCategory is a stable classification shared by the driver and analyzer.
 type CaseCategory string
@@ -160,6 +167,22 @@ type bindingEvidence struct {
 	KBEvidenceHash       string                    `json:"kbEvidenceHash"`
 	ChangedEvidenceHash  string                    `json:"changedEvidenceHash"`
 	AbsentCredentialCode string                    `json:"absentCredentialCode"`
-	ByteChangeError      string                    `json:"byteChangeError"`
-	OrderChangeError     string                    `json:"orderChangeError"`
+	ByteChangeRejected   bool                      `json:"byteChangeRejected"`
+	OrderChangeRejected  bool                      `json:"orderChangeRejected"`
+	ByteChangeError      string                    `json:"byteChangeError,omitempty"`
+	OrderChangeError     string                    `json:"orderChangeError,omitempty"`
+}
+
+// bindingsVerified applies the same F16 acceptance criteria to newly observed
+// evidence and evidence read from disk.
+func (evidence bindingEvidence) bindingsVerified() bool {
+	digest := registry.Digest([]byte(evidence.CanonicalEvidence))
+	return evidence.CanonicalEvidence != "" &&
+		digest == evidence.WalletEvidenceHash &&
+		digest == evidence.KBEvidenceHash &&
+		digest == evidence.VerifiedEvidenceHash &&
+		registry.IsDigest(evidence.ChangedEvidenceHash) &&
+		evidence.ChangedEvidenceHash != digest &&
+		evidence.AbsentCredentialCode == protocol.ErrCodeCredentialStatusInvalid &&
+		evidence.ByteChangeRejected && evidence.OrderChangeRejected
 }

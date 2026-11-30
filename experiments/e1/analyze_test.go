@@ -7,12 +7,15 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"grad/experiments/harness"
+	"grad/platform/agent/llm"
+	"grad/protocol/registry"
 )
 
 func hashDirFiles(t *testing.T, root string) map[string]string {
@@ -62,7 +65,7 @@ func buildE1PassFixture(t *testing.T) string {
 
 	// Build requests, DB exports, LLM traces, per-case files, and blocks for RP and BM.
 	var reqRows []RequestRow
-	var traces []map[string]any
+	var traces []e1Trace
 	var challenges, decisions, orders, quotes, bizKeys []map[string]any
 	auditModes := map[string]any{}
 
@@ -77,20 +80,21 @@ func buildE1PassFixture(t *testing.T) string {
 		probeTx := "probe-tx-" + spec.short
 		blockHash := fmt.Sprintf("hash-%d", spec.blockNo)
 
-		// LLM traces for F05 and F15 with delegate_grant anchored.
-		for _, cName := range []string{"F05", "F15"} {
-			traces = append(traces, map[string]any{
-				"Case": cName,
-				"Mode": spec.mode,
-				"Result": map[string]any{
-					"provider":       "openai",
-					"requestedModel": "alias",
-					"responseModels": []string{"gpt-test"},
-					"llmLatencyMs":   120,
-					"toolCallsCount": 2,
-					"toolTraces": []map[string]any{
-						{"toolName": "delegate_grant", "output": map[string]any{"anchored": true}, "isError": false},
-					},
+		for _, testCase := range []struct {
+			name string
+			tool llm.ToolTrace
+		}{
+			{"F05", llm.ToolTrace{ToolName: "delegate_grant", Output: map[string]any{"anchored": true}}},
+			{"F06", llm.ToolTrace{ToolName: "create_order"}},
+			{"F07", llm.ToolTrace{ToolName: "create_order"}},
+			{"F15", llm.ToolTrace{ToolName: "delegate_grant", Output: map[string]any{"anchored": true}}},
+		} {
+			traces = append(traces, e1Trace{
+				Case: testCase.name,
+				Mode: spec.mode,
+				Result: &llm.RunResult{
+					Provider: "openai", RequestedModel: "alias", ResponseModels: []string{"gpt-test"},
+					LLMLatencyMs: 120, ToolCallsCount: 1, ToolTraces: []llm.ToolTrace{testCase.tool},
 				},
 			})
 		}
@@ -180,10 +184,13 @@ func buildE1PassFixture(t *testing.T) string {
 		evHash := harness.SHA256Bytes([]byte(canonical))
 		require.NoError(t, harness.WriteJSON(filepath.Join(dir, "F16-"+spec.short+".json"), map[string]any{
 			"canonicalEvidence":    canonical,
+			"walletEvidenceHash":   evHash,
 			"kbEvidenceHash":       evHash,
 			"verifiedEvidenceHash": evHash,
-			"changedEvidenceHash":  "0000000000000000",
+			"changedEvidenceHash":  harness.SHA256Bytes([]byte("changed " + canonical)),
 			"absentCredentialCode": "CREDENTIAL_STATUS_INVALID",
+			"byteChangeRejected":   true,
+			"orderChangeRejected":  true,
 		}))
 
 		auditModes[spec.short] = map[string]any{
@@ -258,7 +265,7 @@ func TestAnalyzeE1OfflinePassFixtureDeterministicAndImmutable(t *testing.T) {
 	assert.Equal(t, 20, rep1.CapturedGatewayRequests)
 	assert.Equal(t, "alias", rep1.RequestedModel)
 	assert.Equal(t, []string{"gpt-test"}, rep1.ResponseModels)
-	assert.Equal(t, 4, rep1.LLMSessions)
+	assert.Equal(t, 8, rep1.LLMSessions)
 	assert.Equal(t, 8, rep1.LLMToolCalls)
 	assert.True(t, rep1.BlocksContinuous)
 	require.NotNil(t, rep1.F06BlockInterval)
@@ -272,7 +279,11 @@ func TestAnalyzeE1OfflinePassFixtureDeterministicAndImmutable(t *testing.T) {
 	b2, err := os.ReadFile(filepath.Join(out2, "recomputed.json"))
 	require.NoError(t, err)
 	assert.Equal(t, b1, b2)
-	assert.FileExists(t, filepath.Join(out1, "recomputed-table.md"))
+	table, err := os.ReadFile(filepath.Join(out1, "recomputed-table.md"))
+	require.NoError(t, err)
+	source, err := filepath.Rel(out1, filepath.Join(runDir, "manifest.json"))
+	require.NoError(t, err)
+	assert.Contains(t, string(table), "[`manifest.json`](<"+filepath.ToSlash(source)+">)")
 
 	// Raw run directory must remain untouched.
 	afterHashes := hashDirFiles(t, runDir)
@@ -293,6 +304,51 @@ func TestAnalyzeE1RejectsUnobservedModel(t *testing.T) {
 	assert.False(t, report.ReconciliationPassed)
 	assert.Equal(t, []string{"gpt-test"}, report.ResponseModels)
 	assert.Contains(t, report.Anomalies, "manifest responseModels differ from recorded SDK responses")
+}
+
+func TestAnalyzeE1ReportsMissingPlannedModelTraces(t *testing.T) {
+	dir := buildE1PassFixture(t)
+	path := filepath.Join(dir, "llm-traces.json")
+	var traces []e1Trace
+	require.NoError(t, harness.ReadJSON(path, &traces))
+	traces = slices.DeleteFunc(traces, func(trace e1Trace) bool {
+		return trace.Mode == registry.RP && trace.Case == "F06"
+	})
+	for _, trace := range traces {
+		if trace.Mode == registry.BM && trace.Case == "F07" {
+			trace.Result.ToolTraces = nil
+			trace.Result.ToolCallsCount = 0
+		}
+	}
+	require.NoError(t, harness.WriteJSON(path, traces))
+	require.NoError(t, os.Remove(filepath.Join(dir, "audit.json")))
+
+	report, err := Analyze(dir, t.TempDir())
+	require.NoError(t, err)
+	assert.Equal(t, []string{"F06"}, report.AuthorizationModes["rp"].MissingLLMTraceCases)
+	assert.Equal(t, []string{"F07"}, report.AuthorizationModes["bm"].MissingLLMTraceCases)
+	assert.False(t, report.ReconciliationPassed)
+}
+
+func TestAnalyzeE1RequiresBothF16Rejections(t *testing.T) {
+	for _, field := range []string{"byteChangeRejected", "orderChangeRejected"} {
+		t.Run(field, func(t *testing.T) {
+			dir := buildE1PassFixture(t)
+			path := filepath.Join(dir, "F16-rp.json")
+			var record map[string]any
+			require.NoError(t, harness.ReadJSON(path, &record))
+			delete(record, field)
+			record["byteChangeError"] = "diagnostic text alone is insufficient"
+			record["orderChangeError"] = "diagnostic text alone is insufficient"
+			require.NoError(t, harness.WriteJSON(path, record))
+
+			report, err := Analyze(dir, t.TempDir())
+			require.NoError(t, err)
+			assert.False(t, report.AuthorizationModes["rp"].F16BindingsVerified)
+			assert.True(t, report.AuthorizationModes["bm"].F16BindingsVerified)
+			assert.False(t, report.ReconciliationPassed)
+		})
+	}
 }
 
 func TestAnalyzeE1OfflineFailedRunDetectsCascadeAndMissing(t *testing.T) {

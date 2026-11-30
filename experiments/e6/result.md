@@ -14,8 +14,8 @@
 
 | 运行 ID | 根配置 | 验证配置 | `deltaState` (s) | 运行状态 | 原始文件与离线复算路径 |
 | --- | --- | --- | --- | --- | --- |
-| `<rp-run-id>` (待补跑) | `RP` (`RESOURCE_PREAUTHORIZED`) | `B0` | `5` | 待执行 | 原始: `runs/<rp-run-id>/{manifest.json,revocations.csv,requests.csv,summary.json}`; 复算 (`e6-analyzer/v1`): `analysis/<rp-run-id>/{recomputed.json,recomputed-table.md}` |
-| `<bm-run-id>` (待补跑) | `BM` (`BUYER_MANDATE`) | `B0` | `5` | 待执行 | 原始: `runs/<bm-run-id>/{manifest.json,revocations.csv,requests.csv,summary.json}`; 复算 (`e6-analyzer/v1`): `analysis/<bm-run-id>/{recomputed.json,recomputed-table.md}` |
+| `<rp-run-id>` (待补跑) | `RP` (`RESOURCE_PREAUTHORIZED`) | `B0` | `5` | 待执行 | 原始: `runs/<rp-run-id>/{manifest.json,revocations.csv,requests.csv,summary.json}`; 复算 (`e6-analyzer/v2`): `analysis/<rp-run-id>/{recomputed.json,recomputed-table.md}` |
+| `<bm-run-id>` (待补跑) | `BM` (`BUYER_MANDATE`) | `B0` | `5` | 待执行 | 原始: `runs/<bm-run-id>/{manifest.json,revocations.csv,requests.csv,summary.json}`; 复算 (`e6-analyzer/v2`): `analysis/<bm-run-id>/{recomputed.json,recomputed-table.md}` |
 
 原始请求记录在 `requests.csv`, 撤销与视图采用时间线记录在 `revocations.csv`, 单轮汇总记录在 `summary.json`. 新架构复跑期间如出现失败轮次, 保留原目录并登记下表:
 
@@ -25,7 +25,7 @@
 
 ## 3 离线复算结果骨架
 
-停止 Fabric 与 PostgreSQL 容器后, 使用 `mise run experiment:analyze -- --experiment E6 --run-dir experiments/e6/runs/<run-id> --out experiments/e6/analysis/<run-id>` (`e6-analyzer/v1`) 对原始目录进行只读复算, 原始目录文件摘要保持不变. 正式或短跑批次完成后按实例填入下表:
+停止 Fabric 与 PostgreSQL 容器后, 使用 `mise run experiment:analyze -- --experiment E6 --run-dir experiments/e6/runs/<run-id> --out experiments/e6/analysis/<run-id>` (`e6-analyzer/v2`) 对原始目录进行只读复算, 原始目录文件摘要保持不变. 正式或短跑批次完成后按实例填入下表:
 
 | 配置与实例 | 源运行 ID | `t_valid-t_submit` (ms) | `t_apply-t_valid` (ms) | `t_adopt-t_apply` (ms) | 确认后窗口 (ms) | 相对提交窗口 (ms) | 窗口状态 | 违规放行数 | 计划 / 完成 / 漏探测 / 超时 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |

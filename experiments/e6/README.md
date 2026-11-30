@@ -51,4 +51,4 @@ mise run experiment:analyze -- --experiment E6 \
   --out experiments/e6/analysis/<run-id>
 ```
 
-输出 `recomputed.json` 与 `recomputed-table.md` 写入独立分析目录, 记录分析版本 (`e6-analyzer/v1`), 源运行 ID 以及所有参与复算原始文件的 SHA-256 摘要, 不修改原始运行目录.
+输出 `recomputed.json` 与 `recomputed-table.md` 写入独立分析目录, 记录分析版本 (`e6-analyzer/v2`), 源运行 ID 与原始文件的 SHA-256 摘要. 表内链接可打开各复算输入. 复算校验撤销和请求记录的运行 ID, 并报告冲突文件及行号. 原始运行目录在复算前后保持只读且摘要不变.

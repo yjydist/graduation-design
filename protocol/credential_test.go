@@ -213,6 +213,16 @@ func TestEnterpriseIdentityCredentialSDJWTAndNegatives(t *testing.T) {
 	wantAnchor := sha256.Sum256([]byte(signed.IssuerSignedJWT))
 	assert.Equal(t, hex.EncodeToString(wantAnchor[:]), signed.AnchorDigest)
 
+	kbJWT, err := SignCompactJWS(privU, TypeKBJWT, "did:web:a.local:u#key-1", []byte("{}"))
+	require.NoError(t, err)
+	prefix, err := KeyBoundSDJWTPrefix(signed.PresentationPrefix + kbJWT)
+	require.NoError(t, err)
+	assert.Equal(t, signed.PresentationPrefix, prefix)
+	_, err = KeyBoundSDJWTPrefix(signed.PresentationPrefix)
+	require.Error(t, err)
+	_, err = KeyBoundSDJWTPrefix(kbJWT)
+	require.Error(t, err)
+
 	// Verify full presentation (trailing '~', no KB-JWT).
 	verified, err := VerifySDJWTCredential(signed.PresentationPrefix, &privIA.PublicKey, "did:web:a.local:ia#key-1", pubUHex, false)
 	require.NoError(t, err)

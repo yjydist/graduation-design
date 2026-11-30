@@ -118,7 +118,10 @@ func (e *e1Trial) signed(ctx context.Context, m *e1Mode, handler http.Handler, r
 	if err != nil {
 		return protocol.AccessEvidencePackage{}, domgw.ChallengeResponse{}, err
 	}
-	prefix := m.artifacts.EvidencePackage.LeafPresentation[:strings.LastIndexByte(m.artifacts.EvidencePackage.LeafPresentation, '~')+1]
+	prefix, err := protocol.KeyBoundSDJWTPrefix(m.artifacts.EvidencePackage.LeafPresentation)
+	if err != nil {
+		return protocol.AccessEvidencePackage{}, domgw.ChallengeResponse{}, fmt.Errorf("read captured leaf presentation: %w", err)
+	}
 	return e.buildLeafExecutePackage(ctx, m, handler, req, m.artifacts.EvidencePackage.TaskSpec, key, e.fixtures.Identities["B1"].KeyID,
 		prefix, m.artifacts.EvidencePackage.AncestorCredentials, m.artifacts.EvidencePackage.Grants, slices.Clone(paths), now().Unix())
 }
@@ -782,16 +785,8 @@ func (e *e1Trial) evidenceBindings(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		leaf := m.artifacts.EvidencePackage.LeafPresentation[:strings.LastIndexByte(m.artifacts.EvidencePackage.LeafPresentation, '~')+1]
-		kbJWT := m.artifacts.EvidencePackage.LeafPresentation[len(leaf):]
-		parsedKB, err := protocol.ParseCompactJWS(kbJWT, protocol.TypeKBJWT)
-		if err != nil {
-			return err
-		}
-		var kb protocol.KBJWTClaims
-		if err := protocol.DecodeStrictJSON(parsedKB.PayloadBytes, &kb); err != nil {
-			return err
-		}
+		leaf, kbJWT := result.LeafCredential.LeafPrefix, result.LeafCredential.KBJWT
+		kbEvidenceHash := result.KBClaims.GradBinding.EvidenceHash
 		ancestors := make([]map[string]string, 0, len(m.artifacts.EvidencePackage.AncestorCredentials))
 		for _, a := range m.artifacts.EvidencePackage.AncestorCredentials {
 			ancestors = append(ancestors, map[string]string{"credentialId": a.CredentialID, "digest": registry.Digest([]byte(a.Presentation))})
@@ -840,14 +835,21 @@ func (e *e1Trial) evidenceBindings(ctx context.Context) error {
 			Height: height, Challenge: publicChallenge, OriginalRecords: m.artifacts.EvidencePackage.TrustPaths,
 			Grants: m.artifacts.EvidencePackage.Grants, CanonicalEvidence: string(canonical), WalletEvidenceHash: evidenceHash,
 			VerifiedEvidenceHash: result.Bindings.EvidenceHash, KBJWTDigest: registry.Digest([]byte(kbJWT)),
-			KBEvidenceHash: kb.GradBinding.EvidenceHash, ChangedEvidenceHash: changed.EvidenceHash,
-			AbsentCredentialCode: registry.CodeOf(pendingErr), ByteChangeError: fmt.Sprint(byteErr), OrderChangeError: fmt.Sprint(orderErr),
+			KBEvidenceHash: kbEvidenceHash, ChangedEvidenceHash: changed.EvidenceHash,
+			AbsentCredentialCode: registry.CodeOf(pendingErr),
+			ByteChangeRejected:   byteErr != nil,
+			OrderChangeRejected:  orderErr != nil,
+		}
+		if evidence.ByteChangeRejected {
+			evidence.ByteChangeError = byteErr.Error()
+		}
+		if evidence.OrderChangeRejected {
+			evidence.OrderChangeError = orderErr.Error()
 		}
 		if err := e.save("F16-"+m.tag, evidence); err != nil {
 			return err
 		}
-		if result.Bindings.EvidenceHash != evidenceHash || kb.GradBinding.EvidenceHash != evidenceHash || changed.EvidenceHash == kb.GradBinding.EvidenceHash ||
-			byteErr == nil || orderErr == nil || !registry.HasCode(pendingErr, protocol.ErrCodeCredentialStatusInvalid) {
+		if !evidence.bindingsVerified() {
 			return fmt.Errorf("independent evidence digests or certification tamper checks failed")
 		}
 		return nil

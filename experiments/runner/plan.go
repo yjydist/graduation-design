@@ -76,7 +76,7 @@ func (run *formalRun) planE1() error {
 		Configuration:      "B0 (Fabric fixed-height, static signature cache disabled; real lease via ledgerctl check)",
 		AuthorizationModes: []string{registry.RP, registry.BM}, Items: items,
 		E1: &E1Plan{
-			LLMDriverCases:     []string{"F05", "F06", "F07", "F15"},
+			LLMDriverCases:     e1.ModelDrivenCases(),
 			DeterministicCases: []string{"F01", "F02", "F03", "F04", "F08", "F09", "F10", "F11", "F12", "F13", "F14", "F16"},
 		},
 	}

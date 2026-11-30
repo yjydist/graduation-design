@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"grad/experiments/harness"
@@ -127,20 +126,44 @@ func Analyze(runDir, outDir string) (*E6RecomputedReport, error) {
 	}
 
 	var manifest harness.RunIdentity
-	if _, err := inputs.JSON("manifest.json", &manifest); err != nil {
+	manifestRecorded, err := inputs.JSON("manifest.json", &manifest)
+	if err != nil {
 		return nil, err
 	}
-	if manifest.RunID != "" {
-		rep.SourceRunID = manifest.RunID
-	}
 	var conclusion harness.RunConclusion
-	if _, err := inputs.JSON("summary.json", &conclusion); err != nil {
+	conclusionRecorded, err := inputs.JSON("summary.json", &conclusion)
+	if err != nil {
 		return nil, err
 	}
 	var driver DriverSummary
 	driverRecorded, err := inputs.JSON(DriverSummaryFile, &driver)
 	if err != nil {
 		return nil, err
+	}
+	var recordedRunID string
+	for _, record := range []struct {
+		file, runID string
+		present     bool
+	}{
+		{"manifest.json", manifest.RunID, manifestRecorded},
+		{"summary.json", conclusion.RunID, conclusionRecorded},
+		{DriverSummaryFile, driver.RunID, driverRecorded},
+	} {
+		if !record.present {
+			continue
+		}
+		if record.runID == "" {
+			return nil, fmt.Errorf("%s missing runId", record.file)
+		}
+		if recordedRunID == "" {
+			recordedRunID = record.runID
+		}
+		if record.runID != recordedRunID {
+			return nil, fmt.Errorf("%s has runId %q, expected %q", record.file, record.runID, recordedRunID)
+		}
+	}
+	if recordedRunID != "" {
+		rep.SourceRunID = recordedRunID
 	}
 	var metadata DriverMetadata
 	if _, err := inputs.JSON(DriverMetadataFile, &metadata); err != nil {
@@ -165,13 +188,19 @@ func Analyze(runDir, outDir string) (*E6RecomputedReport, error) {
 	}
 
 	reqByInstance := map[string][]RequestRow{}
-	for _, r := range reqRows {
+	for index, r := range reqRows {
+		if r.RunID != rep.SourceRunID {
+			return nil, fmt.Errorf("requests.csv row %d has run_id %q, expected %q", index+2, r.RunID, rep.SourceRunID)
+		}
 		reqByInstance[r.InstanceID] = append(reqByInstance[r.InstanceID], r)
 	}
 
 	seenInstances := map[string]bool{}
 	var accountedRows []RequestRow
-	for _, rr := range revRows {
+	for index, rr := range revRows {
+		if rr.RunID != rep.SourceRunID {
+			return nil, fmt.Errorf("revocations.csv row %d has run_id %q, expected %q", index+2, rr.RunID, rep.SourceRunID)
+		}
 		if rr.InstanceID == "" || seenInstances[rr.InstanceID] {
 			return nil, fmt.Errorf("revocations.csv has a missing or repeated gateway instance %q", rr.InstanceID)
 		}
@@ -222,10 +251,14 @@ func Analyze(runDir, outDir string) (*E6RecomputedReport, error) {
 	}
 	rep.MissingInputFiles = inputs.Missing
 
+	sourceTable, err := inputs.SourceTable(absOut)
+	if err != nil {
+		return nil, err
+	}
 	if err := harness.WriteJSON(filepath.Join(absOut, "recomputed.json"), rep); err != nil {
 		return nil, err
 	}
-	md := renderE6RecomputedMarkdown(rep)
+	md := renderE6RecomputedMarkdown(rep, sourceTable)
 	if err := harness.WriteAtomic(filepath.Join(absOut, "recomputed-table.md"), []byte(md), 0o644); err != nil {
 		return nil, err
 	}
@@ -500,7 +533,7 @@ func analyzeInstance(rev RevocationRow, rows []RequestRow) *E6InstanceAnalysis {
 	return ia
 }
 
-func renderE6RecomputedMarkdown(rep *E6RecomputedReport) string {
+func renderE6RecomputedMarkdown(rep *E6RecomputedReport, sourceTable string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# E6 撤销窗口离线复算结果 (%s)\n\n", rep.SourceRunID)
 	fmt.Fprintf(&b, "- 分析版本: `%s`\n", rep.AnalysisVersion)
@@ -539,16 +572,7 @@ func renderE6RecomputedMarkdown(rep *E6RecomputedReport) string {
 		}
 	}
 
-	b.WriteString("\n## 原始输入文件摘要 (SHA-256)\n\n")
-	b.WriteString("| 原始文件 | SHA-256 |\n| --- | --- |\n")
-	keys := make([]string, 0, len(rep.InputFilesSHA256))
-	for k := range rep.InputFilesSHA256 {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	for _, k := range keys {
-		fmt.Fprintf(&b, "| `%s` | `%s` |\n", k, rep.InputFilesSHA256[k])
-	}
+	b.WriteString(sourceTable)
 	return b.String()
 }
 

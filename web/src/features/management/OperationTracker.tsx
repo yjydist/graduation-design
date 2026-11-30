@@ -93,6 +93,7 @@ export function OperationTracker({
           name="operationId"
           label="操作 ID"
           initialId={operationId}
+          pendingId={loading || refreshing ? operationId : undefined}
           placeholder="输入原操作 ID (operationId)"
           submitLabel="查询原交易"
           requiredMessage="请输入有效的操作 ID 后查询."

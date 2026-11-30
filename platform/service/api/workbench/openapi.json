@@ -615,7 +615,7 @@
           "domainId": {"type":"string","enum":["A","B","C"]},
           "issuerDid": {"type":"string"},
           "kind": {"type":"string"},
-          "status": {"type":"string"},
+          "status": {"type":"string","enum":["ACTIVE","SUSPENDED","REVOKED"]},
           "keyVersion": {"type":"integer","minimum":1},
           "certificationId": {"type":"string"},
           "certificationDigest": {"type":"string"},
@@ -633,7 +633,7 @@
           "subjectKeyVersion": {"type":"integer","minimum":1},
           "issuerKeyVersion": {"type":"integer","minimum":1},
           "disclosed": {"type":"object","additionalProperties":false,"properties":{"domain":{"type":"string"},"role":{"type":"string"}}},
-          "status": {"type":"string"},
+          "status": {"type":"string","enum":["ACTIVE","REVOKED"]},
           "decisionId": {"type":"string"}
         }
       },
@@ -648,7 +648,7 @@
           "mode": {"$ref":"#/components/schemas/AuthorizationMode"},
           "issuerDid": {"type":"string"},
           "granteeDid": {"type":"string"},
-          "status": {"type":"string"},
+          "status": {"type":"string","enum":["ACTIVE","SUSPENDED","REVOKED"]},
           "revision": {"type":"integer","minimum":1},
           "maxAmountMinor": {"type":"integer","minimum":1},
           "remainingDepth": {"type":"integer","minimum":0},
@@ -702,7 +702,7 @@
           "currency": {"type":"string"},
           "totalAmountMinor": {"type":"integer","minimum":1},
           "idempotencyKey": {"type":"string"},
-          "status": {"type":"string"},
+          "status": {"type":"string","enum":["CREATED"]},
           "createdAt": {"type":"integer","format":"int64"}
         }
       },
@@ -715,7 +715,7 @@
           "requestId": {"type":"string"},
           "probeTxId": {"type":"string"},
           "action": {"type":"string"},
-          "outcome": {"type":"string"},
+          "outcome": {"type":"string","enum":["ALLOW","DENY","REJECTED"]},
           "code": {"type":"string"},
           "quoteId": {"type":"string"},
           "orderId": {"type":"string"},
@@ -752,7 +752,7 @@
           "taskId": {"type":"string"},
           "action": {"type":"string"},
           "idempotencyKey": {"type":"string"},
-          "outcome": {"type":"string"},
+          "outcome": {"type":"string","enum":["ALLOW","DENY"]},
           "code": {"type":"string"},
           "reason": {"type":"string"},
           "quoteId": {"type":"string"},

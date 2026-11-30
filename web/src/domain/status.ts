@@ -1,4 +1,15 @@
-import type { GrantStatus, OperationStatus, RunStatus, RunStep } from "@/api/types";
+import type {
+  Decision,
+  DecisionSummary,
+  DelegationEvidence,
+  DisclosureEvidence,
+  GrantStatus,
+  IdentityEvidence,
+  OperationStatus,
+  Order,
+  RunStatus,
+  RunStep,
+} from "@/api/types";
 import type { StatusTone } from "@/lib/status-tone";
 
 type StatusBadgeProps = { label: string; tone: StatusTone };
@@ -12,18 +23,14 @@ const unknown = { label: "业务结果未知", tone: "warning" } as const;
 
 const runs = {
   PENDING: pending,
-  FAILED: failed,
-  MODEL_STOPPED: { label: "模型已停止", tone: "warning" },
+  DECIDED: { label: "已定案", tone: "success" },
   GATEWAY_DENIED: denied,
   OUTCOME_UNKNOWN: unknown,
-  DECIDED: { label: "已定案", tone: "success" },
+  MODEL_STOPPED: { label: "模型已停止", tone: "warning" },
+  FAILED: failed,
 } satisfies Record<RunStatus, StatusBadgeProps>;
 
-const runStatusOrder = [
-  "PENDING", "DECIDED", "GATEWAY_DENIED", "OUTCOME_UNKNOWN", "MODEL_STOPPED", "FAILED",
-] as const satisfies readonly RunStatus[];
-
-export const RUN_STATUS_OPTIONS = runStatusOrder.map((value) => ({
+export const RUN_STATUS_OPTIONS = (Object.keys(runs) as RunStatus[]).map((value) => ({
   value,
   label: runs[value].label,
 }));
@@ -41,33 +48,48 @@ const operations = {
 } satisfies Record<OperationStatus, StatusBadgeProps>;
 
 const active = { label: "有效", tone: "success" } as const;
+const suspended = { label: "已暂停", tone: "warning" } as const;
 const revoked = { label: "已撤销", tone: "destructive" } as const;
-const expired = { label: "已过期", tone: "destructive" } as const;
 
-const grantControlStatuses = {
+const grants = {
   ACTIVE: active,
-  SUSPENDED: { label: "已暂停", tone: "warning" },
-} satisfies Record<GrantStatus, StatusBadgeProps>;
+  SUSPENDED: suspended,
+  REVOKED: revoked,
+} satisfies Record<GrantStatus | DelegationEvidence["status"], StatusBadgeProps>;
+
+const identities = {
+  ACTIVE: active,
+  SUSPENDED: suspended,
+  REVOKED: revoked,
+} satisfies Record<IdentityEvidence["status"], StatusBadgeProps>;
+
+const disclosures = {
+  ACTIVE: active,
+  REVOKED: revoked,
+} satisfies Record<DisclosureEvidence["status"], StatusBadgeProps>;
 
 const decisions = {
   ALLOW: { label: "已放行", tone: "success" },
   DENY: denied,
   REJECTED: denied,
-  UNKNOWN: unknown,
-} satisfies Dictionary;
+} satisfies Record<Decision["outcome"] | DecisionSummary["outcome"], StatusBadgeProps>;
+
+const orders = {
+  CREATED: { label: "已创建", tone: "success" },
+} satisfies Record<Order["status"], StatusBadgeProps>;
 
 const statusByDomain = {
   run: runs,
   step: steps,
   operation: operations,
-  grant: { ...grantControlStatuses, REVOKED: revoked, EXPIRED: expired },
-  identity: { ACTIVE: active, REVOKED: revoked, EXPIRED: expired, SUSPENDED: grantControlStatuses.SUSPENDED },
-  disclosure: { ACTIVE: active, VALID: active, REVOKED: revoked, EXPIRED: expired },
+  grant: grants,
+  identity: identities,
+  disclosure: disclosures,
   decision: decisions,
-  order: { CREATED: { label: "已创建", tone: "success" }, COMPLETED: runs.DECIDED },
-  quote: { ALLOW: decisions.ALLOW, DENY: denied, VALID: active, EXPIRED: expired },
+  order: orders,
   trace: {
     ...decisions,
+    UNKNOWN: unknown,
     OUTCOME_UNKNOWN: unknown,
     FAILED: failed,
     RETURNED: { label: "已返回", tone: "success" },

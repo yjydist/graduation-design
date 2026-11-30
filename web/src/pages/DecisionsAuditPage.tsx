@@ -86,6 +86,7 @@ export function DecisionsAuditPage() {
             name="decisionId"
             label="决定 ID (decisionId)"
             initialId={routeDecisionId}
+            pendingId={loading || refreshing ? routeDecisionId : undefined}
             placeholder="输入完整的决定 ID"
             submitLabel="读取完整决定"
             requiredMessage="请输入有效的决定 ID 后查询."

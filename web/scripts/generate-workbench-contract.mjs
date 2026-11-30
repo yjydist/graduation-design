@@ -89,8 +89,7 @@ export async function generateContract() {
     `export const PRODUCT_CATALOG = ${JSON.stringify(products, null, 2)} as const;`,
     `export const WORKBENCH_OPERATIONS = ${JSON.stringify(routes, null, 2)} as const;`,
     `export interface WorkbenchOperations {\n${contracts.join("\n")}\n}`,
-    "",
-  ].join("\n\n");
+  ].join("\n\n") + "\n";
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { Search } from "lucide-react";
+import { Loader2, Search } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -10,6 +10,7 @@ interface IdLookupFormProps {
   name: string;
   label: string;
   initialId?: string;
+  pendingId?: string;
   placeholder: string;
   submitLabel: string;
   requiredMessage: string;
@@ -18,12 +19,13 @@ interface IdLookupFormProps {
   className?: string;
 }
 
-/** Keeps the current input until its parent selects a different lookup ID. */
+/** Blocks resubmitting the pending ID while accepting a lookup for a different ID. */
 export function IdLookupForm({
   id,
   name,
   label,
   initialId = "",
+  pendingId,
   placeholder,
   submitLabel,
   requiredMessage,
@@ -35,12 +37,14 @@ export function IdLookupForm({
   const [invalid, setInvalid] = useState(false);
   const inputId = `${id}-input`;
   const errorId = `${id}-error`;
+  const trimmedId = input.trim();
+  const pending = pendingId !== undefined && trimmedId === pendingId;
+  const SubmitIcon = pending ? Loader2 : Search;
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const trimmedId = input.trim();
     setInvalid(!trimmedId);
-    if (trimmedId) onLookup(trimmedId);
+    if (trimmedId && !pending) onLookup(trimmedId);
   }
 
   return (
@@ -70,9 +74,9 @@ export function IdLookupForm({
             className={cn("h-9 rounded-lg font-mono text-xs", invalid && "border-destructive")}
           />
         </div>
-        <Button type="submit" variant={variant} className="h-9 shrink-0 gap-1.5 rounded-lg">
-          <Search className="size-4" strokeWidth={2} aria-hidden="true" />
-          <span>{submitLabel}</span>
+        <Button type="submit" variant={variant} disabled={pending} className="h-9 shrink-0 gap-1.5 rounded-lg">
+          <SubmitIcon className={cn("size-4", pending && "animate-spin")} strokeWidth={2} aria-hidden="true" />
+          <span aria-live="polite">{pending ? "正在查询..." : submitLabel}</span>
         </Button>
       </div>
       {invalid && (

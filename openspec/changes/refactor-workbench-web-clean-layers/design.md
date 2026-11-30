@@ -57,8 +57,9 @@ web/src/
 
 - **选择**:
   - 增加轻量契约校验脚本/单测 (在 `web/src/api/` 单测中直接读取 `platform/service/api/workbench/openapi.json` 或由其生成类型清单), 自动核对所有接口路径, DTO 必填/枚举字段与错误码集合, 防止 `KNOWN_ERROR_MESSAGES` 和 `types.ts` 再次与后端漂移.
-  - 合并 `Draft` 与 `DraftEdit` 为基础字段组合 (`DraftFields`), 将 `RunStep.stage`, `RunStep.status`, `Run.grantStatus`, `Run.allowedActions` 收窄为明确联合类型.
+  - 合并 `Draft` 与 `DraftEdit` 为基础字段组合 (`DraftFields`). 从 OpenAPI 生成运行与步骤状态, 委托控制动作, 身份/披露/委托证据状态, 决策结果与订单状态的联合类型, 由 TypeScript 检查各状态词典的覆盖范围.
   - 给 `KeyValueList` 增加 `omitEmpty` 选项消除 ~200 行重复的条件展开样板; 给 `DataTable` 在筛选/行集变更时自动重置 `page` 至 1; 给 `CopyButton` 补齐卸载期 `clearTimeout`; 让 `AppShell` 通过 `topbar` slot (或 `Topbar` 直接消费 `useAuth()`) 消除 5 个透传 props; `DecisionsTimelineView` 改由父层传入 `canAuditDecisions: boolean` 解耦 `useAuth()`.
+  - 运行详情刷新时, 证据读取失败则保留同一运行最近成功加载的证据与所选标签页, 并展示可重试的内联错误. ID 查询表单对在途 ID 展示查询中状态并阻止重复提交, 允许提交新 ID 以取消旧请求.
 
 ## Risks / Trade-offs
 

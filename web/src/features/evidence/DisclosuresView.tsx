@@ -40,7 +40,7 @@ export function DisclosuresView({ items }: { items: DisclosureEvidence[] }) {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-xs font-medium text-muted-foreground">
-                  已披露声明: 
+                  已披露声明:
                 </span>
                 <Badge variant="secondary" className="text-xs">
                   域: {item.disclosed.domain ?? EMPTY_PLACEHOLDER}

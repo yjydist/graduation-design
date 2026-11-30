@@ -65,7 +65,7 @@ function RunDetail({ runId }: { runId: string }) {
   const request = useActionRequest(runId);
   const runResource = usePollingResource<RunDetailData>(
     runId,
-    async (signal, id) => {
+    async (signal, id, previous) => {
       const [run, evidence] = await Promise.allSettled([
         backendApi.getRun(id, signal),
         backendApi.getRunEvidence(id, signal),
@@ -73,7 +73,7 @@ function RunDetail({ runId }: { runId: string }) {
       if (run.status === "rejected") throw run.reason;
       return {
         run: run.value,
-        evidence: evidence.status === "fulfilled" ? evidence.value : null,
+        evidence: evidence.status === "fulfilled" ? evidence.value : previous?.evidence ?? null,
         evidenceError: evidence.status === "rejected"
           ? visibleError(formatApiError(evidence.reason))
           : null,
@@ -266,6 +266,7 @@ function RunDetail({ runId }: { runId: string }) {
                     loading={false}
                     error={runResource.data?.evidenceError ?? null}
                     onRetry={runResource.refresh}
+                    retrying={runResource.refreshing}
                     taskMaxAmountMinor={run.task.maxAmountMinor}
                     canAuditDecisions={hasAction("auditDecisions")}
                   />

@@ -67,7 +67,7 @@ describe("procurement delegation evidence", () => {
   });
 
   it("reports the nearest inactive or decision-rejected ancestor", () => {
-    const suspended = { ...root, status: "SUSPENDED" };
+    const suspended = { ...root, status: "SUSPENDED" } satisfies DelegationEvidence;
     const { hops } = analyzeDelegations([suspended, delegate, leaf], [{ failedObjectId: "g1" }]);
     expect(hops[0]?.inactive).toBe(true);
     expect(hops[1]?.reportedFailure).toBe(true);

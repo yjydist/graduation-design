@@ -24,15 +24,18 @@ export interface RunEvidencePanelProps {
   loading: boolean;
   error: FormattedApiError | null;
   onRetry: () => void;
+  retrying?: boolean;
   canAuditDecisions: boolean;
   taskMaxAmountMinor?: number;
 }
 
+/** Keeps the loaded evidence tabs mounted when a refresh reports an error. */
 export function RunEvidencePanel({
   evidence,
   loading,
   error,
   onRetry,
+  retrying,
   canAuditDecisions,
   taskMaxAmountMinor,
 }: RunEvidencePanelProps) {
@@ -51,21 +54,20 @@ export function RunEvidencePanel({
     );
   }
 
-  if (error && !evidence) {
-    return (
-      <ErrorState
-        title="业务证据暂不可用"
-        message={error.message}
-        code={error.code}
-        requestId={error.requestId}
-        decisionId={error.decisionId}
-        onRetry={onRetry}
-      />
-    );
-  }
+  const refreshError = error && (
+    <ErrorState
+      title={evidence ? "业务证据刷新失败" : "业务证据暂不可用"}
+      message={error.message}
+      code={error.code}
+      requestId={error.requestId}
+      decisionId={error.decisionId}
+      onRetry={onRetry}
+      retrying={retrying}
+    />
+  );
 
   if (!evidence) {
-    return (
+    return refreshError ?? (
       <Card>
         <CardContent className="p-0">
           <EmptyState
@@ -95,7 +97,8 @@ export function RunEvidencePanel({
         </CardDescription>
       </CardHeader>
 
-      <CardContent>
+      <CardContent className="space-y-4">
+        {refreshError}
         <Tabs defaultValue="purchase" className="space-y-4">
           <TabsList className="flex h-auto w-full flex-wrap justify-start gap-1">
             <TabsTrigger value="purchase">

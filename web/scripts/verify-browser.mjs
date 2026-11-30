@@ -65,6 +65,8 @@ const state = {
   authenticated: true,
   emptyRuns: false,
   runsError: false,
+  failNextEvidenceRead: false,
+  operationReads: [],
   loginDelayMs: 0,
   loginCalls: 0,
 };
@@ -160,7 +162,7 @@ const EVIDENCE_FIXTURE = {
       subjectKeyVersion: 1,
       issuerKeyVersion: 1,
       disclosed: { domain: "B", role: "AGENT" },
-      status: "VALID",
+      status: "ACTIVE",
       decisionId: "dec-1",
     },
   ],
@@ -237,7 +239,7 @@ const EVIDENCE_FIXTURE = {
         currency: "CNY",
         totalAmountMinor: 80000,
         idempotencyKey: "idem-1",
-        status: "CONFIRMED",
+        status: "CREATED",
         createdAt: 1764136830,
       },
     ],
@@ -358,6 +360,29 @@ function createTestServer() {
           eligibleServiceIds: ["did:web:a.example:svc:pa"],
         });
       }
+      if (urlPath.startsWith("/api/v1/operations/")) {
+        const operationId = urlPath.split("/").at(-1);
+        const read = { operationId, cancelled: false };
+        state.operationReads.push(read);
+        if (operationId === "op-slow") {
+          res.on("close", () => { read.cancelled = !res.writableEnded; });
+          return;
+        }
+        return sendJson(200, {
+          operationId,
+          operationKey: operationId,
+          method: "SetPurchasingAuthority",
+          status: "CONFIRMED",
+          stage: "COMMIT",
+          txId: null,
+          validationCode: null,
+          failureCode: null,
+          blockNumber: null,
+          transactionIndex: null,
+          observedPeer: null,
+          delivered: false,
+        });
+      }
       if (urlPath === "/api/v1/runs") {
         if (state.runsError) {
           return sendJson(503, {
@@ -370,6 +395,15 @@ function createTestServer() {
         return sendJson(200, { runs: state.emptyRuns ? [] : [RUN_FIXTURE] });
       }
       if (urlPath.endsWith("/evidence")) {
+        if (state.failNextEvidenceRead) {
+          state.failNextEvidenceRead = false;
+          return sendJson(503, {
+            code: "STATE_UNAVAILABLE",
+            requestId: "req-evidence-refresh",
+            decisionId: null,
+            message: "evidence temporarily unavailable",
+          });
+        }
         return sendJson(200, EVIDENCE_FIXTURE);
       }
       if (urlPath.startsWith("/api/v1/runs/")) {
@@ -442,6 +476,14 @@ function createTestServer() {
 
 async function wait(ms) {
   return new Promise((r) => setTimeout(r, ms));
+}
+
+async function waitFor(check, message) {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    if (await check()) return;
+    await wait(50);
+  }
+  assert(false, message);
 }
 
 async function connectCdp(cdpPort) {
@@ -726,6 +768,28 @@ async function main() {
       `Expected precheck decision without block to render '—', got ${JSON.stringify(precheckBlockCheck)}`,
     );
 
+    // A partial refresh error leaves the current evidence tab and its contents visible.
+    state.failNextEvidenceRead = true;
+    await evalJs(`Array.from(document.querySelectorAll("button"))
+      .find((button) => button.textContent.trim() === "立即刷新")?.click()`);
+    const evidenceRefreshAlert = `Array.from(document.querySelectorAll('[role="alert"]'))
+      .find((alert) => alert.textContent.includes("req-evidence-refresh"))`;
+    await waitFor(
+      () => evalJs(`Boolean(${evidenceRefreshAlert})`),
+      "Evidence refresh failure did not show the request ID",
+    );
+    assert(
+      await evalJs(`document.body.innerText.includes("预检记录") &&
+        Array.from(document.querySelectorAll('[role="tab"][aria-selected="true"]'))
+          .some((tab) => tab.textContent.includes("决策时间线"))`),
+      "Evidence refresh failure removed the loaded evidence or reset its selected tab",
+    );
+    await evalJs(`(${evidenceRefreshAlert})?.querySelector("button")?.click()`);
+    await waitFor(
+      () => evalJs(`!(${evidenceRefreshAlert}) && document.body.innerText.includes("预检记录")`),
+      "Retry did not clear the evidence refresh error and keep the selected evidence visible",
+    );
+
     const pressKey = async (key, code, windowsVirtualKeyCode, text) => {
       await send("Input.dispatchKeyEvent", {
         type: text ? "keyDown" : "rawKeyDown",
@@ -866,6 +930,51 @@ async function main() {
         return input?.getAttribute("aria-invalid") === "true" && input?.getAttribute("aria-describedby") === "decision-id-error" && Boolean(err);
       })()`),
       "DecisionsAuditPage missing field-level aria-invalid / aria-describedby validation",
+    );
+
+    // While the submitted ID is pending, a different ID can replace and cancel it.
+    await send("Page.navigate", { url: `${baseUrl}/management/op-slow` });
+    await waitFor(
+      () => state.operationReads.some(({ operationId }) => operationId === "op-slow"),
+      "Operation lookup did not start",
+    );
+    assert(
+      await evalJs(`(() => {
+        const form = document.querySelector("#operation-id-input").form;
+        const submit = form.querySelector('button[type="submit"]');
+        form.requestSubmit();
+        return submit.disabled && submit.textContent.includes("正在查询");
+      })()`),
+      "The in-flight operation ID can be submitted again or lacks pending feedback",
+    );
+    await evalJs(`(() => {
+      const input = document.querySelector("#operation-id-input");
+      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+      setValue.call(input, "op-next");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    const opLookupButton = `document.querySelector("#operation-id-input").form.querySelector('button[type="submit"]')`;
+    await waitFor(
+      () => evalJs(`!(${opLookupButton}).disabled`),
+      "The pending lookup blocked submission of a different ID",
+    );
+    await evalJs(`(${opLookupButton}).click()`);
+    await waitFor(
+      () => state.operationReads.some(({ operationId, cancelled }) => operationId === "op-slow" && cancelled),
+      "Replacing the operation ID did not cancel its in-flight read",
+    );
+    await waitFor(
+      () => evalJs(`(() => {
+        const input = document.querySelector("#operation-id-input");
+        return input?.value === "op-next" &&
+          !input.form.querySelector('button[type="submit"]').disabled &&
+          document.body.innerText.includes("已确认");
+      })()`),
+      "The replacement lookup did not show its result and clear pending feedback",
+    );
+    assert(
+      state.operationReads.filter(({ operationId }) => operationId === "op-slow").length === 1,
+      "The pending operation ID triggered another request",
     );
 
     await send("Page.navigate", { url: `${baseUrl}/chat/${RUN_FIXTURE.draftId}` });

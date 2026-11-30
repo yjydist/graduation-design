@@ -1,6 +1,7 @@
 import { formatApiError, type FormattedApiError } from "@/lib/api-error";
 
-export type ResourceLoader<T> = (signal: AbortSignal, key: string) => Promise<T>;
+/** Loads a keyed snapshot, with access to that key's last successful value for partial refreshes. */
+export type ResourceLoader<T> = (signal: AbortSignal, key: string, previous: T | null) => Promise<T>;
 
 export interface ResourceSnapshot<T> {
   data: T | null;
@@ -64,7 +65,7 @@ export function createResource<T>(key: string | null) {
   async function request(loader: ResourceLoader<T>, controller: AbortController, requestKey: string) {
     let data: T;
     try {
-      data = await loader(controller.signal, requestKey);
+      data = await loader(controller.signal, requestKey, snapshot.data);
     } catch (error) {
       if (inFlight !== controller) return;
       inFlight = undefined;

@@ -144,7 +144,7 @@ export type IdentityEvidence = {
   domainId?: "A" | "B" | "C";
   issuerDid?: string;
   kind: string;
-  status: string;
+  status: "ACTIVE" | "SUSPENDED" | "REVOKED";
   keyVersion: number;
   certificationId?: string;
   certificationDigest?: string;
@@ -161,7 +161,7 @@ export type DisclosureEvidence = {
   domain?: string;
   role?: string;
 };
-  status: string;
+  status: "ACTIVE" | "REVOKED";
   decisionId: string;
 };
 
@@ -172,7 +172,7 @@ export type DelegationEvidence = {
   mode: AuthorizationMode;
   issuerDid: string;
   granteeDid: string;
-  status: string;
+  status: "ACTIVE" | "SUSPENDED" | "REVOKED";
   revision: number;
   maxAmountMinor?: number;
   remainingDepth: number;
@@ -214,7 +214,7 @@ export type Order = {
   currency: string;
   totalAmountMinor: number;
   idempotencyKey: string;
-  status: string;
+  status: "CREATED";
   createdAt: number;
 };
 
@@ -223,7 +223,7 @@ export type DecisionSummary = {
   requestId?: string;
   probeTxId?: string;
   action: string;
-  outcome: string;
+  outcome: "ALLOW" | "DENY" | "REJECTED";
   code: string;
   quoteId?: string;
   orderId?: string;
@@ -249,7 +249,7 @@ export type Decision = {
   taskId: string;
   action: string;
   idempotencyKey: string;
-  outcome: string;
+  outcome: "ALLOW" | "DENY";
   code: string;
   reason?: string;
   quoteId?: string;
@@ -433,4 +433,3 @@ export interface WorkbenchOperations {
   getRunEvidence: { input: { path: { runId: string } }; output: RunEvidence };
   getDecision: { input: { path: { decisionId: string } }; output: Decision };
 }
-

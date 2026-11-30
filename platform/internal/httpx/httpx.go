@@ -3,18 +3,18 @@
 package httpx
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"mime"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"grad/protocol"
+	"grad/protocol/registry"
 )
 
 const (
@@ -42,16 +42,33 @@ type ErrorEnvelope struct {
 
 type requestIDKey struct{}
 
+var idempotencyKeyPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+// RequireIdempotencyKey returns the single validated management key header.
+func RequireIdempotencyKey(r *http.Request) (string, error) {
+	keys := r.Header.Values("Idempotency-Key")
+	if len(keys) != 1 || !idempotencyKeyPattern.MatchString(keys[0]) {
+		return "", registry.NewError(registry.ErrCodeInvalidSchema, "valid Idempotency-Key required")
+	}
+	return keys[0], nil
+}
+
 // NewRequestID generates a fresh urn:grad:req:<uuid> correlation identifier.
 func NewRequestID() string {
 	return "urn:grad:req:" + protocol.NewUUID()
+}
+
+// RequestIDFromContext returns the correlation ID attached by WithRequestID.
+func RequestIDFromContext(ctx context.Context) string {
+	id, _ := ctx.Value(requestIDKey{}).(string)
+	return id
 }
 
 // RequestID returns the request ID from context or the X-Request-Id header,
 // generating a new urn:grad:req:<uuid> identifier when neither is present.
 func RequestID(r *http.Request) string {
 	if r != nil {
-		if id, ok := r.Context().Value(requestIDKey{}).(string); ok && id != "" {
+		if id := RequestIDFromContext(r.Context()); id != "" {
 			return id
 		}
 		if id := strings.TrimSpace(r.Header.Get(HeaderRequestID)); id != "" {
@@ -74,12 +91,7 @@ func WithRequestID(next http.Handler) http.Handler {
 
 // WithRequestIDFunc wraps an http.HandlerFunc with X-Request-Id propagation.
 func WithRequestIDFunc(next http.HandlerFunc) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		reqID := RequestID(r)
-		w.Header().Set(HeaderRequestID, reqID)
-		ctx := context.WithValue(r.Context(), requestIDKey{}, reqID)
-		next(w, r.WithContext(ctx))
-	}
+	return WithRequestID(next).ServeHTTP
 }
 
 // WriteJSON marshals v as JSON and writes it with the given HTTP status code.
@@ -154,85 +166,20 @@ func ReadBoundedBody(r *http.Request, maxBytes int64) ([]byte, error) {
 	return body, nil
 }
 
-// DecodeJSON enforces Content-Type application/json, reads at most maxBytes,
-// and strictly unmarshals a single RFC 7493 JSON document into dst while rejecting
-// duplicate keys and unknown object members.
+// DecodeStrictJSON enforces the platform JSON media type, 256 KiB body limit,
+// and strict protocol decoding rules for HTTP request bodies.
+func DecodeStrictJSON(r *http.Request, dst any) error {
+	return DecodeJSON(r, protocol.MaxJSONBytes, dst)
+}
+
+// DecodeJSON strictly decodes a JSON request with an endpoint-specific limit.
 func DecodeJSON(r *http.Request, maxBytes int64, dst any) error {
 	body, err := ReadBoundedBody(r, maxBytes)
 	if err != nil {
 		return err
 	}
-	if len(bytes.TrimSpace(body)) == 0 {
-		return fmt.Errorf("%w: empty request body", ErrInvalidJSON)
-	}
-	if err := jsonv2.Unmarshal(body, dst, jsonv2.RejectUnknownMembers(true)); err != nil {
+	if err := protocol.DecodeStrictJSON(body, dst); err != nil {
 		return fmt.Errorf("%w: %v", ErrInvalidJSON, err)
 	}
 	return nil
-}
-
-// InvokeHandler dispatches req directly to handler in-process without importing
-// net/http/httptest into production binaries.
-func InvokeHandler(handler http.Handler, req *http.Request) *http.Response {
-	r := req
-	if r != nil && r.Body == nil {
-		copied := *r
-		copied.Body = http.NoBody
-		r = &copied
-	}
-	buf := &responseBuffer{
-		header: make(http.Header),
-		status: http.StatusOK,
-	}
-	handler.ServeHTTP(buf, r)
-	return buf.result(r)
-}
-
-type responseBuffer struct {
-	header      http.Header
-	snapHeader  http.Header
-	status      int
-	wroteHeader bool
-	body        bytes.Buffer
-}
-
-func (w *responseBuffer) Header() http.Header {
-	return w.header
-}
-
-func (w *responseBuffer) WriteHeader(code int) {
-	if w.wroteHeader {
-		return
-	}
-	w.status = code
-	w.wroteHeader = true
-	w.snapHeader = w.header.Clone()
-}
-
-func (w *responseBuffer) Write(p []byte) (int, error) {
-	if !w.wroteHeader {
-		w.WriteHeader(http.StatusOK)
-	}
-	return w.body.Write(p)
-}
-
-func (w *responseBuffer) result(req *http.Request) *http.Response {
-	code := w.status
-	hdr := w.snapHeader
-	if !w.wroteHeader {
-		code = http.StatusOK
-		hdr = w.header.Clone()
-	}
-	data := bytes.Clone(w.body.Bytes())
-	return &http.Response{
-		Status:        fmt.Sprintf("%d %s", code, http.StatusText(code)),
-		StatusCode:    code,
-		Proto:         "HTTP/1.1",
-		ProtoMajor:    1,
-		ProtoMinor:    1,
-		Header:        hdr,
-		Body:          io.NopCloser(bytes.NewReader(data)),
-		ContentLength: int64(len(data)),
-		Request:       req,
-	}
 }

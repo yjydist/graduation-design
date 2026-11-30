@@ -3,7 +3,8 @@ package httpx_test
 import (
 	"bytes"
 	"encoding/json"
-	"io"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,6 +14,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"grad/platform/internal/httpx"
+	"grad/protocol"
+	"grad/protocol/registry"
 )
 
 func TestWriteErrorPreservesNullAndNonNullDecisionID(t *testing.T) {
@@ -167,7 +170,7 @@ func TestRequestIDAndMiddleware(t *testing.T) {
 		var seenFirst, seenSecond string
 		h := httpx.WithRequestID(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			seenFirst = httpx.RequestID(r)
-			seenSecond = httpx.RequestID(r)
+			seenSecond = httpx.RequestIDFromContext(r.Context())
 			w.WriteHeader(http.StatusNoContent)
 		}))
 		rec := httptest.NewRecorder()
@@ -179,43 +182,128 @@ func TestRequestIDAndMiddleware(t *testing.T) {
 	})
 }
 
-func TestInvokeHandler(t *testing.T) {
-	t.Run("captures explicit status, headers, and body", func(t *testing.T) {
-		h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			require.NotNil(t, r.Body)
-			w.Header().Set("X-Test", "before")
-			httpx.WriteJSON(w, http.StatusAccepted, map[string]string{"ok": "yes"})
-			w.Header().Set("X-Test", "after-write")
+type rejectedDecision struct{ error }
+
+func (e rejectedDecision) Unwrap() error               { return e.error }
+func (e rejectedDecision) RejectionDecisionID() string { return "urn:grad:decision:1" }
+
+func TestMapError(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		code string
+		want int
+	}{
+		{registry.ErrCodeInvalidDisclosure, http.StatusBadRequest},
+		{registry.ErrCodeSignatureInvalid, http.StatusUnauthorized},
+		{registry.ErrCodeChallengeUnknown, http.StatusUnauthorized},
+		{registry.ErrCodeChallengeExpired, http.StatusUnauthorized},
+		{registry.ErrCodeChallengeMismatch, http.StatusUnauthorized},
+		{registry.ErrCodeDIDDocumentMismatch, http.StatusUnauthorized},
+		{registry.ErrCodeBindingMismatch, http.StatusForbidden},
+		{registry.ErrCodeRecoveryProofInvalid, http.StatusForbidden},
+		{registry.ErrCodeOperationUnknown, http.StatusNotFound},
+		{registry.ErrCodeChallengeReplay, http.StatusConflict},
+		{registry.ErrCodeLinkProposalMismatch, http.StatusConflict},
+		{registry.ErrCodePayloadTooLarge, http.StatusRequestEntityTooLarge},
+		{registry.ErrCodeUnsupportedMediaType, http.StatusUnsupportedMediaType},
+		{registry.ErrCodeStateUnavailable, http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			err := fmt.Errorf("operation: %w", registry.NewError(tc.code, "detail"))
+			mapped := httpx.MapError(err)
+			assert.Equal(t, tc.want, mapped.StatusCode)
+			assert.Equal(t, tc.code, mapped.Code)
 		})
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://c.local/ping", nil)
-		require.NoError(t, err)
+	}
+	mapped := httpx.MapError(errors.New("connection details"))
+	assert.Equal(t, http.StatusInternalServerError, mapped.StatusCode)
+	assert.Equal(t, "INTERNAL_ERROR", mapped.Code)
+	assert.NotContains(t, mapped.Message, "connection details")
 
-		resp := httpx.InvokeHandler(h, req)
-		defer resp.Body.Close()
+	err := rejectedDecision{registry.NewError(registry.ErrCodePolicyDenied, "policy denied")}
+	assert.Equal(t, "urn:grad:decision:1", *httpx.MapError(err).DecisionID)
+}
 
-		assert.Equal(t, http.StatusAccepted, resp.StatusCode)
-		assert.Equal(t, "before", resp.Header.Get("X-Test"))
-		assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
-		body, err := io.ReadAll(resp.Body)
-		require.NoError(t, err)
-		assert.JSONEq(t, `{"ok":"yes"}`, string(body))
-		assert.Equal(t, int64(len(body)), resp.ContentLength)
-	})
-
-	t.Run("defaults to 200 OK when handler writes nothing", func(t *testing.T) {
-		h := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.Header().Set("X-Empty", "1")
+func TestDecodeStrictJSONErrorMapping(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name, contentType, body string
+		status                  int
+		code                    string
+	}{
+		{"wrong type", "text/plain", `{}`, 415, registry.ErrCodeUnsupportedMediaType},
+		{"oversized", "application/json", strings.Repeat(" ", protocol.MaxJSONBytes+1), 413, registry.ErrCodePayloadTooLarge},
+		{"missing field", "application/json", `{}`, 400, registry.ErrCodeInvalidSchema},
+		{"duplicate field", "application/json", `{"name":"a","name":"b"}`, 400, registry.ErrCodeInvalidSchema},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.body))
+			r.ContentLength = -1
+			r.Header.Set("Content-Type", tc.contentType)
+			var payload struct {
+				Name string `json:"name"`
+			}
+			err := httpx.DecodeStrictJSON(r, &payload)
+			require.Error(t, err)
+			rec := httptest.NewRecorder()
+			httpx.WriteDomainError(rec, r, err)
+			assert.Equal(t, tc.status, rec.Code)
+			var envelope httpx.ErrorEnvelope
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &envelope))
+			assert.Equal(t, tc.code, envelope.Code)
+			assert.Equal(t, envelope.RequestID, rec.Header().Get(httpx.HeaderRequestID))
 		})
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://c.local/empty", nil)
-		require.NoError(t, err)
+	}
+}
 
-		resp := httpx.InvokeHandler(h, req)
-		defer resp.Body.Close()
-
-		assert.Equal(t, http.StatusOK, resp.StatusCode)
-		assert.Equal(t, "1", resp.Header.Get("X-Empty"))
-		body, err := io.ReadAll(resp.Body)
-		require.NoError(t, err)
-		assert.Empty(t, body)
+func TestJSONRoutes(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /items/{id}", func(w http.ResponseWriter, r *http.Request) {
+		httpx.WriteJSON(w, http.StatusOK, r.PathValue("id"))
 	})
+	h := httpx.JSONRoutes(mux)
+	for _, tc := range []struct {
+		method, path, body string
+		status             int
+	}{
+		{http.MethodGet, "/unknown", `{"requestId":"local","code":"NOT_FOUND","decisionId":null,"message":"Not Found"}`, 404},
+		{http.MethodPost, "/items/1", `{"requestId":"local","code":"METHOD_NOT_ALLOWED","decisionId":null,"message":"Method Not Allowed"}`, 405},
+		{http.MethodGet, "/items/1", `"1"`, 200},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.Header.Set(httpx.HeaderRequestID, "local")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		assert.Equal(t, tc.status, rec.Code)
+		assert.JSONEq(t, tc.body, rec.Body.String())
+		assert.Equal(t, "nosniff", rec.Header().Get("X-Content-Type-Options"))
+		assert.Equal(t, "no-store", rec.Header().Get("Cache-Control"))
+		if tc.status == http.StatusMethodNotAllowed {
+			assert.Equal(t, "GET, HEAD", rec.Header().Get("Allow"))
+		}
+	}
+}
+
+func TestRequireIdempotencyKey(t *testing.T) {
+	for _, tc := range []struct {
+		values []string
+		want   string
+	}{
+		{[]string{"request_1"}, "request_1"},
+		{[]string{strings.Repeat("x", 64)}, strings.Repeat("x", 64)},
+		{nil, ""},
+		{[]string{"a", "b"}, ""},
+		{[]string{"a,b"}, ""},
+		{[]string{strings.Repeat("x", 65)}, ""},
+	} {
+		r := httptest.NewRequest(http.MethodPost, "/", nil)
+		r.Header["Idempotency-Key"] = tc.values
+		key, err := httpx.RequireIdempotencyKey(r)
+		assert.Equal(t, tc.want, key)
+		if tc.want == "" {
+			assert.Equal(t, registry.ErrCodeInvalidSchema, registry.CodeOf(err))
+		} else {
+			assert.NoError(t, err)
+		}
+	}
 }

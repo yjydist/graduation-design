@@ -90,16 +90,16 @@ type Decision struct {
 // ComputeSupplierAcceptance derives supplierAcceptance purely on the server side from verified ledger,
 // credential, and bundle configuration facts.
 func (b *VerifiedBundle) ComputeSupplierAcceptance(f SupplierFacts) (bool, string) {
-	if !slices.Contains(b.Roles.AcceptedAuthorizationModes, f.AuthorizationMode) {
+	if !slices.Contains(b.roles.AcceptedAuthorizationModes, f.AuthorizationMode) {
 		return false, protocol.ErrCodeSupplierPolicyDenied
 	}
-	if !slices.Contains(b.Roles.AcceptedBuyerDomains, f.BuyerDomain) {
+	if !slices.Contains(b.roles.AcceptedBuyerDomains, f.BuyerDomain) {
 		return false, protocol.ErrCodeSupplierPolicyDenied
 	}
-	if f.ServiceDID != b.Manifest.ServiceDID || !slices.Contains(b.Roles.AcceptedServiceRoles, f.ServiceRole) {
+	if f.ServiceDID != b.Manifest.ServiceDID || !slices.Contains(b.roles.AcceptedServiceRoles, f.ServiceRole) {
 		return false, protocol.ErrCodeSupplierPolicyDenied
 	}
-	if f.AuthorizationMode == protocol.ModeBuyerMandate && !slices.Contains(b.Roles.AcceptedAuthorityRoles, f.AuthorityRole) {
+	if f.AuthorizationMode == protocol.ModeBuyerMandate && !slices.Contains(b.roles.AcceptedAuthorityRoles, f.AuthorityRole) {
 		return false, protocol.ErrCodeSupplierPolicyDenied
 	}
 	resource, err := resolveCanonicalResource(f.Action, f.Resource)
@@ -177,7 +177,6 @@ func (b *VerifiedBundle) EvaluateFacts(ctx context.Context, f SupplierFacts) (De
 		return Decision{Allow: false, Code: protocol.ErrCodePolicyDenied, Reason: "policy bundle missing"},
 			registry.NewError(protocol.ErrCodePolicyDenied, "policy bundle missing")
 	}
-	accepted, denyCode := b.ComputeSupplierAcceptance(f)
 	in, err := b.BuildInput(f)
 	if err != nil {
 		code := registry.CodeOf(err)
@@ -186,11 +185,7 @@ func (b *VerifiedBundle) EvaluateFacts(ctx context.Context, f SupplierFacts) (De
 		}
 		return Decision{Allow: false, Code: code, PolicyDigest: b.PolicyDigest, Reason: err.Error()}, err
 	}
-	res, err := b.EvaluateRawInput(ctx, in)
-	if !res.Allow && !accepted && denyCode == protocol.ErrCodeSupplierPolicyDenied && res.Code == protocol.ErrCodePolicyDenied {
-		res.Code = protocol.ErrCodeSupplierPolicyDenied
-	}
-	return res, err
+	return b.EvaluateRawInput(ctx, in)
 }
 
 // EvaluateRawInput evaluates a validated OPAInput against the prepared Rego v1 query.
@@ -208,6 +203,8 @@ func (b *VerifiedBundle) EvaluateRawInput(ctx context.Context, in OPAInput) (Dec
 	}
 	if !in.SupplierAcceptance {
 		dec.Code = protocol.ErrCodeSupplierPolicyDenied
+		dec.Reason = "supplier admission policy denied"
+		return dec, registry.NewError(dec.Code, dec.Reason)
 	}
 
 	rs, err := b.query.Eval(ctx, rego.EvalInput(in))

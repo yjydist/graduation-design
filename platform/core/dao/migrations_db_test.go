@@ -81,8 +81,10 @@ func TestMigrationsUpIdempotentAndAllTablesPresent(t *testing.T) {
 		"workbench_gateway_rejections",
 		// 012_bound_quotes.sql (1)
 		"wallet_bound_quotes",
+		// 013_order_outcome_delivery_leases.sql (1)
+		"order_outcome_delivery_leases",
 	}
-	require.Len(t, expectedTables, 38)
+	require.Len(t, expectedTables, 39)
 
 	rows, err := pool.Query(ctx, `
 		SELECT table_name

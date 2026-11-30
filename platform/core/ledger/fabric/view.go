@@ -828,7 +828,11 @@ func (sp *StateProvider) AssembleSnapshot(ctx context.Context, leafGrantID strin
 }
 
 // LockCheckpoint implements ledger.StateSource by acquiring a FOR SHARE lock on fabric_head inside tx.
-func (sp *StateProvider) LockCheckpoint(ctx context.Context, tx dao.Tx, original *ledger.StateSnapshot) (bool, error) {
+func (sp *StateProvider) LockCheckpoint(ctx context.Context, original *ledger.StateSnapshot) (bool, error) {
+	tx, ok := dao.Transaction(ctx)
+	if !ok {
+		return false, registry.NewError(protocol.ErrCodeStateUnavailable, "checkpoint lock requires an active transaction")
+	}
 	var height int64
 	var hash string
 	err := tx.QueryRow(ctx, `SELECT block_no, hash FROM fabric_head WHERE deployment=$1 FOR SHARE`, sp.deploymentID).Scan(&height, &hash)

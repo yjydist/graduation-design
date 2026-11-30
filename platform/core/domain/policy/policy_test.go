@@ -106,7 +106,7 @@ func TestPolicyBundleVerificationAndTamperRejection(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, digest, 64)
 
-	bundle, err := VerifyAndLoadBundle(files, depID, serviceDID, root, digest)
+	bundle, err := VerifyAndLoadBundle(t.Context(), files, depID, serviceDID, root, digest)
 	require.NoError(t, err)
 	assert.Equal(t, digest, bundle.PolicyDigest)
 	assert.Equal(t, []string{protocol.ResourceQuotes, protocol.ResourceOrders}, bundle.Resources.AllowedResources)
@@ -115,7 +115,7 @@ func TestPolicyBundleVerificationAndTamperRejection(t *testing.T) {
 	t.Run("tampered procurement.rego fails digest check", func(t *testing.T) {
 		tampered := cloneFiles(files)
 		tampered[fileRego] = append(tampered[fileRego], []byte("\n# tampered\n")...)
-		_, err := VerifyAndLoadBundle(tampered, depID, serviceDID, root, digest)
+		_, err := VerifyAndLoadBundle(t.Context(), tampered, depID, serviceDID, root, digest)
 		require.Error(t, err)
 		assert.True(t, api.HasCode(err, protocol.ErrCodeBindingMismatch))
 	})
@@ -123,7 +123,7 @@ func TestPolicyBundleVerificationAndTamperRejection(t *testing.T) {
 	t.Run("tampered resources.json fails digest check", func(t *testing.T) {
 		tampered := cloneFiles(files)
 		tampered[fileResources] = append(tampered[fileResources], ' ')
-		_, err := VerifyAndLoadBundle(tampered, depID, serviceDID, root, digest)
+		_, err := VerifyAndLoadBundle(t.Context(), tampered, depID, serviceDID, root, digest)
 		require.Error(t, err)
 		assert.True(t, api.HasCode(err, protocol.ErrCodeBindingMismatch))
 	})
@@ -134,23 +134,23 @@ func TestPolicyBundleVerificationAndTamperRejection(t *testing.T) {
 		replacedFiles, replacedDigest, err := BuildDefaultBundle(depID, serviceDID, DefaultPolicyVersion, otherRoot, &deadline)
 		require.NoError(t, err)
 
-		_, err = VerifyAndLoadBundle(replacedFiles, depID, serviceDID, root, replacedDigest)
+		_, err = VerifyAndLoadBundle(t.Context(), replacedFiles, depID, serviceDID, root, replacedDigest)
 		require.Error(t, err)
 		assert.True(t, api.HasCode(err, protocol.ErrCodeRootAuthorityInvalid))
 	})
 
 	t.Run("mismatched expectedDigest fails with ErrCodeBindingMismatch", func(t *testing.T) {
-		_, err := VerifyAndLoadBundle(files, depID, serviceDID, root, strings.Repeat("0", 64))
+		_, err := VerifyAndLoadBundle(t.Context(), files, depID, serviceDID, root, strings.Repeat("0", 64))
 		require.Error(t, err)
 		assert.True(t, api.HasCode(err, protocol.ErrCodeBindingMismatch))
 	})
 
 	t.Run("mismatched deploymentId or serviceDid fails", func(t *testing.T) {
-		_, err := VerifyAndLoadBundle(files, "other-dep", serviceDID, root, digest)
+		_, err := VerifyAndLoadBundle(t.Context(), files, "other-dep", serviceDID, root, digest)
 		require.Error(t, err)
 		assert.True(t, api.HasCode(err, protocol.ErrCodeBindingMismatch))
 
-		_, err = VerifyAndLoadBundle(files, depID, "did:web:other.example.test", root, digest)
+		_, err = VerifyAndLoadBundle(t.Context(), files, depID, "did:web:other.example.test", root, digest)
 		require.Error(t, err)
 		assert.True(t, api.HasCode(err, protocol.ErrCodeBindingMismatch))
 	})
@@ -164,13 +164,13 @@ func TestPolicyBundleVerificationAndTamperRejection(t *testing.T) {
 
 		unsortedFiles := cloneFiles(files)
 		unsortedFiles[fileManifest] = rawUnsorted
-		_, err = VerifyAndLoadBundle(unsortedFiles, depID, serviceDID, root, "")
+		_, err = VerifyAndLoadBundle(t.Context(), unsortedFiles, depID, serviceDID, root, "")
 		require.Error(t, err)
 		assert.True(t, api.HasCode(err, protocol.ErrCodeInvalidSchema))
 
 		extraFiles := maps.Clone(files)
 		extraFiles["extra.txt"] = []byte("extra")
-		_, err = VerifyAndLoadBundle(extraFiles, depID, serviceDID, root, digest)
+		_, err = VerifyAndLoadBundle(t.Context(), extraFiles, depID, serviceDID, root, digest)
 		require.Error(t, err)
 		assert.True(t, api.HasCode(err, protocol.ErrCodeInvalidSchema))
 	})
@@ -237,11 +237,79 @@ func TestPolicyRejectsForbiddenBuiltinsAndWrongPackage(t *testing.T) {
 			f := cloneFiles(baseFiles)
 			f[fileRego] = []byte(tc.rego)
 			resigned, digest := resignBundleManifest(t, depID, serviceDID, root, f)
-			_, err := VerifyAndLoadBundle(resigned, depID, serviceDID, root, digest)
+			_, err := VerifyAndLoadBundle(t.Context(), resigned, depID, serviceDID, root, digest)
 			require.Error(t, err)
 			assert.True(t, api.HasCode(err, protocol.ErrCodeInvalidSchema))
 		})
 	}
+}
+
+func TestBundleValidatesInputSchemaAfterDigestVerification(t *testing.T) {
+	t.Parallel()
+	const depID = "dep-policy-schema"
+	const serviceDID = "did:web:c.example.test"
+	root := testRootRecord()
+	files, _, err := BuildDefaultBundle(depID, serviceDID, DefaultPolicyVersion, root, nil)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name string
+		edit func(*InputSchema)
+	}{
+		{"wrong version", func(schema *InputSchema) { schema.SchemaVersion = "other" }},
+		{"missing field", func(schema *InputSchema) { schema.RequiredFields = schema.RequiredFields[1:] }},
+		{"unexpected field", func(schema *InputSchema) { schema.RequiredFields[0] = "unrecognized" }},
+		{"duplicate field", func(schema *InputSchema) { schema.RequiredFields[0] = schema.RequiredFields[1] }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changed := cloneFiles(files)
+			schema := InputSchema{SchemaVersion: protocol.SchemaVersion, RequiredFields: slices.Clone(requiredInputFields)}
+			tc.edit(&schema)
+			changed[fileInputSchema], err = protocol.MarshalJCS(schema)
+			require.NoError(t, err)
+			changed, digest := resignBundleManifest(t, depID, serviceDID, root, changed)
+			_, err := VerifyAndLoadBundle(t.Context(), changed, depID, serviceDID, root, digest)
+			require.True(t, api.HasCode(err, protocol.ErrCodeInvalidSchema), "error %v", err)
+		})
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = VerifyAndLoadBundle(ctx, files, depID, serviceDID, root, "")
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestVerifiedRoleConfigIsRequiredByPolicy(t *testing.T) {
+	t.Parallel()
+	const depID = "dep-policy-roles"
+	const serviceDID = "did:web:c.example.test"
+	root := testRootRecord()
+	const procurementRole = "purchasing-service"
+	files, _, err := BuildCustomBundle(depID, serviceDID, DefaultPolicyVersion, root, RolesConfig{
+		AcceptedAuthorizationModes: []string{protocol.ModeBuyerMandate},
+		AcceptedAuthorityRoles:     []string{procurementRole},
+		AcceptedBuyerDomains:       []string{"A"},
+		AcceptedServiceRoles:       []string{SupplierServiceRole},
+	}, ResourcesConfig{
+		AllowedActions:    []string{protocol.ActionQuoteRead},
+		AllowedProductIDs: []string{"urn:grad:product:P1"},
+		MaxQuantity:       2,
+	})
+	require.NoError(t, err)
+	files[fileRego] = []byte("package procurement\nimport rego.v1\nallow := true\n")
+	files, digest := resignBundleManifest(t, depID, serviceDID, root, files)
+	bundle, err := VerifyAndLoadBundle(t.Context(), files, depID, serviceDID, root, digest)
+	require.NoError(t, err)
+	facts := testValidFacts(1800000000)
+	facts.AuthorizationMode = protocol.ModeBuyerMandate
+	facts.AuthorityRole = procurementRole
+	decision, err := bundle.EvaluateFacts(t.Context(), facts)
+	require.NoError(t, err)
+	assert.True(t, decision.Allow)
+
+	facts.AuthorityRole = "procurement-authority"
+	decision, err = bundle.EvaluateFacts(t.Context(), facts)
+	require.True(t, api.HasCode(err, protocol.ErrCodeSupplierPolicyDenied), "error %v", err)
+	assert.False(t, decision.Allow)
 }
 
 func TestPolicyDeterministicEvalAndFailClosed(t *testing.T) {
@@ -253,7 +321,7 @@ func TestPolicyDeterministicEvalAndFailClosed(t *testing.T) {
 
 	files, digest, err := BuildDefaultBundle(depID, serviceDID, DefaultPolicyVersion, root, &deadline)
 	require.NoError(t, err)
-	bundle, err := VerifyAndLoadBundle(files, depID, serviceDID, root, digest)
+	bundle, err := VerifyAndLoadBundle(t.Context(), files, depID, serviceDID, root, digest)
 	require.NoError(t, err)
 
 	t.Run("quote.read across NORMAL ELEVATED BLOCKED", func(t *testing.T) {
@@ -332,7 +400,7 @@ func TestPolicyDeterministicEvalAndFailClosed(t *testing.T) {
 		undefinedFiles := cloneFiles(files)
 		undefinedFiles[fileRego] = []byte("package procurement\nimport rego.v1\nallow if {\n\tinput.verified == true\n\tinput.task.active == false\n}\n")
 		resignedUndef, digestUndef := resignBundleManifest(t, depID, serviceDID, root, undefinedFiles)
-		undefBundle, err := VerifyAndLoadBundle(resignedUndef, depID, serviceDID, root, digestUndef)
+		undefBundle, err := VerifyAndLoadBundle(t.Context(), resignedUndef, depID, serviceDID, root, digestUndef)
 		require.NoError(t, err)
 
 		dec, err := undefBundle.EvaluateFacts(ctx, testValidFacts(deadline))
@@ -343,7 +411,7 @@ func TestPolicyDeterministicEvalAndFailClosed(t *testing.T) {
 		builtinErrFiles := cloneFiles(files)
 		builtinErrFiles[fileRego] = []byte("package procurement\nimport rego.v1\ndefault allow := false\nallow if {\n\tto_number(\"not-a-number\") == 1\n}\n")
 		resignedBuiltin, digestBuiltin := resignBundleManifest(t, depID, serviceDID, root, builtinErrFiles)
-		builtinBundle, err := VerifyAndLoadBundle(resignedBuiltin, depID, serviceDID, root, digestBuiltin)
+		builtinBundle, err := VerifyAndLoadBundle(t.Context(), resignedBuiltin, depID, serviceDID, root, digestBuiltin)
 		require.NoError(t, err)
 
 		dec, err = builtinBundle.EvaluateFacts(ctx, testValidFacts(deadline))
@@ -362,7 +430,7 @@ func TestPolicyDualModeOrderCreateAndSupplierAcceptance(t *testing.T) {
 
 	files, digest, err := BuildDefaultBundle(depID, serviceDID, DefaultPolicyVersion, root, &deadline)
 	require.NoError(t, err)
-	bundle, err := VerifyAndLoadBundle(files, depID, serviceDID, root, digest)
+	bundle, err := VerifyAndLoadBundle(t.Context(), files, depID, serviceDID, root, digest)
 	require.NoError(t, err)
 
 	bmOrder := SupplierFacts{
@@ -463,7 +531,7 @@ func TestPolicyDualModeOrderCreateAndSupplierAcceptance(t *testing.T) {
 		}
 		rpFiles, rpDig, err := BuildCustomBundle(depID, serviceDID, "1.0.1", root, rpOnlyRoles, rpResources)
 		require.NoError(t, err)
-		rpBundle, err := VerifyAndLoadBundle(rpFiles, depID, serviceDID, root, rpDig)
+		rpBundle, err := VerifyAndLoadBundle(t.Context(), rpFiles, depID, serviceDID, root, rpDig)
 		require.NoError(t, err)
 
 		dec, err := rpBundle.EvaluateFacts(ctx, bmOrder)
@@ -496,7 +564,7 @@ func TestPolicyDualModeOrderCreateAndSupplierAcceptance(t *testing.T) {
 		}
 		qFiles, qDig, err := BuildCustomBundle(depID, serviceDID, "1.0.2", root, roles, quotesOnly)
 		require.NoError(t, err)
-		qBundle, err := VerifyAndLoadBundle(qFiles, depID, serviceDID, root, qDig)
+		qBundle, err := VerifyAndLoadBundle(t.Context(), qFiles, depID, serviceDID, root, qDig)
 		require.NoError(t, err)
 
 		dec, err := qBundle.EvaluateFacts(ctx, rpOrder)

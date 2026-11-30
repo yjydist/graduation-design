@@ -2,28 +2,14 @@ package llm
 
 import (
 	"encoding/json"
-	"regexp"
-	"strings"
-)
 
-var (
-	rePrivateKeyPEM = regexp.MustCompile(`(?s)-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----`)
-	reSDJWTSegment  = regexp.MustCompile(`~[A-Za-z0-9_-]{8,}`)
-	reJWSCompact    = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
+	"grad/platform/internal/redact"
 )
 
 // SanitizeText redacts private key PEM blocks, compact JWS tokens, SD-JWT disclosure
 // segments, and any caller-supplied secret strings (such as API keys).
 func SanitizeText(s string, secrets ...string) string {
-	out := rePrivateKeyPEM.ReplaceAllString(s, "[REDACTED_PRIVATE_KEY]")
-	out = reJWSCompact.ReplaceAllString(out, "[REDACTED_TOKEN]")
-	out = reSDJWTSegment.ReplaceAllString(out, "~[REDACTED_DISCLOSURE]")
-	for _, secret := range secrets {
-		if secret != "" {
-			out = strings.ReplaceAll(out, secret, "[REDACTED_API_KEY]")
-		}
-	}
-	return out
+	return redact.Text(s, "[REDACTED_API_KEY]", secrets...)
 }
 
 // SanitizeMap returns a deep-sanitized copy of a JSON-compatible map without

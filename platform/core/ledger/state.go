@@ -7,7 +7,6 @@ import (
 	"errors"
 	"time"
 
-	"grad/platform/core/dao"
 	"grad/protocol"
 )
 
@@ -79,11 +78,11 @@ type StateSnapshot struct {
 }
 
 // StateSource provides consistent snapshot reads, lock-then-recheck checkpoint verification
-// inside an active dao.Tx, and backend-appropriate freshness checks without exposing
+// inside the transaction attached to ctx, and backend-appropriate freshness checks without exposing
 // concrete database drivers or Fabric-specific probe types on non-Fabric backends.
 type StateSource interface {
 	AssembleSnapshot(ctx context.Context, leafGrantID string, now time.Time) (*StateSnapshot, error)
-	LockCheckpoint(ctx context.Context, tx dao.Tx, original *StateSnapshot) (bool, error)
+	LockCheckpoint(ctx context.Context, original *StateSnapshot) (bool, error)
 	CheckFresh(ctx context.Context, original *StateSnapshot) (FreshnessCheck, error)
 }
 

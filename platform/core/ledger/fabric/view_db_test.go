@@ -311,7 +311,7 @@ func TestStateProviderAssembleSnapshotAndLockCheckpoint(t *testing.T) {
 	assert.Equal(t, f.dep.Bootstrap.ResourceOwner, snap5.Snapshot.ResourceOwner)
 
 	require.NoError(t, dao.RunInTx(ctx, pool, func(tx dao.Tx) error {
-		same, err := sp.LockCheckpoint(ctx, tx, snap5)
+		same, err := sp.LockCheckpoint(dao.TransactionContext(ctx, tx), snap5)
 		require.NoError(t, err)
 		assert.False(t, same)
 		return nil
@@ -324,7 +324,7 @@ func TestStateProviderAssembleSnapshotAndLockCheckpoint(t *testing.T) {
 	assert.Equal(t, registry.Revoked, snap6.Snapshot.Grants[f.g1.ID].Status)
 
 	require.NoError(t, dao.RunInTx(ctx, pool, func(tx dao.Tx) error {
-		same, err := sp.LockCheckpoint(ctx, tx, snap6)
+		same, err := sp.LockCheckpoint(dao.TransactionContext(ctx, tx), snap6)
 		require.NoError(t, err)
 		assert.True(t, same)
 		return nil

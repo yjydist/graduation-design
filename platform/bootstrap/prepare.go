@@ -23,6 +23,7 @@ import (
 	"grad/platform/core/ledger/fabric"
 	"grad/platform/core/ledger/provision"
 	"grad/platform/internal/didweb"
+	"grad/platform/internal/mtls"
 	"grad/platform/service/api/interdomain"
 	"grad/protocol"
 	"grad/protocol/registry"
@@ -214,6 +215,10 @@ func prepareWorkbenchTLS(ca *didweb.TestCA, dir, domain string) (interdomain.Pee
 	if err != nil {
 		return interdomain.PeerBinding{}, err
 	}
+	mspURL, err := url.Parse(mtls.MSPIDURIPrefix + domain + "Msp")
+	if err != nil {
+		return interdomain.PeerBinding{}, err
+	}
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return interdomain.PeerBinding{}, err
@@ -226,7 +231,8 @@ func prepareWorkbenchTLS(ca *didweb.TestCA, dir, domain string) (interdomain.Pee
 	cert := &x509.Certificate{
 		SerialNumber: serial, Subject: pkix.Name{CommonName: name, OrganizationalUnit: []string{role}},
 		DNSNames: []string{name, org + ".local", "localhost"}, IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
-		URIs: []*url.URL{didURL}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(30 * 24 * time.Hour),
+		URIs:      []*url.URL{didURL, mspURL},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(30 * 24 * time.Hour),
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, cert, ca.Cert, &priv.PublicKey, ca.Key)

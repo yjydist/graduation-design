@@ -29,7 +29,7 @@ type domainService interface {
 	CheckReady(ctx context.Context) (*domgw.ReadyStatus, error)
 	RegisterOrderOutcomeCase(ctx context.Context, caller domgw.CallerIdentity, req domgw.OrderOutcomeCaseRequest) (*domgw.OrderOutcomeCaseResponse, error)
 	AuditOrderOutcome(ctx context.Context, caller domgw.CallerIdentity, req domgw.AuditOrderOutcomeRequest) (*domgw.AuditOrderOutcomeResponse, error)
-	DeliverReceipt(ctx context.Context, entry domgw.OutboxEntry, send domgw.ReceiptSender) error
+	DeliverReceipt(ctx context.Context, entry domgw.ReceiptKey, send domgw.ReceiptSender) error
 	DeliverPendingReceipts(ctx context.Context, send domgw.ReceiptSender) (int, error)
 }
 
@@ -137,7 +137,7 @@ func NewHTTPReceiptSender(client *http.Client, targetURL string) domgw.ReceiptSe
 }
 
 // DeliverReceipt delivers one committed outbox entry to targetURL via client.
-func (s *Server) DeliverReceipt(ctx context.Context, client *http.Client, targetURL string, entry domgw.OutboxEntry) error {
+func (s *Server) DeliverReceipt(ctx context.Context, client *http.Client, targetURL string, entry domgw.ReceiptKey) error {
 	if client == nil {
 		return fmt.Errorf("authenticated receipt client is required")
 	}

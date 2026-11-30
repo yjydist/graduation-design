@@ -15,6 +15,7 @@ import (
 	"grad/experiments/harness"
 	"grad/platform/agent/llm"
 	"grad/platform/agent/orchestrator"
+	"grad/platform/core/dao"
 	domgw "grad/platform/core/domain/gateway"
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/domain/wallet"
@@ -365,7 +366,7 @@ func (e *e1Trial) delegate(m *e1Mode) error {
 }
 
 func (e *e1Trial) updatePriceAndContext(m *e1Mode, price int64) error {
-	if err := domgw.SetCatalogPrice(e.ctx, e.db, e.d.DeploymentID, domgw.DefaultProductID, price); err != nil {
+	if err := domgw.SetCatalogPrice(e.ctx, dao.NewGatewayRepository(e.db, e.d.DeploymentID), domgw.DefaultProductID, price); err != nil {
 		return err
 	}
 	_, err := e.ensureTaskContextNormal(e.server.Handler(), m.task.ID, time.Now().Unix())

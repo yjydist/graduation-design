@@ -22,6 +22,7 @@ import (
 	"grad/experiments/harness"
 	"grad/platform/agent/llm"
 	platformrt "grad/platform/bootstrap"
+	"grad/platform/core/dao"
 	domgw "grad/platform/core/domain/gateway"
 	"grad/platform/core/domain/policy"
 	domreg "grad/platform/core/domain/registry"
@@ -239,7 +240,7 @@ func (e *e1Trial) setup() error {
 	if err != nil {
 		return err
 	}
-	if err := domgw.EnsureSchema(e.ctx, db, e.d.DeploymentID, domgw.DefaultSupplierID); err != nil {
+	if err := platformrt.PrepareGatewayDatabase(e.ctx, db, e.d.DeploymentID, domgw.DefaultSupplierID); err != nil {
 		return err
 	}
 	c := e.f.Identities["C"].ID
@@ -247,7 +248,7 @@ func (e *e1Trial) setup() error {
 	if err != nil {
 		return err
 	}
-	e.bundle, err = policy.VerifyAndLoadBundle(files, e.d.DeploymentID, c, e.d.Bootstrap.Root, digest)
+	e.bundle, err = policy.VerifyAndLoadBundle(e.ctx, files, e.d.DeploymentID, c, e.d.Bootstrap.Root, digest)
 	if err != nil {
 		return err
 	}
@@ -367,7 +368,8 @@ func (e *e1Trial) forModes(run func(*e1Mode) error) error {
 
 func (e *e1Trial) newGateway(resolver protocol.DIDResolver, bundle *policy.VerifiedBundle, now func() time.Time) (*apigw.Server, error) {
 	svc, err := domgw.NewService(domgw.Config{
-		DB:           e.db,
+		Store:        dao.NewGatewayRepository(e.db, e.d.DeploymentID),
+		ReceiptStore: dao.NewGatewayReceipts(e.db),
 		State:        e.state,
 		CertChecker:  domreg.NewDeliveryService(e.db, e.d.DeploymentID),
 		DIDs:         resolver,

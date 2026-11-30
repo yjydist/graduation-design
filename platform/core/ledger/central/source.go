@@ -162,7 +162,11 @@ func (s *Source) ReadRegistry(ctx context.Context) (*ledger.StateSnapshot, error
 
 // LockCheckpoint acquires a FOR SHARE lock on the centralized registry row inside tx
 // and reports whether the committed revision still matches original.
-func (s *Source) LockCheckpoint(ctx context.Context, tx dao.Tx, original *ledger.StateSnapshot) (bool, error) {
+func (s *Source) LockCheckpoint(ctx context.Context, original *ledger.StateSnapshot) (bool, error) {
+	tx, ok := dao.Transaction(ctx)
+	if !ok {
+		return false, registry.NewError(protocol.ErrCodeStateUnavailable, "checkpoint lock requires an active transaction")
+	}
 	var revision int64
 	if err := tx.QueryRow(ctx, `SELECT revision FROM centralized_registry WHERE deployment_id=$1 FOR SHARE`, s.DeploymentID).Scan(&revision); err != nil {
 		return false, unavailable(err)

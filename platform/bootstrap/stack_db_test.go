@@ -154,7 +154,7 @@ func TestCentralStackEndToEndQuoteOrderResponseLossAndReconcile(t *testing.T) {
 	assert.Empty(t, lostOrder.OrderID)
 
 	// Reconcile the lost order: stop send (sendRevision=2) -> register case (B_RECOVERY) ->
-	// C audit (C_AUDITOR) -> outbox delivery (domgw.DeliverReceiptWithDB -> interdomain.NewWalletReceiptHandler via C_AUDIT_SERVICE).
+	// C audit (C_AUDITOR) -> outbox delivery (gateway receipt delivery -> interdomain.NewWalletReceiptHandler via C_AUDIT_SERVICE).
 	reconciled, err := lossWallet.ReconcileOrder(ctx, wallet.ReconcileOrderInput{
 		Actor:          "B1",
 		TaskID:         f.RPTask.ID,
@@ -174,7 +174,7 @@ func TestCentralStackEndToEndQuoteOrderResponseLossAndReconcile(t *testing.T) {
 		WHERE deployment_id=$1 AND case_id=$2 AND send_revision=$3 AND check_no=$4`,
 		dep.DeploymentID, reconciled.CaseID, reconciled.SendRevision, reconciled.CheckNo,
 	).Scan(&deliveredAt, &attempts))
-	assert.NotNil(t, deliveredAt, "order_outcome_outbox must be marked delivered via domgw.DeliverReceiptWithDB")
+	assert.NotNil(t, deliveredAt, "order_outcome_outbox must be marked delivered via gateway receipt delivery")
 	assert.Equal(t, int64(1), attempts)
 
 	var receiptOutcome string

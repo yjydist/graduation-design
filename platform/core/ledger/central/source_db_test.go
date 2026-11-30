@@ -60,7 +60,7 @@ func TestCentralSourceLifecycleAndLocking(t *testing.T) {
 
 	// 3. LockCheckpoint returns false for stale snap1 and true for fresh snap2 using dao.Tx.
 	require.NoError(t, dao.RunInTx(ctx, pool, func(tx dao.Tx) error {
-		same, err := src.LockCheckpoint(ctx, tx, snap1)
+		same, err := src.LockCheckpoint(dao.TransactionContext(ctx, tx), snap1)
 		require.NoError(t, err)
 		assert.False(t, same)
 		return nil
@@ -73,7 +73,7 @@ func TestCentralSourceLifecycleAndLocking(t *testing.T) {
 	assert.Equal(t, registry.Revoked, snap2.Snapshot.Grants["g1"].Status)
 
 	require.NoError(t, dao.RunInTx(ctx, pool, func(tx dao.Tx) error {
-		same, err := src.LockCheckpoint(ctx, tx, snap2)
+		same, err := src.LockCheckpoint(dao.TransactionContext(ctx, tx), snap2)
 		require.NoError(t, err)
 		assert.True(t, same)
 		return nil

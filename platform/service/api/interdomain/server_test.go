@@ -640,6 +640,10 @@ func TestBuildSecureTransport(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parse DID: %v", err)
 		}
+		mspURL, err := url.Parse(mtls.MSPIDURIPrefix + domain + "Msp")
+		if err != nil {
+			t.Fatalf("parse MSP URI: %v", err)
+		}
 		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 		if err != nil {
 			t.Fatalf("gen key: %v", err)
@@ -650,7 +654,7 @@ func TestBuildSecureTransport(t *testing.T) {
 			Subject:      pkix.Name{CommonName: "workbench-" + strings.ToLower(domain), OrganizationalUnit: []string{role}},
 			DNSNames:     []string{strings.ToLower(domain) + ".local", "localhost"},
 			IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
-			URIs:         []*url.URL{didURL},
+			URIs:         []*url.URL{didURL, mspURL},
 			NotBefore:    time.Now().Add(-time.Hour),
 			NotAfter:     time.Now().Add(24 * time.Hour),
 			KeyUsage:     x509.KeyUsageDigitalSignature,

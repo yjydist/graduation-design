@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 
+	"grad/platform/internal/gatewaymodel"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
@@ -29,11 +30,13 @@ func (s *Service) CreateChallenge(ctx context.Context, req ChallengeRequest) (*C
 	expiresAt := issuedAt + ChallengeTTLSeconds
 	challengeID := "urn:grad:challenge:" + protocol.NewUUID()
 
-	if _, err := s.cfg.DB.Exec(ctx, `INSERT INTO challenges(
-		deployment_id, challenge_id, nonce, actor, task_id, request_hash, audience, issued_at, expires_at
-	) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-		s.cfg.DeploymentID, challengeID, nonce, req.Actor, req.TaskID, req.RequestHash, s.cfg.Audience, issuedAt, expiresAt,
-	); err != nil {
+	challenge := gatewaymodel.Challenge{
+		ChallengeContext: protocol.ChallengeContext{
+			ChallengeID: challengeID, Nonce: nonce, Audience: s.cfg.Audience, IssuedAt: issuedAt, ExpiresAt: expiresAt,
+		},
+		Actor: req.Actor, TaskID: req.TaskID, RequestHash: req.RequestHash,
+	}
+	if err := s.store.InsertChallenge(ctx, challenge); err != nil {
 		return nil, registry.WrapError(protocol.ErrCodeStateUnavailable, "insert challenge", err)
 	}
 

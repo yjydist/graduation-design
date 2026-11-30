@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 
 	"grad/protocol"
 	api "grad/protocol/registry"
@@ -24,6 +25,8 @@ const (
 	RiskElevated = "ELEVATED"
 	// RiskBlocked denies all procurement actions.
 	RiskBlocked = "BLOCKED"
+	// SupplierServiceRole is the local C service's role in buyer mandate mode.
+	SupplierServiceRole = "supplier-service"
 
 	fileInputSchema = "input.schema.json"
 	fileRego        = "procurement.rego"
@@ -81,13 +84,35 @@ type InputSchema struct {
 	RequiredFields []string `json:"requiredFields"`
 }
 
+var requiredInputFields = []string{
+	"verified", "supplierAcceptance", "task", "path", "request", "context", "constraints",
+}
+
+// validate checks the required field set of the typed OPA input contract.
+func (s InputSchema) validate() error {
+	if s.SchemaVersion != protocol.SchemaVersion || len(s.RequiredFields) != len(requiredInputFields) {
+		return api.NewError(protocol.ErrCodeInvalidSchema, "input.schema.json version or required field count is invalid")
+	}
+	required := make(map[string]bool, len(requiredInputFields))
+	for _, field := range requiredInputFields {
+		required[field] = true
+	}
+	for _, field := range s.RequiredFields {
+		if !required[field] {
+			return api.NewError(protocol.ErrCodeInvalidSchema, fmt.Sprintf("input.schema.json has unexpected or repeated required field %q", field))
+		}
+		delete(required, field)
+	}
+	return nil
+}
+
 // VerifiedBundle holds a cryptographically and structurally verified OPA bundle and prepared Rego query.
 type VerifiedBundle struct {
 	Manifest     Manifest
 	PolicyDigest string
-	Roles        RolesConfig
 	Resources    ResourcesConfig
 	RegoSource   string
+	roles        RolesConfig
 	query        rego.PreparedEvalQuery
 }
 
@@ -139,7 +164,7 @@ func BuildDefaultBundle(depID, serviceDID, policyVersion string, root api.RootRe
 		AcceptedAuthorizationModes: []string{protocol.ModeResourcePreauthorized, protocol.ModeBuyerMandate},
 		AcceptedAuthorityRoles:     []string{"procurement-authority", "PURCHASING_AUTHORITY"},
 		AcceptedBuyerDomains:       []string{"A"},
-		AcceptedServiceRoles:       []string{"supplier-service", "RESOURCE_AUTHORITY", "SERVICE", "ResourceOwner"},
+		AcceptedServiceRoles:       []string{SupplierServiceRole, "RESOURCE_AUTHORITY", "SERVICE", "ResourceOwner"},
 	}
 	resources := ResourcesConfig{
 		AllowedResources:  []string{protocol.ResourceQuotes, protocol.ResourceOrders},
@@ -162,6 +187,9 @@ func BuildCustomBundle(
 		return nil, "", api.NewError(protocol.ErrCodeInvalidSchema, "deploymentId, serviceDid, and policyVersion required")
 	}
 	roles = normalizeRolesConfig(roles)
+	if err := validateRolesConfig(roles); err != nil {
+		return nil, "", err
+	}
 	normalizedResources, err := normalizeAndValidateResources(resources)
 	if err != nil {
 		return nil, "", err
@@ -176,10 +204,8 @@ func BuildCustomBundle(
 		return nil, "", err
 	}
 	schemaBytes, err := protocol.MarshalJCS(InputSchema{
-		SchemaVersion: protocol.SchemaVersion,
-		RequiredFields: []string{
-			"verified", "supplierAcceptance", "task", "path", "request", "context", "constraints",
-		},
+		SchemaVersion:  protocol.SchemaVersion,
+		RequiredFields: requiredInputFields,
 	})
 	if err != nil {
 		return nil, "", err
@@ -227,12 +253,16 @@ func BuildCustomBundle(
 // when provided, enforces fixed TrustRoots matching onChainRoot, scans the Rego AST for forbidden non-deterministic
 // built-ins, and prepares the deterministic Rego v1 query.
 func VerifyAndLoadBundle(
+	ctx context.Context,
 	files map[string][]byte,
 	expectedDepID string,
 	expectedServiceDID string,
 	onChainRoot api.RootRecord,
 	expectedDigest string,
 ) (*VerifiedBundle, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	rawManifest, ok := files[fileManifest]
 	if !ok || len(rawManifest) == 0 {
 		return nil, api.NewError(protocol.ErrCodeInvalidSchema, "policy bundle missing manifest.json")
@@ -310,6 +340,9 @@ func VerifyAndLoadBundle(
 	if err := protocol.DecodeStrictJSON(files[fileRoles], &roles); err != nil {
 		return nil, api.WrapError(protocol.ErrCodeInvalidSchema, "decode roles.json", err)
 	}
+	if err := validateRolesConfig(roles); err != nil {
+		return nil, err
+	}
 	var resources ResourcesConfig
 	if err := protocol.DecodeStrictJSON(files[fileResources], &resources); err != nil {
 		return nil, api.WrapError(protocol.ErrCodeInvalidSchema, "decode resources.json", err)
@@ -320,6 +353,9 @@ func VerifyAndLoadBundle(
 	var schema InputSchema
 	if err := protocol.DecodeStrictJSON(files[fileInputSchema], &schema); err != nil {
 		return nil, api.WrapError(protocol.ErrCodeInvalidSchema, "decode input.schema.json", err)
+	}
+	if err := schema.validate(); err != nil {
+		return nil, err
 	}
 
 	regoSrc := string(files[fileRego])
@@ -332,7 +368,7 @@ func VerifyAndLoadBundle(
 		rego.Module(fileRego, regoSrc),
 		rego.SetRegoVersion(ast.RegoV1),
 		rego.StrictBuiltinErrors(true),
-	).PrepareForEval(context.Background())
+	).PrepareForEval(ctx)
 	if err != nil {
 		return nil, api.WrapError(protocol.ErrCodePolicyDenied, "compile Rego v1 policy failed", err)
 	}
@@ -340,11 +376,29 @@ func VerifyAndLoadBundle(
 	return &VerifiedBundle{
 		Manifest:     manifest,
 		PolicyDigest: policyDigest,
-		Roles:        roles,
 		Resources:    resources,
 		RegoSource:   regoSrc,
+		roles:        roles,
 		query:        query,
 	}, nil
+}
+
+func validateRolesConfig(roles RolesConfig) error {
+	for _, mode := range roles.AcceptedAuthorizationModes {
+		if mode != protocol.ModeResourcePreauthorized && mode != protocol.ModeBuyerMandate {
+			return api.NewError(protocol.ErrCodeInvalidSchema, fmt.Sprintf("roles.json has unsupported authorization mode %q", mode))
+		}
+	}
+	for _, values := range [][]string{roles.AcceptedAuthorizationModes, roles.AcceptedAuthorityRoles, roles.AcceptedBuyerDomains, roles.AcceptedServiceRoles} {
+		seen := make(map[string]bool, len(values))
+		for _, value := range values {
+			if value == "" || strings.TrimSpace(value) != value || seen[value] {
+				return api.NewError(protocol.ErrCodeInvalidSchema, fmt.Sprintf("roles.json has invalid or repeated entry %q", value))
+			}
+			seen[value] = true
+		}
+	}
+	return nil
 }
 
 func normalizeRolesConfig(roles RolesConfig) RolesConfig {

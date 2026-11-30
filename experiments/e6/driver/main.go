@@ -26,6 +26,7 @@ import (
 
 	"grad/experiments/harness"
 	"grad/platform/bootstrap"
+	"grad/platform/core/dao"
 	domgw "grad/platform/core/domain/gateway"
 	"grad/platform/core/domain/policy"
 	domreg "grad/platform/core/domain/registry"
@@ -244,7 +245,7 @@ type instanceTracker struct {
 	adopts        []fabric.AdoptEvent
 }
 
-func (t *instanceTracker) recordTiming(dt domgw.DecisionTiming) {
+func (t *instanceTracker) ObserveCommittedDecision(dt domgw.DecisionTiming) {
 	t.mu.Lock()
 	t.timings[dt.DecisionID] = dt
 	t.mu.Unlock()
@@ -386,7 +387,7 @@ func runE6(ctx context.Context, cfg e6Config) (retErr error) {
 	if err := inst.ApplyCommittedRegistry(ctx, db, d); err != nil {
 		return fmt.Errorf("apply committed registry: %w", err)
 	}
-	if err := domgw.EnsureSchema(ctx, db, d.DeploymentID, defaultSupplierID); err != nil {
+	if err := bootstrap.PrepareGatewayDatabase(ctx, db, d.DeploymentID, defaultSupplierID); err != nil {
 		return fmt.Errorf("ensure gateway schema: %w", err)
 	}
 	if err := bootstrap.SyncSeedDeliveries(ctx, inst, db, d, seedReport); err != nil {
@@ -418,7 +419,7 @@ func runE6(ctx context.Context, cfg e6Config) (retErr error) {
 	if err != nil {
 		return fmt.Errorf("build policy bundle: %w", err)
 	}
-	bundle, err := policy.VerifyAndLoadBundle(bundleFiles, d.DeploymentID, fx.Identities["C"].ID, d.Bootstrap.Root, bundleDigest)
+	bundle, err := policy.VerifyAndLoadBundle(ctx, bundleFiles, d.DeploymentID, fx.Identities["C"].ID, d.Bootstrap.Root, bundleDigest)
 	if err != nil {
 		return fmt.Errorf("verify policy bundle: %w", err)
 	}
@@ -509,18 +510,19 @@ func runE6(ctx context.Context, cfg e6Config) (retErr error) {
 			sigCache = protocol.NewSignatureCache()
 		}
 		gwSvc, err := domgw.NewService(domgw.Config{
-			DB:                  db,
-			State:               &observingStateSource{StateSource: provider},
-			CertChecker:         domreg.NewDeliveryService(db, d.DeploymentID),
-			DIDs:                resolver,
-			Policy:              bundle,
-			SignatureCache:      sigCache,
-			DeploymentID:        d.DeploymentID,
-			ServiceDID:          fx.Identities["C"].ID,
-			Audience:            defaultAudience,
-			SupplierID:          defaultSupplierID,
-			VerifierID:          runID + "-" + instID,
-			OnDecisionCommitted: tr.recordTiming,
+			Store:            dao.NewGatewayRepository(db, d.DeploymentID),
+			ReceiptStore:     dao.NewGatewayReceipts(db),
+			State:            &observingStateSource{StateSource: provider},
+			CertChecker:      domreg.NewDeliveryService(db, d.DeploymentID),
+			DIDs:             resolver,
+			Policy:           bundle,
+			SignatureCache:   sigCache,
+			DeploymentID:     d.DeploymentID,
+			ServiceDID:       fx.Identities["C"].ID,
+			Audience:         defaultAudience,
+			SupplierID:       defaultSupplierID,
+			VerifierID:       runID + "-" + instID,
+			DecisionObserver: tr,
 		})
 		if err != nil {
 			return fmt.Errorf("create gateway service %s: %w", instID, err)
@@ -534,7 +536,7 @@ func runE6(ctx context.Context, cfg e6Config) (retErr error) {
 	}
 
 	// Set Q800 catalog price and NORMAL trusted context.
-	if err := domgw.SetCatalogPrice(ctx, db, d.DeploymentID, domgw.DefaultProductID, domgw.DefaultProductPriceMinor); err != nil {
+	if err := domgw.SetCatalogPrice(ctx, dao.NewGatewayRepository(db, d.DeploymentID), domgw.DefaultProductID, domgw.DefaultProductPriceMinor); err != nil {
 		return fmt.Errorf("set Q800 catalog price: %w", err)
 	}
 	if err := ensureNormalContext(trackers[0].server.Handler(), task.ID, minExp); err != nil {

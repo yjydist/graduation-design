@@ -327,7 +327,7 @@ func StartFabricGatewayStack(
 			return nil, err
 		}
 	}
-	if err := domgw.EnsureSchema(ctx, db, d.DeploymentID, defaultSupplierID); err != nil {
+	if err := PrepareGatewayDatabase(ctx, db, d.DeploymentID, defaultSupplierID); err != nil {
 		return nil, err
 	}
 	probeRole := cfg.probeRole
@@ -385,7 +385,7 @@ func StartCentralGatewayStack(
 			return nil, err
 		}
 	}
-	if err := domgw.EnsureSchema(ctx, db, d.DeploymentID, defaultSupplierID); err != nil {
+	if err := PrepareGatewayDatabase(ctx, db, d.DeploymentID, defaultSupplierID); err != nil {
 		return nil, err
 	}
 	now := time.Now().UTC()
@@ -429,7 +429,7 @@ func assembleGatewayStack(
 			_ = didSrv.Close()
 			return nil, err
 		}
-		pol, err = policy.VerifyAndLoadBundle(files, d.DeploymentID, f.Identities["C"].ID, d.Bootstrap.Root, digest)
+		pol, err = policy.VerifyAndLoadBundle(ctx, files, d.DeploymentID, f.Identities["C"].ID, d.Bootstrap.Root, digest)
 		if err != nil {
 			_ = didSrv.Close()
 			return nil, err
@@ -442,7 +442,8 @@ func assembleGatewayStack(
 	}
 	ds := domreg.NewDeliveryService(db, d.DeploymentID)
 	gwSvc, err := domgw.NewService(domgw.Config{
-		DB:             db,
+		Store:          dao.NewGatewayRepository(db, d.DeploymentID),
+		ReceiptStore:   dao.NewGatewayReceipts(db),
 		State:          src,
 		CertChecker:    ds,
 		DIDs:           resolver,

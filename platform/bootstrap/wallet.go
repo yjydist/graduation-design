@@ -165,7 +165,8 @@ func BuildWallet(
 	var w *wallet.WalletContext
 	var receiptDelivery func(context.Context, protocol.OrderOutcomeReceipt) (*protocol.OrderOutcomeReceiptResponse, error)
 	if db != nil && handler != nil && receiptClient == nil {
-		receiptDelivery = buildLocalReceiptDelivery(db, d.DeploymentID, func() *wallet.WalletContext { return w })
+		delivery := domgw.NewReceiptDelivery(dao.NewGatewayReceipts(db), d.DeploymentID)
+		receiptDelivery = buildLocalReceiptDelivery(delivery, func() *wallet.WalletContext { return w })
 	}
 
 	w, err = wallet.NewWalletContext(wallet.WalletConfig{
@@ -194,7 +195,7 @@ func BuildWallet(
 		return nil, err
 	}
 	if db != nil {
-		if err := domgw.EnsureSchema(ctx, db, d.DeploymentID, defaultSupplierID); err != nil {
+		if err := PrepareGatewayDatabase(ctx, db, d.DeploymentID, defaultSupplierID); err != nil {
 			return nil, err
 		}
 	}
@@ -371,8 +372,7 @@ func resolveWalletMTLSClients(handler http.Handler, cfg walletOptions) (recovery
 }
 
 func buildLocalReceiptDelivery(
-	db *pgxpool.Pool,
-	deploymentID string,
+	delivery *domgw.ReceiptDelivery,
 	walletRef func() *wallet.WalletContext,
 ) func(context.Context, protocol.OrderOutcomeReceipt) (*protocol.OrderOutcomeReceiptResponse, error) {
 	return func(ctx context.Context, r protocol.OrderOutcomeReceipt) (*protocol.OrderOutcomeReceiptResponse, error) {
@@ -386,7 +386,8 @@ func buildLocalReceiptDelivery(
 			ack = decoded
 			return nil
 		}
-		if err := domgw.DeliverReceiptWithDB(ctx, db, deploymentID, r.CaseID, r.SendRevision, r.CheckNo, sender); err != nil {
+		key := domgw.ReceiptKey{DeploymentID: r.DeploymentID, CaseID: r.CaseID, SendRevision: r.SendRevision, CheckNo: r.CheckNo}
+		if err := delivery.Deliver(ctx, key, sender); err != nil {
 			return nil, err
 		}
 		return ack, nil

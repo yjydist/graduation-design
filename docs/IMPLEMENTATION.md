@@ -468,7 +468,7 @@ sequenceDiagram
 
 ### 4.2 固定高度的读取器
 
-在线读取返回部署, 区块号/哈希, 登记依赖和探针原期限. 可用结果表示登记事实在该进程的期限内可用. 应用签名, DID 文档, 策略及采购准入仍按后续校验. 历史模式按显式高度返回块末尾事实, 与在线就绪和探针期限分离. 业务网关 (`platform/core/domain/gateway` 与 `platform/service/api/gateway`) 仅依赖 `core/ledger` 的 `ledger.StateSource` / `ledger.HistoricalStateSource` 契约与 `CertificationChecker` 接口, 不直接耦合 `core/domain/wallet`, `core/domain/registry`, `agent/` 或 `bootstrap`.
+在线读取返回部署, 区块号/哈希, 登记依赖和探针原期限. 可用结果表示登记事实在该进程的期限内可用. 应用签名, DID 文档, 策略及采购准入仍按后续校验. 历史模式按显式高度返回块末尾事实, 与在线就绪和探针期限分离. 业务网关领域层 (`platform/core/domain/gateway`) 经 `GatewayStore` 和 `UnitOfWork` 访问 PostgreSQL 业务事实, 账本侧依赖 `core/ledger` 的 `ledger.StateSource` / `ledger.HistoricalStateSource` 契约与 `CertificationChecker` 接口, 不直接耦合 `core/domain/wallet`, `core/domain/registry`, `agent/` 或 `bootstrap`.
 
 | 步骤 | StateProvider 的行为 |
 | --- | --- |
@@ -493,7 +493,7 @@ sequenceDiagram
 | 加锁 | READ COMMITTED 事务锁挑战行, 共享锁读取可信环境行并保留该副本, 行锁持有到事务结束. 以 (actor,taskId,action,idempotencyKey) 唯一占位. 并发冲突者等锁后读胜者. 拒绝时撤销暂存业务键 |
 | 最终求值 | 在所有可能等锁的操作后, 锁定并比对当前视图检查点, 检查挑战, 报价归属和总价. 使用所选块的已核验事实, 锁住的当前环境副本及实际核验时间重新构造完整 OPA 输入, 重算新鲜度及有效截止并求值. 只有此次返回 true 才可放行, 不复用初验 allow |
 | 定案 | 锁后取 `clock_timestamp()` 作为秒级 `decision_at` 并同步记录亚秒级 `decision_at_ns`, 检查原探针单调期限, 当前环境时效, 挑战及全部业务期限. 已消费挑战直接报 CHALLENGE_REPLAY. 若检查点变化则回滚并整次重验 |
-| 提交 | 新允许决定将挑战消费, 决策, 原始证据 (`decision_evidence`), 唯一业务键及报价/订单一并提交; 提交成功后触发可选的 `OnDecisionCommitted` 亚秒时序回调. 同键同摘要且重新授权成功返回原业务 ID 和新决策. 同键异摘要冲突. 已证明持有者的业务拒绝只记决策和消费. 临时故障回滚 |
+| 提交 | 新允许决定将挑战消费, 决策, 原始证据 (`decision_evidence`), 唯一业务键及报价/订单一并提交; 提交成功后触发可选的 `DecisionObserver` 亚秒时序观测接口. 同键同摘要且重新授权成功返回原业务 ID 和新决策. 同键异摘要冲突. 已证明持有者的业务拒绝只记决策和消费. 临时故障回滚 |
 | 回应 | 收到数据库提交确认才返回终态结果. 所有错误统一通过 `httpx` 返回 `{requestId,code,decisionId,message}`. 丢失提交响应记 COMMIT_UNKNOWN. B 保持原键并按订单核账规程处理 |
 
 订单请求的字段和摘要见[3.3 请求与可复算向量](#33-请求与可复算向量). 提交结果未知时按[7 订单核账](#7-订单核账)恢复.
@@ -643,7 +643,7 @@ request 的全部字段必填, idempotencyKey 为 1-64 个 ASCII 字母, 数字,
 | POST /v1/access/execute, 下单 | 200, {decisionId,code:"ALLOW",order} | order 含 orderId, quoteId, taskId, actor, supplierId, productId, quantity, currency, totalAmountMinor, idempotencyKey, status, createdAt. CREATED 后订单记录不可改 |
 | execute 拒绝 | 对应 HTTP 状态, {requestId,code,decisionId,message} | 所有网关错误统一返回 `{requestId,code,decisionId,message}` 信封. 未形成审计决策时 decisionId 为 null. 客户端用 requestId 查故障, 用 decisionId 查该次决策. 成功重试返回新的 decisionId 和原业务 ID |
 
-C 数据库按部署隔离. `gateway.EnsureSchema` 执行嵌入式迁移并幂等初始化默认目录价格: `urn:grad:product:P1` 为 80000 分 (CNY), `urn:grad:product:P2` 为 120000 分 (CNY). 报价 ID 由 C 分配, validUntil=min(issuedAt+300, task.validUntil). 独立用例可调用 Go 接口 `gateway.SetCatalogPrice` 调整指定部署中已有商品的单价 (正整数, 单位为分), 部署或商品未匹配时返回错误, 再调用同一询价接口, 将返回的 ID 记作 Q800, Q900 或 Q1200. 更新目录不改变已签发报价. 订单按如下顺序比较: 找到同部署/任务/主体的报价, 校验商品/数量/币种/供应商, 检查 now < validUntil, 检查真实总额与请求相同, 再判总额不超过整条路径最小上限. 授权和报价期限在事务最终检查时仍须满足.
+C 数据库按部署隔离. `bootstrap.PrepareGatewayDatabase` 执行嵌入式迁移并幂等初始化默认目录价格: `urn:grad:product:P1` 为 80000 分 (CNY), `urn:grad:product:P2` 为 120000 分 (CNY). 报价 ID 由 C 分配, validUntil=min(issuedAt+300, task.validUntil). 独立用例可调用 Go 接口 `gateway.SetCatalogPrice` 调整指定部署中已有商品的单价 (正整数, 单位为分), 部署或商品未匹配时返回错误, 再调用同一询价接口, 将返回的 ID 记作 Q800, Q900 或 Q1200. 更新目录不改变已签发报价. 订单按如下顺序比较: 找到同部署/任务/主体的报价, 校验商品/数量/币种/供应商, 检查 now < validUntil, 检查真实总额与请求相同, 再判总额不超过整条路径最小上限. 授权和报价期限在事务最终检查时仍须满足.
 
 | 时点 | B₁读取什么 | 写入或核对什么 |
 | --- | --- | --- |
@@ -835,4 +835,4 @@ C 业务网关 (`platform/core/domain/gateway` 与 `platform/service/api/gateway
 3. 按决策保存的 certificationId/digest 恢复当时 T 签发的域认证并用固定 T 根验签, 不使用今天的域认证替代历史资格. 按签名包摘要恢复 C 当时的策略, 用决策中复制的 contextVersion/riskLevel/observedAt/accessDeadline 和原报价复核. 核账期间保留历史状态, 锚定内容及决策记录. 创建决策与原始已验证 AccessEvidencePackage, 当时的 DID 文档及原探针单调时钟检查时点在同一事务保存到 decision_evidence. 历史重放只使用这些文档, 在 h 重新校验 T 签名, 全部凭证状态/期限/密钥版本, 委托链和 KB-JWT 绑定, 根据实际披露属性与路径上界构造策略输入. 材料缺失为 INCOMPLETE, 状态或签名矛盾为 MISMATCH, 历史不可读时记录缺口.
 4. 历史复核另记 MATCHED / INCOMPLETE / MISMATCH / NO_DECISION. 确有订单却缺创建决策是 INCOMPLETE. 核账与历史复核均不得更改原订单或原挑战.
 
-C 将审计记录和 order_outcome_outbox 待送回执原子保存, outbox 按 (deploymentId,caseId,sendRevision,checkNo) 唯一. 宿主在启动后和投递重试时调用 DeliverPendingReceipts, 逐条读取原回执并发送, 记录尝试次数与确认时点. 响应丢失仍保留待送状态, 重启继续原 checkNo, 无须重新审计. 经授权 mTLS 发送 {caseId,checkNo,sendRevision,deploymentId,actor,taskId,requestHash,outcome,orderId}. B 验发件角色和全部绑定, 同代次同序号同内容只入库一次. 迟到的 UNKNOWN 不能重开已结意图.
+C 将审计记录和 order_outcome_outbox 待送回执原子保存, outbox 按 (deploymentId,caseId,sendRevision,checkNo) 唯一. 宿主在启动后和投递重试时调用 `DeliverPendingReceipts`. 发送方在短事务中写入独立的 `order_outcome_delivery_leases` 租约和尝试次数, 释放行锁与连接后发送原回执. 确认事务只接受当前未过期的租约令牌, 并在确认送达或记录失败后释放租约. 进程中断时由后续投递者在租约到期后接管. 响应丢失仍保留待送状态, 重投使用原 `sendRevision` 和 `checkNo`. 经授权 mTLS 发送 {caseId,checkNo,sendRevision,deploymentId,actor,taskId,requestHash,outcome,orderId}. B 验发件角色和全部绑定, 同代次同序号同内容只入库一次. 迟到的 UNKNOWN 不能重开已结意图.

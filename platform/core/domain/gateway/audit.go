@@ -6,15 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
-	"grad/platform/core/dao"
 	"grad/platform/core/domain/policy"
 	"grad/platform/core/ledger"
+	"grad/platform/internal/gatewaymodel"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
@@ -28,23 +27,6 @@ type (
 	OrderOutcomeReceiptResponse = protocol.OrderOutcomeReceiptResponse
 	AuditOrderOutcomeResponse   = protocol.AuditOrderOutcomeResponse
 )
-
-// OutboxEntry models a durable row in order_outcome_outbox pending or completed delivery to B.
-type OutboxEntry struct {
-	DeploymentID string              `json:"deploymentId" db:"deployment_id"`
-	CaseID       string              `json:"caseId" db:"case_id"`
-	SendRevision int64               `json:"sendRevision" db:"send_revision"`
-	CheckNo      int64               `json:"checkNo" db:"check_no"`
-	ReceiptJSON  json.RawMessage     `json:"receiptJson" db:"receipt_json"`
-	Receipt      OrderOutcomeReceipt `json:"receipt" db:"-"`
-	DeliveredAt  *int64              `json:"deliveredAt,omitempty" db:"delivered_at"`
-	Attempts     int64               `json:"attempts" db:"attempts"`
-	LastError    string              `json:"lastError,omitempty" db:"last_error"`
-}
-
-// ReceiptSender delivers one persisted reconciliation receipt to domain B's inbox
-// and returns nil only after verifying remote acknowledgement and receipt echo binding.
-type ReceiptSender func(ctx context.Context, receipt OrderOutcomeReceipt) error
 
 // VerifyReceiptEcho verifies that an acknowledged receipt matches the canonical
 // JSON representation of the persisted receipt.
@@ -169,90 +151,52 @@ func (s *Service) RegisterOrderOutcomeCase(
 	}
 	normalizedChals := normalizeUniqueSortedStrings(req.ChallengeIDs)
 
-	var resp *OrderOutcomeCaseResponse
-	txErr := dao.RunInTx(ctx, s.cfg.DB, func(tx dao.Tx) error {
-		// Idempotent immutability check on caseId first.
-		var exActor, exTaskID, exIdemKey, exHash string
-		var exSendRev int64
-		var exChals []string
-		err := tx.QueryRow(ctx, `SELECT
-			actor, task_id, idempotency_key, send_revision, request_hash, challenge_ids
-			FROM order_outcome_cases
-			WHERE deployment_id=$1 AND case_id=$2
-			FOR UPDATE`,
-			s.cfg.DeploymentID, req.CaseID,
-		).Scan(&exActor, &exTaskID, &exIdemKey, &exSendRev, &exHash, &exChals)
-		if err == nil {
-			exNormChals := normalizeUniqueSortedStrings(exChals)
-			if exActor != req.Request.Actor || exTaskID != req.Request.TaskID ||
-				exIdemKey != req.Request.IdempotencyKey || exSendRev != req.SendRevision ||
-				exHash != req.RequestHash || !slices.Equal(exNormChals, normalizedChals) {
-				return registry.NewError(protocol.ErrCodeIdempotencyConflict, "caseId already bound to different request or challenge list")
-			}
-			resp = &OrderOutcomeCaseResponse{
-				CaseID:         req.CaseID,
-				SendRevision:   req.SendRevision,
-				DeploymentID:   s.cfg.DeploymentID,
-				Actor:          req.Request.Actor,
-				TaskID:         req.Request.TaskID,
-				IdempotencyKey: req.Request.IdempotencyKey,
-				RequestHash:    req.RequestHash,
-				ChallengeIDs:   normalizedChals,
-				Status:         "REGISTERED",
-			}
-			return nil
-		} else if !errors.Is(err, pgx.ErrNoRows) {
-			return registry.WrapError(protocol.ErrCodeStateUnavailable, "query order_outcome_cases", err)
-		}
-
-		if req.SendRevision < 2 {
-			return registry.NewError(protocol.ErrCodeStateChanged, "send stop revision >= 2 is required")
-		}
-
-		tag, err := tx.Exec(ctx, `INSERT INTO order_outcome_cases(
-			deployment_id, case_id, actor, task_id, idempotency_key, send_revision, request_json, request_hash, challenge_ids, created_at
-		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
-		ON CONFLICT(deployment_id, actor, task_id, idempotency_key) DO NOTHING`,
-			s.cfg.DeploymentID, req.CaseID, req.Request.Actor, req.Request.TaskID, req.Request.IdempotencyKey,
-			req.SendRevision, string(reqJSONBytes), req.RequestHash, normalizedChals, s.now().Unix(),
-		)
-		if err != nil {
-			return registry.WrapError(protocol.ErrCodeStateUnavailable, "insert order_outcome_cases", err)
-		}
-		if tag.RowsAffected() == 0 {
-			return registry.NewError(protocol.ErrCodeStateChanged, "order outcome case already registered under a different caseId")
-		}
-
-		resp = &OrderOutcomeCaseResponse{
-			CaseID:         req.CaseID,
-			SendRevision:   req.SendRevision,
-			DeploymentID:   s.cfg.DeploymentID,
-			Actor:          req.Request.Actor,
-			TaskID:         req.Request.TaskID,
-			IdempotencyKey: req.Request.IdempotencyKey,
-			RequestHash:    req.RequestHash,
-			ChallengeIDs:   normalizedChals,
-			Status:         "REGISTERED",
-		}
-		return nil
-	})
-	if txErr != nil {
-		if registry.CodeOf(txErr) == "" {
-			return nil, registry.WrapError(protocol.ErrCodeStateUnavailable, "register order outcome case transaction", txErr)
-		}
-		return nil, txErr
+	candidate := gatewaymodel.OutcomeCase{
+		CaseID: req.CaseID, SendRevision: req.SendRevision, Actor: req.Request.Actor, TaskID: req.Request.TaskID,
+		IdempotencyKey: req.Request.IdempotencyKey, RequestHash: req.RequestHash, ChallengeIDs: normalizedChals,
+		RequestJSON: string(reqJSONBytes), CreatedAt: s.now().Unix(),
 	}
-	return resp, nil
+	err = s.store.Write(ctx, func(ctx context.Context) error {
+		stored, err := s.store.LockOutcomeCase(ctx, candidate.CaseID)
+		if errors.Is(err, gatewaymodel.ErrNotFound) {
+			if candidate.SendRevision < 2 {
+				return registry.NewError(protocol.ErrCodeStateChanged, "send stop revision >= 2 is required")
+			}
+			inserted, err := s.store.InsertOutcomeCase(ctx, candidate)
+			if err != nil || inserted {
+				return err
+			}
+			stored, err = s.store.LockOutcomeCase(ctx, candidate.CaseID)
+			if errors.Is(err, gatewaymodel.ErrNotFound) {
+				return registry.NewError(protocol.ErrCodeStateChanged, "order outcome case already registered under a different caseId")
+			}
+			if err != nil {
+				return err
+			}
+			return sameOutcomeCase(stored, candidate)
+		}
+		if err != nil {
+			return err
+		}
+		return sameOutcomeCase(stored, candidate)
+	})
+	if err != nil {
+		return nil, auditStorageError("register order outcome case", err)
+	}
+	return &OrderOutcomeCaseResponse{
+		CaseID: candidate.CaseID, SendRevision: candidate.SendRevision, DeploymentID: s.cfg.DeploymentID,
+		Actor: candidate.Actor, TaskID: candidate.TaskID, IdempotencyKey: candidate.IdempotencyKey,
+		RequestHash: candidate.RequestHash, ChallengeIDs: candidate.ChallengeIDs, Status: "REGISTERED",
+	}, nil
 }
 
-type lockedChallengeState struct {
-	ChallengeID string  `db:"challenge_id"`
-	Actor       string  `db:"actor"`
-	TaskID      string  `db:"task_id"`
-	RequestHash string  `db:"request_hash"`
-	ExpiresAt   int64   `db:"expires_at"`
-	ConsumedAt  *int64  `db:"consumed_at"`
-	DecisionID  *string `db:"decision_id"`
+func sameOutcomeCase(stored, expected gatewaymodel.OutcomeCase) error {
+	if stored.Actor != expected.Actor || stored.TaskID != expected.TaskID ||
+		stored.IdempotencyKey != expected.IdempotencyKey || stored.SendRevision != expected.SendRevision ||
+		stored.RequestHash != expected.RequestHash || !slices.Equal(normalizeUniqueSortedStrings(stored.ChallengeIDs), expected.ChallengeIDs) {
+		return registry.NewError(protocol.ErrCodeIdempotencyConflict, "caseId already bound to different request or challenge list")
+	}
+	return nil
 }
 
 // AuditOrderOutcome verifies caller authorization, locks all candidate challenges and business
@@ -300,531 +244,329 @@ func (s *Service) AuditOrderOutcome(
 		reqHash = computedHash
 	}
 
-	var resp *AuditOrderOutcomeResponse
-	txErr := dao.RunInTx(ctx, s.cfg.DB, func(tx dao.Tx) error {
-		// Resolve optional registered order_outcome_cases row (FOR UPDATE serializes concurrent check_no allocation).
-		var caseID string
-		var sendRevision int64 = 1
-		var caseFound bool
-		var caseChals []string
-		if strings.TrimSpace(req.CaseID) != "" {
-			var cActor, cTask, cIdem, cHash string
-			err := tx.QueryRow(ctx, `SELECT
-				case_id, send_revision, actor, task_id, idempotency_key, request_hash, challenge_ids
-				FROM order_outcome_cases
-				WHERE deployment_id=$1 AND case_id=$2
-				FOR UPDATE`,
-				s.cfg.DeploymentID, req.CaseID,
-			).Scan(&caseID, &sendRevision, &cActor, &cTask, &cIdem, &cHash, &caseChals)
-			if err == nil {
-				caseFound = true
-				if (actor != "" && actor != cActor) || (taskID != "" && taskID != cTask) ||
-					(idempotencyKey != "" && idempotencyKey != cIdem) || (reqHash != "" && reqHash != cHash) {
-					return registry.NewError(protocol.ErrCodeIdempotencyConflict, "audit request mismatches registered caseId")
-				}
-				actor, taskID, idempotencyKey, reqHash = cActor, cTask, cIdem, cHash
-			} else if !errors.Is(err, pgx.ErrNoRows) {
-				return registry.WrapError(protocol.ErrCodeStateUnavailable, "lock order_outcome_cases by caseId", err)
-			}
-		} else if actor != "" && taskID != "" && idempotencyKey != "" {
-			var cHash string
-			err := tx.QueryRow(ctx, `SELECT
-				case_id, send_revision, request_hash, challenge_ids
-				FROM order_outcome_cases
-				WHERE deployment_id=$1 AND actor=$2 AND task_id=$3 AND idempotency_key=$4
-				FOR UPDATE`,
-				s.cfg.DeploymentID, actor, taskID, idempotencyKey,
-			).Scan(&caseID, &sendRevision, &cHash, &caseChals)
-			if err == nil {
-				caseFound = true
-				if reqHash != "" && reqHash != cHash {
-					return registry.NewError(protocol.ErrCodeIdempotencyConflict, "audit requestHash mismatches registered case")
-				}
-				reqHash = cHash
-			} else if !errors.Is(err, pgx.ErrNoRows) {
-				return registry.WrapError(protocol.ErrCodeStateUnavailable, "lock order_outcome_cases by key", err)
-			}
-		}
-
-		if actor == "" || taskID == "" || !idempotencyKeyRe.MatchString(idempotencyKey) || !hex64Re.MatchString(reqHash) {
-			return registry.NewError(protocol.ErrCodeInvalidSchema, "registered caseId or (actor, taskId, idempotencyKey, requestHash) required")
-		}
-
-		// Step 1: Enumerate all challenges bound to (actor, taskId, requestHash), form sorted union, and lock FOR UPDATE.
-		unionInputs := make([]string, 0, len(req.ChallengeIDs)+len(caseChals))
-		unionInputs = append(unionInputs, req.ChallengeIDs...)
-		unionInputs = append(unionInputs, caseChals...)
-
-		rows, err := tx.Query(ctx, `SELECT challenge_id
-			FROM challenges
-			WHERE deployment_id=$1 AND actor=$2 AND task_id=$3 AND request_hash=$4`,
-			s.cfg.DeploymentID, actor, taskID, reqHash,
-		)
-		if err != nil {
-			return registry.WrapError(protocol.ErrCodeStateUnavailable, "list bound challenges", err)
-		}
-		dbChallengeIDs, err := pgx.CollectRows(rows, pgx.RowTo[string])
-		if err != nil {
-			return registry.WrapError(protocol.ErrCodeStateUnavailable, "collect bound challenges", err)
-		}
-		unionInputs = append(unionInputs, dbChallengeIDs...)
-
-		allChallengeIDs := normalizeUniqueSortedStrings(unionInputs)
-		lockedChals := make(map[string]lockedChallengeState, len(allChallengeIDs))
-		if len(allChallengeIDs) > 0 {
-			lRows, err := tx.Query(ctx, `SELECT
-				challenge_id, actor, task_id, request_hash, expires_at, consumed_at, decision_id
-				FROM challenges
-				WHERE deployment_id=$1 AND challenge_id = ANY($2)
-				ORDER BY challenge_id ASC
-				FOR UPDATE`,
-				s.cfg.DeploymentID, allChallengeIDs,
-			)
-			if err != nil {
-				return registry.WrapError(protocol.ErrCodeStateUnavailable, "lock bound challenges", err)
-			}
-			lockedList, err := pgx.CollectRows(lRows, pgx.RowToStructByName[lockedChallengeState])
-			if err != nil {
-				return registry.WrapError(protocol.ErrCodeStateUnavailable, "collect locked challenges", err)
-			}
-			for _, lc := range lockedList {
-				lockedChals[lc.ChallengeID] = lc
-			}
-		}
-
-		// Step 2: Trusted post-lock clock_timestamp().
-		dbClockSec, err := tx.ClockEpochSeconds(ctx)
-		if err != nil {
-			return registry.WrapError(protocol.ErrCodeStateUnavailable, "query clock_timestamp()", err)
-		}
-		auditNow := dbClockSec
-		if s.cfg.NowFn != nil {
-			auditNow = s.cfg.NowFn().Unix()
-		}
-
-		// Step 3: Lock & read business_keys and orders WITHOUT mutating business rows.
-		var bkFound bool
-		var bkHash, bkStatus string
-		var bkResourceID, bkDecisionID *string
-		err = tx.QueryRow(ctx, `SELECT request_hash, status, resource_id, decision_id
-			FROM business_keys
-			WHERE deployment_id=$1 AND actor=$2 AND task_id=$3 AND action='order.create' AND idempotency_key=$4
-			FOR SHARE`,
-			s.cfg.DeploymentID, actor, taskID, idempotencyKey,
-		).Scan(&bkHash, &bkStatus, &bkResourceID, &bkDecisionID)
-		if err == nil {
-			bkFound = true
-		} else if !errors.Is(err, pgx.ErrNoRows) {
-			return registry.WrapError(protocol.ErrCodeStateUnavailable, "lock business_keys", err)
-		}
-
-		var orderFound bool
-		var ord OrderPayload
-		var ordDecisionID string
-		err = tx.QueryRow(ctx, `SELECT
-			order_id, quote_id, task_id, actor, supplier_id, product_id, quantity, currency,
-			total_amount_minor, idempotency_key, status, created_at, decision_id
-			FROM orders
-			WHERE deployment_id=$1 AND actor=$2 AND task_id=$3 AND idempotency_key=$4
-			FOR SHARE`,
-			s.cfg.DeploymentID, actor, taskID, idempotencyKey,
-		).Scan(
-			&ord.OrderID, &ord.QuoteID, &ord.TaskID, &ord.Actor, &ord.SupplierID, &ord.ProductID,
-			&ord.Quantity, &ord.Currency, &ord.TotalAmountMinor, &ord.IdempotencyKey, &ord.Status,
-			&ord.CreatedAt, &ordDecisionID,
-		)
-		if err == nil {
-			orderFound = true
-		} else if !errors.Is(err, pgx.ErrNoRows) {
-			return registry.WrapError(protocol.ErrCodeStateUnavailable, "lock orders", err)
-		}
-
-		// Step 4: Determine CREATED / NOT_CREATED / UNKNOWN and execute historical h < r audit.
-		var (
-			outcome            string
-			orderIDPtr         *string
-			creationDecisionID *string
-			denialDecisionIDs  []string
-			historicalStatus   = "NO_DECISION"
-			historicalReason   string
-			decisionBlockPtr   *int64
-			revocationBlockPtr *int64
-		)
-
-		if orderFound {
-			if bkFound && bkStatus == "COMPLETED" && bkHash == reqHash &&
-				bkResourceID != nil && *bkResourceID == ord.OrderID && ord.Status == "CREATED" {
-				outcome = "CREATED"
-				ordID := ord.OrderID
-				orderIDPtr = &ordID
-				var hErr error
-				creationDecisionID, historicalStatus, historicalReason, decisionBlockPtr, revocationBlockPtr, hErr = s.auditHistoricalCreation(ctx, tx, ord, ordDecisionID, reqHash)
-				if hErr != nil {
-					return registry.WrapError(protocol.ErrCodeStateUnavailable, "historical order creation audit", hErr)
-				}
-			} else {
-				outcome = "UNKNOWN"
-				historicalStatus = "NO_DECISION"
-				historicalReason = "business_keys and orders state are inconsistent"
-			}
-		} else {
-			var allowCount int64
-			err = tx.QueryRow(ctx, `SELECT COUNT(*)
-				FROM decisions
-				WHERE deployment_id=$1 AND actor=$2 AND task_id=$3 AND action='order.create' AND idempotency_key=$4 AND outcome='ALLOW'`,
-				s.cfg.DeploymentID, actor, taskID, idempotencyKey,
-			).Scan(&allowCount)
-			if err != nil {
-				return registry.WrapError(protocol.ErrCodeStateUnavailable, "count allow decisions", err)
-			}
-
-			stopVerified := caseFound && sendRevision >= 2
-			allTerminated := len(allChallengeIDs) > 0 && !bkFound && allowCount == 0
-			if allTerminated {
-				for _, cid := range allChallengeIDs {
-					lc, ok := lockedChals[cid]
-					if !ok || lc.Actor != actor || lc.TaskID != taskID || lc.RequestHash != reqHash {
-						allTerminated = false
-						break
-					}
-					if lc.ConsumedAt != nil {
-						if lc.DecisionID == nil || *lc.DecisionID == "" {
-							allTerminated = false
-							break
-						}
-						var decOutcome string
-						dErr := tx.QueryRow(ctx, `SELECT outcome FROM decisions WHERE deployment_id=$1 AND decision_id=$2`,
-							s.cfg.DeploymentID, *lc.DecisionID,
-						).Scan(&decOutcome)
-						if errors.Is(dErr, pgx.ErrNoRows) || decOutcome != "DENY" {
-							if dErr != nil && !errors.Is(dErr, pgx.ErrNoRows) {
-								return registry.WrapError(protocol.ErrCodeStateUnavailable, "read challenge decision outcome", dErr)
-							}
-							allTerminated = false
-							break
-						}
-						denialDecisionIDs = append(denialDecisionIDs, *lc.DecisionID)
-						continue
-					}
-					if auditNow < lc.ExpiresAt {
-						allTerminated = false
-						break
-					}
-				}
-			}
-
-			if stopVerified && allTerminated {
-				outcome = "NOT_CREATED"
-				historicalStatus = "NO_DECISION"
-				historicalReason = "all challenges terminated without order creation"
-			} else {
-				outcome = "UNKNOWN"
-				historicalStatus = "NO_DECISION"
-				if allowCount > 0 || bkFound {
-					historicalReason = "allow decision or in-progress business key exists without order row"
-				} else if !stopVerified {
-					historicalReason = "send stop not verified"
-				} else {
-					historicalReason = "executable or unverified challenge remains"
-				}
-			}
-		}
-
-		// Step 5: Persist audit record and durable outbox receipt atomically.
-		effectiveCaseID := caseID
-		if effectiveCaseID == "" {
-			effectiveCaseID = strings.TrimSpace(req.CaseID)
-		}
-		if effectiveCaseID == "" {
-			effectiveCaseID = "urn:grad:audit:" + protocol.NewUUID()
-		}
-
-		var nextCheckNo int64
-		if err := tx.QueryRow(ctx, `SELECT COALESCE(MAX(check_no), 0) + 1
-			FROM order_outcome_audits WHERE deployment_id=$1 AND case_id=$2`,
-			s.cfg.DeploymentID, effectiveCaseID,
-		).Scan(&nextCheckNo); err != nil {
-			return registry.WrapError(protocol.ErrCodeStateUnavailable, "allocate next audit check_no", err)
-		}
-
-		if _, err := tx.Exec(ctx, `INSERT INTO order_outcome_audits(
-			deployment_id, case_id, check_no, send_revision, actor, task_id, idempotency_key,
-			request_hash, outcome, order_id, creation_decision_id, historical_status, historical_reason,
-			verifier_id, audit_at
-		) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
-			s.cfg.DeploymentID, effectiveCaseID, nextCheckNo, sendRevision, actor, taskID, idempotencyKey,
-			reqHash, outcome, orderIDPtr, creationDecisionID, historicalStatus, historicalReason,
-			verifierID, auditNow,
-		); err != nil {
-			return registry.WrapError(protocol.ErrCodeStateUnavailable, "insert order_outcome_audits", err)
-		}
-
-		receipt := OrderOutcomeReceipt{
-			CaseID:             effectiveCaseID,
-			CheckNo:            nextCheckNo,
-			SendRevision:       sendRevision,
-			DeploymentID:       s.cfg.DeploymentID,
-			Actor:              actor,
-			TaskID:             taskID,
-			RequestHash:        reqHash,
-			Outcome:            outcome,
-			OrderID:            orderIDPtr,
-			CreationDecisionID: creationDecisionID,
-			HistoricalStatus:   historicalStatus,
-			AuditAt:            auditNow,
-		}
-
-		receiptJSON, err := json.Marshal(receipt)
-		if err != nil {
-			return registry.WrapError(protocol.ErrCodeStateUnavailable, "marshal order outcome receipt", err)
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO order_outcome_outbox(
-			deployment_id, case_id, send_revision, check_no, receipt_json
-		) VALUES($1,$2,$3,$4,$5)`,
-			s.cfg.DeploymentID, receipt.CaseID, receipt.SendRevision, receipt.CheckNo, receiptJSON,
-		); err != nil {
-			return registry.WrapError(protocol.ErrCodeStateUnavailable, "insert order_outcome_outbox", err)
-		}
-
-		resp = &AuditOrderOutcomeResponse{
-			CaseID:             effectiveCaseID,
-			CheckNo:            nextCheckNo,
-			SendRevision:       sendRevision,
-			DeploymentID:       s.cfg.DeploymentID,
-			Actor:              actor,
-			TaskID:             taskID,
-			IdempotencyKey:     idempotencyKey,
-			RequestHash:        reqHash,
-			Outcome:            outcome,
-			OrderID:            orderIDPtr,
-			CreationDecisionID: creationDecisionID,
-			DenialDecisionIDs:  denialDecisionIDs,
-			HistoricalStatus:   historicalStatus,
-			HistoricalReason:   historicalReason,
-			DecisionBlock:      decisionBlockPtr,
-			RevocationBlock:    revocationBlockPtr,
-			LockedChallengeIDs: allChallengeIDs,
-			VerifierID:         verifierID,
-			AuditAt:            auditNow,
-			Receipt:            receipt,
-		}
-		return nil
-	})
-	if txErr != nil {
-		if registry.CodeOf(txErr) == "" {
-			return nil, registry.WrapError(protocol.ErrCodeStateUnavailable, "audit order outcome transaction", txErr)
-		}
-		return nil, txErr
+	binding := auditBinding{
+		key:         gatewaymodel.ActionKey{Actor: actor, TaskID: taskID, IdempotencyKey: idempotencyKey, Action: protocol.ActionOrderCreate},
+		requestHash: reqHash,
 	}
-	return resp, nil
+	var review assessedOrderOutcome
+	err = s.store.Write(ctx, func(ctx context.Context) error {
+		resolved, err := s.resolveAuditCase(ctx, strings.TrimSpace(req.CaseID), binding)
+		if err != nil {
+			return err
+		}
+		review, err = s.assessOrderOutcome(ctx, resolved, req.ChallengeIDs)
+		if err != nil {
+			return err
+		}
+		review.response.VerifierID = verifierID
+		if review.creation != nil {
+			return nil
+		}
+		return s.recordOutcomeAudit(ctx, review.response)
+	})
+	if err != nil {
+		return nil, auditStorageError("audit order outcome", err)
+	}
+	if review.creation != nil {
+		if err := s.replayCommittedOrder(ctx, review); err != nil {
+			return nil, auditStorageError("audit committed order creation", err)
+		}
+	}
+	return review.response, nil
 }
 
-func (s *Service) auditHistoricalCreation(
-	ctx context.Context,
-	tx dao.Tx,
-	ord OrderPayload,
-	decID string,
-	reqHash string,
-) (creationDecID *string, status string, reason string, decBlock *int64, revBlock *int64, dbErr error) {
+// The original order, quote and creation decision are immutable. Replay reads
+// their evidence and Fabric history after releasing the initial business locks.
+func (s *Service) replayCommittedOrder(ctx context.Context, review assessedOrderOutcome) error {
+	response := review.response
+	history, err := s.auditHistoricalCreation(ctx, review.creation.Order, review.creation.DecisionID, response.RequestHash)
+	if err != nil {
+		return err
+	}
+	response.CreationDecisionID = history.CreationDecisionID
+	response.HistoricalStatus, response.HistoricalReason = history.Status, history.Reason
+	response.DecisionBlock, response.RevocationBlock = history.DecisionBlock, history.RevocationBlock
+	return s.store.Write(ctx, func(ctx context.Context) error {
+		return s.recordOutcomeAudit(ctx, response)
+	})
+}
+
+type auditBinding struct {
+	key         gatewaymodel.ActionKey
+	requestHash string
+}
+
+type resolvedAuditCase struct {
+	auditBinding
+	id           string
+	sendRevision int64
+	stopped      bool
+	challengeIDs []string
+}
+
+func (s *Service) resolveAuditCase(ctx context.Context, id string, binding auditBinding) (resolvedAuditCase, error) {
+	resolved := resolvedAuditCase{auditBinding: binding, id: id, sendRevision: 1}
+	var record gatewaymodel.OutcomeCase
+	lookupErr := gatewaymodel.ErrNotFound
+	key := binding.key
+	if id != "" {
+		record, lookupErr = s.store.LockOutcomeCase(ctx, id)
+	} else if key.Actor != "" && key.TaskID != "" && key.IdempotencyKey != "" {
+		record, lookupErr = s.store.LockOutcomeCaseForOrder(ctx, key)
+	}
+	switch {
+	case lookupErr == nil:
+		if (key.Actor != "" && key.Actor != record.Actor) ||
+			(key.TaskID != "" && key.TaskID != record.TaskID) ||
+			(key.IdempotencyKey != "" && key.IdempotencyKey != record.IdempotencyKey) ||
+			(binding.requestHash != "" && binding.requestHash != record.RequestHash) {
+			return resolvedAuditCase{}, registry.NewError(protocol.ErrCodeIdempotencyConflict, "audit request mismatches registered case")
+		}
+		key.Actor, key.TaskID, key.IdempotencyKey = record.Actor, record.TaskID, record.IdempotencyKey
+		resolved.key, resolved.requestHash = key, record.RequestHash
+		resolved.id, resolved.sendRevision, resolved.challengeIDs = record.CaseID, record.SendRevision, record.ChallengeIDs
+		resolved.stopped = record.SendRevision >= 2
+	case !errors.Is(lookupErr, gatewaymodel.ErrNotFound):
+		return resolvedAuditCase{}, lookupErr
+	}
+	if key.Actor == "" || key.TaskID == "" || !idempotencyKeyRe.MatchString(key.IdempotencyKey) || !hex64Re.MatchString(resolved.requestHash) {
+		return resolvedAuditCase{}, registry.NewError(protocol.ErrCodeInvalidSchema, "registered caseId or (actor, taskId, idempotencyKey, requestHash) required")
+	}
+	if resolved.id == "" {
+		resolved.id = "urn:grad:audit:" + protocol.NewUUID()
+	}
+	return resolved, nil
+}
+
+type assessedOrderOutcome struct {
+	response *AuditOrderOutcomeResponse
+	creation *gatewaymodel.AuditedOrder
+}
+
+func (s *Service) assessOrderOutcome(ctx context.Context, caseInfo resolvedAuditCase, suppliedIDs []string) (assessedOrderOutcome, error) {
+	key := caseInfo.key
+	boundIDs, err := s.store.ListBoundChallengeIDs(ctx, key.Actor, key.TaskID, caseInfo.requestHash)
+	if err != nil {
+		return assessedOrderOutcome{}, err
+	}
+	allIDs := normalizeUniqueSortedStrings(slices.Concat(suppliedIDs, caseInfo.challengeIDs, boundIDs))
+	locked, err := s.store.LockBoundChallenges(ctx, allIDs)
+	if err != nil {
+		return assessedOrderOutcome{}, err
+	}
+	auditAt, err := s.store.ClockEpochSeconds(ctx)
+	if err != nil {
+		return assessedOrderOutcome{}, err
+	}
+	if s.cfg.NowFn != nil {
+		auditAt = s.cfg.NowFn().Unix()
+	}
+	business, err := s.store.ReadLockedBusinessKey(ctx, key)
+	businessFound := err == nil
+	if err != nil && !errors.Is(err, gatewaymodel.ErrNotFound) {
+		return assessedOrderOutcome{}, err
+	}
+	order, err := s.store.LockOrderForAudit(ctx, key)
+	orderFound := err == nil
+	if err != nil && !errors.Is(err, gatewaymodel.ErrNotFound) {
+		return assessedOrderOutcome{}, err
+	}
+	response := &AuditOrderOutcomeResponse{
+		CaseID: caseInfo.id, SendRevision: caseInfo.sendRevision, DeploymentID: s.cfg.DeploymentID,
+		Actor: key.Actor, TaskID: key.TaskID, IdempotencyKey: key.IdempotencyKey, RequestHash: caseInfo.requestHash,
+		Outcome: "UNKNOWN", HistoricalStatus: "NO_DECISION", AuditAt: auditAt, LockedChallengeIDs: allIDs,
+	}
+	if orderFound {
+		if !businessFound || business.Status != "COMPLETED" || business.RequestHash != caseInfo.requestHash ||
+			business.ResourceID == nil || *business.ResourceID != order.Order.OrderID || order.Order.Status != "CREATED" {
+			response.HistoricalReason = "business_keys and orders state are inconsistent"
+			return assessedOrderOutcome{response: response}, nil
+		}
+		response.Outcome, response.OrderID = "CREATED", &order.Order.OrderID
+		return assessedOrderOutcome{response: response, creation: &order}, nil
+	}
+
+	allowed, err := s.store.HasAllowedDecision(ctx, key)
+	if err != nil {
+		return assessedOrderOutcome{}, err
+	}
+	if allowed || businessFound {
+		response.HistoricalReason = "allow decision or in-progress business key exists without order row"
+		return assessedOrderOutcome{response: response}, nil
+	}
+	terminated, err := s.challengesTerminated(ctx, response, locked)
+	if err != nil {
+		return assessedOrderOutcome{}, err
+	}
+	switch {
+	case !caseInfo.stopped:
+		response.HistoricalReason = "send stop not verified"
+	case terminated:
+		response.Outcome, response.HistoricalReason = "NOT_CREATED", "all challenges terminated without order creation"
+	default:
+		response.HistoricalReason = "executable or unverified challenge remains"
+	}
+	return assessedOrderOutcome{response: response}, nil
+}
+
+func (s *Service) challengesTerminated(ctx context.Context, audit *AuditOrderOutcomeResponse, locked []gatewaymodel.Challenge) (bool, error) {
+	if len(locked) == 0 || len(locked) != len(audit.LockedChallengeIDs) {
+		return false, nil
+	}
+	for _, ch := range locked {
+		if ch.Actor != audit.Actor || ch.TaskID != audit.TaskID || ch.RequestHash != audit.RequestHash {
+			return false, nil
+		}
+		if ch.ConsumedAt == nil {
+			if audit.AuditAt < ch.ExpiresAt {
+				return false, nil
+			}
+			continue
+		}
+		if ch.DecisionID == nil || *ch.DecisionID == "" {
+			return false, nil
+		}
+		outcome, err := s.store.GetDecisionOutcome(ctx, *ch.DecisionID)
+		if errors.Is(err, gatewaymodel.ErrNotFound) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		if outcome != "DENY" {
+			return false, nil
+		}
+		audit.DenialDecisionIDs = append(audit.DenialDecisionIDs, *ch.DecisionID)
+	}
+	return true, nil
+}
+
+func (s *Service) recordOutcomeAudit(ctx context.Context, audit *AuditOrderOutcomeResponse) error {
+	checkNo, err := s.store.NextAuditCheck(ctx, audit.CaseID)
+	if err != nil {
+		return err
+	}
+	audit.CheckNo = checkNo
+	audit.Receipt = OrderOutcomeReceipt{
+		CaseID: audit.CaseID, CheckNo: checkNo, SendRevision: audit.SendRevision, DeploymentID: audit.DeploymentID,
+		Actor: audit.Actor, TaskID: audit.TaskID, RequestHash: audit.RequestHash, Outcome: audit.Outcome,
+		OrderID: audit.OrderID, CreationDecisionID: audit.CreationDecisionID, HistoricalStatus: audit.HistoricalStatus, AuditAt: audit.AuditAt,
+	}
+	return s.store.InsertAudit(ctx, *audit)
+}
+
+func auditStorageError(operation string, err error) error {
+	if registry.CodeOf(err) != "" {
+		return err
+	}
+	return registry.WrapError(protocol.ErrCodeStateUnavailable, operation, err)
+}
+
+// HistoricalAuditResult describes the evidence available for one committed order.
+type HistoricalAuditResult struct {
+	CreationDecisionID *string
+	Status             string
+	Reason             string
+	DecisionBlock      *int64
+	RevocationBlock    *int64
+}
+
+func (s *Service) auditHistoricalCreation(ctx context.Context, ord OrderPayload, decID, reqHash string) (HistoricalAuditResult, error) {
 	if strings.TrimSpace(decID) == "" {
-		return nil, "INCOMPLETE", "order creation decisionId missing", nil, nil, nil
+		return HistoricalAuditResult{Status: "INCOMPLETE", Reason: "order creation decisionId missing"}, nil
 	}
-	rows, err := tx.Query(ctx, `SELECT `+selectDecisionColumns+`
-		FROM decisions WHERE deployment_id=$1 AND decision_id=$2`,
-		s.cfg.DeploymentID, decID,
-	)
-	if err != nil {
-		return nil, "", "", nil, nil, err
-	}
-	d1, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[DecisionRecord])
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, "INCOMPLETE", fmt.Sprintf("creation decision %q missing in decisions table", decID), nil, nil, nil
+	d1, err := s.store.GetDecision(ctx, decID, "", true)
+	if errors.Is(err, gatewaymodel.ErrNotFound) {
+		return HistoricalAuditResult{Status: "INCOMPLETE", Reason: fmt.Sprintf("creation decision %q missing", decID)}, nil
 	}
 	if err != nil {
-		return nil, "", "", nil, nil, err
+		return HistoricalAuditResult{}, err
 	}
 	if d1.StateSource == ledger.SourceCentralized {
-		return &d1.DecisionID, "INCOMPLETE", "centralized decision is linked by registry revision; Fabric historical replay is not applicable", nil, nil, nil
+		return HistoricalAuditResult{CreationDecisionID: &d1.DecisionID, Status: "INCOMPLETE",
+			Reason: "centralized decision is linked by registry revision; Fabric historical replay is not applicable"}, nil
 	}
-	dID := d1.DecisionID
-	creationDecID = &dID
-	blockCopy := d1.BlockNumber
-	decBlock = &blockCopy
+	review := HistoricalAuditResult{CreationDecisionID: &d1.DecisionID, DecisionBlock: &d1.BlockNumber}
+	report := func(status, reason string) (HistoricalAuditResult, error) {
+		review.Status, review.Reason = status, reason
+		return review, nil
+	}
 
 	if d1.Outcome != "ALLOW" || d1.Actor != ord.Actor || d1.TaskID != ord.TaskID ||
 		d1.Action != protocol.ActionOrderCreate || d1.IdempotencyKey != ord.IdempotencyKey ||
 		d1.OrderID == nil || *d1.OrderID != ord.OrderID || d1.QuoteID == nil || *d1.QuoteID != ord.QuoteID {
-		return creationDecID, "MISMATCH", "creation decision metadata conflicts with order", decBlock, nil, nil
+		return report("MISMATCH", "creation decision metadata conflicts with order")
 	}
 
 	// Verify challenge request hash and expiry at decisionAt.
-	var chalHash, nonce, audience string
-	var issuedAt, chalExpiresAt int64
-	err = tx.QueryRow(ctx, `SELECT request_hash, nonce, audience, issued_at, expires_at
-		FROM challenges WHERE deployment_id=$1 AND challenge_id=$2`,
-		s.cfg.DeploymentID, d1.ChallengeID,
-	).Scan(&chalHash, &nonce, &audience, &issuedAt, &chalExpiresAt)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return creationDecID, "INCOMPLETE", "creation decision challenge row missing", decBlock, nil, nil
+	challenge, err := s.store.GetChallenge(ctx, d1.ChallengeID, false)
+	if errors.Is(err, gatewaymodel.ErrNotFound) {
+		return report("INCOMPLETE", "creation decision challenge row missing")
 	}
 	if err != nil {
-		return nil, "", "", nil, nil, err
+		return HistoricalAuditResult{}, err
 	}
-	if chalHash != reqHash || d1.DecisionAt >= chalExpiresAt {
-		return creationDecID, "MISMATCH", "creation decision challenge binding or expiry invalid", decBlock, nil, nil
+	if challenge.RequestHash != reqHash || d1.DecisionAt >= challenge.ExpiresAt {
+		return report("MISMATCH", "creation decision challenge binding or expiry invalid")
 	}
 
 	// Verify quote snapshot against order and decisionAt.
-	qRows, err := tx.Query(ctx, `SELECT
-		quote_id, task_id, actor, supplier_id, product_id, quantity, currency,
-		unit_price_minor, total_amount_minor, issued_at, valid_until
-		FROM quotes WHERE deployment_id=$1 AND quote_id=$2`,
-		s.cfg.DeploymentID, ord.QuoteID,
-	)
-	if err != nil {
-		return nil, "", "", nil, nil, err
-	}
-	q, err := pgx.CollectOneRow(qRows, scanQuotePayload)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return creationDecID, "INCOMPLETE", "referenced quote row missing", decBlock, nil, nil
+	q, err := s.store.GetQuote(ctx, ord.QuoteID, false)
+	if errors.Is(err, gatewaymodel.ErrNotFound) {
+		return report("INCOMPLETE", "referenced quote row missing")
 	}
 	if err != nil {
-		return nil, "", "", nil, nil, err
+		return HistoricalAuditResult{}, err
 	}
 	if q.TaskID != d1.TaskID || q.Actor != d1.Actor || q.SupplierID != ord.SupplierID ||
 		q.ProductID != ord.ProductID || q.Quantity != ord.Quantity || q.Currency != ord.Currency ||
 		q.TotalAmountMinor != ord.TotalAmountMinor || d1.DecisionAt >= q.ValidUntil {
-		return creationDecID, "MISMATCH", "quote terms conflict with order or expired before decisionAt", decBlock, nil, nil
+		return report("MISMATCH", "quote terms conflict with order or expired before decisionAt")
 	}
 
 	// Verify original probe lease and context/effective deadlines (no renewal on historical replay).
 	if d1.ProbeDeadline <= 0 || d1.DecisionAt >= d1.ProbeDeadline {
-		return creationDecID, "MISMATCH", fmt.Sprintf("decisionAt %d >= original probeDeadline %d", d1.DecisionAt, d1.ProbeDeadline), decBlock, nil, nil
+		return report("MISMATCH", fmt.Sprintf("decisionAt %d >= original probeDeadline %d", d1.DecisionAt, d1.ProbeDeadline))
 	}
 	if d1.ContextRiskLevel == policy.RiskBlocked || d1.DecisionAt < d1.ContextObservedAt || d1.DecisionAt >= d1.ContextAccessDeadline {
-		return creationDecID, "MISMATCH", "decision violated recorded context riskLevel or accessDeadline", decBlock, nil, nil
+		return report("MISMATCH", "decision violated recorded context riskLevel or accessDeadline")
 	}
 	if d1.EffectiveDeadline <= 0 || d1.DecisionAt >= d1.EffectiveDeadline {
-		return creationDecID, "MISMATCH", "decisionAt exceeded effectiveDeadline", decBlock, nil, nil
+		return report("MISMATCH", "decisionAt exceeded effectiveDeadline")
 	}
 
-	hist, ok := s.cfg.State.(ledger.HistoricalStateSource)
-	if !ok {
-		return creationDecID, "INCOMPLETE", "state source does not support historical replay", decBlock, nil, nil
+	history := s.reviewHistoricalLedger(ctx, d1)
+	review.RevocationBlock = history.revocationBlock
+	if history.status != "" {
+		return report(history.status, history.reason)
 	}
-	if len(d1.GrantPath) == 0 {
-		return creationDecID, "INCOMPLETE", "creation decision missing grantPath", decBlock, nil, nil
-	}
-	leafGrantID := d1.GrantPath[len(d1.GrantPath)-1]
-	decTime := time.Unix(d1.DecisionAt, 0)
-
-	// Locate relevant deactivation at or after h for the h < r comparison.
-	checkInactive := func(kind, id string) error {
-		if strings.TrimSpace(id) == "" {
-			return nil
-		}
-		rBlock, _, found, fErr := hist.FindInactiveBlock(ctx, kind, id, d1.BlockNumber)
-		if fErr != nil {
-			return fmt.Errorf("incomplete: lookup deactivation for %s %s: %w", kind, id, fErr)
-		}
-		if found {
-			rCopy := rBlock
-			if revBlock == nil || rCopy < *revBlock {
-				revBlock = &rCopy
-			}
-			if rBlock <= d1.BlockNumber {
-				return fmt.Errorf("mismatch: %s %q became inactive at block r=%d <= decision block h=%d", kind, id, rBlock, d1.BlockNumber)
-			}
-		}
-		return nil
-	}
-
-	for _, gid := range d1.GrantPath {
-		if cErr := checkInactive(registry.KeyKindGrant, gid); cErr != nil {
-			if strings.HasPrefix(cErr.Error(), "incomplete:") {
-				return creationDecID, "INCOMPLETE", cErr.Error(), decBlock, revBlock, nil
-			}
-			return creationDecID, "MISMATCH", cErr.Error(), decBlock, revBlock, nil
-		}
-	}
-	for _, pair := range [][2]string{{registry.KeyKindTask, d1.TaskID}, {registry.KeyKindDomain, d1.DomainID}, {registry.KeyKindIdentity, d1.Actor}} {
-		if cErr := checkInactive(pair[0], pair[1]); cErr != nil {
-			if strings.HasPrefix(cErr.Error(), "incomplete:") {
-				return creationDecID, "INCOMPLETE", cErr.Error(), decBlock, revBlock, nil
-			}
-			return creationDecID, "MISMATCH", cErr.Error(), decBlock, revBlock, nil
-		}
-	}
-
-	histSnap, err := hist.AssembleHistoricalSnapshot(ctx, leafGrantID, d1.BlockNumber, decTime)
-	if err != nil {
-		if registry.HasCode(err, protocol.ErrCodeStateUnavailable) {
-			return creationDecID, "INCOMPLETE", err.Error(), decBlock, revBlock, nil
-		}
-		return creationDecID, "MISMATCH", fmt.Sprintf("historical snapshot at h=%d rejected: %v", d1.BlockNumber, err), decBlock, revBlock, nil
-	}
-	if histSnap.Fabric == nil || histSnap.Fabric.BlockHash != d1.BlockHash {
-		gotHash := ""
-		if histSnap.Fabric != nil {
-			gotHash = histSnap.Fabric.BlockHash
-		}
-		return creationDecID, "MISMATCH", fmt.Sprintf("historical block %d hash %q != decision blockHash %q", d1.BlockNumber, gotHash, d1.BlockHash), decBlock, revBlock, nil
-	}
-	snap := histSnap.Snapshot
-	if snap == nil || snap.Root.DID != d1.RootDID || int64(snap.Root.KeyVersion) != d1.RootKeyVersion {
-		return creationDecID, "MISMATCH", "historical T root authority mismatches decision record", decBlock, revBlock, nil
-	}
-	if dom, ok := snap.Domains[d1.DomainID]; !ok || dom.Status != registry.Active || int64(dom.Revision) != d1.DomainRevision || dom.Certification != d1.CertificationID {
-		return creationDecID, "MISMATCH", "historical domain or certification pointer mismatches decision record", decBlock, revBlock, nil
-	}
-	if cert, ok := snap.Certifications[d1.CertificationID]; !ok || cert.Status != registry.Active || cert.Digest != d1.CertificationDigest {
-		return creationDecID, "MISMATCH", "historical certification record mismatches decision digest", decBlock, revBlock, nil
-	}
-	if task, ok := snap.Tasks[d1.TaskID]; !ok || task.Status != registry.Active || task.Interval.EXP <= d1.DecisionAt || task.Interval.NBF > d1.DecisionAt {
-		return creationDecID, "MISMATCH", "historical task invalid at decisionAt", decBlock, revBlock, nil
-	}
-	for idName, idRec := range snap.Identities {
-		if cErr := checkInactive(registry.KeyKindIdentity, idName); cErr != nil {
-			if strings.HasPrefix(cErr.Error(), "incomplete:") {
-				return creationDecID, "INCOMPLETE", cErr.Error(), decBlock, revBlock, nil
-			}
-			return creationDecID, "MISMATCH", cErr.Error(), decBlock, revBlock, nil
-		}
-		if idRec.Status != registry.Active {
-			return creationDecID, "MISMATCH", fmt.Sprintf("historical identity %q status %s at h=%d", idName, idRec.Status, d1.BlockNumber), decBlock, revBlock, nil
-		}
-	}
+	snap := history.snapshot
 
 	// Replay original signed package using only archived DID documents and historical h-state.
-	var packageJSON, docsJSON []byte
-	var checkedMono *int64
-	err = tx.QueryRow(ctx, `SELECT package_json, did_documents, checked_mono_ns
-		FROM decision_evidence WHERE deployment_id=$1 AND decision_id=$2`,
-		s.cfg.DeploymentID, d1.DecisionID,
-	).Scan(&packageJSON, &docsJSON, &checkedMono)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return creationDecID, "INCOMPLETE", "original cryptographic evidence unavailable", decBlock, revBlock, nil
+	evidence, err := s.store.GetDecisionEvidence(ctx, d1.DecisionID)
+	if errors.Is(err, gatewaymodel.ErrNotFound) {
+		return report("INCOMPLETE", "original cryptographic evidence unavailable")
 	}
 	if err != nil {
-		return nil, "", "", nil, nil, err
+		return HistoricalAuditResult{}, err
 	}
-	if checkedMono == nil {
-		return creationDecID, "INCOMPLETE", "original monotonic check evidence missing", decBlock, revBlock, nil
+	if evidence.CheckedMonoNs == nil {
+		return report("INCOMPLETE", "original monotonic check evidence missing")
 	}
-	if *checkedMono < d1.ProbeSentMonoNs || *checkedMono >= d1.ProbeDeadlineMonoNs {
-		return creationDecID, "MISMATCH", "decision exceeded original monotonic probe deadline", decBlock, revBlock, nil
+	if *evidence.CheckedMonoNs < d1.ProbeSentMonoNs || *evidence.CheckedMonoNs >= d1.ProbeDeadlineMonoNs {
+		return report("MISMATCH", "decision exceeded original monotonic probe deadline")
 	}
-	pkg, pErr := protocol.ParseAccessEvidencePackage(packageJSON)
+	pkg, pErr := protocol.ParseAccessEvidencePackage(evidence.PackageJSON)
 	var docs map[string]json.RawMessage
-	if pErr != nil || json.Unmarshal(docsJSON, &docs) != nil {
-		return creationDecID, "MISMATCH", "archived evidence is malformed", decBlock, revBlock, nil
+	if pErr != nil || json.Unmarshal(evidence.DIDDocuments, &docs) != nil {
+		return report("MISMATCH", "archived evidence is malformed")
 	}
 	archivedHash, hErr := pkg.Request.Hash(false)
 	if hErr != nil || archivedHash != reqHash || pkg.ChallengeID != d1.ChallengeID {
-		return creationDecID, "MISMATCH", "archived request binding mismatch", decBlock, revBlock, nil
+		return report("MISMATCH", "archived request binding mismatch")
 	}
 	if len(pkg.TrustPaths) == 0 {
-		return creationDecID, "INCOMPLETE", "historical certification body unavailable", decBlock, revBlock, nil
+		return report("INCOMPLETE", "historical certification body unavailable")
 	}
 	provided := make(map[string]bool, len(pkg.TrustPaths))
 	for _, tp := range pkg.TrustPaths {
@@ -834,7 +576,7 @@ func (s *Service) auditHistoricalCreation(
 	}
 	for _, credential := range snap.Credentials {
 		if !provided[credential.Issuer] {
-			return creationDecID, "INCOMPLETE", "required historical domain certification body unavailable", decBlock, revBlock, nil
+			return report("INCOMPLETE", "required historical domain certification body unavailable")
 		}
 	}
 	resolver, rErr := protocol.NewArchivedDIDResolver(docs, protocol.RootPreseed{
@@ -850,31 +592,25 @@ func (s *Service) auditHistoricalCreation(
 		if registry.HasCode(rErr, protocol.ErrCodeMaterialNotSynced) {
 			st = "INCOMPLETE"
 		}
-		return creationDecID, st, rErr.Error(), decBlock, revBlock, nil
+		return report(st, rErr.Error())
 	}
-	verified, vErr := protocol.VerifyAccessEvidencePackage(ctx, pkg, snap, resolver, protocol.ChallengeContext{
-		ChallengeID: d1.ChallengeID,
-		Nonce:       nonce,
-		Audience:    audience,
-		IssuedAt:    issuedAt,
-		ExpiresAt:   chalExpiresAt,
-	})
+	verified, vErr := protocol.VerifyAccessEvidencePackage(ctx, pkg, snap, resolver, challenge.ChallengeContext)
 	if vErr != nil {
 		st := "MISMATCH"
 		if registry.HasCode(vErr, protocol.ErrCodeMaterialNotSynced) {
 			st = "INCOMPLETE"
 		}
-		return creationDecID, st, vErr.Error(), decBlock, revBlock, nil
+		return report(st, vErr.Error())
 	}
 	if err := verifyRootAuthority(snap, verified, s.cfg.ServiceDID); err != nil {
-		return creationDecID, "MISMATCH", err.Error(), decBlock, revBlock, nil
+		return report("MISMATCH", err.Error())
 	}
 	actualPath := make([]string, len(verified.Grants))
 	for i, g := range verified.Grants {
 		actualPath[i] = g.Claims.ID
 	}
 	if !slices.Equal(actualPath, d1.GrantPath) {
-		return creationDecID, "MISMATCH", "archived grant path mismatch", decBlock, revBlock, nil
+		return report("MISMATCH", "archived grant path mismatch")
 	}
 
 	var polBundle *policy.VerifiedBundle
@@ -887,14 +623,14 @@ func (s *Service) auditHistoricalCreation(
 		polBundle = s.cfg.Policy
 	}
 	if polBundle == nil {
-		return creationDecID, "INCOMPLETE", fmt.Sprintf("policy bundle %q unavailable for historical replay", d1.PolicyDigest), decBlock, revBlock, nil
+		return report("INCOMPLETE", fmt.Sprintf("policy bundle %q unavailable for historical replay", d1.PolicyDigest))
 	}
 
 	mode, buyerDomain := pkg.Request.AuthorizationMode, pkg.Request.PrincipalDomain
 	authorityRole := verified.RootAuthorityRole
 	serviceRole := authorityRole
 	if mode == protocol.ModeBuyerMandate {
-		serviceRole = "supplier-service"
+		serviceRole = policy.SupplierServiceRole
 	}
 	attributes := map[string]string{}
 	for k, v := range verified.LeafCredential.Disclosed {
@@ -924,95 +660,116 @@ func (s *Service) auditHistoricalCreation(
 		Attributes:          attributes,
 	})
 	if polErr != nil || !polDec.Allow {
-		return creationDecID, "MISMATCH", fmt.Sprintf("historical policy replay denied (%s): %v", polDec.Code, polErr), decBlock, revBlock, nil
+		return report("MISMATCH", fmt.Sprintf("historical policy replay denied (%s): %v", polDec.Code, polErr))
 	}
 
-	reason = fmt.Sprintf("historical checks matched at h=%d", d1.BlockNumber)
-	if revBlock != nil {
-		reason = fmt.Sprintf("historical checks matched at h=%d < r=%d", d1.BlockNumber, *revBlock)
+	reason := fmt.Sprintf("historical checks matched at h=%d", d1.BlockNumber)
+	if review.RevocationBlock != nil {
+		reason = fmt.Sprintf("historical checks matched at h=%d < r=%d", d1.BlockNumber, *review.RevocationBlock)
 	}
-	return creationDecID, "MATCHED", reason, decBlock, revBlock, nil
+	return report("MATCHED", reason)
 }
 
-// DeliverReceipt locks one committed outbox entry FOR UPDATE, invokes send with the
-// immutable persisted receipt, records attempt/delivery metadata atomically, and returns
-// any transport error after persisting the attempt count and last_error.
-func (s *Service) DeliverReceipt(ctx context.Context, entry OutboxEntry, send ReceiptSender) error {
-	if send == nil {
-		return fmt.Errorf("receipt sender is required")
-	}
-	deploymentID := entry.DeploymentID
-	if strings.TrimSpace(deploymentID) == "" {
-		deploymentID = s.cfg.DeploymentID
-	}
-
-	var sendErr error
-	txErr := dao.RunInTx(ctx, s.cfg.DB, func(tx dao.Tx) error {
-		rows, err := tx.Query(ctx, `SELECT
-			deployment_id, case_id, send_revision, check_no, receipt_json, delivered_at, attempts, last_error
-			FROM order_outcome_outbox
-			WHERE deployment_id=$1 AND case_id=$2 AND send_revision=$3 AND check_no=$4
-			FOR UPDATE`,
-			deploymentID, entry.CaseID, entry.SendRevision, entry.CheckNo,
-		)
-		if err != nil {
-			return err
-		}
-		locked, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[OutboxEntry])
-		if err != nil {
-			return err
-		}
-		var persisted OrderOutcomeReceipt
-		if err := json.Unmarshal(locked.ReceiptJSON, &persisted); err != nil {
-			return err
-		}
-
-		sendErr = send(ctx, persisted)
-		lastError := ""
-		if sendErr != nil {
-			lastError = sendErr.Error()
-		}
-		_, err = tx.Exec(ctx, `UPDATE order_outcome_outbox
-			SET attempts = attempts + 1,
-			    last_error = $5,
-			    delivered_at = CASE WHEN $5 = '' THEN EXTRACT(EPOCH FROM clock_timestamp())::bigint ELSE delivered_at END
-			WHERE deployment_id=$1 AND case_id=$2 AND send_revision=$3 AND check_no=$4`,
-			deploymentID, entry.CaseID, entry.SendRevision, entry.CheckNo, lastError,
-		)
-		return err
-	})
-	if txErr != nil {
-		return txErr
-	}
-	return sendErr
+// historicalFinding expresses why replay cannot establish a matching decision.
+type historicalFinding struct {
+	status string
+	reason string
 }
 
-// DeliverPendingReceipts resumes delivery of all undelivered outbox rows for this
-// service's deployment without rerunning audits or allocating new checkNo values.
-func (s *Service) DeliverPendingReceipts(ctx context.Context, send ReceiptSender) (int, error) {
-	if send == nil {
-		return 0, fmt.Errorf("receipt sender is required")
+type historicalLedgerReview struct {
+	historicalFinding
+	snapshot        *protocol.SnapshotView
+	revocationBlock *int64
+}
+
+func (s *Service) reviewHistoricalLedger(ctx context.Context, d1 DecisionRecord) historicalLedgerReview {
+	var history historicalLedgerReview
+	report := func(status, reason string) historicalLedgerReview {
+		history.historicalFinding = historicalFinding{status: status, reason: reason}
+		return history
 	}
-	rows, err := s.cfg.DB.Query(ctx, `SELECT
-		deployment_id, case_id, send_revision, check_no, receipt_json, delivered_at, attempts, last_error
-		FROM order_outcome_outbox
-		WHERE deployment_id=$1 AND delivered_at IS NULL
-		ORDER BY case_id, send_revision, check_no`,
-		s.cfg.DeploymentID,
-	)
-	if err != nil {
-		return 0, err
+	hist, ok := s.cfg.State.(ledger.HistoricalStateSource)
+	if !ok {
+		return report("INCOMPLETE", "state source does not support historical replay")
 	}
-	pending, err := pgx.CollectRows(rows, pgx.RowToStructByName[OutboxEntry])
-	if err != nil {
-		return 0, err
+	if len(d1.GrantPath) == 0 {
+		return report("INCOMPLETE", "creation decision missing grantPath")
 	}
-	delivered := 0
-	for _, entry := range pending {
-		if err := s.DeliverReceipt(ctx, entry, send); err != nil {
-			return delivered, err
+	leafGrantID := d1.GrantPath[len(d1.GrantPath)-1]
+	decTime := time.Unix(d1.DecisionAt, 0)
+
+	// Locate relevant deactivation at or after h for the h < r comparison.
+	checkInactive := func(kind, id string) historicalFinding {
+		if strings.TrimSpace(id) == "" {
+			return historicalFinding{}
 		}
-		delivered++
+		rBlock, _, found, lookupErr := hist.FindInactiveBlock(ctx, kind, id, d1.BlockNumber)
+		if lookupErr != nil {
+			return historicalFinding{status: "INCOMPLETE", reason: fmt.Sprintf("lookup deactivation for %s %s: %v", kind, id, lookupErr)}
+		}
+		if found {
+			if history.revocationBlock == nil || rBlock < *history.revocationBlock {
+				history.revocationBlock = &rBlock
+			}
+			if rBlock <= d1.BlockNumber {
+				return historicalFinding{status: "MISMATCH", reason: fmt.Sprintf("%s %q became inactive at block r=%d <= decision block h=%d", kind, id, rBlock, d1.BlockNumber)}
+			}
+		}
+		return historicalFinding{}
 	}
-	return delivered, nil
+
+	for _, gid := range d1.GrantPath {
+		if finding := checkInactive(registry.KeyKindGrant, gid); finding.status != "" {
+			return report(finding.status, finding.reason)
+		}
+	}
+	for _, subject := range []struct{ kind, id string }{
+		{registry.KeyKindTask, d1.TaskID},
+		{registry.KeyKindDomain, d1.DomainID},
+		{registry.KeyKindIdentity, d1.Actor},
+	} {
+		if finding := checkInactive(subject.kind, subject.id); finding.status != "" {
+			return report(finding.status, finding.reason)
+		}
+	}
+
+	histSnap, err := hist.AssembleHistoricalSnapshot(ctx, leafGrantID, d1.BlockNumber, decTime)
+	if err != nil {
+		if registry.HasCode(err, protocol.ErrCodeStateUnavailable) {
+			return report("INCOMPLETE", err.Error())
+		}
+		return report("MISMATCH", fmt.Sprintf("historical snapshot at h=%d rejected: %v", d1.BlockNumber, err))
+	}
+	if histSnap.Fabric == nil || histSnap.Fabric.BlockHash != d1.BlockHash {
+		gotHash := ""
+		if histSnap.Fabric != nil {
+			gotHash = histSnap.Fabric.BlockHash
+		}
+		return report("MISMATCH", fmt.Sprintf("historical block %d hash %q != decision blockHash %q", d1.BlockNumber, gotHash, d1.BlockHash))
+	}
+	snap := histSnap.Snapshot
+	if snap == nil || snap.Root.DID != d1.RootDID || int64(snap.Root.KeyVersion) != d1.RootKeyVersion {
+		return report("MISMATCH", "historical T root authority mismatches decision record")
+	}
+	if dom, ok := snap.Domains[d1.DomainID]; !ok || dom.Status != registry.Active || int64(dom.Revision) != d1.DomainRevision || dom.Certification != d1.CertificationID {
+		return report("MISMATCH", "historical domain or certification pointer mismatches decision record")
+	}
+	if cert, ok := snap.Certifications[d1.CertificationID]; !ok || cert.Status != registry.Active || cert.Digest != d1.CertificationDigest {
+		return report("MISMATCH", "historical certification record mismatches decision digest")
+	}
+	if task, ok := snap.Tasks[d1.TaskID]; !ok || task.Status != registry.Active || task.Interval.EXP <= d1.DecisionAt || task.Interval.NBF > d1.DecisionAt {
+		return report("MISMATCH", "historical task invalid at decisionAt")
+	}
+	for _, idName := range slices.Sorted(maps.Keys(snap.Identities)) {
+		idRec := snap.Identities[idName]
+		if finding := checkInactive(registry.KeyKindIdentity, idName); finding.status != "" {
+			return report(finding.status, finding.reason)
+		}
+		if idRec.Status != registry.Active {
+			return report("MISMATCH", fmt.Sprintf("historical identity %q status %s at h=%d", idName, idRec.Status, d1.BlockNumber))
+		}
+	}
+
+	history.snapshot = snap
+	return history
 }

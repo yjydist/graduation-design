@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"grad/platform/internal/httpx"
+	"grad/platform/internal/localhttp"
 	"grad/protocol"
 )
 
@@ -202,7 +203,10 @@ func (c *GatewayClient) doPublicJSON(ctx context.Context, method, path string, p
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set(httpx.HeaderRequestID, httpx.NewRequestID())
-		resp := httpx.InvokeHandler(c.httpHandler, req)
+		resp, err := (localhttp.Transport{Handler: c.httpHandler}).RoundTrip(req)
+		if err != nil {
+			return 0, nil, err
+		}
 		defer resp.Body.Close()
 		raw, err := io.ReadAll(resp.Body)
 		if err != nil {

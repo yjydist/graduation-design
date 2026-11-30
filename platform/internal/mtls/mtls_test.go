@@ -58,7 +58,7 @@ func newTestPKI(t *testing.T) *testPKI {
 	return &testPKI{ca: ca, caKey: caKey, caPEM: caPEM, caPool: pool, nextSer: 2}
 }
 
-func (p *testPKI) issueClient(t *testing.T, ou string, uris ...string) (tls.Certificate, []byte, []byte, string) {
+func (p *testPKI) issueClient(t *testing.T, ou []string, uris ...string) (tls.Certificate, []byte, []byte, string) {
 	t.Helper()
 	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
@@ -70,7 +70,7 @@ func (p *testPKI) issueClient(t *testing.T, ou string, uris ...string) (tls.Cert
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber: big.NewInt(p.nextSer),
-		Subject:      pkix.Name{OrganizationalUnit: []string{ou}},
+		Subject:      pkix.Name{OrganizationalUnit: ou},
 		URIs:         parsedURIs,
 		NotBefore:    p.ca.NotBefore,
 		NotAfter:     p.ca.NotAfter,
@@ -119,7 +119,7 @@ func (p *testPKI) issueServer(t *testing.T) tls.Certificate {
 
 func TestVerifiedMTLSCallerIgnoresSpoofedHeaders(t *testing.T) {
 	pki := newTestPKI(t)
-	cert, _, _, wantFP := pki.issueClient(t, "b_recovery", "did:web:b.local:services:recovery", "urn:grad:msp:OrgBMSP")
+	cert, _, _, wantFP := pki.issueClient(t, []string{"b_recovery"}, "did:web:b.local:services:recovery", "urn:grad:msp:OrgBMSP")
 
 	var gotID mtls.Identity
 	var gotOK bool
@@ -169,18 +169,50 @@ func TestVerifiedMTLSCallerIgnoresSpoofedHeaders(t *testing.T) {
 	assert.False(t, ok, "headers must not authenticate a caller without verified TLS")
 }
 
-func TestCallerRejectsDuplicateDIDURI(t *testing.T) {
+func TestCallerRejectsIncompleteVerifiedIdentity(t *testing.T) {
 	pki := newTestPKI(t)
-	cert, _, _, _ := pki.issueClient(t, "C_AUDITOR", "did:web:c.local:a1", "did:web:c.local:a2")
-	leaf, err := x509.ParseCertificate(cert.Certificate[0])
-	require.NoError(t, err)
+	const did = "did:web:c.local:a1"
+	const msp = "urn:grad:msp:CMsp"
+	role := []string{"C_AUDITOR"}
 
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.TLS = &tls.ConnectionState{
-		VerifiedChains: [][]*x509.Certificate{{leaf}},
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := mtls.Caller(r); !ok {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	srv.TLS = &tls.Config{ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: pki.caPool}
+	srv.StartTLS()
+	defer srv.Close()
+
+	for _, tc := range []struct {
+		name string
+		ou   []string
+		uris []string
+	}{
+		{"missing role", nil, []string{did, msp}},
+		{"blank role", []string{" "}, []string{did, msp}},
+		{"multiple roles", []string{"C_AUDITOR", "B_RECOVERY"}, []string{did, msp}},
+		{"missing DID", role, []string{msp}},
+		{"multiple DIDs", role, []string{did, "did:web:c.local:a2", msp}},
+		{"missing MSP", role, []string{did}},
+		{"blank MSP", role, []string{did, "urn:grad:msp:"}},
+		{"repeated MSP", role, []string{did, msp, msp}},
+		{"different MSPs", role, []string{did, "urn:grad:msp:BMsp", msp}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cert, _, _, _ := pki.issueClient(t, tc.ou, tc.uris...)
+			transport := srv.Client().Transport.(*http.Transport).Clone()
+			transport.TLSClientConfig.Certificates = []tls.Certificate{cert}
+			t.Cleanup(transport.CloseIdleConnections)
+			client := &http.Client{Transport: transport}
+			resp, err := client.Get(srv.URL)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+		})
 	}
-	_, ok := mtls.Caller(req)
-	assert.False(t, ok)
 }
 
 func TestNewLocalClientAndWithIdentity(t *testing.T) {
@@ -210,7 +242,7 @@ func TestNewLocalClientAndWithIdentity(t *testing.T) {
 
 func TestNewMTLSClientHandshakeAndForbidRedirect(t *testing.T) {
 	pki := newTestPKI(t)
-	_, certPEM, keyPEM, _ := pki.issueClient(t, "A_ADMIN", "did:web:a.local:admin")
+	_, certPEM, keyPEM, _ := pki.issueClient(t, []string{"A_ADMIN"}, "did:web:a.local:admin", "urn:grad:msp:AMsp")
 	srvCert := pki.issueServer(t)
 
 	dir := t.TempDir()

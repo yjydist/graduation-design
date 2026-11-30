@@ -272,7 +272,7 @@ func (e *e1Trial) supplierPolicy(m *e1Mode) error {
 	if err != nil {
 		return err
 	}
-	bundle, err := policy.VerifyAndLoadBundle(files, e.d.DeploymentID, service, root, digest)
+	bundle, err := policy.VerifyAndLoadBundle(e.ctx, files, e.d.DeploymentID, service, root, digest)
 	if err != nil {
 		return err
 	}

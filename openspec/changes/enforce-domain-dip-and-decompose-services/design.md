@@ -41,7 +41,7 @@
 ### 决策 3: 消除全部锁内外部慢 I/O 与生产测试钩子
 
 - **选择**:
-  - **回执投递 (`gateway.DeliverReceipt`)**: 删除重复的 `DeliverReceiptWithDB`, 改为两段短事务: (1) 短事务原子认领/递增投递租约并读出待发回执 -> 释放 DB 连接; (2) 在无 DB 事务状态下调用 `ReceiptSender`; (3) 成功后短事务标记 `delivered=true`.
+  - **回执投递 (`gateway.DeliverReceipt`)**: 删除重复的 `DeliverReceiptWithDB`, 通过新迁移增加独立的 `order_outcome_delivery_leases` 表, 以回执原复合键关联 outbox, 保存认领令牌和以数据库时间计算的过期时间. 短事务锁定 outbox 行, 确认待发并认领可用租约, 记录尝试次数后释放连接. 调用 `ReceiptSender` 时设置短于租期的超时. 确认事务以相同锁序核对令牌和租期, 成功则记录送达, 失败则保留错误与原序号, 两者均释放租约. 并发投递跳过仍有效的认领, 进程中断后由下一次投递在租约到期时接管, 过期令牌不能提交. 收件方按原回执键幂等接收, 覆盖已接收但发送方确认丢失的情况.
   - **管理受理与登录 (`registry.Accept`, `AcceptRegistrationBundle`, `session.Login`)**: 将 Fabric gRPC 预检, 磁盘 MSP CA 加载 (改为注入 `CertAuthorityReader` 接口) 与 bcrypt 计算移至 DB 事务之外; 在写事务中仅校验乐观锁/挑战状态并提交写集.
   - **长耗时 LLM 运行 (`procurement.advanceRun`, `dispatch.executeDispatch`)**: 废弃持有 `*pgxpool.Conn` + 会话咨询锁运行 3-4 分钟 LLM 循环的做法, 改为表级租约字段 (`lease_owner`, `lease_until` + 乐观 `version` CAS): 短事务抢占租约 -> 释放连接执行 LLM/MCP -> 短事务凭租约令牌提交结果.
   - **生命周期与测试钩子**: 用带 `context.Context` 和 `sync.WaitGroup` 的受控异步派发器替代 `registry/operations.go` 的孤儿 `go func()`; 删光所有生产结构体上的测试钩子 (`gateway.Config` 回调, `suppressVisibilityIDs`, `procurement` overrides, `interdomain` hooks, `httpx.InvokeHandler`), 并发竞争/故障注入测试改由测试包装饰仓储/状态源接口实现.
@@ -90,4 +90,4 @@ core/domain/
 
 - [130 条 SQL 迁入 `core/dao` 可能意外破坏并发锁顺序或事务隔离级别] -> 迁移期间逐条对照 `001`–`012` 锁序 (`challenges -> business_keys -> trusted_contexts -> state_checkpoint`), 全部既有的 `gateway_db_test.go`, `procurement_db_test.go`, `registry/*_db_test.go` 并发竞态测试在 `-tags=db -race` 下全绿方可通过.
 - [统一 L3 全局 HTTP 错误映射可能改变少量旧测试对特定状态码的断言] -> 对照 `docs/IMPLEMENTATION.md` 与 `openspec/specs/` 核对每项规范错误码的目标 HTTP 状态码, 同步更新 `service/api/workbench/openapi.json` 及单测断言, 消除现有文档与代码矛盾.
-- [将长耗时 LLM 循环从 PG 会话咨询锁改为表级租约需增加租约字段或状态约定] -> 如需新增 `lease_owner`/`lease_until` 字段, 通过新增 `013_*.sql` 迁移统一纳入 `dao.Up`, 保持单点迁移管理且无内联 DDL.
+- [将长耗时 LLM 循环从 PG 会话咨询锁改为表级租约需增加租约字段或状态约定] -> 如需新增 `lease_owner`/`lease_until` 字段, 通过新增 下一编号的 SQL 迁移统一纳入 `dao.Up`, 保持单点迁移管理且无内联 DDL.

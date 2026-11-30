@@ -544,7 +544,7 @@ func startWorkbenchGateway(
 	db *pgxpool.Pool,
 	resolver protocol.DIDResolver,
 ) (*domgw.Service, *apigw.Server, func(), error) {
-	if err := domgw.EnsureSchema(setup, db, dep.DeploymentID, defaultSupplierID); err != nil {
+	if err := PrepareGatewayDatabase(setup, db, dep.DeploymentID, defaultSupplierID); err != nil {
 		return nil, nil, nil, err
 	}
 	src, stop, err := inst.StartStateProvider(ctx, db, dep, "probe1", "")
@@ -557,13 +557,14 @@ func startWorkbenchGateway(
 		stop()
 		return nil, nil, nil, err
 	}
-	bundle, err := policy.VerifyAndLoadBundle(pol, dep.DeploymentID, service, dep.Bootstrap.Root, digest)
+	bundle, err := policy.VerifyAndLoadBundle(setup, pol, dep.DeploymentID, service, dep.Bootstrap.Root, digest)
 	if err != nil {
 		stop()
 		return nil, nil, nil, err
 	}
 	gwSvc, err := domgw.NewService(domgw.Config{
-		DB:                      db,
+		Store:                   dao.NewGatewayRepository(db, dep.DeploymentID),
+		ReceiptStore:            dao.NewGatewayReceipts(db),
 		State:                   src,
 		DIDs:                    resolver,
 		Policy:                  bundle,

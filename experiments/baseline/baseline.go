@@ -22,12 +22,13 @@ import (
 
 	"grad/experiments/harness"
 	"grad/platform/bootstrap"
-	"grad/platform/core/ledger"
-	"grad/platform/core/ledger/central"
-	"grad/platform/core/ledger/fabric"
+	"grad/platform/core/dao"
 	domgw "grad/platform/core/domain/gateway"
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/domain/wallet"
+	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/central"
+	"grad/platform/core/ledger/fabric"
 	apigw "grad/platform/service/api/gateway"
 	"grad/protocol"
 	"grad/protocol/registry"
@@ -356,10 +357,10 @@ func (r *baselineRun) prepare(ctx context.Context) error {
 	}
 	r.stage = "preparation"
 
-	if err = domgw.EnsureSchema(ctx, c0db, d.DeploymentID, r.inputs.Fixture.Supplier); err != nil {
+	if err = bootstrap.PrepareGatewayDatabase(ctx, c0db, d.DeploymentID, r.inputs.Fixture.Supplier); err != nil {
 		return err
 	}
-	if err = domgw.EnsureSchema(ctx, db, d.DeploymentID, r.inputs.Fixture.Supplier); err != nil {
+	if err = bootstrap.PrepareGatewayDatabase(ctx, db, d.DeploymentID, r.inputs.Fixture.Supplier); err != nil {
 		return err
 	}
 	if err = bootstrap.SyncSeedDeliveries(ctx, i, c0db, d, report); err != nil {
@@ -424,7 +425,7 @@ func (r *baselineRun) configuration(ctx context.Context, name string) error {
 		src = provider
 	}
 
-	bundle, err := r.inputs.Policy(r.d.DeploymentID, r.f.Identities["C"].ID, r.d.Bootstrap.Root, r.f.RPTask.EXP, r.f.BMTask.EXP)
+	bundle, err := r.inputs.Policy(ctx, r.d.DeploymentID, r.f.Identities["C"].ID, r.d.Bootstrap.Root, r.f.RPTask.EXP, r.f.BMTask.EXP)
 	if err != nil {
 		return err
 	}
@@ -435,7 +436,8 @@ func (r *baselineRun) configuration(ctx context.Context, name string) error {
 
 	cache := profile.NewSignatureCache()
 	gwSvc, err := domgw.NewService(domgw.Config{
-		DB:             db,
+		Store:          dao.NewGatewayRepository(db, r.d.DeploymentID),
+		ReceiptStore:   dao.NewGatewayReceipts(db),
 		State:          src,
 		CertChecker:    domreg.NewDeliveryService(db, r.d.DeploymentID),
 		DIDs:           r.resolver,
@@ -508,7 +510,7 @@ func (r *baselineRun) configuration(ctx context.Context, name string) error {
 		if time.Now().Unix() >= min(task.EXP, r.f.Certifications["B"].Certification.EXP) {
 			return fmt.Errorf("baseline materials expired")
 		}
-		if err := domgw.SetCatalogPrice(ctx, db, r.d.DeploymentID, r.inputs.Fixture.Product, c.AmountMinor); err != nil {
+		if err := domgw.SetCatalogPrice(ctx, dao.NewGatewayRepository(db, r.d.DeploymentID), r.inputs.Fixture.Product, c.AmountMinor); err != nil {
 			return err
 		}
 		var price int64

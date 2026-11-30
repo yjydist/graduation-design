@@ -23,6 +23,20 @@ type Tx struct {
 	pgx.Tx
 }
 
+type transactionContextKey struct{}
+
+// TransactionContext binds an active transaction to a callback context.
+// The caller must discard the context when the transaction ends.
+func TransactionContext(ctx context.Context, tx Tx) context.Context {
+	return context.WithValue(ctx, transactionContextKey{}, tx)
+}
+
+// Transaction returns the active database transaction carried by ctx.
+func Transaction(ctx context.Context) (Tx, bool) {
+	tx, ok := ctx.Value(transactionContextKey{}).(Tx)
+	return tx, ok
+}
+
 // AdvisoryXactLock acquires a transaction-scoped advisory lock keyed by a
 // deterministic string hash.
 func (t Tx) AdvisoryXactLock(ctx context.Context, key string) error {

@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -19,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"grad/platform/core/dao"
+	"grad/platform/internal/redact"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
@@ -78,12 +78,6 @@ func NewClientActionView(a ClientAction) ClientActionView {
 		Outcome:        a.Outcome,
 	}
 }
-
-var (
-	rePrivateKeyPEM = regexp.MustCompile(`(?s)-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----`)
-	reSDJWTSegment  = regexp.MustCompile(`~[A-Za-z0-9_-]{8,}`)
-	reJWSCompact    = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
-)
 
 // Signer configures an isolated wallet actor with its authentication/assertion key and SD-JWT prefix.
 // PrivateKey and SDJWTPresentation are excluded from JSON marshaling to prevent accidental leakage.
@@ -505,14 +499,9 @@ func (w *WalletContext) AuthorizeReceiptCaller(role, did string) error {
 
 // RegisterSecret registers an extra secret value to scrub from tool outputs and error strings.
 func (w *WalletContext) RegisterSecret(secret string) {
-	if secret == "" {
-		return
-	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if !slices.Contains(w.secrets, secret) {
-		w.secrets = append(w.secrets, secret)
-	}
+	w.registerSecretLocked(secret)
 }
 
 // RegisterActor stores an actor's isolated signing key and SD-JWT presentation prefix inside the wallet.
@@ -538,16 +527,14 @@ func (w *WalletContext) RegisterActor(cfg Signer) error {
 	w.registerSecretLocked(cp.SDJWTPresentation)
 	if idx := strings.IndexByte(cp.SDJWTPresentation, '~'); idx >= 0 && idx+1 < len(cp.SDJWTPresentation) {
 		for _, part := range strings.Split(cp.SDJWTPresentation[idx+1:], "~") {
-			if len(part) >= 6 {
-				w.registerSecretLocked(part)
-			}
+			w.registerSecretLocked(part)
 		}
 	}
 	return nil
 }
 
 func (w *WalletContext) registerSecretLocked(secret string) {
-	if secret != "" && !slices.Contains(w.secrets, secret) {
+	if len(secret) >= redact.MinSecretLength && !slices.Contains(w.secrets, secret) {
 		w.secrets = append(w.secrets, secret)
 	}
 }
@@ -598,18 +585,10 @@ func (w *WalletContext) AddGrantBundle(bundle GrantBundle) error {
 
 // SanitizeString scrubs PEM keys, SD-JWT disclosure salts, JWS compact tokens, and registered secrets.
 func (w *WalletContext) SanitizeString(input string) string {
-	out := rePrivateKeyPEM.ReplaceAllString(input, "[REDACTED_PRIVATE_KEY]")
-	out = reJWSCompact.ReplaceAllString(out, "[REDACTED_TOKEN]")
-	out = reSDJWTSegment.ReplaceAllString(out, "~[REDACTED_DISCLOSURE]")
 	w.mu.Lock()
 	secrets := slices.Clone(w.secrets)
 	w.mu.Unlock()
-	for _, s := range secrets {
-		if len(s) >= 6 {
-			out = strings.ReplaceAll(out, s, "[REDACTED_SECRET]")
-		}
-	}
-	return out
+	return redact.Text(input, "[REDACTED_SECRET]", secrets...)
 }
 
 // SanitizeJSONForLog marshals v and scrubs any accidental secret fragments before writing traces or logs.

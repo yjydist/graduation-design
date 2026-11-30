@@ -1,7 +1,6 @@
 package workbench
 
 import (
-	"encoding/json"
 	"net/http"
 	"strings"
 
@@ -42,15 +41,14 @@ func (s *Server) purchasingAuthority(w http.ResponseWriter, r *http.Request, pri
 
 func (s *Server) setPurchasingAuthority(w http.ResponseWriter, r *http.Request, principal procurement.Principal) {
 	var input struct {
-		ExpectedRevision    uint64          `json:"expectedRevision"`
-		PurchasingAuthority json.RawMessage `json:"purchasingAuthority"`
+		ExpectedRevision    uint64  `json:"expectedRevision"`
+		PurchasingAuthority *string `json:"purchasingAuthority"`
 	}
 	if !ReadJSON(w, r, &input) {
 		return
 	}
-	var authority *string
+	authority := input.PurchasingAuthority
 	if input.ExpectedRevision == 0 || input.ExpectedRevision > uint64(protocol.MaxSafeInt) ||
-		json.Unmarshal(input.PurchasingAuthority, &authority) != nil ||
 		(authority != nil && (!strings.HasPrefix(*authority, "did:web:") || len(*authority) <= len("did:web:"))) {
 		WriteError(w, r, http.StatusBadRequest, preg.ErrCodeInvalidSchema, "positive expectedRevision and service DID or null required")
 		return

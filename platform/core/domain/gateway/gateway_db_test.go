@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"grad/platform/core/dao"
 	"grad/platform/core/domain/gateway"
 	"grad/platform/core/domain/policy"
 	"grad/platform/core/ledger"
@@ -464,11 +465,11 @@ func newGatewayFixture(t *testing.T) *gatewayFixture {
 	// Build and verify default OPA policy bundle allowing P1 and P2.
 	files, digest, err := policy.BuildDefaultBundle(depID, didCSvc, policy.DefaultPolicyVersion, rootRec, &policyDeadline)
 	require.NoError(t, err)
-	bundle, err := policy.VerifyAndLoadBundle(files, depID, didCSvc, rootRec, digest)
+	bundle, err := policy.VerifyAndLoadBundle(ctx, files, depID, didCSvc, rootRec, digest)
 	require.NoError(t, err)
 
 	// Seed gateway schema + default P1 (80000) / P2 (120000) catalog prices.
-	require.NoError(t, gateway.EnsureSchema(ctx, pool, depID, gateway.DefaultSupplierID))
+	require.NoError(t, gateway.EnsureCatalogPrices(ctx, dao.NewGatewayRepository(pool, depID), gateway.DefaultSupplierID))
 
 	// Seed Fabric view tables (block 0 genesis + block 1 active registry state).
 	b0Hash := registry.Digest([]byte("blk0:" + tag))
@@ -563,7 +564,8 @@ func newGatewayFixture(t *testing.T) *gatewayFixture {
 func (f *gatewayFixture) newService(t *testing.T, customize func(*gateway.Config)) *gateway.Service {
 	t.Helper()
 	cfg := gateway.Config{
-		DB:               f.pool,
+		Store:            dao.NewGatewayRepository(f.pool, f.depID),
+		ReceiptStore:     dao.NewGatewayReceipts(f.pool),
 		State:            f.state,
 		CertChecker:      f.certs,
 		DIDs:             f.dids,
@@ -583,6 +585,51 @@ func (f *gatewayFixture) newService(t *testing.T, customize func(*gateway.Config
 	svc, err := gateway.NewService(cfg)
 	require.NoError(t, err)
 	return svc
+}
+
+// The decorators stop real transactions or checkpoint calls at precise boundaries
+// without production knowledge of the test schedule.
+type writeBarrier struct {
+	gateway.GatewayStore
+	beforeWrite func()
+}
+
+func (b *writeBarrier) Write(ctx context.Context, operation func(context.Context) error) error {
+	if b.beforeWrite != nil {
+		b.beforeWrite()
+	}
+	return b.GatewayStore.Write(ctx, operation)
+}
+
+type checkpointBarrier struct {
+	ledger.StateSource
+	beforeLock func()
+}
+
+func (b *checkpointBarrier) LockCheckpoint(ctx context.Context, snapshot *ledger.StateSnapshot) (bool, error) {
+	if b.beforeLock != nil {
+		b.beforeLock()
+	}
+	return b.StateSource.LockCheckpoint(ctx, snapshot)
+}
+
+func (f *gatewayFixture) withBarriers(t *testing.T, customize func(*gateway.Config)) (*gateway.Service, *writeBarrier, *checkpointBarrier) {
+	t.Helper()
+	write, checkpoint := &writeBarrier{}, &checkpointBarrier{}
+	service := f.newService(t, func(cfg *gateway.Config) {
+		if customize != nil {
+			customize(cfg)
+		}
+		write.GatewayStore, checkpoint.StateSource = cfg.Store, cfg.State
+		cfg.Store, cfg.State = write, checkpoint
+	})
+	return service, write, checkpoint
+}
+
+type observeDecisionFunc func(gateway.DecisionTiming)
+
+func (observe observeDecisionFunc) ObserveCommittedDecision(timing gateway.DecisionTiming) {
+	observe(timing)
 }
 
 func (f *gatewayFixture) updateContext(t *testing.T, svc *gateway.Service, taskID string, expectedVer int64, risk string, deadline int64) {
@@ -844,9 +891,9 @@ func TestProcurementRPAndBMOrderLifecycleAndRejections(t *testing.T) {
 	assert.Equal(t, "CREATED", oBMResp.Order.Status)
 
 	// 3. Change the catalog price for future quotes. The earlier Q800 remains immutable.
-	require.Error(t, gateway.SetCatalogPrice(t.Context(), f.pool, f.depID, "missing-product", 120000))
-	require.Error(t, gateway.SetCatalogPrice(t.Context(), f.pool, f.depID, gateway.DefaultProductID, 0))
-	require.NoError(t, gateway.SetCatalogPrice(t.Context(), f.pool, f.depID, gateway.DefaultProductID, 120000))
+	require.Error(t, gateway.SetCatalogPrice(t.Context(), dao.NewGatewayRepository(f.pool, f.depID), "missing-product", 120000))
+	require.Error(t, gateway.SetCatalogPrice(t.Context(), dao.NewGatewayRepository(f.pool, f.depID), gateway.DefaultProductID, 0))
+	require.NoError(t, gateway.SetCatalogPrice(t.Context(), dao.NewGatewayRepository(f.pool, f.depID), gateway.DefaultProductID, 120000))
 	q1200Req := f.buildRequest(f.didB1, f.rp, protocol.ActionQuoteRead, protocol.ResourceQuotes, gateway.DefaultProductID, 1, nil, 0, "rp-q-1200")
 	q1200Resp, err := exec(q1200Req, f.rp)
 	require.NoError(t, err)
@@ -894,7 +941,7 @@ func TestProcurementRPAndBMOrderLifecycleAndRejections(t *testing.T) {
 
 func TestPostLockRiskEscalationAndRevocationAdoption(t *testing.T) {
 	f := newGatewayFixture(t)
-	svc := f.newService(t, nil)
+	svc, write, checkpoint := f.withBarriers(t, nil)
 
 	f.updateContext(t, svc, f.rp.taskID, 0, policy.RiskNormal, f.fixedNow.Unix()+3600)
 
@@ -909,12 +956,12 @@ func TestPostLockRiskEscalationAndRevocationAdoption(t *testing.T) {
 	// 1. Post-lock risk escalation: between precheck and tx lock, context escalates NORMAL -> ELEVATED.
 	// Final locked OPA evaluation MUST deny order.create with POLICY_DENIED.
 	escalated := false
-	svc.SetTestHooks(func(attempt int) {
+	write.beforeWrite = func() {
 		if !escalated {
 			escalated = true
 			f.updateContext(t, svc, f.rp.taskID, 1, policy.RiskElevated, f.fixedNow.Unix()+3600)
 		}
-	}, nil, nil)
+	}
 
 	oReq := f.buildRequest(f.didB1, f.rp, protocol.ActionOrderCreate, protocol.ResourceOrders, gateway.DefaultProductID, 1, &qResp.Quote.QuoteID, 80000, "risk-o-elevated")
 	oHash, _ := oReq.Hash(false)
@@ -934,12 +981,12 @@ func TestPostLockRiskEscalationAndRevocationAdoption(t *testing.T) {
 
 	// Also verify BLOCKED rejects even quote.read after lock.
 	blocked := false
-	svc.SetTestHooks(func(attempt int) {
+	write.beforeWrite = func() {
 		if !blocked {
 			blocked = true
 			f.updateContext(t, svc, f.rp.taskID, 2, policy.RiskBlocked, f.fixedNow.Unix()+3600)
 		}
-	}, nil, nil)
+	}
 	qBlockedReq := f.buildRequest(f.didB1, f.rp, protocol.ActionQuoteRead, protocol.ResourceQuotes, gateway.DefaultProductID, 1, nil, 0, "risk-q-blocked")
 	qBHash, _ := qBlockedReq.Hash(false)
 	qBChal := f.requestChallenge(t, svc, f.didB1, f.rp.taskID, qBHash)
@@ -949,14 +996,14 @@ func TestPostLockRiskEscalationAndRevocationAdoption(t *testing.T) {
 	assert.Equal(t, protocol.ErrCodePolicyDenied, registry.CodeOf(err))
 
 	// Restore NORMAL context for revocation adoption test.
-	svc.SetTestHooks(nil, nil, nil)
+	write.beforeWrite = nil
 	f.updateContext(t, svc, f.rp.taskID, 3, policy.RiskNormal, f.fixedNow.Unix()+3600)
 
 	// 2. Post-lock revocation adoption: right before LockCheckpoint, G1 is revoked in block 2.
 	// Gateway detects head mismatch, retries precheck at block 2, and rejects with ANCESTOR_INACTIVE.
 	revoked := false
-	svc.SetTestHooks(nil, nil, func(attempt int) {
-		if attempt == 0 && !revoked {
+	checkpoint.beforeLock = func() {
+		if !revoked {
 			revoked = true
 			g1Rev := f.rp.g1
 			g1Rev.Status = registry.Revoked
@@ -975,7 +1022,7 @@ func TestPostLockRiskEscalationAndRevocationAdoption(t *testing.T) {
 			_, err = f.pool.Exec(t.Context(), `UPDATE fabric_head SET block_no=2, hash=$2 WHERE deployment=$1`, f.depID, b2Hash)
 			require.NoError(t, err)
 		}
-	})
+	}
 
 	oRevReq := f.buildRequest(f.didB1, f.rp, protocol.ActionOrderCreate, protocol.ResourceOrders, gateway.DefaultProductID, 1, &qResp.Quote.QuoteID, 80000, "rev-o-1")
 	oRevHash, _ := oRevReq.Hash(false)
@@ -992,7 +1039,7 @@ func TestPostLockRiskEscalationAndRevocationAdoption(t *testing.T) {
 
 func TestGatewayCheckpointRetryExhaustionAndCentralRecheck(t *testing.T) {
 	f := newGatewayFixture(t)
-	svc := f.newService(t, nil)
+	svc, _, checkpoint := f.withBarriers(t, nil)
 	f.updateContext(t, svc, f.rp.taskID, 0, policy.RiskNormal, f.fixedNow.Unix()+3600)
 
 	// Issue a valid quote first.
@@ -1006,7 +1053,7 @@ func TestGatewayCheckpointRetryExhaustionAndCentralRecheck(t *testing.T) {
 	// 1. Exhaust all 3 Fabric checkpoint retries -> returns 409 STATE_CHANGED, 0 orders written, challenge unconsumed.
 	var nextBlock atomic.Int64
 	nextBlock.Store(2)
-	svc.SetTestHooks(nil, nil, func(attempt int) {
+	checkpoint.beforeLock = func() {
 		blk := nextBlock.Add(1) - 1
 		var prevHash string
 		require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT hash FROM fabric_head WHERE deployment=$1`, f.depID).Scan(&prevHash))
@@ -1015,7 +1062,7 @@ func TestGatewayCheckpointRetryExhaustionAndCentralRecheck(t *testing.T) {
 		require.NoError(t, execErr)
 		_, execErr = f.pool.Exec(t.Context(), `UPDATE fabric_head SET block_no=$2, hash=$3 WHERE deployment=$1`, f.depID, blk, h)
 		require.NoError(t, execErr)
-	})
+	}
 
 	oReq := f.buildRequest(f.didB1, f.rp, protocol.ActionOrderCreate, protocol.ResourceOrders, gateway.DefaultProductID, 1, &qResp.Quote.QuoteID, 80000, "exhaust-o-1")
 	oHash, _ := oReq.Hash(false)
@@ -1038,12 +1085,12 @@ func TestGatewayCheckpointRetryExhaustionAndCentralRecheck(t *testing.T) {
 	centralSrc, err := central.Initialize(t.Context(), f.pool, baseSnap.Snapshot)
 	require.NoError(t, err)
 
-	centralSvc := f.newService(t, func(cfg *gateway.Config) {
+	centralSvc, _, centralCheckpoint := f.withBarriers(t, func(cfg *gateway.Config) {
 		cfg.State = centralSrc
 	})
 	revokedCentral := false
-	centralSvc.SetTestHooks(nil, nil, func(attempt int) {
-		if attempt == 0 && !revokedCentral {
+	centralCheckpoint.beforeLock = func() {
+		if !revokedCentral {
 			revokedCentral = true
 			require.NoError(t, centralSrc.Update(t.Context(), 1, func(v *protocol.SnapshotView) error {
 				g := v.Grants[f.rp.g1ID]
@@ -1053,7 +1100,7 @@ func TestGatewayCheckpointRetryExhaustionAndCentralRecheck(t *testing.T) {
 				return nil
 			}))
 		}
-	})
+	}
 
 	cReq := f.buildRequest(f.didB1, f.rp, protocol.ActionOrderCreate, protocol.ResourceOrders, gateway.DefaultProductID, 1, &qResp.Quote.QuoteID, 80000, "central-rev-o-1")
 	cHash, _ := cReq.Hash(false)
@@ -1074,11 +1121,11 @@ func TestDualGatewayConcurrentUniqueOrderAndChallengeExpiryBarrier(t *testing.T)
 	nowFn := func() time.Time { return time.Unix(currentSec.Load(), 0).UTC() }
 	f.state.SetMonoClock(nowFn)
 
-	gw1 := f.newService(t, func(cfg *gateway.Config) {
+	gw1, gw1Write, _ := f.withBarriers(t, func(cfg *gateway.Config) {
 		cfg.VerifierID = "c-gw-1"
 		cfg.NowFn = nowFn
 	})
-	gw2 := f.newService(t, func(cfg *gateway.Config) {
+	gw2, gw2Write, gw2Checkpoint := f.withBarriers(t, func(cfg *gateway.Config) {
 		cfg.VerifierID = "c-gw-2"
 		cfg.NowFn = nowFn
 	})
@@ -1104,14 +1151,12 @@ func TestDualGatewayConcurrentUniqueOrderAndChallengeExpiryBarrier(t *testing.T)
 	var ready sync.WaitGroup
 	ready.Add(2)
 	release := make(chan struct{})
-	hookFn := func(attempt int) {
-		if attempt == 0 {
-			ready.Done()
-			<-release
-		}
+	hookFn := func() {
+		ready.Done()
+		<-release
 	}
-	gw1.SetTestHooks(hookFn, nil, nil)
-	gw2.SetTestHooks(hookFn, nil, nil)
+	gw1Write.beforeWrite = sync.OnceFunc(hookFn)
+	gw2Write.beforeWrite = sync.OnceFunc(hookFn)
 
 	var out1, out2 *gateway.ExecuteResponse
 	var err1, err2 error
@@ -1141,8 +1186,8 @@ func TestDualGatewayConcurrentUniqueOrderAndChallengeExpiryBarrier(t *testing.T)
 	assert.Equal(t, 1, orderCnt)
 
 	// Subsequent same-key different-hash request -> IDEMPOTENCY_CONFLICT.
-	gw1.SetTestHooks(nil, nil, nil)
-	gw2.SetTestHooks(nil, nil, nil)
+	gw1Write.beforeWrite = nil
+	gw2Write.beforeWrite = nil
 	diffReq := f.buildRequest(f.didB1, f.rp, protocol.ActionOrderCreate, protocol.ResourceOrders, gateway.DefaultProductID, 1, &qResp.Quote.QuoteID, 79999, "dual-order-key")
 	diffHash, _ := diffReq.Hash(false)
 	diffChal := f.requestChallenge(t, gw2, f.didB1, f.rp.taskID, diffHash)
@@ -1172,17 +1217,11 @@ func TestDualGatewayConcurrentUniqueOrderAndChallengeExpiryBarrier(t *testing.T)
 	gw1Prechecked := make(chan struct{})
 	releaseGW2 := make(chan struct{})
 
-	gw2.SetTestHooks(nil, nil, func(attempt int) {
-		if attempt == 0 {
-			close(gw2Locked)
-			<-releaseGW2
-		}
+	gw2Checkpoint.beforeLock = sync.OnceFunc(func() {
+		close(gw2Locked)
+		<-releaseGW2
 	})
-	gw1.SetTestHooks(func(attempt int) {
-		if attempt == 0 {
-			close(gw1Prechecked)
-		}
-	}, nil, nil)
+	gw1Write.beforeWrite = sync.OnceFunc(func() { close(gw1Prechecked) })
 
 	var barOut2 *gateway.ExecuteResponse
 	var barErr1, barErr2 error
@@ -1265,6 +1304,37 @@ func TestOrderOutcomeReconciliationHistoricalAuditAndOutboxDelivery(t *testing.T
 	require.NoError(t, err)
 	require.NotNil(t, oResp.Order)
 
+	observer := svc.Observations()
+	decisions, err := observer.ListDecisions(ctx, f.rp.taskID)
+	require.NoError(t, err)
+	require.Len(t, decisions, 2)
+	challenges, err := observer.ListChallenges(ctx, f.rp.taskID)
+	require.NoError(t, err)
+	require.Len(t, challenges, 2)
+	challengeJSON, err := json.Marshal(challenges)
+	require.NoError(t, err)
+	require.NotContains(t, string(challengeJSON), oChal.Nonce)
+	require.NotContains(t, string(challengeJSON), qChal.Nonce)
+	quotes, err := observer.ListQuotes(ctx, f.rp.taskID)
+	require.NoError(t, err)
+	require.Equal(t, []gateway.QuotePayload{*qResp.Quote}, quotes)
+	orders, err := observer.ListOrders(ctx, f.rp.taskID)
+	require.NoError(t, err)
+	require.Equal(t, []gateway.OrderPayload{*oResp.Order}, orders)
+	keys, err := observer.ListBusinessKeys(ctx, f.rp.taskID)
+	require.NoError(t, err)
+	require.Len(t, keys, 2)
+	prices, err := observer.ListCatalogPrices(ctx)
+	require.NoError(t, err)
+	require.Len(t, prices, 2)
+	observation, err := observer.GetTrustedContext(ctx, f.rp.taskID)
+	require.NoError(t, err)
+	require.NotNil(t, observation)
+	require.Equal(t, policy.RiskNormal, observation.RiskLevel)
+	missing, err := observer.ListOrders(ctx, f.bm.taskID)
+	require.NoError(t, err)
+	require.Empty(t, missing)
+
 	// 2. Revoke G1 at block r=2 (after creation at h=1).
 	g1Rev := f.rp.g1
 	g1Rev.Status = registry.Revoked
@@ -1340,7 +1410,20 @@ func TestOrderOutcomeReconciliationHistoricalAuditAndOutboxDelivery(t *testing.T
 
 	// 6. Outbox delivery failure persists attempts/last_error without setting delivered_at;
 	// subsequent retry via DeliverPendingReceipts succeeds and marks delivered_at.
-	nFail, err := svc.DeliverPendingReceipts(ctx, func(_ context.Context, _ gateway.OrderOutcomeReceipt) error {
+	nFail, err := svc.DeliverPendingReceipts(ctx, func(sendCtx context.Context, receipt gateway.OrderOutcomeReceipt) error {
+		// Another transaction must be able to lock this exact row while the sender runs.
+		require.NoError(t, dao.RunInTx(sendCtx, f.pool, func(tx dao.Tx) error {
+			var locked int
+			return tx.QueryRow(sendCtx, `SELECT 1 FROM order_outcome_outbox
+				WHERE deployment_id=$1 AND case_id=$2 AND send_revision=$3 AND check_no=$4
+				FOR UPDATE NOWAIT`, f.depID, receipt.CaseID, receipt.SendRevision, receipt.CheckNo).Scan(&locked)
+		}))
+		competing, err := svc.DeliverPendingReceipts(sendCtx, func(context.Context, gateway.OrderOutcomeReceipt) error {
+			t.Error("active receipt lease admitted a competing sender")
+			return nil
+		})
+		require.NoError(t, err)
+		require.Zero(t, competing)
 		return errors.New("temporary transport failure")
 	})
 	require.Error(t, err)
@@ -1460,7 +1543,7 @@ func TestWorkbenchDecisionAndTaskEvidenceScope(t *testing.T) {
 	}
 }
 
-func TestOnDecisionCommittedSubSecondTimingHook(t *testing.T) {
+func TestDecisionObserverRecordsCommitTime(t *testing.T) {
 	f := newGatewayFixture(t)
 	const responseDelay = 50 * time.Millisecond
 
@@ -1482,14 +1565,11 @@ func TestOnDecisionCommittedSubSecondTimingHook(t *testing.T) {
 
 	svc := f.newService(t, func(cfg *gateway.Config) {
 		cfg.NowFn = nil // live host clock for sub-second timing
-		cfg.OnDecisionCommitted = func(dt gateway.DecisionTiming) {
+		cfg.DecisionObserver = observeDecisionFunc(func(dt gateway.DecisionTiming) {
 			mu.Lock()
 			timings[dt.DecisionID] = dt
 			mu.Unlock()
-		}
-		cfg.BeforeWriteResponse = func(_ string) {
-			time.Sleep(responseDelay)
-		}
+		})
 	})
 	f.updateContext(t, svc, f.directU.taskID, 0, policy.RiskNormal, liveNow.Unix()+3600)
 
@@ -1501,13 +1581,14 @@ func TestOnDecisionCommittedSubSecondTimingHook(t *testing.T) {
 
 	submittedAt := time.Now().UTC()
 	out, err := f.executePkg(t, svc, pkg)
+	time.Sleep(responseDelay)
 	respondedAt := time.Now().UTC()
 	require.NoError(t, err)
 
 	mu.Lock()
 	dt, ok := timings[out.DecisionID]
 	mu.Unlock()
-	require.True(t, ok, "OnDecisionCommitted must be invoked for ALLOW decision")
+	require.True(t, ok, "decision observer must be invoked for ALLOW decision")
 	assert.Equal(t, "ALLOW", dt.Outcome)
 	assert.Equal(t, chal.ChallengeID, dt.ChallengeID)
 	assert.False(t, dt.DecisionAt.Before(submittedAt))
@@ -1531,6 +1612,7 @@ func TestOnDecisionCommittedSubSecondTimingHook(t *testing.T) {
 	denyPkg := f.assemblePackage(t, denyReq, f.directU, denyChal, f.uPresPrefix, f.uKeyID, f.privU, time.Now().Unix())
 
 	_, denyErr := f.executePkg(t, svc, denyPkg)
+	time.Sleep(responseDelay)
 	denyRespondedAt := time.Now().UTC()
 	require.Error(t, denyErr)
 	assert.Equal(t, protocol.ErrCodePolicyDenied, registry.CodeOf(denyErr))
@@ -1540,7 +1622,7 @@ func TestOnDecisionCommittedSubSecondTimingHook(t *testing.T) {
 	mu.Lock()
 	denyDT, ok := timings[*denyDecID]
 	mu.Unlock()
-	require.True(t, ok, "OnDecisionCommitted must be invoked for DENY decision")
+	require.True(t, ok, "decision observer must be invoked for DENY decision")
 	assert.Equal(t, "DENY", denyDT.Outcome)
 	assert.GreaterOrEqual(t, denyRespondedAt.Sub(denyDT.CommittedAt), responseDelay-10*time.Millisecond)
 

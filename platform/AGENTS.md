@@ -12,14 +12,14 @@
 | `internal/httpx/` | 模块私有: 统一 REST JSON 编码, 有界严格解码, `X-Request-Id` 透传和 `ErrorEnvelope` 响应. |
 | `internal/mtls/` | 模块私有: 内部服务 mTLS 身份解析与本地测试信道, 忽略调用方自报头. |
 | `internal/testutil/` | 模块私有: 基于 `testcontainers-go` PostgreSQL 的隔离测试库工具, 支持 `TEST_POSTGRES_DSN` 覆盖. |
-| `core/dao/` | L2 数据访问与迁移: 嵌入式 PostgreSQL 迁移 (`001_fabric.sql` 至 `012_bound_quotes.sql`, `dao.Up`), 事务与安全会话咨询锁 (`Tx`, `WithSessionAdvisoryLock`), 意图锁与回执存储 (`ActionRepository`) 以及持久化存储绑定. |
+| `core/dao/` | L2 数据访问与迁移: 嵌入式 PostgreSQL 迁移 (`001_fabric.sql` 至 `013_order_outcome_delivery_leases.sql`, `dao.Up`), 事务与安全会话咨询锁 (`Tx`, `WithSessionAdvisoryLock`), 意图锁与回执存储 (`ActionRepository`) 以及持久化存储绑定. |
 | `core/ledger/` | L2 状态源抽象契约: 后端无关的 `StateSource`, `HistoricalStateSource`, `StateSnapshot`, `FreshnessCheck`, `ProbeLease` 与单一共享依赖闭包装配器 `AssembleDependencyClosure` (零 Fabric SDK 与零 `pgx` 依赖). |
 | `core/ledger/fabric/` | L2 Fabric 运行时客户端: 封装 Fabric SDK 与 gRPC 的 `Instance`, `Deployment`, `PeerClient`, 完整块 Deliver 连续重放, PostgreSQL 固定高度 `View`/`StateProvider`, 单调时钟原探针租约与原交易日志 (`Journal`, `fabric_operation`). |
 | `core/ledger/central/` | L2 集中式状态源: 业务主库集中登记状态源 (`centralized_registry`), 与 `core/ledger/fabric` 并列实现 `ledger.StateSource`, 复用 `ledger.AssembleDependencyClosure` 并提供 `REPEATABLE READ` 快照与 `FOR SHARE` 锁重检. |
 | `core/ledger/provision/` | L2 链码构建与网络部署编排: `Deploy`, 链码编译与 CCaaS 打包 (`ChaincodeBuild`, `BuildChaincodePackage`, `RegistrySourceDigest`), `network.sh` 调用及 DID/TLS 夹具材料初始化 (仅限 CLI, `bootstrap` 与实机测试依赖, 禁止领域层导入). |
 | `core/domain/policy/` | L2 策略领域: 确定性 OPA Rego v1 策略包构建, 清单与文件 SHA-256 校验, 固定 T 根检查, 禁用非确定性内置函数扫描与求值. |
 | `core/domain/registry/` | L2 登记管理领域: 管理操作受理与状态投影, 注册与恢复双证明挑战协调, 受控 outbox/receipt 同步交付 (`DeliveryService`), 复用 `fabric.Journal` (`NewFabricService`, `NewFabricServiceWithDB`). |
-| `core/domain/gateway/` | L2 供应商网关领域: 挑战签发, 风险上下文管理, 锁后重检与订单执行, `h < r` 历史复核, 核账单与 `order_outcome_outbox` 回执投递, 不含入站 HTTP 路由. |
+| `core/domain/gateway/` | L2 供应商网关领域: 挑战签发, 风险上下文管理, 锁后重检与订单执行, `h < r` 历史复核, 核账单与回执投递, 通过仓储接口和 `UnitOfWork` 持久化, 通过 `Observer` 提供部署内只读观测. |
 | `core/domain/wallet/` | L2 隔离钱包领域: 隔离密钥与 SD-JWT 钱包 (`WalletContext`), 持久化意图锁 (`client_actions`, `order_outcome_receipts`), 出站纯 HTTP 网关客户端以及强类型任务绑定操作 (`BoundOperations`). |
 | `core/domain/procurement/` | L2 采购编排领域: 本域会话与权限, 采购草稿与运行状态机, 委托发放调度及域间派单状态维护. |
 | `core/domain/evidence/` | L2 证据投影领域: 面向工作台的运行证据, 委托树与脱敏轨迹投影服务. |
@@ -101,7 +101,7 @@ flowchart TB
 
 ## 数据库迁移
 
-- 所有表结构由 `core/dao/001_fabric.sql` 至 `core/dao/012_bound_quotes.sql` 统一维护, 禁止在业务包中维护内联 DDL.
+- 所有表结构由 `core/dao/001_fabric.sql` 至 `core/dao/013_order_outcome_delivery_leases.sql` 统一维护, 禁止在业务包中维护内联 DDL.
 - `dao.Up(ctx, pool)` 通过固定咨询锁编号串行化并发迁移, 可在进程启动和测试初始化时幂等调用.
 
 ## 三层测试与验证

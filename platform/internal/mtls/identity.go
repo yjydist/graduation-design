@@ -8,8 +8,11 @@ import (
 	"net/http"
 	"strings"
 
-	"grad/platform/internal/httpx"
+	"grad/platform/internal/localhttp"
 )
+
+// MSPIDURIPrefix identifies the URI SAN carrying a Fabric MSP identifier.
+const MSPIDURIPrefix = "urn:grad:msp:"
 
 // Identity is installed by a trusted host or extracted from a verified client certificate,
 // never decoded from self-asserted HTTP request headers.
@@ -41,25 +44,38 @@ func Caller(r *http.Request) (Identity, bool) {
 		return Identity{}, false
 	}
 	leaf := r.TLS.VerifiedChains[0][0]
-	sum := sha256.Sum256(leaf.Raw)
-	id := Identity{
-		Fingerprint: hex.EncodeToString(sum[:]),
+	if leaf == nil || len(leaf.Subject.OrganizationalUnit) != 1 {
+		return Identity{}, false
 	}
+	role := strings.TrimSpace(leaf.Subject.OrganizationalUnit[0])
+	if role == "" {
+		return Identity{}, false
+	}
+	id := Identity{Role: strings.ToUpper(role)}
 	for _, uri := range leaf.URIs {
+		if uri == nil {
+			return Identity{}, false
+		}
 		s := uri.String()
-		if strings.HasPrefix(s, "did:") {
-			if id.DID != "" {
+		switch {
+		case uri.Scheme == "did":
+			if id.DID != "" || uri.Opaque == "" {
 				return Identity{}, false
 			}
 			id.DID = s
-		}
-		if strings.HasPrefix(s, "urn:grad:msp:") {
-			id.MSPID = strings.TrimPrefix(s, "urn:grad:msp:")
+		case strings.HasPrefix(s, MSPIDURIPrefix):
+			mspID := strings.TrimPrefix(s, MSPIDURIPrefix)
+			if id.MSPID != "" || strings.TrimSpace(mspID) == "" {
+				return Identity{}, false
+			}
+			id.MSPID = mspID
 		}
 	}
-	if len(leaf.Subject.OrganizationalUnit) == 1 {
-		id.Role = strings.ToUpper(leaf.Subject.OrganizationalUnit[0])
+	if id.DID == "" || id.MSPID == "" {
+		return Identity{}, false
 	}
+	sum := sha256.Sum256(leaf.Raw)
+	id.Fingerprint = hex.EncodeToString(sum[:])
 	return id, true
 }
 
@@ -70,7 +86,7 @@ type localTransport struct {
 
 func (t localTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	r = r.Clone(WithIdentity(r.Context(), t.identity))
-	return httpx.InvokeHandler(t.handler, r), nil
+	return (localhttp.Transport{Handler: t.handler}).RoundTrip(r)
 }
 
 // NewLocalClient creates an explicit role-bound in-process channel.

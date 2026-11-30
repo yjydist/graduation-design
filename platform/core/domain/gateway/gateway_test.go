@@ -1,7 +1,6 @@
 package gateway
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -17,19 +16,11 @@ import (
 func TestNewServiceValidation(t *testing.T) {
 	_, err := NewService(Config{})
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "db pool")
+	assert.Contains(t, err.Error(), "repository")
 
 	_, err = NewService(Config{DeploymentID: "dep", ServiceDID: "did:web:c.local:supplier", Audience: "https://c.local"})
 	require.Error(t, err)
 
-	err = EnsureSchema(context.Background(), nil, "dep", "sup")
-	require.Error(t, err)
-
-	err = EnsureCatalogPrices(context.Background(), nil, "dep", "sup")
-	require.Error(t, err)
-
-	err = SetCatalogPrice(context.Background(), nil, "dep", DefaultProductID, 80000)
-	require.Error(t, err)
 }
 
 func TestValidateExecuteSchemaCanonicalResourcesAndLegacyRejection(t *testing.T) {
@@ -126,12 +117,9 @@ func TestDecisionRecordMarshalJSONByStateSource(t *testing.T) {
 	rev := int64(42)
 	checked := int64(999)
 	fab := DecisionRecord{
-		StateSource: ledger.SourceFabric,
-		DecisionID:  "urn:grad:decision:fab-1",
-		BlockNumber: 7,
-		BlockHash:   "abcd",
-		ProbeTxID:   "tx-1",
-		ProbeBlock:  7,
+		StateSource:      ledger.SourceFabric,
+		DecisionID:       "urn:grad:decision:fab-1",
+		FabricCheckpoint: &FabricCheckpoint{BlockNumber: 7, BlockHash: "abcd", ProbeTxID: "tx-1", ProbeBlock: 7},
 	}
 	rawFab, err := json.Marshal(fab)
 	require.NoError(t, err)
@@ -142,12 +130,10 @@ func TestDecisionRecordMarshalJSONByStateSource(t *testing.T) {
 
 	cent := DecisionRecord{
 		StateSource:        ledger.SourceCentralized,
-		Revision:           &rev,
 		DecisionID:         "urn:grad:decision:cent-1",
-		BlockNumber:        7,
-		BlockHash:          "should-be-null",
-		ProbeTxID:          "should-be-null",
 		ProbeCheckedMonoNs: &checked,
+		FabricCheckpoint:   &FabricCheckpoint{BlockNumber: 7, BlockHash: "should-be-null", ProbeTxID: "should-be-null"},
+		CentralCheckpoint:  &CentralCheckpoint{Revision: &rev},
 	}
 	rawCent, err := json.Marshal(cent)
 	require.NoError(t, err)

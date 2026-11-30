@@ -1,6 +1,7 @@
 package baseline
 
 import (
+	"context"
 	_ "embed"
 	"encoding/json"
 	"fmt"
@@ -137,7 +138,7 @@ func (in *Inputs) LogicalID(mode, label string) string {
 }
 
 // Policy binds the pinned policy source and configuration to this round's root and deadlines.
-func (in *Inputs) Policy(deploymentID, serviceDID string, root registry.RootRecord, rpExpiry, bmExpiry int64) (*policy.VerifiedBundle, error) {
+func (in *Inputs) Policy(ctx context.Context, deploymentID, serviceDID string, root registry.RootRecord, rpExpiry, bmExpiry int64) (*policy.VerifiedBundle, error) {
 	deadline := min(rpExpiry, bmExpiry)
 	resources := in.Fixture.Resources
 	resources.PolicyDeadline = &deadline
@@ -145,5 +146,5 @@ func (in *Inputs) Policy(deploymentID, serviceDID string, root registry.RootReco
 	if err != nil {
 		return nil, err
 	}
-	return policy.VerifyAndLoadBundle(files, deploymentID, serviceDID, root, digest)
+	return policy.VerifyAndLoadBundle(ctx, files, deploymentID, serviceDID, root, digest)
 }

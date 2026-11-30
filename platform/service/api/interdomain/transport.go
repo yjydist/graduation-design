@@ -8,11 +8,11 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 
 	"grad/platform/internal/didweb"
+	"grad/platform/internal/mtls"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
@@ -68,18 +68,11 @@ func BuildSecureTransport(cfg TransportConfig) (*tls.Config, map[string]*http.Cl
 	if cfg.DomainID != "A" && cfg.DomainID != "B" && cfg.DomainID != "C" {
 		return nil, nil, nil, fmt.Errorf("invalid transport domain %q", cfg.DomainID)
 	}
-	cert, err := tls.LoadX509KeyPair(cfg.CertPath, cfg.KeyPath)
+	material, err := mtls.LoadMaterial(cfg.CertPath, cfg.KeyPath, cfg.CAPath)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	rawCA, err := os.ReadFile(cfg.CAPath)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	roots, err := didweb.ParseTestCAPublic(rawCA)
-	if err != nil {
-		return nil, nil, nil, err
-	}
+	cert, roots := material.Certificate, material.RootCAs
 	if len(cert.Certificate) == 0 || registry.Digest(cert.Certificate[0]) != cfg.Peers[cfg.DomainID].Fingerprint {
 		return nil, nil, nil, fmt.Errorf("local service certificate differs from domain binding")
 	}
@@ -107,26 +100,17 @@ func BuildSecureTransport(cfg TransportConfig) (*tls.Config, map[string]*http.Cl
 		routes[strings.ToLower(domain)+".local:443"] = net.JoinHostPort(host, port)
 
 		expectedFingerprint := peer.Fingerprint
-		tr := &http.Transport{
-			TLSClientConfig: &tls.Config{
-				MinVersion:   tls.VersionTLS13,
-				RootCAs:      roots,
-				Certificates: []tls.Certificate{cert},
-				VerifyConnection: func(state tls.ConnectionState) error {
-					if len(state.PeerCertificates) == 0 || registry.Digest(state.PeerCertificates[0].Raw) != expectedFingerprint {
-						return fmt.Errorf("peer certificate differs from domain binding")
-					}
-					return nil
-				},
+		clients[domain] = mtls.NewClient(&tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			RootCAs:      roots,
+			Certificates: []tls.Certificate{cert},
+			VerifyConnection: func(state tls.ConnectionState) error {
+				if len(state.PeerCertificates) == 0 || registry.Digest(state.PeerCertificates[0].Raw) != expectedFingerprint {
+					return fmt.Errorf("peer certificate differs from domain binding")
+				}
+				return nil
 			},
-		}
-		clients[domain] = &http.Client{
-			Transport: tr,
-			Timeout:   55 * time.Second,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return fmt.Errorf("internal service redirects forbidden")
-			},
-		}
+		}, 55*time.Second)
 	}
 
 	resolver, err := didweb.NewMTLSResolver(roots, routes, cert)

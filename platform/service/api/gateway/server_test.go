@@ -31,7 +31,7 @@ type stubDomainService struct {
 	checkReadyFn               func(ctx context.Context) (*domgw.ReadyStatus, error)
 	registerOrderOutcomeCaseFn func(ctx context.Context, caller domgw.CallerIdentity, req domgw.OrderOutcomeCaseRequest) (*domgw.OrderOutcomeCaseResponse, error)
 	auditOrderOutcomeFn        func(ctx context.Context, caller domgw.CallerIdentity, req domgw.AuditOrderOutcomeRequest) (*domgw.AuditOrderOutcomeResponse, error)
-	deliverReceiptFn           func(ctx context.Context, entry domgw.OutboxEntry, send domgw.ReceiptSender) error
+	deliverReceiptFn           func(ctx context.Context, entry domgw.ReceiptKey, send domgw.ReceiptSender) error
 	deliverPendingReceiptsFn   func(ctx context.Context, send domgw.ReceiptSender) (int, error)
 }
 
@@ -63,7 +63,7 @@ func (s *stubDomainService) AuditOrderOutcome(ctx context.Context, caller domgw.
 	return s.auditOrderOutcomeFn(ctx, caller, req)
 }
 
-func (s *stubDomainService) DeliverReceipt(ctx context.Context, entry domgw.OutboxEntry, send domgw.ReceiptSender) error {
+func (s *stubDomainService) DeliverReceipt(ctx context.Context, entry domgw.ReceiptKey, send domgw.ReceiptSender) error {
 	return s.deliverReceiptFn(ctx, entry, send)
 }
 
@@ -195,13 +195,12 @@ func TestAllSevenRoutesSuccessAndRequestIDPropagation(t *testing.T) {
 		getDecisionFn: func(_ context.Context, id string) (*domgw.DecisionRecord, error) {
 			gotDecisionID = id
 			return &domgw.DecisionRecord{
-				StateSource:  "fabric",
-				DeploymentID: "dep-1",
-				DecisionID:   id,
-				Outcome:      "ALLOW",
-				Code:         "ALLOW",
-				BlockNumber:  12,
-				BlockHash:    "abcd",
+				StateSource:      "fabric",
+				DeploymentID:     "dep-1",
+				DecisionID:       id,
+				Outcome:          "ALLOW",
+				Code:             "ALLOW",
+				FabricCheckpoint: &domgw.FabricCheckpoint{BlockNumber: 12, BlockHash: "abcd"},
 			}, nil
 		},
 		checkReadyFn: func(_ context.Context) (*domgw.ReadyStatus, error) {
@@ -548,9 +547,11 @@ func TestExtractCallerIdentityMTLSBoundaries(t *testing.T) {
 	// Verified TLS client certificate extracted from r.TLS.VerifiedChains.
 	uriSAN, err := url.Parse("did:web:c.local:auditors:c1")
 	require.NoError(t, err)
+	mspSAN, err := url.Parse(mtls.MSPIDURIPrefix + "CMsp")
+	require.NoError(t, err)
 	leaf := &x509.Certificate{
 		Raw:     []byte("synthetic-leaf-cert"),
-		URIs:    []*url.URL{uriSAN},
+		URIs:    []*url.URL{uriSAN, mspSAN},
 		Subject: pkix.Name{OrganizationalUnit: []string{"c_auditor"}},
 	}
 	reqTLS := httptest.NewRequest(http.MethodPost, "/v1/audit/order-outcomes", nil)
@@ -683,9 +684,9 @@ func TestNewHTTPReceiptSenderAndServerDelivery(t *testing.T) {
 		}))
 		defer receiver.Close()
 
-		var deliveredEntries []domgw.OutboxEntry
+		var deliveredEntries []domgw.ReceiptKey
 		ops := &stubDomainService{
-			deliverReceiptFn: func(ctx context.Context, entry domgw.OutboxEntry, send domgw.ReceiptSender) error {
+			deliverReceiptFn: func(ctx context.Context, entry domgw.ReceiptKey, send domgw.ReceiptSender) error {
 				deliveredEntries = append(deliveredEntries, entry)
 				return send(ctx, sampleReceipt)
 			},
@@ -698,7 +699,7 @@ func TestNewHTTPReceiptSenderAndServerDelivery(t *testing.T) {
 		}
 		srv := newServerWithOps(&domgw.Service{}, ops)
 
-		entry := domgw.OutboxEntry{
+		entry := domgw.ReceiptKey{
 			DeploymentID: "dep-1",
 			CaseID:       sampleReceipt.CaseID,
 			SendRevision: sampleReceipt.SendRevision,

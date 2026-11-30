@@ -24,7 +24,7 @@ func (g *GrantOperations) grantSnapshot(ctx context.Context, grantID string) (*p
 		return nil, err
 	}
 	if head == nil || head.Number == 0 {
-		return nil, protocol.NewError(preg.ErrCodeMaterialNotSynced, "registry checkpoint has not reached grant registration")
+		return nil, preg.NewError(preg.ErrCodeMaterialNotSynced, "registry checkpoint has not reached grant registration")
 	}
 	state, err := g.state.AssembleHistoricalSnapshot(ctx, grantID, int64(head.Number), g.Now())
 	if err != nil {
@@ -37,7 +37,7 @@ func (g *GrantOperations) verifyOriginal(ctx context.Context, op domreg.Operatio
 	if op.Method != "RegisterGrant" || op.Status != "CONFIRMED" || op.ValidationCode == nil || *op.ValidationCode != "VALID" ||
 		!preg.IsDigest(op.TxID) || op.BlockNumber <= 0 || !preg.IsDigest(op.BlockHash) ||
 		op.TransactionIndex == nil || *op.TransactionIndex < 0 {
-		return protocol.NewError(preg.ErrCodeMaterialNotSynced, "original grant transaction is not confirmed")
+		return preg.NewError(preg.ErrCodeMaterialNotSynced, "original grant transaction is not confirmed")
 	}
 	// AppliedVersionValue verifies writes from independently validated VALID
 	// transactions in the continuous locally applied block history.
@@ -46,14 +46,14 @@ func (g *GrantOperations) verifyOriginal(ctx context.Context, op domreg.Operatio
 		return err
 	}
 	if !found {
-		return protocol.NewError(preg.ErrCodeMaterialNotSynced, "original grant transaction is absent from the local applied view")
+		return preg.NewError(preg.ErrCodeMaterialNotSynced, "original grant transaction is absent from the local applied view")
 	}
 	var anchor preg.Grant
 	if err := protocol.DecodeStrictJSON(raw, &anchor); err != nil {
 		return err
 	}
 	if anchor.ID != grantID || anchor.Revision != 1 || anchor.Status != preg.Active || anchor.Digest != grantDigest {
-		return protocol.NewError(preg.ErrCodeBindingMismatch, "original transaction did not register this grant")
+		return preg.NewError(preg.ErrCodeBindingMismatch, "original transaction did not register this grant")
 	}
 	return nil
 }
@@ -109,14 +109,14 @@ func (g *GrantOperations) Published(ctx context.Context, recipient GrantRecipien
 		}
 	}
 	if !a.Management.Valid() {
-		return nil, protocol.NewError(preg.ErrCodeBindingMismatch, "outbox grant originated outside this domain")
+		return nil, preg.NewError(preg.ErrCodeBindingMismatch, "outbox grant originated outside this domain")
 	}
 	parsed, err := protocol.ParseAndVerifyGrant(pkg.GrantJWS, &a.Signer.PrivateKey.PublicKey, a.Signer.KeyID)
 	if err != nil {
 		return nil, err
 	}
 	if parsed.Claims.GranteeCredentialID != recipient.CredentialID {
-		return nil, protocol.NewError(preg.ErrCodeBindingMismatch, "publication recipient credential differs")
+		return nil, preg.NewError(preg.ErrCodeBindingMismatch, "publication recipient credential differs")
 	}
 	dep := g.cfg.Deployment.DeploymentID
 	opID := domreg.ManagementOperationID(dep, a.Management, "RegisterGrant", key)
@@ -135,14 +135,14 @@ func (g *GrantOperations) Published(ctx context.Context, recipient GrantRecipien
 func (g *GrantOperations) Receive(ctx context.Context, recipient GrantRecipient, delivery GrantDelivery) (wallet.GrantBundle, string, error) {
 	pkg := delivery.Package
 	if pkg.Recipient != recipient.DID || pkg.DeploymentID != g.cfg.Deployment.DeploymentID {
-		return wallet.GrantBundle{}, "", protocol.NewError(preg.ErrCodeBindingMismatch, "delivery is addressed to another wallet or deployment")
+		return wallet.GrantBundle{}, "", preg.NewError(preg.ErrCodeBindingMismatch, "delivery is addressed to another wallet or deployment")
 	}
 	_, digest, err := pkg.Digest()
 	if err != nil {
 		return wallet.GrantBundle{}, "", err
 	}
 	if digest != delivery.Digest {
-		return wallet.GrantBundle{}, "", protocol.NewError(preg.ErrCodeBindingMismatch, "delivery digest differs from package")
+		return wallet.GrantBundle{}, "", preg.NewError(preg.ErrCodeBindingMismatch, "delivery digest differs from package")
 	}
 	if err := g.Sync(ctx); err != nil {
 		return wallet.GrantBundle{}, "", err
@@ -160,7 +160,7 @@ func (g *GrantOperations) Receive(ctx context.Context, recipient GrantRecipient,
 	issuer := snap.Identities[snap.Grants[pkg.GrantID].Issuer]
 	op := delivery.Operation
 	if op.OperationID != domreg.ManagementOperationID(snap.DeploymentID, issuer.Management, op.Method, op.OperationKey) {
-		return wallet.GrantBundle{}, "", protocol.NewError(preg.ErrCodeBindingMismatch, "original operation does not match issuer and operation key")
+		return wallet.GrantBundle{}, "", preg.NewError(preg.ErrCodeBindingMismatch, "original operation does not match issuer and operation key")
 	}
 	bundle, keys, err := g.verifyPackage(snap, pkg, true)
 	if err != nil {
@@ -171,7 +171,7 @@ func (g *GrantOperations) Receive(ctx context.Context, recipient GrantRecipient,
 		return wallet.GrantBundle{}, "", err
 	}
 	if !slices.Equal(paths, pkg.TrustPaths) {
-		return wallet.GrantBundle{}, "", protocol.NewError(preg.ErrCodeBindingMismatch, "delivery trust paths differ from registry")
+		return wallet.GrantBundle{}, "", preg.NewError(preg.ErrCodeBindingMismatch, "delivery trust paths differ from registry")
 	}
 	_, receipt, err := g.delivery.DeliverGrantReceipt(ctx, snap, snap.DeploymentID, recipient.DID, pkg.GrantID,
 		&pkg, g.root, keys.credentialIssuer, keys.grantor, g.Now().UTC().Unix())
@@ -185,7 +185,7 @@ func (g *GrantOperations) Receive(ctx context.Context, recipient GrantRecipient,
 // recipient acknowledges the verified receipt digest.
 func (g *GrantOperations) MarkReceived(ctx context.Context, delivery GrantDelivery, receiptDigest string) error {
 	if delivery.Digest != receiptDigest {
-		return protocol.NewError(preg.ErrCodeBindingMismatch, "recipient receipt digest differs from delivery")
+		return preg.NewError(preg.ErrCodeBindingMismatch, "recipient receipt digest differs from delivery")
 	}
 	claims, err := decodeGrantPayload(delivery.Package.GrantJWS)
 	if err != nil {
@@ -196,7 +196,7 @@ func (g *GrantOperations) MarkReceived(ctx context.Context, delivery GrantDelive
 		return err
 	}
 	if stored.Digest != receiptDigest || stored.Operation.OperationID != delivery.Operation.OperationID {
-		return protocol.NewError(preg.ErrCodeBindingMismatch, "receipt does not match original publication")
+		return preg.NewError(preg.ErrCodeBindingMismatch, "receipt does not match original publication")
 	}
 	op := stored.Operation
 	return g.cfg.Management.RecordOutcome(ctx, op.OperationID, op.Stage, op.Status, op.TxID, nil, nil, true)
@@ -207,7 +207,7 @@ func (g *GrantOperations) matchRecipient(snap *protocol.SnapshotView, recipient 
 	id := snap.Identities[recipient.DID]
 	if !found || gnt.Grantee != recipient.DID || gnt.GranteeCredential != recipient.CredentialID ||
 		id.Domain != g.cfg.DomainID || id.DeploymentID != snap.DeploymentID {
-		return protocol.NewError(preg.ErrCodeBindingMismatch, "grant recipient does not belong to this deployment and domain")
+		return preg.NewError(preg.ErrCodeBindingMismatch, "grant recipient does not belong to this deployment and domain")
 	}
 	return nil
 }
@@ -248,7 +248,7 @@ func (g *GrantOperations) load(ctx context.Context, recipient GrantRecipient, gr
 		return wallet.GrantBundle{}, err
 	}
 	if !slices.Equal(paths, bundle.TrustPaths) {
-		return wallet.GrantBundle{}, protocol.NewError(preg.ErrCodeBindingMismatch, "stored trust paths differ from registry")
+		return wallet.GrantBundle{}, preg.NewError(preg.ErrCodeBindingMismatch, "stored trust paths differ from registry")
 	}
 	return bundle, nil
 }
@@ -261,7 +261,7 @@ func (g *GrantOperations) AnchoredAmount(ctx context.Context, anchor preg.Grant)
 		WHERE deployment_id=$1 AND domain_id=$2 AND grant_id=$3`, g.cfg.Deployment.DeploymentID, g.cfg.DomainID, anchor.ID).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		pkg, _, err := g.delivery.ReceivedGrant(ctx, anchor.Grantee, anchor.ID)
-		if protocol.HasCode(err, preg.ErrCodeMaterialNotSynced) {
+		if preg.HasCode(err, preg.ErrCodeMaterialNotSynced) {
 			return 0, nil
 		}
 		if err != nil {
@@ -272,7 +272,7 @@ func (g *GrantOperations) AnchoredAmount(ctx context.Context, anchor preg.Grant)
 		return 0, err
 	}
 	if preg.Digest([]byte(raw)) != anchor.Digest {
-		return 0, protocol.NewError(preg.ErrCodeBindingMismatch, "stored grant differs from the grant anchor")
+		return 0, preg.NewError(preg.ErrCodeBindingMismatch, "stored grant differs from the grant anchor")
 	}
 	signed, err := protocol.ParseCompactJWS(raw, protocol.TypeGrantJWS)
 	if err != nil {
@@ -287,7 +287,7 @@ func (g *GrantOperations) AnchoredAmount(ctx context.Context, anchor preg.Grant)
 	}
 	anchor.Version = preg.Version{}
 	if LedgerGrant(&protocol.ParsedGrant{Claims: claims, Digest: signed.Digest}) != anchor {
-		return 0, protocol.NewError(preg.ErrCodeBindingMismatch, "stored grant claims differ from the grant anchor")
+		return 0, preg.NewError(preg.ErrCodeBindingMismatch, "stored grant claims differ from the grant anchor")
 	}
 	return claims.MaxAmountMinor, nil
 }
@@ -325,18 +325,18 @@ func (g *GrantOperations) verifyPackage(snap *protocol.SnapshotView, pkg domreg.
 	if pkg.DeploymentID != c.DeploymentID || pkg.Recipient != c.Grantee || pkg.GrantID != c.ID ||
 		task.DeploymentID != c.DeploymentID || task.Digest != digest || chain[0].Claims.Grantee != task.Creator ||
 		task.Domain != c.PrincipalDomain || task.Mode != c.AuthorizationMode || task.Resource != c.ResourceID {
-		return bundle, keys, protocol.NewError(preg.ErrCodeBindingMismatch, "grant package differs from confirmed task or recipient")
+		return bundle, keys, preg.NewError(preg.ErrCodeBindingMismatch, "grant package differs from confirmed task or recipient")
 	}
 	if requireActive && (task.Status != preg.Active || !task.Interval.Current(snap.Now, 0)) {
-		return bundle, keys, protocol.NewError(preg.ErrCodeTaskInactive, "delivered task is inactive or expired")
+		return bundle, keys, preg.NewError(preg.ErrCodeTaskInactive, "delivered task is inactive or expired")
 	}
 	root := chain[0].Claims
 	if root.AuthorizationMode == preg.RP && root.Issuer != g.cfg.Deployment.Bootstrap.ResourceOwner {
-		return bundle, keys, protocol.NewError(preg.ErrCodeRootAuthorityInvalid, "root issuer differs from deployment resource authority")
+		return bundle, keys, preg.NewError(preg.ErrCodeRootAuthorityInvalid, "root issuer differs from deployment resource authority")
 	}
 	issuer := snap.Identities[c.Issuer]
 	if pkg.DomainCertificationJWS != g.cfg.Certifications[issuer.Domain] || pkg.DomainCertificationJWS == "" {
-		return bundle, keys, protocol.NewError(preg.ErrCodeDomainCertificationInvalid, "publication certification differs from configured trust material")
+		return bundle, keys, preg.NewError(preg.ErrCodeDomainCertificationInvalid, "publication certification differs from configured trust material")
 	}
 
 	ancestors := append(slices.Clone(pkg.AncestorCredentials),
@@ -347,7 +347,7 @@ func (g *GrantOperations) verifyPackage(snap *protocol.SnapshotView, pkg domreg.
 	}
 	for _, a := range ancestors {
 		if _, ok := expected[a.CredentialID]; !ok {
-			return bundle, keys, protocol.NewError(preg.ErrCodeBindingMismatch, "unexpected or repeated ancestor credential")
+			return bundle, keys, preg.NewError(preg.ErrCodeBindingMismatch, "unexpected or repeated ancestor credential")
 		}
 		delete(expected, a.CredentialID)
 		credentialIssuer, err := verifyDeliveryCredential(snap, a, requireActive)
@@ -359,7 +359,7 @@ func (g *GrantOperations) verifyPackage(snap *protocol.SnapshotView, pkg domreg.
 		}
 	}
 	if len(expected) != 0 {
-		return bundle, keys, protocol.NewError(preg.ErrCodeMaterialNotSynced, "delivery is missing ancestor credentials")
+		return bundle, keys, preg.NewError(preg.ErrCodeMaterialNotSynced, "delivery is missing ancestor credentials")
 	}
 	keys.grantor, err = protocol.ParseAppPublicKey(issuer.PublicKey)
 	if err != nil {
@@ -384,7 +384,7 @@ func (g *GrantOperations) verifyPackage(snap *protocol.SnapshotView, pkg domreg.
 
 func parseDeliveryChain(snap *protocol.SnapshotView, rawChain []string, requireActive bool) ([]*protocol.ParsedGrant, error) {
 	if len(rawChain) == 0 || len(rawChain) > protocol.MaxGrantDepth+1 {
-		return nil, protocol.NewError(preg.ErrCodeMaterialInvalid, "invalid number of delivered grants")
+		return nil, preg.NewError(preg.ErrCodeMaterialInvalid, "invalid number of delivered grants")
 	}
 	chain := make([]*protocol.ParsedGrant, 0, len(rawChain))
 	for _, raw := range rawChain {
@@ -394,22 +394,22 @@ func parseDeliveryChain(snap *protocol.SnapshotView, rawChain []string, requireA
 		}
 		onChain, ok := snap.Grants[claims.ID]
 		if !ok {
-			return nil, protocol.NewError(preg.ErrCodeBindingMismatch, "delivered grant is absent from the registry path")
+			return nil, preg.NewError(preg.ErrCodeBindingMismatch, "delivered grant is absent from the registry path")
 		}
 		if requireActive && (onChain.Status != preg.Active || !onChain.Interval.Current(snap.Now, 0)) {
-			return nil, protocol.NewError(preg.ErrCodeAncestorInactive, "delivered grant or ancestor is inactive or expired")
+			return nil, preg.NewError(preg.ErrCodeAncestorInactive, "delivered grant or ancestor is inactive or expired")
 		}
 		issuer := snap.Identities[onChain.Issuer]
 		grantee := snap.Identities[onChain.Grantee]
 		if issuer.Status != preg.Active || grantee.Status != preg.Active ||
 			issuer.KeyVersion != onChain.IssuerKeyVersion || grantee.KeyVersion != onChain.GranteeKeyVersion {
-			return nil, protocol.NewError(preg.ErrCodeCredentialStatusInvalid, "grant participant identity no longer matches registration")
+			return nil, preg.NewError(preg.ErrCodeCredentialStatusInvalid, "grant participant identity no longer matches registration")
 		}
 		granteeCred := snap.Credentials[onChain.GranteeCredential]
 		if granteeCred.DeploymentID != snap.DeploymentID || granteeCred.Subject != grantee.ID ||
 			granteeCred.SubjectKeyVersion != grantee.KeyVersion ||
 			(requireActive && (granteeCred.Status != preg.Active || !granteeCred.Interval.Current(snap.Now, 0))) {
-			return nil, protocol.NewError(preg.ErrCodeCredentialStatusInvalid, "grant recipient credential no longer matches registration")
+			return nil, preg.NewError(preg.ErrCodeCredentialStatusInvalid, "grant recipient credential no longer matches registration")
 		}
 		pub, err := protocol.ParseAppPublicKey(issuer.PublicKey)
 		if err != nil {
@@ -421,7 +421,7 @@ func parseDeliveryChain(snap *protocol.SnapshotView, rawChain []string, requireA
 		}
 		onChain.Version = preg.Version{}
 		if onChain != LedgerGrant(parsed) {
-			return nil, protocol.NewError(preg.ErrCodeBindingMismatch, "signed grant differs from registry anchor")
+			return nil, preg.NewError(preg.ErrCodeBindingMismatch, "signed grant differs from registry anchor")
 		}
 		chain = append(chain, parsed)
 	}
@@ -439,7 +439,7 @@ func verifyDeliveryCredential(snap *protocol.SnapshotView, credential protocol.A
 		(requireActive && (anchor.Status != preg.Active || !anchor.Interval.Current(snap.Now, 0))) ||
 		holder.Status != preg.Active || holder.KeyVersion != anchor.SubjectKeyVersion ||
 		issuer.Status != preg.Active || issuer.KeyVersion != anchor.IssuerKeyVersion {
-		return nil, protocol.NewError(preg.ErrCodeCredentialStatusInvalid, "delivered credential is not current")
+		return nil, preg.NewError(preg.ErrCodeCredentialStatusInvalid, "delivered credential is not current")
 	}
 	pub, err := protocol.ParseAppPublicKey(issuer.PublicKey)
 	if err != nil {
@@ -454,7 +454,7 @@ func verifyDeliveryCredential(snap *protocol.SnapshotView, credential protocol.A
 		c.DeploymentID != snap.DeploymentID || vc.AnchorDigest != anchor.Digest ||
 		c.IssuerKeyVersion != anchor.IssuerKeyVersion || c.AppKeyVersion != anchor.SubjectKeyVersion ||
 		c.NBF != anchor.NBF || c.EXP != anchor.EXP {
-		return nil, protocol.NewError(preg.ErrCodeBindingMismatch, "presented credential differs from registry")
+		return nil, preg.NewError(preg.ErrCodeBindingMismatch, "presented credential differs from registry")
 	}
 	issuerDomain := snap.Domains[issuer.Domain]
 	cert := snap.Certifications[issuerDomain.Certification]
@@ -468,7 +468,7 @@ func verifyDeliveryCredential(snap *protocol.SnapshotView, credential protocol.A
 			return scope.ID == issuer.ID && scope.AppKeyVersion == issuer.KeyVersion &&
 				slices.Contains(scope.CredentialTypes, anchor.Type) && claimsInScope(claims, scope.ClaimNames, anchor.ClaimNames)
 		}) {
-		return nil, protocol.NewError(preg.ErrCodeIssuerScopeInvalid, "disclosure is outside certified issuer scope")
+		return nil, preg.NewError(preg.ErrCodeIssuerScopeInvalid, "disclosure is outside certified issuer scope")
 	}
 	return pub, nil
 }
@@ -505,7 +505,7 @@ func (g *GrantOperations) syncCertification(ctx context.Context, snap *protocol.
 	cert := snap.Certifications[dom.Certification]
 	if dom.Status != preg.Active || cert.Status != preg.Active || !cert.Interval.Current(snap.Now, 0) ||
 		cert.DeploymentID != snap.DeploymentID || cert.Domain != domainID || cert.Digest != preg.Digest([]byte(raw)) {
-		return protocol.NewError(preg.ErrCodeDomainCertificationInvalid, "configured certification differs from current domain")
+		return preg.NewError(preg.ErrCodeDomainCertificationInvalid, "configured certification differs from current domain")
 	}
 	if existing, err := g.delivery.SyncedCertificationJWS(ctx, snap.DeploymentID, domainID, cert.ID, cert.Digest); err == nil && existing == raw {
 		return nil
@@ -515,7 +515,7 @@ func (g *GrantOperations) syncCertification(ctx context.Context, snap *protocol.
 		return err
 	}
 	if !found {
-		return protocol.NewError(preg.ErrCodeMaterialNotSynced, "original certification transaction is absent from the local applied view")
+		return preg.NewError(preg.ErrCodeMaterialNotSynced, "original certification transaction is absent from the local applied view")
 	}
 	return g.delivery.PublishDomainCertification(ctx, snap, "workbench:"+g.cfg.DomainID, domainID, raw, g.root,
 		txID, blockNo, true, snap.Now.Unix())

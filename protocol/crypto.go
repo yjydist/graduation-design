@@ -91,17 +91,17 @@ func GenerateP256Key() (*ecdsa.PrivateKey, error) {
 
 func encodeUncompressedP256(pub *ecdsa.PublicKey) ([]byte, error) {
 	if pub == nil || pub.Curve != elliptic.P256() {
-		return nil, NewError(ErrCodeInvalidSchema, "public key must use P-256 curve")
+		return nil, registry.NewError(ErrCodeInvalidSchema, "public key must use P-256 curve")
 	}
 	raw, err := pub.Bytes()
 	if err != nil {
-		return nil, WrapError(ErrCodeInvalidSchema, "encode P-256 public key", err)
+		return nil, registry.WrapError(ErrCodeInvalidSchema, "encode P-256 public key", err)
 	}
 	if len(raw) != UncompressedP256Bytes || raw[0] != 0x04 {
-		return nil, NewError(ErrCodeInvalidSchema, "unexpected uncompressed P-256 point length")
+		return nil, registry.NewError(ErrCodeInvalidSchema, "unexpected uncompressed P-256 point length")
 	}
 	if _, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), raw); err != nil {
-		return nil, WrapError(ErrCodeInvalidSchema, "invalid P-256 public key point", err)
+		return nil, registry.WrapError(ErrCodeInvalidSchema, "invalid P-256 public key point", err)
 	}
 	return raw, nil
 }
@@ -124,20 +124,20 @@ func ParseAppPublicKey(publicHex string) (*ecdsa.PublicKey, error) {
 // invalid alphabet characters, and non-canonical trailing unused bits.
 func DecodeStrictBase64URL(s string) ([]byte, error) {
 	if s == "" {
-		return nil, NewError(ErrCodeInvalidSchema, "base64url string must not be empty")
+		return nil, registry.NewError(ErrCodeInvalidSchema, "base64url string must not be empty")
 	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
-			return nil, NewError(ErrCodeInvalidSchema, fmt.Sprintf("invalid base64url character %q", c))
+			return nil, registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("invalid base64url character %q", c))
 		}
 	}
 	decoded, err := base64.RawURLEncoding.DecodeString(s)
 	if err != nil {
-		return nil, WrapError(ErrCodeInvalidSchema, "base64url decode failed", err)
+		return nil, registry.WrapError(ErrCodeInvalidSchema, "base64url decode failed", err)
 	}
 	if base64.RawURLEncoding.EncodeToString(decoded) != s {
-		return nil, NewError(ErrCodeInvalidSchema, "non-canonical base64url trailing bits")
+		return nil, registry.NewError(ErrCodeInvalidSchema, "non-canonical base64url trailing bits")
 	}
 	return decoded, nil
 }
@@ -145,18 +145,18 @@ func DecodeStrictBase64URL(s string) ([]byte, error) {
 // DecodeStrictBase64URLFixed decodes s strictly as canonical unpadded base64url of exact expectedBytes length.
 func DecodeStrictBase64URLFixed(s string, expectedBytes int) ([]byte, error) {
 	if expectedBytes <= 0 {
-		return nil, NewError(ErrCodeInvalidSchema, "expected base64url byte length must be positive")
+		return nil, registry.NewError(ErrCodeInvalidSchema, "expected base64url byte length must be positive")
 	}
 	expectedLen := base64.RawURLEncoding.EncodedLen(expectedBytes)
 	if len(s) != expectedLen {
-		return nil, NewError(ErrCodeInvalidSchema, fmt.Sprintf("expected base64url length %d, got %d", expectedLen, len(s)))
+		return nil, registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("expected base64url length %d, got %d", expectedLen, len(s)))
 	}
 	decoded, err := DecodeStrictBase64URL(s)
 	if err != nil {
 		return nil, err
 	}
 	if len(decoded) != expectedBytes {
-		return nil, NewError(ErrCodeInvalidSchema, fmt.Sprintf("expected %d decoded bytes, got %d", expectedBytes, len(decoded)))
+		return nil, registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("expected %d decoded bytes, got %d", expectedBytes, len(decoded)))
 	}
 	return decoded, nil
 }
@@ -178,15 +178,15 @@ func JWKFromPublicKey(pub *ecdsa.PublicKey) (PublicKeyJWK, error) {
 // PublicKeyFromJWK validates a strict EC/P-256 PublicKeyJWK and returns its *ecdsa.PublicKey.
 func PublicKeyFromJWK(jwk PublicKeyJWK) (*ecdsa.PublicKey, error) {
 	if jwk.Kty != "EC" || jwk.Crv != "P-256" {
-		return nil, NewError(ErrCodeInvalidSchema, fmt.Sprintf("JWK must use EC/P-256, got %q/%q", jwk.Kty, jwk.Crv))
+		return nil, registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("JWK must use EC/P-256, got %q/%q", jwk.Kty, jwk.Crv))
 	}
 	xBytes, err := DecodeStrictBase64URLFixed(jwk.X, 32)
 	if err != nil {
-		return nil, WrapError(ErrCodeInvalidSchema, "invalid JWK x coordinate", err)
+		return nil, registry.WrapError(ErrCodeInvalidSchema, "invalid JWK x coordinate", err)
 	}
 	yBytes, err := DecodeStrictBase64URLFixed(jwk.Y, 32)
 	if err != nil {
-		return nil, WrapError(ErrCodeInvalidSchema, "invalid JWK y coordinate", err)
+		return nil, registry.WrapError(ErrCodeInvalidSchema, "invalid JWK y coordinate", err)
 	}
 	raw := make([]byte, UncompressedP256Bytes)
 	raw[0] = 0x04
@@ -194,7 +194,7 @@ func PublicKeyFromJWK(jwk PublicKeyJWK) (*ecdsa.PublicKey, error) {
 	copy(raw[33:65], yBytes)
 	pub, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), raw)
 	if err != nil {
-		return nil, WrapError(ErrCodeInvalidSchema, "invalid P-256 point in JWK", err)
+		return nil, registry.WrapError(ErrCodeInvalidSchema, "invalid P-256 point in JWK", err)
 	}
 	return pub, nil
 }
@@ -208,7 +208,7 @@ func JWKThumbprint(jwk PublicKeyJWK) (string, error) {
 	jk := jose.JSONWebKey{Key: pub}
 	sum, err := jk.Thumbprint(crypto.SHA256)
 	if err != nil {
-		return "", WrapError(ErrCodeInvalidSchema, "compute RFC 7638 JWK thumbprint", err)
+		return "", registry.WrapError(ErrCodeInvalidSchema, "compute RFC 7638 JWK thumbprint", err)
 	}
 	return base64.RawURLEncoding.EncodeToString(sum), nil
 }
@@ -221,7 +221,7 @@ func NewDIDDocument(did, keyID string, pub *ecdsa.PublicKey, purposes ...string)
 		return nil, err
 	}
 	if !strings.HasPrefix(keyID, did+"#") || len(keyID) <= len(did)+1 {
-		return nil, NewError(ErrCodeInvalidSchema, fmt.Sprintf("keyID %q must have prefix %q", keyID, did+"#"))
+		return nil, registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("keyID %q must have prefix %q", keyID, did+"#"))
 	}
 	doc := &DIDDocument{
 		ID: did,
@@ -244,7 +244,7 @@ func NewDIDDocument(did, keyID string, pub *ecdsa.PublicKey, purposes ...string)
 		case KeyPurposeAssertionMethod:
 			doc.AssertionMethod = append(doc.AssertionMethod, keyID)
 		default:
-			return nil, NewError(ErrCodeInvalidSchema, fmt.Sprintf("unknown DID key purpose %q", p))
+			return nil, registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("unknown DID key purpose %q", p))
 		}
 	}
 	if err := doc.Validate(); err != nil {
@@ -272,45 +272,61 @@ func ParseDIDDocument(raw []byte) (*DIDDocument, string, error) {
 // Validate verifies structural and cryptographic invariants of a DIDDocument.
 func (d *DIDDocument) Validate() error {
 	if d == nil {
-		return NewError(ErrCodeInvalidSchema, "nil DID document")
+		return registry.NewError(ErrCodeInvalidSchema, "nil DID document")
 	}
 	if !strings.HasPrefix(d.ID, "did:") || len(d.ID) <= len("did:") {
-		return NewError(ErrCodeInvalidSchema, fmt.Sprintf("invalid DID document id %q", d.ID))
+		return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("invalid DID document id %q", d.ID))
 	}
 	if len(d.VerificationMethod) == 0 {
-		return NewError(ErrCodeInvalidSchema, "DID document verificationMethod must not be empty")
+		return registry.NewError(ErrCodeInvalidSchema, "DID document verificationMethod must not be empty")
 	}
 	seenVM := make(map[string]struct{}, len(d.VerificationMethod))
 	for i, vm := range d.VerificationMethod {
 		if !strings.HasPrefix(vm.ID, d.ID+"#") || len(vm.ID) <= len(d.ID)+1 {
-			return NewError(ErrCodeInvalidSchema, fmt.Sprintf("verificationMethod[%d].id %q must reference %s", i, vm.ID, d.ID))
+			return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("verificationMethod[%d].id %q must reference %s", i, vm.ID, d.ID))
 		}
 		if _, dup := seenVM[vm.ID]; dup {
-			return NewError(ErrCodeInvalidSchema, fmt.Sprintf("duplicate verificationMethod id %q", vm.ID))
+			return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("duplicate verificationMethod id %q", vm.ID))
 		}
 		seenVM[vm.ID] = struct{}{}
 		if vm.Type != "JsonWebKey" {
-			return NewError(ErrCodeInvalidSchema, fmt.Sprintf("verificationMethod[%d].type must be JsonWebKey, got %q", i, vm.Type))
+			return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("verificationMethod[%d].type must be JsonWebKey, got %q", i, vm.Type))
 		}
 		if vm.Controller != d.ID {
-			return NewError(ErrCodeInvalidSchema, fmt.Sprintf("verificationMethod[%d].controller %q must equal %q", i, vm.Controller, d.ID))
+			return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("verificationMethod[%d].controller %q must equal %q", i, vm.Controller, d.ID))
 		}
 		if _, err := PublicKeyFromJWK(vm.PublicKeyJWK); err != nil {
 			return err
 		}
 	}
 	if len(d.Authentication) == 0 && len(d.AssertionMethod) == 0 {
-		return NewError(ErrCodeInvalidSchema, "DID document must define authentication or assertionMethod")
+		return registry.NewError(ErrCodeInvalidSchema, "DID document must define authentication or assertionMethod")
 	}
+	seenAuth := make(map[string]struct{}, len(d.Authentication))
 	for _, ref := range d.Authentication {
 		if !strings.HasPrefix(ref, d.ID+"#") {
-			return NewError(ErrCodeInvalidSchema, fmt.Sprintf("authentication reference %q must belong to %s", ref, d.ID))
+			return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("authentication reference %q must belong to %s", ref, d.ID))
 		}
+		if _, ok := seenVM[ref]; !ok {
+			return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("authentication reference %q not found in verificationMethod", ref))
+		}
+		if _, dup := seenAuth[ref]; dup {
+			return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("duplicate authentication reference %q", ref))
+		}
+		seenAuth[ref] = struct{}{}
 	}
+	seenAssert := make(map[string]struct{}, len(d.AssertionMethod))
 	for _, ref := range d.AssertionMethod {
 		if !strings.HasPrefix(ref, d.ID+"#") {
-			return NewError(ErrCodeInvalidSchema, fmt.Sprintf("assertionMethod reference %q must belong to %s", ref, d.ID))
+			return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("assertionMethod reference %q must belong to %s", ref, d.ID))
 		}
+		if _, ok := seenVM[ref]; !ok {
+			return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("assertionMethod reference %q not found in verificationMethod", ref))
+		}
+		if _, dup := seenAssert[ref]; dup {
+			return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("duplicate assertionMethod reference %q", ref))
+		}
+		seenAssert[ref] = struct{}{}
 	}
 	return nil
 }
@@ -329,7 +345,7 @@ func (d *DIDDocument) ResolveKey(kid, purpose string) (*ecdsa.PublicKey, error) 
 		return nil, err
 	}
 	if !strings.HasPrefix(kid, d.ID+"#") {
-		return nil, NewError(ErrCodeDIDDocumentMismatch, fmt.Sprintf("kid %q does not belong to DID %q", kid, d.ID))
+		return nil, registry.NewError(ErrCodeDIDDocumentMismatch, fmt.Sprintf("kid %q does not belong to DID %q", kid, d.ID))
 	}
 	var allowed []string
 	switch purpose {
@@ -338,17 +354,17 @@ func (d *DIDDocument) ResolveKey(kid, purpose string) (*ecdsa.PublicKey, error) 
 	case KeyPurposeAssertionMethod:
 		allowed = d.AssertionMethod
 	default:
-		return nil, NewError(ErrCodeInvalidSchema, fmt.Sprintf("unsupported DID key purpose %q", purpose))
+		return nil, registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("unsupported DID key purpose %q", purpose))
 	}
 	if !slices.Contains(allowed, kid) {
-		return nil, NewError(ErrCodeDIDKeyPurposeInvalid, fmt.Sprintf("kid %q lacks %s purpose in DID document %q", kid, purpose, d.ID))
+		return nil, registry.NewError(ErrCodeDIDKeyPurposeInvalid, fmt.Sprintf("kid %q lacks %s purpose in DID document %q", kid, purpose, d.ID))
 	}
 	for _, vm := range d.VerificationMethod {
 		if vm.ID == kid {
 			return PublicKeyFromJWK(vm.PublicKeyJWK)
 		}
 	}
-	return nil, NewError(ErrCodeDIDDocumentMismatch, fmt.Sprintf("kid %q not found in verificationMethod of %q", kid, d.ID))
+	return nil, registry.NewError(ErrCodeDIDDocumentMismatch, fmt.Sprintf("kid %q not found in verificationMethod of %q", kid, d.ID))
 }
 
 // GenerateNonce generates a 32-byte CSPRNG challenge nonce encoded as a canonical 43-char unpadded base64url string.
@@ -363,10 +379,10 @@ func GenerateNonce() (string, error) {
 // ValidateNonce validates nonce as a canonical 43-char unpadded base64url encoding of 32 bytes.
 func ValidateNonce(nonce string) error {
 	if len(nonce) != ChallengeNonceLen {
-		return NewError(ErrCodeInvalidSchema, "challenge nonce must be 43 unpadded base64url characters")
+		return registry.NewError(ErrCodeInvalidSchema, "challenge nonce must be 43 unpadded base64url characters")
 	}
 	if _, err := DecodeStrictBase64URLFixed(nonce, ChallengeNonceBytes); err != nil {
-		return WrapError(ErrCodeInvalidSchema, "invalid challenge nonce", err)
+		return registry.WrapError(ErrCodeInvalidSchema, "invalid challenge nonce", err)
 	}
 	return nil
 }
@@ -375,28 +391,28 @@ func ValidateNonce(nonce string) error {
 // and returns the ASCII compact JWS without re-encoding payload.
 func SignCompactJWS(key *ecdsa.PrivateKey, typ, kid string, payload []byte) (string, error) {
 	if key == nil || key.Curve != elliptic.P256() {
-		return "", NewError(ErrCodeInvalidSchema, "ES256 signer requires P-256 private key")
+		return "", registry.NewError(ErrCodeInvalidSchema, "ES256 signer requires P-256 private key")
 	}
 	if typ == "" || kid == "" {
-		return "", NewError(ErrCodeInvalidSchema, "JWS typ and kid must be non-empty")
+		return "", registry.NewError(ErrCodeInvalidSchema, "JWS typ and kid must be non-empty")
 	}
 	if len(payload) == 0 {
-		return "", NewError(ErrCodeInvalidSchema, "JWS payload must not be empty")
+		return "", registry.NewError(ErrCodeInvalidSchema, "JWS payload must not be empty")
 	}
 	opts := (&jose.SignerOptions{}).
 		WithType(jose.ContentType(typ)).
 		WithHeader(jose.HeaderKey("kid"), kid)
 	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: key}, opts)
 	if err != nil {
-		return "", WrapError(ErrCodeInvalidSchema, "create ES256 JWS signer", err)
+		return "", registry.WrapError(ErrCodeInvalidSchema, "create ES256 JWS signer", err)
 	}
 	obj, err := signer.Sign(payload)
 	if err != nil {
-		return "", WrapError(ErrCodeSignatureInvalid, "sign ES256 JWS", err)
+		return "", registry.WrapError(ErrCodeSignatureInvalid, "sign ES256 JWS", err)
 	}
 	compact, err := obj.CompactSerialize()
 	if err != nil {
-		return "", WrapError(ErrCodeInvalidSchema, "serialize compact JWS", err)
+		return "", registry.WrapError(ErrCodeInvalidSchema, "serialize compact JWS", err)
 	}
 	return compact, nil
 }
@@ -404,51 +420,51 @@ func SignCompactJWS(key *ecdsa.PrivateKey, typ, kid string, payload []byte) (str
 // ParseCompactJWS strictly validates and parses an ASCII compact ES256 JWS without verifying the signature.
 func ParseCompactJWS(token string, expectedTyp string) (*ParsedJWS, error) {
 	if token == "" {
-		return nil, NewError(ErrCodeInvalidSchema, "compact JWS must not be empty")
+		return nil, registry.NewError(ErrCodeInvalidSchema, "compact JWS must not be empty")
 	}
 	if len(token) > MaxJSONBytes {
-		return nil, NewError(ErrCodePayloadTooLarge, fmt.Sprintf("compact JWS size %d exceeds %d bytes", len(token), MaxJSONBytes))
+		return nil, registry.NewError(ErrCodePayloadTooLarge, fmt.Sprintf("compact JWS size %d exceeds %d bytes", len(token), MaxJSONBytes))
 	}
 	for i := 0; i < len(token); i++ {
 		if token[i] > 0x7F {
-			return nil, NewError(ErrCodeInvalidSchema, "compact JWS contains non-ASCII bytes")
+			return nil, registry.NewError(ErrCodeInvalidSchema, "compact JWS contains non-ASCII bytes")
 		}
 	}
 	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		return nil, NewError(ErrCodeInvalidSchema, "compact JWS must have exactly 3 segments")
+		return nil, registry.NewError(ErrCodeInvalidSchema, "compact JWS must have exactly 3 segments")
 	}
 
 	hdrBytes, err := DecodeStrictBase64URL(parts[0])
 	if err != nil {
-		return nil, WrapError(ErrCodeInvalidSchema, "decode compact JWS protected header", err)
+		return nil, registry.WrapError(ErrCodeInvalidSchema, "decode compact JWS protected header", err)
 	}
 	var hdr JWSHeader
 	if err := DecodeStrictJSON(hdrBytes, &hdr); err != nil {
-		return nil, WrapError(ErrCodeInvalidSchema, "parse compact JWS protected header", err)
+		return nil, registry.WrapError(ErrCodeInvalidSchema, "parse compact JWS protected header", err)
 	}
 	if hdr.Alg != string(jose.ES256) {
-		return nil, NewError(ErrCodeSignatureInvalid, fmt.Sprintf("unsupported JWS alg %q", hdr.Alg))
+		return nil, registry.NewError(ErrCodeSignatureInvalid, fmt.Sprintf("unsupported JWS alg %q", hdr.Alg))
 	}
 	if hdr.Kid == "" || hdr.Typ == "" {
-		return nil, NewError(ErrCodeInvalidSchema, "JWS protected header kid and typ must not be empty")
+		return nil, registry.NewError(ErrCodeInvalidSchema, "JWS protected header kid and typ must not be empty")
 	}
 	if expectedTyp != "" && hdr.Typ != expectedTyp {
-		return nil, NewError(ErrCodeInvalidSchema, fmt.Sprintf("unexpected JWS typ %q, want %q", hdr.Typ, expectedTyp))
+		return nil, registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("unexpected JWS typ %q, want %q", hdr.Typ, expectedTyp))
 	}
 
 	payloadBytes, err := DecodeStrictBase64URL(parts[1])
 	if err != nil {
-		return nil, WrapError(ErrCodeInvalidSchema, "decode compact JWS payload", err)
+		return nil, registry.WrapError(ErrCodeInvalidSchema, "decode compact JWS payload", err)
 	}
 	sigRaw, err := DecodeStrictBase64URLFixed(parts[2], 64)
 	if err != nil {
-		return nil, WrapError(ErrCodeSignatureInvalid, "decode ES256 compact signature", err)
+		return nil, registry.WrapError(ErrCodeSignatureInvalid, "decode ES256 compact signature", err)
 	}
 
 	jwsObj, err := jose.ParseSignedCompact(token, []jose.SignatureAlgorithm{jose.ES256})
 	if err != nil {
-		return nil, WrapError(ErrCodeSignatureInvalid, "parse compact ES256 JWS", err)
+		return nil, registry.WrapError(ErrCodeSignatureInvalid, "parse compact ES256 JWS", err)
 	}
 	return &ParsedJWS{
 		Raw:          token,
@@ -463,17 +479,17 @@ func ParseCompactJWS(token string, expectedTyp string) (*ParsedJWS, error) {
 // Verify verifies the ES256 signature on ParsedJWS against a P-256 public key.
 func (p *ParsedJWS) Verify(pub *ecdsa.PublicKey) error {
 	if p == nil || p.jws == nil {
-		return NewError(ErrCodeInvalidSchema, "nil ParsedJWS")
+		return registry.NewError(ErrCodeInvalidSchema, "nil ParsedJWS")
 	}
 	if pub == nil || pub.Curve != elliptic.P256() {
-		return NewError(ErrCodeSignatureInvalid, "ES256 verifier requires P-256 public key")
+		return registry.NewError(ErrCodeSignatureInvalid, "ES256 verifier requires P-256 public key")
 	}
 	verified, err := p.jws.Verify(pub)
 	if err != nil {
-		return WrapError(ErrCodeSignatureInvalid, "compact JWS ES256 signature verification failed", err)
+		return registry.WrapError(ErrCodeSignatureInvalid, "compact JWS ES256 signature verification failed", err)
 	}
 	if !bytes.Equal(verified, p.PayloadBytes) {
-		return NewError(ErrCodeSignatureInvalid, "verified JWS payload mismatch")
+		return registry.NewError(ErrCodeSignatureInvalid, "verified JWS payload mismatch")
 	}
 	return nil
 }
@@ -486,7 +502,7 @@ func SignDetachedJWS(key *ecdsa.PrivateKey, typ, kid string, payload []byte) (pr
 	}
 	parts := strings.Split(compact, ".")
 	if len(parts) != 3 {
-		return "", "", NewError(ErrCodeInvalidSchema, "internal error splitting compact JWS")
+		return "", "", registry.NewError(ErrCodeInvalidSchema, "internal error splitting compact JWS")
 	}
 	return parts[0], parts[2], nil
 }
@@ -494,7 +510,7 @@ func SignDetachedJWS(key *ecdsa.PrivateKey, typ, kid string, payload []byte) (pr
 // VerifyDetachedJWS verifies a detached ES256 JWS protected header and signature against raw payload bytes.
 func VerifyDetachedJWS(protectedB64 string, payload []byte, sigB64 string, pub *ecdsa.PublicKey, expectedTyp, expectedKid string) error {
 	if len(payload) == 0 {
-		return NewError(ErrCodeInvalidSchema, "detached JWS payload must not be empty")
+		return registry.NewError(ErrCodeInvalidSchema, "detached JWS payload must not be empty")
 	}
 	token := protectedB64 + "." + base64.RawURLEncoding.EncodeToString(payload) + "." + sigB64
 	parsed, err := ParseCompactJWS(token, expectedTyp)
@@ -502,7 +518,7 @@ func VerifyDetachedJWS(protectedB64 string, payload []byte, sigB64 string, pub *
 		return err
 	}
 	if expectedKid != "" && parsed.Header.Kid != expectedKid {
-		return NewError(ErrCodeDIDDocumentMismatch, fmt.Sprintf("JWS kid %q mismatches expected %q", parsed.Header.Kid, expectedKid))
+		return registry.NewError(ErrCodeDIDDocumentMismatch, fmt.Sprintf("JWS kid %q mismatches expected %q", parsed.Header.Kid, expectedKid))
 	}
 	return parsed.Verify(pub)
 }

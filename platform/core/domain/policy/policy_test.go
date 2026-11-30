@@ -117,7 +117,7 @@ func TestPolicyBundleVerificationAndTamperRejection(t *testing.T) {
 		tampered[fileRego] = append(tampered[fileRego], []byte("\n# tampered\n")...)
 		_, err := VerifyAndLoadBundle(tampered, depID, serviceDID, root, digest)
 		require.Error(t, err)
-		assert.True(t, protocol.HasCode(err, protocol.ErrCodeBindingMismatch))
+		assert.True(t, api.HasCode(err, protocol.ErrCodeBindingMismatch))
 	})
 
 	t.Run("tampered resources.json fails digest check", func(t *testing.T) {
@@ -125,7 +125,7 @@ func TestPolicyBundleVerificationAndTamperRejection(t *testing.T) {
 		tampered[fileResources] = append(tampered[fileResources], ' ')
 		_, err := VerifyAndLoadBundle(tampered, depID, serviceDID, root, digest)
 		require.Error(t, err)
-		assert.True(t, protocol.HasCode(err, protocol.ErrCodeBindingMismatch))
+		assert.True(t, api.HasCode(err, protocol.ErrCodeBindingMismatch))
 	})
 
 	t.Run("replaced T trustRoot fails with ErrCodeRootAuthorityInvalid", func(t *testing.T) {
@@ -136,23 +136,23 @@ func TestPolicyBundleVerificationAndTamperRejection(t *testing.T) {
 
 		_, err = VerifyAndLoadBundle(replacedFiles, depID, serviceDID, root, replacedDigest)
 		require.Error(t, err)
-		assert.True(t, protocol.HasCode(err, protocol.ErrCodeRootAuthorityInvalid))
+		assert.True(t, api.HasCode(err, protocol.ErrCodeRootAuthorityInvalid))
 	})
 
 	t.Run("mismatched expectedDigest fails with ErrCodeBindingMismatch", func(t *testing.T) {
 		_, err := VerifyAndLoadBundle(files, depID, serviceDID, root, strings.Repeat("0", 64))
 		require.Error(t, err)
-		assert.True(t, protocol.HasCode(err, protocol.ErrCodeBindingMismatch))
+		assert.True(t, api.HasCode(err, protocol.ErrCodeBindingMismatch))
 	})
 
 	t.Run("mismatched deploymentId or serviceDid fails", func(t *testing.T) {
 		_, err := VerifyAndLoadBundle(files, "other-dep", serviceDID, root, digest)
 		require.Error(t, err)
-		assert.True(t, protocol.HasCode(err, protocol.ErrCodeBindingMismatch))
+		assert.True(t, api.HasCode(err, protocol.ErrCodeBindingMismatch))
 
 		_, err = VerifyAndLoadBundle(files, depID, "did:web:other.example.test", root, digest)
 		require.Error(t, err)
-		assert.True(t, protocol.HasCode(err, protocol.ErrCodeBindingMismatch))
+		assert.True(t, api.HasCode(err, protocol.ErrCodeBindingMismatch))
 	})
 
 	t.Run("unsorted manifest.files and unlisted bundle file rejected", func(t *testing.T) {
@@ -166,13 +166,13 @@ func TestPolicyBundleVerificationAndTamperRejection(t *testing.T) {
 		unsortedFiles[fileManifest] = rawUnsorted
 		_, err = VerifyAndLoadBundle(unsortedFiles, depID, serviceDID, root, "")
 		require.Error(t, err)
-		assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema))
+		assert.True(t, api.HasCode(err, protocol.ErrCodeInvalidSchema))
 
 		extraFiles := maps.Clone(files)
 		extraFiles["extra.txt"] = []byte("extra")
 		_, err = VerifyAndLoadBundle(extraFiles, depID, serviceDID, root, digest)
 		require.Error(t, err)
-		assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema))
+		assert.True(t, api.HasCode(err, protocol.ErrCodeInvalidSchema))
 	})
 
 	t.Run("non-canonical resource alias rejected in resources.json", func(t *testing.T) {
@@ -190,7 +190,7 @@ func TestPolicyBundleVerificationAndTamperRejection(t *testing.T) {
 				MaxQuantity:       5,
 			})
 			require.Error(t, err)
-			assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema))
+			assert.True(t, api.HasCode(err, protocol.ErrCodeInvalidSchema))
 		}
 	})
 }
@@ -239,7 +239,7 @@ func TestPolicyRejectsForbiddenBuiltinsAndWrongPackage(t *testing.T) {
 			resigned, digest := resignBundleManifest(t, depID, serviceDID, root, f)
 			_, err := VerifyAndLoadBundle(resigned, depID, serviceDID, root, digest)
 			require.Error(t, err)
-			assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema))
+			assert.True(t, api.HasCode(err, protocol.ErrCodeInvalidSchema))
 		})
 	}
 }
@@ -276,7 +276,7 @@ func TestPolicyDeterministicEvalAndFailClosed(t *testing.T) {
 		require.Error(t, err)
 		assert.False(t, dec.Allow)
 		assert.Equal(t, protocol.ErrCodePolicyDenied, dec.Code)
-		assert.True(t, protocol.HasCode(err, protocol.ErrCodePolicyDenied))
+		assert.True(t, api.HasCode(err, protocol.ErrCodePolicyDenied))
 	})
 
 	t.Run("canonical resource validation rejects aliases and action-resource mismatch", func(t *testing.T) {
@@ -287,7 +287,7 @@ func TestPolicyDeterministicEvalAndFailClosed(t *testing.T) {
 			require.Error(t, err)
 			assert.False(t, dec.Allow)
 			assert.Equal(t, protocol.ErrCodeInvalidSchema, dec.Code)
-			assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema))
+			assert.True(t, api.HasCode(err, protocol.ErrCodeInvalidSchema))
 		}
 
 		// Empty resource in SupplierFacts derives the canonical URI for the action.
@@ -305,7 +305,7 @@ func TestPolicyDeterministicEvalAndFailClosed(t *testing.T) {
 		require.Error(t, err)
 		assert.False(t, rawDec.Allow)
 		assert.Equal(t, protocol.ErrCodeInvalidSchema, rawDec.Code)
-		assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema))
+		assert.True(t, api.HasCode(err, protocol.ErrCodeInvalidSchema))
 	})
 
 	t.Run("deadline and amount bounds fail closed", func(t *testing.T) {
@@ -315,7 +315,7 @@ func TestPolicyDeterministicEvalAndFailClosed(t *testing.T) {
 		require.Error(t, err)
 		assert.False(t, dec.Allow)
 		assert.False(t, dec.Input.Constraints.BeforeDeadline)
-		assert.True(t, protocol.HasCode(err, protocol.ErrCodePolicyDenied))
+		assert.True(t, api.HasCode(err, protocol.ErrCodePolicyDenied))
 
 		orderFacts := testValidFacts(deadline)
 		orderFacts.Action = protocol.ActionOrderCreate
@@ -325,7 +325,7 @@ func TestPolicyDeterministicEvalAndFailClosed(t *testing.T) {
 		dec, err = bundle.EvaluateFacts(ctx, orderFacts)
 		require.Error(t, err)
 		assert.False(t, dec.Allow)
-		assert.True(t, protocol.HasCode(err, protocol.ErrCodePolicyDenied))
+		assert.True(t, api.HasCode(err, protocol.ErrCodePolicyDenied))
 	})
 
 	t.Run("undefined Rego result and strict builtin errors fail closed", func(t *testing.T) {
@@ -338,7 +338,7 @@ func TestPolicyDeterministicEvalAndFailClosed(t *testing.T) {
 		dec, err := undefBundle.EvaluateFacts(ctx, testValidFacts(deadline))
 		require.Error(t, err)
 		assert.False(t, dec.Allow)
-		assert.True(t, protocol.HasCode(err, protocol.ErrCodePolicyDenied))
+		assert.True(t, api.HasCode(err, protocol.ErrCodePolicyDenied))
 
 		builtinErrFiles := cloneFiles(files)
 		builtinErrFiles[fileRego] = []byte("package procurement\nimport rego.v1\ndefault allow := false\nallow if {\n\tto_number(\"not-a-number\") == 1\n}\n")
@@ -349,7 +349,7 @@ func TestPolicyDeterministicEvalAndFailClosed(t *testing.T) {
 		dec, err = builtinBundle.EvaluateFacts(ctx, testValidFacts(deadline))
 		require.Error(t, err)
 		assert.False(t, dec.Allow)
-		assert.True(t, protocol.HasCode(err, protocol.ErrCodePolicyDenied))
+		assert.True(t, api.HasCode(err, protocol.ErrCodePolicyDenied))
 	})
 }
 
@@ -408,14 +408,14 @@ func TestPolicyDualModeOrderCreateAndSupplierAcceptance(t *testing.T) {
 				dec, err = bundle.EvaluateFacts(ctx, elev)
 				require.Error(t, err)
 				assert.False(t, dec.Allow)
-				assert.True(t, protocol.HasCode(err, protocol.ErrCodePolicyDenied))
+				assert.True(t, api.HasCode(err, protocol.ErrCodePolicyDenied))
 
 				blocked := tc.facts
 				blocked.ContextRiskLevel = RiskBlocked
 				dec, err = bundle.EvaluateFacts(ctx, blocked)
 				require.Error(t, err)
 				assert.False(t, dec.Allow)
-				assert.True(t, protocol.HasCode(err, protocol.ErrCodePolicyDenied))
+				assert.True(t, api.HasCode(err, protocol.ErrCodePolicyDenied))
 			})
 		}
 	})
@@ -442,7 +442,7 @@ func TestPolicyDualModeOrderCreateAndSupplierAcceptance(t *testing.T) {
 				assert.False(t, dec.Allow)
 				assert.False(t, dec.Input.SupplierAcceptance)
 				assert.Equal(t, protocol.ErrCodeSupplierPolicyDenied, dec.Code)
-				assert.True(t, protocol.HasCode(err, protocol.ErrCodeSupplierPolicyDenied))
+				assert.True(t, api.HasCode(err, protocol.ErrCodeSupplierPolicyDenied))
 			})
 		}
 	})
@@ -471,7 +471,7 @@ func TestPolicyDualModeOrderCreateAndSupplierAcceptance(t *testing.T) {
 		assert.False(t, dec.Allow)
 		assert.False(t, dec.Input.SupplierAcceptance)
 		assert.Equal(t, protocol.ErrCodeSupplierPolicyDenied, dec.Code)
-		assert.True(t, protocol.HasCode(err, protocol.ErrCodeSupplierPolicyDenied))
+		assert.True(t, api.HasCode(err, protocol.ErrCodeSupplierPolicyDenied))
 
 		// RP mode still allowed under RP-only bundle.
 		dec, err = rpBundle.EvaluateFacts(ctx, rpOrder)
@@ -504,6 +504,6 @@ func TestPolicyDualModeOrderCreateAndSupplierAcceptance(t *testing.T) {
 		assert.False(t, dec.Allow)
 		assert.False(t, dec.Input.SupplierAcceptance)
 		assert.Equal(t, protocol.ErrCodeSupplierPolicyDenied, dec.Code)
-		assert.True(t, protocol.HasCode(err, protocol.ErrCodeSupplierPolicyDenied))
+		assert.True(t, api.HasCode(err, protocol.ErrCodeSupplierPolicyDenied))
 	})
 }

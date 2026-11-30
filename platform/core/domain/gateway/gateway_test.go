@@ -11,6 +11,7 @@ import (
 
 	"grad/platform/core/ledger"
 	"grad/protocol"
+	"grad/protocol/registry"
 )
 
 func TestNewServiceValidation(t *testing.T) {
@@ -96,7 +97,7 @@ func TestValidateExecuteSchemaCanonicalResourcesAndLegacyRejection(t *testing.T)
 		t.Run(tc.name, func(t *testing.T) {
 			err := validateExecuteSchema(basePkg(tc.action, tc.resource, tc.quoteID, tc.amount), depID, aud)
 			require.Error(t, err)
-			assert.Equal(t, protocol.ErrCodeInvalidSchema, protocol.CodeOf(err))
+			assert.Equal(t, protocol.ErrCodeInvalidSchema, registry.CodeOf(err))
 		})
 	}
 
@@ -105,20 +106,20 @@ func TestValidateExecuteSchemaCanonicalResourcesAndLegacyRejection(t *testing.T)
 	badKey.Request.IdempotencyKey = "bad key with spaces!"
 	err := validateExecuteSchema(badKey, depID, aud)
 	require.Error(t, err)
-	assert.Equal(t, protocol.ErrCodeInvalidSchema, protocol.CodeOf(err))
+	assert.Equal(t, protocol.ErrCodeInvalidSchema, registry.CodeOf(err))
 
 	// DeploymentID and Audience binding mismatches return BINDING_MISMATCH.
 	badDep := basePkg(protocol.ActionQuoteRead, protocol.ResourceQuotes, nil, 0)
 	badDep.Request.DeploymentID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 	err = validateExecuteSchema(badDep, depID, aud)
 	require.Error(t, err)
-	assert.Equal(t, protocol.ErrCodeBindingMismatch, protocol.CodeOf(err))
+	assert.Equal(t, protocol.ErrCodeBindingMismatch, registry.CodeOf(err))
 
 	badAud := basePkg(protocol.ActionQuoteRead, protocol.ResourceQuotes, nil, 0)
 	badAud.Request.Audience = "https://other.local"
 	err = validateExecuteSchema(badAud, depID, aud)
 	require.Error(t, err)
-	assert.Equal(t, protocol.ErrCodeBindingMismatch, protocol.CodeOf(err))
+	assert.Equal(t, protocol.ErrCodeBindingMismatch, registry.CodeOf(err))
 }
 
 func TestDecisionRecordMarshalJSONByStateSource(t *testing.T) {
@@ -161,15 +162,15 @@ func TestDecisionRecordMarshalJSONByStateSource(t *testing.T) {
 }
 
 func TestDecisionErrorUnwrapAndDecisionIDOf(t *testing.T) {
-	base := protocol.NewError(protocol.ErrCodePolicyDenied, "blocked by context risk")
+	base := registry.NewError(protocol.ErrCodePolicyDenied, "blocked by context risk")
 	assert.Nil(t, DecisionIDOf(base))
 
 	wrapped := &DecisionError{
 		DecisionID: "urn:grad:decision:deny-1",
 		Err:        base,
 	}
-	assert.Equal(t, protocol.ErrCodePolicyDenied, protocol.CodeOf(wrapped))
-	assert.True(t, protocol.HasCode(wrapped, protocol.ErrCodePolicyDenied))
+	assert.Equal(t, protocol.ErrCodePolicyDenied, registry.CodeOf(wrapped))
+	assert.True(t, registry.HasCode(wrapped, protocol.ErrCodePolicyDenied))
 	assert.True(t, errors.Is(wrapped, base))
 	assert.Contains(t, wrapped.Error(), "blocked by context risk")
 
@@ -190,7 +191,7 @@ func TestAuditorAndRecoveryAuthorizationBoundaries(t *testing.T) {
 	// Empty caller identity MUST be rejected.
 	_, err := s.authorizeAuditor(CallerIdentity{})
 	require.Error(t, err)
-	assert.Equal(t, protocol.ErrCodeAuditForbidden, protocol.CodeOf(err))
+	assert.Equal(t, protocol.ErrCodeAuditForbidden, registry.CodeOf(err))
 
 	// Wrong domain auditor rejected.
 	_, err = s.authorizeAuditor(CallerIdentity{
@@ -198,7 +199,7 @@ func TestAuditorAndRecoveryAuthorizationBoundaries(t *testing.T) {
 		DID:  "did:web:b.local:auditors:b1",
 	})
 	require.Error(t, err)
-	assert.Equal(t, protocol.ErrCodeAuditForbidden, protocol.CodeOf(err))
+	assert.Equal(t, protocol.ErrCodeAuditForbidden, registry.CodeOf(err))
 
 	// Unlisted C auditor rejected.
 	_, err = s.authorizeAuditor(CallerIdentity{
@@ -206,7 +207,7 @@ func TestAuditorAndRecoveryAuthorizationBoundaries(t *testing.T) {
 		DID:  "did:web:c.local:auditors:c2",
 	})
 	require.Error(t, err)
-	assert.Equal(t, protocol.ErrCodeAuditForbidden, protocol.CodeOf(err))
+	assert.Equal(t, protocol.ErrCodeAuditForbidden, registry.CodeOf(err))
 
 	// Valid C auditor accepted.
 	vid, err := s.authorizeAuditor(CallerIdentity{
@@ -222,7 +223,7 @@ func TestAuditorAndRecoveryAuthorizationBoundaries(t *testing.T) {
 		DID:  "did:web:a.local:services:recovery",
 	}, "did:web:b.local:b1")
 	require.Error(t, err)
-	assert.Equal(t, protocol.ErrCodeAuditForbidden, protocol.CodeOf(err))
+	assert.Equal(t, protocol.ErrCodeAuditForbidden, registry.CodeOf(err))
 
 	require.NoError(t, authorizeRecoveryCaller(CallerIdentity{
 		Role: "B_RECOVERY",

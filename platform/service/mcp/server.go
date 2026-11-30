@@ -12,6 +12,7 @@ import (
 
 	"grad/platform/core/domain/wallet"
 	"grad/protocol"
+	"grad/protocol/registry"
 )
 
 var (
@@ -56,7 +57,7 @@ func addWalletTool[In, Out any](
 		if !bound || err == nil {
 			return nil, out, err
 		}
-		code := protocol.CodeOf(err)
+		code := registry.CodeOf(err)
 		if code == "" {
 			code = protocol.ErrCodeInvalidSchema
 		}

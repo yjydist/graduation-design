@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -58,27 +57,38 @@ func (registry) Invoke(stub shim.ChaincodeStubInterface) *pb.Response {
 }
 
 func invoke(stub shim.ChaincodeStubInterface, method string, arg []byte) ([]byte, error) {
-	if stub.GetChannelID() != api.Channel || len(arg) > 65536 {
+	if stub.GetChannelID() != api.Channel {
 		return nil, api.Reject(api.ErrCodeInvalidStructure)
 	}
-	if method == "Read" {
-		value, err := stub.GetState(string(arg))
-		if err == nil && len(value) == 0 {
-			return nil, api.Reject(api.ErrCodeMissingDependency)
-		}
-		return value, err
+	if len(arg) > api.MaxJSONBytes {
+		return nil, api.Reject(api.ErrCodePayloadTooLarge)
 	}
+	// All methods including Read require an authenticated Fabric channel X.509 identity.
 	identity, err := cid.New(stub)
 	if err != nil {
 		return nil, api.Reject(api.ErrCodeUnauthorized)
 	}
 	msp, err := identity.GetMSPID()
-	if err != nil {
+	if err != nil || msp == "" {
 		return nil, api.Reject(api.ErrCodeUnauthorized)
 	}
 	cert, err := identity.GetX509Certificate()
 	if err != nil || cert == nil {
 		return nil, api.Reject(api.ErrCodeUnauthorized)
+	}
+	if method == "Read" {
+		key := string(arg)
+		if !api.IsPublicReadKey(key) {
+			return nil, api.Reject(api.ErrCodeInvalidStructure)
+		}
+		value, err := stub.GetState(key)
+		if err != nil {
+			return nil, api.Reject(api.ErrCodeStateUnavailable)
+		}
+		if len(value) == 0 {
+			return nil, api.Reject(api.ErrCodeMissingDependency)
+		}
+		return value, nil
 	}
 	ts, err := stub.GetTxTimestamp()
 	if err != nil || ts.CheckValid() != nil {
@@ -159,9 +169,14 @@ func invoke(stub shim.ChaincodeStubInterface, method string, arg []byte) ([]byte
 
 func dispatch[T any](arg []byte, f func(T) error) error {
 	var value T
-	d := json.NewDecoder(bytes.NewReader(arg))
-	d.DisallowUnknownFields()
-	if err := d.Decode(&value); err != nil || d.Decode(new(any)) != io.EOF {
+	err := api.DecodeStrictJSONWithOptions(arg, &value, api.StrictJSONOptions{
+		AllowOmittedFields: true,
+		AllowNullSlice:     true,
+	})
+	if err != nil {
+		if api.HasCode(err, api.ErrCodePayloadTooLarge) {
+			return api.Reject(api.ErrCodePayloadTooLarge)
+		}
 		return api.Reject(api.ErrCodeInvalidStructure)
 	}
 	return f(value)
@@ -171,26 +186,39 @@ func get[T any](stub shim.ChaincodeStubInterface, key string) (T, error) {
 	var value T
 	b, err := stub.GetState(key)
 	if err != nil {
-		return value, err
+		return value, api.Reject(api.ErrCodeStateUnavailable)
 	}
 	if b == nil {
 		return value, api.Reject(api.ErrCodeMissingDependency)
 	}
-	return value, json.Unmarshal(b, &value)
+	if err := json.Unmarshal(b, &value); err != nil {
+		return value, api.Reject(api.ErrCodeStateUnavailable)
+	}
+	return value, nil
 }
 
 func (tx transaction) put(key string, value any) error {
 	b, err := json.Marshal(value)
 	if err != nil {
-		return err
+		return api.Reject(api.ErrCodeInvalidStructure)
 	}
-	return tx.stub.PutState(key, b)
+	if err := tx.stub.PutState(key, b); err != nil {
+		return api.Reject(api.ErrCodeStateUnavailable)
+	}
+	return nil
+}
+
+func (tx transaction) del(key string) error {
+	if err := tx.stub.DelState(key); err != nil {
+		return api.Reject(api.ErrCodeStateUnavailable)
+	}
+	return nil
 }
 
 func (tx transaction) vacant(key string) error {
 	b, err := tx.stub.GetState(key)
 	if err != nil {
-		return err
+		return api.Reject(api.ErrCodeStateUnavailable)
 	}
 	if b != nil {
 		return api.Reject(api.ErrCodeIDAlreadyUsed)
@@ -204,27 +232,52 @@ func (tx transaction) current(i api.Interval) bool {
 	return i.Current(tx.at, api.PeerTimeWindow+api.ClockError)
 }
 
+// requireTrustRoot enforces that the transaction caller is the deployment's pinned T root
+// management identity, returning TRUST_MANAGEMENT_FORBIDDEN uniformly across all T-only methods.
+func (tx transaction) requireTrustRoot() error {
+	if tx.caller != tx.boot.Root.Management {
+		return api.Reject(api.ErrCodeTrustManagementForbidden)
+	}
+	return nil
+}
+
 func (tx transaction) bind(m api.Management, b binding) error {
 	if m == tx.boot.Initializer || m == tx.boot.Root.Management || m.String() == probeOne || m.String() == probeTwo {
 		return api.Reject(api.ErrCodeUnauthorized)
 	}
-	key := api.Key("binding", m.String())
+	key := api.Key(api.KeyKindBinding, m.String())
 	if err := tx.vacant(key); err != nil {
 		return err
 	}
 	return tx.put(key, b)
 }
 
-func (tx transaction) match(m api.Management, b binding) error {
+// matchesBinding reports whether tx.caller equals m and holds ledger binding b.
+// Missing or mismatched bindings return (false, nil); underlying ledger read/decode failures
+// return (false, STATE_UNAVAILABLE) so storage faults are never disguised as authorization denials.
+func (tx transaction) matchesBinding(m api.Management, b binding) (bool, error) {
 	if tx.caller != m {
-		return api.Reject(api.ErrCodeUnauthorized)
+		return false, nil
 	}
-	actual, err := get[binding](tx.stub, api.Key("binding", m.String()))
+	actual, err := get[binding](tx.stub, api.Key(api.KeyKindBinding, m.String()))
+	if err != nil {
+		if api.HasCode(err, api.ErrCodeMissingDependency) {
+			return false, nil
+		}
+		return false, err
+	}
+	return actual == b, nil
+}
+
+// requireBinding verifies that tx.caller holds (m, b), returning denyCode on authorization denial
+// while propagating storage errors unchanged.
+func (tx transaction) requireBinding(m api.Management, b binding, denyCode string) error {
+	ok, err := tx.matchesBinding(m, b)
 	if err != nil {
 		return err
 	}
-	if actual != b {
-		return api.Reject(api.ErrCodeUnauthorized)
+	if !ok {
+		return api.Reject(denyCode)
 	}
 	return nil
 }

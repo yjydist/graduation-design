@@ -1,4 +1,4 @@
-package ledger
+package fabric
 
 import (
 	"context"
@@ -10,6 +10,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"grad/platform/core/dao"
+	"grad/platform/core/ledger"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
@@ -29,9 +31,9 @@ type ProbeEvidence struct {
 	AdoptedMono  int64               `json:"adoptedMonoNs"`
 }
 
-// Lease converts ProbeEvidence into the backend-agnostic ProbeLease representation.
-func (p ProbeEvidence) Lease() ProbeLease {
-	return ProbeLease{
+// Lease converts ProbeEvidence into the backend-agnostic ledger.ProbeLease representation.
+func (p ProbeEvidence) Lease() ledger.ProbeLease {
+	return ledger.ProbeLease{
 		TxID:           p.TxID,
 		ProbeBlock:     p.ProbeBlock,
 		SentAt:         p.Sent,
@@ -108,7 +110,7 @@ func (v *Online) probeLoop(ctx context.Context, p *PeerClient) {
 func (v *Online) sendProbe(ctx context.Context, p *PeerClient) error {
 	c, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	proposal, _, err := p.Proposal("Probe", nil, nil)
+	proposal, _, err := p.proposal("Probe", nil, nil)
 	if err != nil {
 		return err
 	}
@@ -116,7 +118,7 @@ func (v *Online) sendProbe(ctx context.Context, p *PeerClient) error {
 	if err != nil {
 		return err
 	}
-	tx, _, err = p.SignTransaction(tx)
+	tx, _, err = p.signTransaction(tx)
 	if err != nil {
 		return err
 	}
@@ -155,7 +157,7 @@ func (v *Online) sendProbe(ctx context.Context, p *PeerClient) error {
 	return nil
 }
 
-func (v *Online) lease(ctx context.Context, tx pgx.Tx, h Point) (*ProbeEvidence, uint64, error) {
+func (v *Online) lease(ctx context.Context, tx dao.Tx, h Point) (*ProbeEvidence, uint64, error) {
 	v.mu.Lock()
 	epoch, ready, reason := v.epoch, v.ready, v.hardError
 	candidates := make(map[string]time.Time, len(v.attempts))
@@ -169,13 +171,13 @@ func (v *Online) lease(ctx context.Context, tx pgx.Tx, h Point) (*ProbeEvidence,
 	}
 	v.mu.Unlock()
 	if reason != nil {
-		return nil, epoch, errors.Join(ErrUnavailable, reason)
+		return nil, epoch, registry.WrapError(protocol.ErrCodeStateUnavailable, "online view unavailable", errors.Join(ledger.ErrUnavailable, reason))
 	}
 	// With a saved checkpoint, a new process still needs an original unexpired probe.
 	if !ready || len(ids) == 0 {
-		return nil, epoch, ErrStale
+		return nil, epoch, registry.WrapError(protocol.ErrCodeStateStale, "no applied original probe within its deadline", ledger.ErrStale)
 	}
-	_, m, _, err := v.Instance.Role(v.Role)
+	m, _, err := v.Instance.Role(v.Role)
 	if err != nil {
 		return nil, epoch, err
 	}
@@ -210,7 +212,7 @@ func (v *Online) lease(ctx context.Context, tx pgx.Tx, h Point) (*ProbeEvidence,
 		}
 	}
 	if best == nil {
-		return nil, epoch, ErrStale
+		return nil, epoch, registry.WrapError(protocol.ErrCodeStateStale, "no applied original probe within its deadline", ledger.ErrStale)
 	}
 	return best, epoch, nil
 }
@@ -219,17 +221,17 @@ func (v *Online) checkLease(p *ProbeEvidence, epoch uint64, now time.Time) error
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if !v.ready || v.epoch != epoch {
-		return errors.Join(ErrUnavailable, v.hardError)
+		return registry.WrapError(protocol.ErrCodeStateUnavailable, "online view interrupted", errors.Join(ledger.ErrUnavailable, v.hardError))
 	}
 	if p == nil || !now.Before(p.Deadline) {
-		return ErrStale
+		return registry.WrapError(protocol.ErrCodeStateStale, "original probe monotonic deadline reached", ledger.ErrStale)
 	}
 	p.Adopted, p.AdoptedMono = now, now.Sub(v.started).Nanoseconds()
 	return nil
 }
 
 // SetStaticProbe configures an explicit original probe lease for deterministic testing when Online runtime is nil.
-func (sp *StateProvider) SetStaticProbe(p *ProbeLease) {
+func (sp *StateProvider) SetStaticProbe(p *ledger.ProbeLease) {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	if p == nil {
@@ -254,7 +256,7 @@ func (sp *StateProvider) SetMonoClock(fn func() time.Time) {
 // IsProbeFresh enforces that an active original probe lease has not reached its monotonic clock deadline.
 // When original is supplied, the check strictly binds to that original probe's immutable deadline rather than
 // extending it with any newer probe observed by the runtime.
-func (sp *StateProvider) IsProbeFresh(original ...ProbeLease) (ProbeLease, error) {
+func (sp *StateProvider) IsProbeFresh(original ...ledger.ProbeLease) (ledger.ProbeLease, error) {
 	sp.mu.RLock()
 	clock := sp.monoClock
 	rt := sp.runtime
@@ -276,13 +278,13 @@ func (sp *StateProvider) IsProbeFresh(original ...ProbeLease) (ProbeLease, error
 		defer cancel()
 		view, err := sp.AssembleProtocolSnapshot(ctx, "", nowMono)
 		if err != nil {
-			return ProbeLease{}, err
+			return ledger.ProbeLease{}, err
 		}
 		l := view.Probe.Lease()
 		probe = &l
 	}
 	if probe == nil || probe.TxID == "" || !nowMono.Before(probe.Deadline) {
-		return ProbeLease{}, protocol.NewError(protocol.ErrCodeStateStale, "no unexpired original probe lease")
+		return ledger.ProbeLease{}, registry.WrapError(protocol.ErrCodeStateStale, "no unexpired original probe lease", ledger.ErrStale)
 	}
 
 	if rt != nil {
@@ -295,15 +297,14 @@ func (sp *StateProvider) IsProbeFresh(original ...ProbeLease) (ProbeLease, error
 			if hard != nil {
 				msg = hard.Error()
 			}
-			return ProbeLease{}, protocol.NewError(protocol.ErrCodeStateUnavailable, msg)
+			return ledger.ProbeLease{}, registry.WrapError(protocol.ErrCodeStateUnavailable, msg, errors.Join(ledger.ErrUnavailable, hard))
 		}
 		origDeadline := sent.Add(rt.TimeLimit)
 		if !exists || !sent.Equal(probe.SentAt) || !origDeadline.Equal(probe.Deadline) {
-			return ProbeLease{}, protocol.NewError(protocol.ErrCodeStateStale, "original probe is not from this runtime")
+			return ledger.ProbeLease{}, registry.WrapError(protocol.ErrCodeStateStale, "original probe is not from this runtime", ledger.ErrStale)
 		}
-		// Enforce monotonic deadline from the runtime's original sent time even if probe.Deadline lost its monotonic reading.
 		if !nowMono.Before(origDeadline) {
-			return ProbeLease{}, protocol.NewError(protocol.ErrCodeStateStale, "original probe monotonic deadline reached")
+			return ledger.ProbeLease{}, registry.WrapError(protocol.ErrCodeStateStale, "original probe monotonic deadline reached", ledger.ErrStale)
 		}
 	}
 	if staticP != nil || rt != nil {
@@ -311,5 +312,5 @@ func (sp *StateProvider) IsProbeFresh(original ...ProbeLease) (ProbeLease, error
 		checked.CheckedMonoNs = probe.SentMonoNs + nowMono.Sub(probe.SentAt).Nanoseconds()
 		return checked, nil
 	}
-	return ProbeLease{}, protocol.NewError(protocol.ErrCodeStateStale, "no active original probe lease")
+	return ledger.ProbeLease{}, registry.WrapError(protocol.ErrCodeStateStale, "no active original probe lease", ledger.ErrStale)
 }

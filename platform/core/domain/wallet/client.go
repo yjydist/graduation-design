@@ -20,120 +20,6 @@ const (
 	defaultHTTPTimeout    = 30 * time.Second
 )
 
-// ChallengeRequest models POST /v1/auth/challenges.
-type ChallengeRequest struct {
-	Actor       string `json:"actor"`
-	TaskID      string `json:"taskId"`
-	RequestHash string `json:"requestHash"`
-}
-
-// ChallengeResponse models 201 Created from POST /v1/auth/challenges.
-type ChallengeResponse struct {
-	ChallengeID string `json:"challengeId"`
-	Nonce       string `json:"nonce"`
-	Audience    string `json:"audience"`
-	IssuedAt    int64  `json:"issuedAt"`
-	ExpiresAt   int64  `json:"expiresAt"`
-}
-
-// QuotePayload is the immutable quote payload returned by quote.read.
-type QuotePayload struct {
-	QuoteID          string `json:"quoteId"`
-	TaskID           string `json:"taskId"`
-	Actor            string `json:"actor"`
-	SupplierID       string `json:"supplierId"`
-	ProductID        string `json:"productId"`
-	Quantity         int64  `json:"quantity"`
-	Currency         string `json:"currency"`
-	UnitPriceMinor   int64  `json:"unitPriceMinor"`
-	TotalAmountMinor int64  `json:"totalAmountMinor"`
-	IssuedAt         int64  `json:"issuedAt"`
-	ValidUntil       int64  `json:"validUntil"`
-}
-
-// OrderPayload is the immutable order payload returned by order.create.
-type OrderPayload struct {
-	OrderID          string `json:"orderId"`
-	QuoteID          string `json:"quoteId"`
-	TaskID           string `json:"taskId"`
-	Actor            string `json:"actor"`
-	SupplierID       string `json:"supplierId"`
-	ProductID        string `json:"productId"`
-	Quantity         int64  `json:"quantity"`
-	Currency         string `json:"currency"`
-	TotalAmountMinor int64  `json:"totalAmountMinor"`
-	IdempotencyKey   string `json:"idempotencyKey"`
-	Status           string `json:"status"`
-	CreatedAt        int64  `json:"createdAt"`
-}
-
-// ExecuteResponse models 200 OK from POST /v1/access/execute.
-type ExecuteResponse struct {
-	DecisionID string        `json:"decisionId"`
-	Code       string        `json:"code"`
-	Quote      *QuotePayload `json:"quote,omitempty"`
-	Order      *OrderPayload `json:"order,omitempty"`
-}
-
-// OrderOutcomeCaseRequest models POST /v1/internal/order-outcome-cases.
-type OrderOutcomeCaseRequest struct {
-	CaseID       string                 `json:"caseId"`
-	SendRevision int64                  `json:"sendRevision"`
-	DeploymentID string                 `json:"deploymentId"`
-	Request      protocol.AccessRequest `json:"request"`
-	RequestHash  string                 `json:"requestHash"`
-	ChallengeIDs []string               `json:"challengeIds"`
-}
-
-// OrderOutcomeCaseResponse models 202 Accepted from POST /v1/internal/order-outcome-cases.
-type OrderOutcomeCaseResponse struct {
-	CaseID         string   `json:"caseId"`
-	SendRevision   int64    `json:"sendRevision"`
-	DeploymentID   string   `json:"deploymentId"`
-	Actor          string   `json:"actor"`
-	TaskID         string   `json:"taskId"`
-	IdempotencyKey string   `json:"idempotencyKey"`
-	RequestHash    string   `json:"requestHash"`
-	ChallengeIDs   []string `json:"challengeIds"`
-	Status         string   `json:"status"`
-}
-
-// AuditOrderOutcomeRequest models POST /v1/audit/order-outcomes.
-type AuditOrderOutcomeRequest struct {
-	CaseID         string                  `json:"caseId,omitempty"`
-	DeploymentID   string                  `json:"deploymentId,omitempty"`
-	Request        *protocol.AccessRequest `json:"request,omitempty"`
-	Actor          string                  `json:"actor,omitempty"`
-	TaskID         string                  `json:"taskId,omitempty"`
-	IdempotencyKey string                  `json:"idempotencyKey,omitempty"`
-	RequestHash    string                  `json:"requestHash,omitempty"`
-	ChallengeIDs   []string                `json:"challengeIds,omitempty"`
-}
-
-// AuditOrderOutcomeResponse models 200 OK from POST /v1/audit/order-outcomes.
-type AuditOrderOutcomeResponse struct {
-	CaseID             string              `json:"caseId"`
-	CheckNo            int64               `json:"checkNo"`
-	SendRevision       int64               `json:"sendRevision"`
-	DeploymentID       string              `json:"deploymentId"`
-	Actor              string              `json:"actor"`
-	TaskID             string              `json:"taskId"`
-	IdempotencyKey     string              `json:"idempotencyKey"`
-	RequestHash        string              `json:"requestHash"`
-	Outcome            string              `json:"outcome"`
-	OrderID            *string             `json:"orderId"`
-	CreationDecisionID *string             `json:"creationDecisionId"`
-	DenialDecisionIDs  []string            `json:"denialDecisionIds,omitempty"`
-	HistoricalStatus   string              `json:"historicalStatus"`
-	HistoricalReason   string              `json:"historicalReason,omitempty"`
-	DecisionBlock      *int64              `json:"decisionBlock,omitempty"`
-	RevocationBlock    *int64              `json:"revocationBlock,omitempty"`
-	LockedChallengeIDs []string            `json:"lockedChallengeIds"`
-	VerifierID         string              `json:"verifierId,omitempty"`
-	AuditAt            int64               `json:"auditAt"`
-	Receipt            OrderOutcomeReceipt `json:"receipt"`
-}
-
 // GatewayError captures a structured non-2xx error envelope returned by gateway endpoints.
 type GatewayError struct {
 	StatusCode int
@@ -214,7 +100,7 @@ func (c *GatewayClient) HasReceiptClient() bool {
 }
 
 // CreateChallenge calls POST /v1/auth/challenges.
-func (c *GatewayClient) CreateChallenge(ctx context.Context, req ChallengeRequest) (*ChallengeResponse, int, *GatewayError, error) {
+func (c *GatewayClient) CreateChallenge(ctx context.Context, req protocol.ChallengeRequest) (*protocol.ChallengeResponse, int, *GatewayError, error) {
 	status, raw, err := c.doPublicJSON(ctx, http.MethodPost, "/v1/auth/challenges", req)
 	if err != nil {
 		return nil, 0, nil, fmt.Errorf("request challenge: %w", err)
@@ -222,7 +108,7 @@ func (c *GatewayClient) CreateChallenge(ctx context.Context, req ChallengeReques
 	if status != http.StatusCreated {
 		return nil, status, ParseGatewayError(status, raw), nil
 	}
-	var resp ChallengeResponse
+	var resp protocol.ChallengeResponse
 	if err := json.Unmarshal(raw, &resp); err != nil {
 		return nil, status, nil, fmt.Errorf("decode challenge response: %w", err)
 	}
@@ -230,7 +116,7 @@ func (c *GatewayClient) CreateChallenge(ctx context.Context, req ChallengeReques
 }
 
 // ExecuteAccess calls POST /v1/access/execute with a signed AccessEvidencePackage.
-func (c *GatewayClient) ExecuteAccess(ctx context.Context, pkg protocol.AccessEvidencePackage) (*ExecuteResponse, int, *GatewayError, error) {
+func (c *GatewayClient) ExecuteAccess(ctx context.Context, pkg protocol.AccessEvidencePackage) (*protocol.ExecuteResponse, int, *GatewayError, error) {
 	status, raw, err := c.doPublicJSON(ctx, http.MethodPost, "/v1/access/execute", pkg)
 	if err != nil {
 		return nil, 0, nil, fmt.Errorf("call /v1/access/execute: %w", err)
@@ -238,7 +124,7 @@ func (c *GatewayClient) ExecuteAccess(ctx context.Context, pkg protocol.AccessEv
 	if status != http.StatusOK {
 		return nil, status, ParseGatewayError(status, raw), nil
 	}
-	var resp ExecuteResponse
+	var resp protocol.ExecuteResponse
 	if err := json.Unmarshal(raw, &resp); err != nil {
 		return nil, status, nil, fmt.Errorf("decode execute response: %w", err)
 	}
@@ -246,7 +132,7 @@ func (c *GatewayClient) ExecuteAccess(ctx context.Context, pkg protocol.AccessEv
 }
 
 // RegisterOrderOutcomeCase calls POST /v1/internal/order-outcome-cases over the B_RECOVERY channel.
-func (c *GatewayClient) RegisterOrderOutcomeCase(ctx context.Context, req OrderOutcomeCaseRequest) (*OrderOutcomeCaseResponse, int, *GatewayError, error) {
+func (c *GatewayClient) RegisterOrderOutcomeCase(ctx context.Context, req protocol.OrderOutcomeCaseRequest) (*protocol.OrderOutcomeCaseResponse, int, *GatewayError, error) {
 	status, raw, err := c.doServiceJSON(ctx, c.recoveryClient, c.serviceBaseURL(), "/v1/internal/order-outcome-cases", req)
 	if err != nil {
 		return nil, 0, nil, err
@@ -254,7 +140,7 @@ func (c *GatewayClient) RegisterOrderOutcomeCase(ctx context.Context, req OrderO
 	if status != http.StatusAccepted {
 		return nil, status, ParseGatewayError(status, raw), nil
 	}
-	var resp OrderOutcomeCaseResponse
+	var resp protocol.OrderOutcomeCaseResponse
 	if err := json.Unmarshal(raw, &resp); err != nil {
 		return nil, status, nil, fmt.Errorf("decode order-outcome-case response: %w", err)
 	}
@@ -262,7 +148,7 @@ func (c *GatewayClient) RegisterOrderOutcomeCase(ctx context.Context, req OrderO
 }
 
 // AuditOrderOutcome calls POST /v1/audit/order-outcomes over the C_AUDITOR channel.
-func (c *GatewayClient) AuditOrderOutcome(ctx context.Context, req AuditOrderOutcomeRequest) (*AuditOrderOutcomeResponse, int, *GatewayError, error) {
+func (c *GatewayClient) AuditOrderOutcome(ctx context.Context, req protocol.AuditOrderOutcomeRequest) (*protocol.AuditOrderOutcomeResponse, int, *GatewayError, error) {
 	status, raw, err := c.doServiceJSON(ctx, c.auditClient, c.serviceBaseURL(), "/v1/audit/order-outcomes", req)
 	if err != nil {
 		return nil, 0, nil, err
@@ -270,7 +156,7 @@ func (c *GatewayClient) AuditOrderOutcome(ctx context.Context, req AuditOrderOut
 	if status != http.StatusOK {
 		return nil, status, ParseGatewayError(status, raw), nil
 	}
-	var resp AuditOrderOutcomeResponse
+	var resp protocol.AuditOrderOutcomeResponse
 	if err := json.Unmarshal(raw, &resp); err != nil {
 		return nil, status, nil, fmt.Errorf("decode audit order-outcome response: %w", err)
 	}
@@ -278,7 +164,7 @@ func (c *GatewayClient) AuditOrderOutcome(ctx context.Context, req AuditOrderOut
 }
 
 // DeliverOrderOutcomeReceipt calls POST /v1/internal/order-outcome-receipts over the C_AUDIT_SERVICE channel.
-func (c *GatewayClient) DeliverOrderOutcomeReceipt(ctx context.Context, receipt OrderOutcomeReceipt) (*OrderOutcomeReceiptResponse, int, *GatewayError, error) {
+func (c *GatewayClient) DeliverOrderOutcomeReceipt(ctx context.Context, receipt protocol.OrderOutcomeReceipt) (*protocol.OrderOutcomeReceiptResponse, int, *GatewayError, error) {
 	base := c.receiptBaseURL
 	if base == "" {
 		base = c.serviceBaseURL()
@@ -290,7 +176,7 @@ func (c *GatewayClient) DeliverOrderOutcomeReceipt(ctx context.Context, receipt 
 	if status != http.StatusOK {
 		return nil, status, ParseGatewayError(status, raw), nil
 	}
-	var resp OrderOutcomeReceiptResponse
+	var resp protocol.OrderOutcomeReceiptResponse
 	if err := json.Unmarshal(raw, &resp); err != nil {
 		return nil, status, nil, fmt.Errorf("decode order-outcome-receipt response: %w", err)
 	}

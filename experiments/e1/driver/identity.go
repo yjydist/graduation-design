@@ -9,7 +9,7 @@ import (
 	"time"
 
 	domgw "grad/platform/core/domain/gateway"
-	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/provision"
 	apigw "grad/platform/service/api/gateway"
 	"grad/protocol"
 	"grad/protocol/registry"
@@ -57,7 +57,7 @@ func (e *e1Trial) bootstrap() error {
 func (e *e1Trial) checkLinkedAccountIsolation() error {
 	mode := e.modes[0]
 	account := e.f.Identities["U-in-B"]
-	key, err := ledger.LoadECPrivateKeyPEM(e.inst.PrivatePath("app", "U-in-B.key.pem"))
+	key, err := provision.LoadECPrivateKeyPEM(e.inst.PrivatePath("app", "U-in-B.key.pem"))
 	if err != nil {
 		return err
 	}
@@ -159,7 +159,7 @@ func (e *e1Trial) trust() error {
 		ExpectedDigest: ia.DocumentDigest, ExpectedKeyID: ia.KeyID, ExpectedKeyVersion: ia.KeyVersion,
 		ExpectedPublicKeyHex: ia.PublicKey, RequiredPurpose: protocol.KeyPurposeAuthentication,
 	})
-	if !protocol.HasCode(purposeErr, protocol.ErrCodeDIDKeyPurposeInvalid) {
+	if !registry.HasCode(purposeErr, protocol.ErrCodeDIDKeyPurposeInvalid) {
 		return fmt.Errorf("assertion-only issuer key returned %v", purposeErr)
 	}
 	evidence["wrongKeyPurpose"] = fmt.Sprint(purposeErr)

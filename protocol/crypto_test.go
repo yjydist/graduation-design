@@ -14,6 +14,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"grad/protocol"
+
+	"grad/protocol/registry"
 )
 
 const vectorDIDDocJSON = `{
@@ -117,7 +119,7 @@ func TestKeysRejectInvalidPointsCurvesAndExtraFields(t *testing.T) {
 		t.Run("point_"+tc.name, func(t *testing.T) {
 			_, err := protocol.ParseAppPublicKey(tc.hex)
 			require.Error(t, err)
-			assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema), "got %v", err)
+			assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema), "got %v", err)
 		})
 	}
 
@@ -126,10 +128,10 @@ func TestKeysRejectInvalidPointsCurvesAndExtraFields(t *testing.T) {
 	require.NoError(t, err)
 	_, err = protocol.FormatAppPublicKey(&p384Key.PublicKey)
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema))
 	_, err = protocol.JWKFromPublicKey(&p384Key.PublicKey)
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema))
 
 	// Off-curve point (0, 1) inside JWK rejected.
 	offX := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
@@ -137,23 +139,23 @@ func TestKeysRejectInvalidPointsCurvesAndExtraFields(t *testing.T) {
 	badJWK := protocol.PublicKeyJWK{Kty: "EC", Crv: "P-256", X: offX, Y: offY}
 	_, err = protocol.PublicKeyFromJWK(badJWK)
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema))
 
 	// Extra field in DID document, verificationMethod, and publicKeyJwk (e.g., private "d").
 	extraDoc := strings.Replace(vectorDIDDocJSON, `"id":`, `"extra":"x","id":`, 1)
 	_, _, err = protocol.ParseDIDDocument([]byte(extraDoc))
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema))
 
 	extraJWK := strings.Replace(vectorDIDDocJSON, `"y":`, `"d":"AAAA","y":`, 1)
 	_, _, err = protocol.ParseDIDDocument([]byte(extraJWK))
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema))
 
 	extraVM := strings.Replace(vectorDIDDocJSON, `"type":`, `"extraVm":1,"type":`, 1)
 	_, _, err = protocol.ParseDIDDocument([]byte(extraVM))
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema))
 }
 
 func TestDIDDocumentPurposeSeparation(t *testing.T) {
@@ -168,7 +170,7 @@ func TestDIDDocumentPurposeSeparation(t *testing.T) {
 
 	_, err = docAuthOnly.ResolveKey("did:web:a.local:u#key-1", protocol.KeyPurposeAssertionMethod)
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeDIDKeyPurposeInvalid), "got %v", err)
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeDIDKeyPurposeInvalid), "got %v", err)
 
 	docAssertOnly, err := protocol.NewDIDDocument("did:web:a.local:u", "did:web:a.local:u#key-1", pub, protocol.KeyPurposeAssertionMethod)
 	require.NoError(t, err)
@@ -178,15 +180,34 @@ func TestDIDDocumentPurposeSeparation(t *testing.T) {
 
 	_, err = docAssertOnly.ResolveKey("did:web:a.local:u#key-1", protocol.KeyPurposeAuthentication)
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeDIDKeyPurposeInvalid), "got %v", err)
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeDIDKeyPurposeInvalid), "got %v", err)
 
 	_, err = docAssertOnly.ResolveKey("did:web:other.local:u#key-1", protocol.KeyPurposeAssertionMethod)
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeDIDDocumentMismatch), "got %v", err)
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeDIDDocumentMismatch), "got %v", err)
 
 	_, err = docAssertOnly.ResolveKey("did:web:a.local:u#key-1", "keyAgreement")
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema), "got %v", err)
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema), "got %v", err)
+
+	// Dangling authentication / assertionMethod references and duplicate references must fail Validate().
+	danglingAuth := *docAuthOnly
+	danglingAuth.Authentication = []string{"did:web:a.local:u#key-1", "did:web:a.local:u#missing"}
+	err = danglingAuth.Validate()
+	require.Error(t, err)
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema), "got %v", err)
+
+	danglingAssert := *docAssertOnly
+	danglingAssert.AssertionMethod = []string{"did:web:a.local:u#missing"}
+	err = danglingAssert.Validate()
+	require.Error(t, err)
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema), "got %v", err)
+
+	dupAuth := *docAuthOnly
+	dupAuth.Authentication = []string{"did:web:a.local:u#key-1", "did:web:a.local:u#key-1"}
+	err = dupAuth.Validate()
+	require.Error(t, err)
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema), "got %v", err)
 }
 
 func TestNonceAndStrictBase64URLValidation(t *testing.T) {
@@ -235,7 +256,7 @@ func TestNonceAndStrictBase64URLValidation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			err := protocol.ValidateNonce(tc.nonce)
 			require.Error(t, err)
-			assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema), "got %v", err)
+			assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema), "got %v", err)
 		})
 	}
 
@@ -289,7 +310,7 @@ func TestCompactAndDetachedES256JWS(t *testing.T) {
 			// Wrong verification key fails with SIGNATURE_INVALID.
 			err = parsed.Verify(&otherPriv.PublicKey)
 			require.Error(t, err)
-			assert.True(t, protocol.HasCode(err, protocol.ErrCodeSignatureInvalid), "got %v", err)
+			assert.True(t, registry.HasCode(err, protocol.ErrCodeSignatureInvalid), "got %v", err)
 		})
 	}
 
@@ -305,56 +326,56 @@ func TestCompactAndDetachedES256JWS(t *testing.T) {
 	require.NoError(t, err)
 	err = parsedTampered.Verify(&priv.PublicKey)
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeSignatureInvalid), "got %v", err)
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeSignatureInvalid), "got %v", err)
 
 	// Wrong expectedTyp fails with INVALID_SCHEMA.
 	_, err = protocol.ParseCompactJWS(tok, protocol.TypeKBJWT)
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema), "got %v", err)
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema), "got %v", err)
 
 	// Disallowed alg ("none", "HS256") fails with SIGNATURE_INVALID.
 	for _, alg := range []string{"none", "HS256", "RS256"} {
 		badHdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"` + alg + `","kid":"` + kid + `","typ":"` + protocol.TypeGrantJWS + `"}`))
 		_, err = protocol.ParseCompactJWS(badHdr+"."+parts[1]+"."+parts[2], protocol.TypeGrantJWS)
 		require.Error(t, err)
-		assert.True(t, protocol.HasCode(err, protocol.ErrCodeSignatureInvalid), "alg=%s got %v", alg, err)
+		assert.True(t, registry.HasCode(err, protocol.ErrCodeSignatureInvalid), "alg=%s got %v", alg, err)
 	}
 
 	// Extra header field (e.g. embedded jwk) or duplicate header key rejected with INVALID_SCHEMA.
 	extraHdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"ES256","kid":"` + kid + `","typ":"` + protocol.TypeGrantJWS + `","extra":"x"}`))
 	_, err = protocol.ParseCompactJWS(extraHdr+"."+parts[1]+"."+parts[2], protocol.TypeGrantJWS)
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema))
 
 	dupHdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"ES256","alg":"ES256","kid":"` + kid + `","typ":"` + protocol.TypeGrantJWS + `"}`))
 	_, err = protocol.ParseCompactJWS(dupHdr+"."+parts[1]+"."+parts[2], protocol.TypeGrantJWS)
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema))
 
 	// Malformed segment count, non-ASCII, padded base64url, and oversized token.
 	_, err = protocol.ParseCompactJWS("a.b", protocol.TypeGrantJWS)
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema))
 
 	_, err = protocol.ParseCompactJWS(parts[0]+"=."+parts[1]+"."+parts[2], protocol.TypeGrantJWS)
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema))
 
 	_, err = protocol.ParseCompactJWS(parts[0]+"."+parts[1]+"=."+parts[2], protocol.TypeGrantJWS)
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema))
 
 	_, err = protocol.ParseCompactJWS(parts[0]+"."+parts[1]+"."+parts[2]+"=", protocol.TypeGrantJWS)
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeSignatureInvalid))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeSignatureInvalid))
 
 	_, err = protocol.ParseCompactJWS(parts[0]+"."+parts[1]+"."+parts[2]+"\u00e9", protocol.TypeGrantJWS)
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema))
 
 	_, err = protocol.ParseCompactJWS(strings.Repeat("a", protocol.MaxJSONBytes+1), protocol.TypeGrantJWS)
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodePayloadTooLarge))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodePayloadTooLarge))
 
 	// Detached JWS sign and verify.
 	protB64, sigB64, err := protocol.SignDetachedJWS(priv, protocol.TypeManagementProofJWS, kid, rawPayload)
@@ -364,10 +385,10 @@ func TestCompactAndDetachedES256JWS(t *testing.T) {
 	// Detached JWS with wrong kid -> DID_DOCUMENT_MISMATCH.
 	err = protocol.VerifyDetachedJWS(protB64, rawPayload, sigB64, &priv.PublicKey, protocol.TypeManagementProofJWS, "did:web:a.local:subjects:u#key-2")
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeDIDDocumentMismatch), "got %v", err)
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeDIDDocumentMismatch), "got %v", err)
 
 	// Detached JWS with tampered payload -> SIGNATURE_INVALID.
 	err = protocol.VerifyDetachedJWS(protB64, []byte(`{"tampered":true}`), sigB64, &priv.PublicKey, protocol.TypeManagementProofJWS, kid)
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeSignatureInvalid), "got %v", err)
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeSignatureInvalid), "got %v", err)
 }

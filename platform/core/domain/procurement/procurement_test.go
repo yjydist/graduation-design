@@ -124,7 +124,7 @@ func TestDraftValidateAndTaskSpec(t *testing.T) {
 			tc.mutate(&d)
 			err := d.Validate(delegate, now)
 			require.Error(t, err)
-			require.Equal(t, preg.ErrCodeInvalidSchema, protocol.CodeOf(err))
+			require.Equal(t, preg.ErrCodeInvalidSchema, preg.CodeOf(err))
 		})
 	}
 }

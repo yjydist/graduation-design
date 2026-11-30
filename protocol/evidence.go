@@ -1,11 +1,11 @@
 package protocol
 
 import (
+	"container/list"
 	"context"
 	"crypto/ecdsa"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -17,6 +17,9 @@ import (
 	"grad/protocol/registry"
 )
 
+// DefaultMaxSignatureCacheEntries is the default bounded LRU capacity for SignatureCache.
+const DefaultMaxSignatureCacheEntries = 4096
+
 // SignatureCacheKey uniquely indexes a statically verified JWS signature under B1 mode:
 // (SHA256(rawMaterialBytes), alg, appKeyId, appKeyVersion).
 type SignatureCacheKey struct {
@@ -26,19 +29,60 @@ type SignatureCacheKey struct {
 	KeyVersion     uint64 `json:"keyVersion"`
 }
 
-// SignatureCache provides concurrency-safe caching of static ECDSA JWS verifications.
-// Dynamic state (Identity.Status, Identity.KeyVersion, Domain.Status, Domain.Certification,
-// ClaimNames scope, Grant.Status, Task.Status, KB-JWT bindings) is NEVER cached or skipped.
-type SignatureCache struct {
-	mu      sync.RWMutex
-	entries map[SignatureCacheKey]string
-	hits    atomic.Int64
-	misses  atomic.Int64
+type sigCacheEntry struct {
+	key    SignatureCacheKey
+	pubHex string
 }
 
-// NewSignatureCache constructs a concurrency-safe B1 static JWS signature cache.
+// SignatureCache provides concurrency-safe, capacity-bounded LRU caching of static ECDSA JWS
+// verifications. Dynamic state (Identity.Status, Identity.KeyVersion, Domain.Status,
+// Domain.Certification, ClaimNames scope, Grant.Status, Task.Status, KB-JWT bindings)
+// is NEVER cached or skipped.
+type SignatureCache struct {
+	mu         sync.Mutex
+	maxEntries int
+	entries    map[SignatureCacheKey]*list.Element
+	order      *list.List
+	hits       atomic.Int64
+	misses     atomic.Int64
+}
+
+// NewSignatureCache constructs a concurrency-safe B1 static JWS signature cache with
+// DefaultMaxSignatureCacheEntries capacity.
 func NewSignatureCache() *SignatureCache {
-	return &SignatureCache{entries: make(map[SignatureCacheKey]string)}
+	return NewSignatureCacheWithCapacity(DefaultMaxSignatureCacheEntries)
+}
+
+// NewSignatureCacheWithCapacity constructs a bounded LRU B1 static JWS signature cache.
+// Non-positive maxEntries falls back to DefaultMaxSignatureCacheEntries.
+func NewSignatureCacheWithCapacity(maxEntries int) *SignatureCache {
+	if maxEntries <= 0 {
+		maxEntries = DefaultMaxSignatureCacheEntries
+	}
+	return &SignatureCache{
+		maxEntries: maxEntries,
+		entries:    make(map[SignatureCacheKey]*list.Element, min(maxEntries, 256)),
+		order:      list.New(),
+	}
+}
+
+// Len returns the current number of cached signature entries.
+func (c *SignatureCache) Len() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	n := len(c.entries)
+	c.mu.Unlock()
+	return n
+}
+
+// Capacity returns the maximum number of entries retained before LRU eviction.
+func (c *SignatureCache) Capacity() int {
+	if c == nil {
+		return 0
+	}
+	return c.maxEntries
 }
 
 // Hits returns the number of cache lookups that avoided static ECDSA signature math.
@@ -70,9 +114,14 @@ func (c *SignatureCache) lookup(key SignatureCacheKey) (string, bool) {
 	if c == nil {
 		return "", false
 	}
-	c.mu.RLock()
-	pubHex, ok := c.entries[key]
-	c.mu.RUnlock()
+	c.mu.Lock()
+	elem, ok := c.entries[key]
+	var pubHex string
+	if ok {
+		c.order.MoveToFront(elem)
+		pubHex = elem.Value.(*sigCacheEntry).pubHex
+	}
+	c.mu.Unlock()
 	if ok {
 		c.hits.Add(1)
 	}
@@ -88,7 +137,21 @@ func (c *SignatureCache) verifyJWS(key SignatureCacheKey, parsed *ParsedJWS, pub
 	}
 	if c != nil && pubHex != "" {
 		c.mu.Lock()
-		c.entries[key] = pubHex
+		if elem, ok := c.entries[key]; ok {
+			elem.Value.(*sigCacheEntry).pubHex = pubHex
+			c.order.MoveToFront(elem)
+		} else {
+			elem := c.order.PushFront(&sigCacheEntry{key: key, pubHex: pubHex})
+			c.entries[key] = elem
+			for c.order.Len() > c.maxEntries {
+				oldest := c.order.Back()
+				if oldest == nil {
+					break
+				}
+				c.order.Remove(oldest)
+				delete(c.entries, oldest.Value.(*sigCacheEntry).key)
+			}
+		}
 		c.mu.Unlock()
 	}
 	return nil
@@ -159,6 +222,7 @@ type SnapshotView struct {
 	ClockError          time.Duration
 	ExactIntervalBounds bool
 	DeploymentID        string
+	ResourceOwner       string
 	Root                registry.RootRecord
 	Domains             map[string]registry.Domain
 	Certifications      map[string]registry.Certification
@@ -246,29 +310,54 @@ func ParseAccessEvidencePackage(raw []byte) (*AccessEvidencePackage, error) {
 // requestHash, chainHash, evidenceHash, and sd_hash.
 func (p *AccessEvidencePackage) ComputeBindings(allowZeroDeploymentID bool) (*PackageBindings, error) {
 	if p == nil {
-		return nil, NewError(ErrCodeInvalidSchema, "nil AccessEvidencePackage")
+		return nil, registry.NewError(ErrCodeInvalidSchema, "nil AccessEvidencePackage")
 	}
-	if p.ChallengeID == "" || p.LeafPresentation == "" || len(p.Grants) == 0 || len(p.TrustPaths) == 0 {
-		return nil, NewError(ErrCodeInvalidSchema, "AccessEvidencePackage requires non-empty challengeId, leafPresentation, grants, and trustPaths")
+	if p.LeafPresentation == "" {
+		return nil, registry.NewError(ErrCodeInvalidSchema, "AccessEvidencePackage requires non-empty challengeId, leafPresentation, grants, and trustPaths")
 	}
 	lastTilde := strings.LastIndexByte(p.LeafPresentation, '~')
 	if lastTilde <= 0 || lastTilde == len(p.LeafPresentation)-1 {
-		return nil, NewError(ErrCodeInvalidSchema, "leafPresentation must contain '~' separator and non-empty KB-JWT")
+		return nil, registry.NewError(ErrCodeInvalidSchema, "leafPresentation must contain '~' separator and non-empty KB-JWT")
 	}
 	leafPrefix := p.LeafPresentation[:lastTilde+1]
-	reqHash, err := p.Request.Hash(allowZeroDeploymentID)
+	return computePackageBindings(
+		&p.Request,
+		&p.TaskSpec,
+		p.ChallengeID,
+		leafPrefix,
+		p.Grants,
+		p.AncestorCredentials,
+		p.TrustPaths,
+		allowZeroDeploymentID,
+	)
+}
+
+func computePackageBindings(
+	req *AccessRequest,
+	spec *TaskSpec,
+	challengeID string,
+	leafPrefix string,
+	grants []string,
+	ancestors []AncestorCredential,
+	trustPaths []TrustPathEntry,
+	allowZeroDeploymentID bool,
+) (*PackageBindings, error) {
+	if challengeID == "" || leafPrefix == "" || !strings.HasSuffix(leafPrefix, "~") || len(grants) == 0 || len(trustPaths) == 0 {
+		return nil, registry.NewError(ErrCodeInvalidSchema, "AccessEvidencePackage requires non-empty challengeId, leafPresentation, grants, and trustPaths")
+	}
+	reqHash, err := req.Hash(allowZeroDeploymentID)
 	if err != nil {
 		return nil, err
 	}
-	taskDigest, err := p.TaskSpec.Digest()
+	taskDigest, err := spec.Digest()
 	if err != nil {
 		return nil, err
 	}
 
-	grantDigests := make([]string, len(p.Grants))
-	for i, g := range p.Grants {
+	grantDigests := make([]string, len(grants))
+	for i, g := range grants {
 		if g == "" {
-			return nil, NewError(ErrCodeInvalidSchema, fmt.Sprintf("grants[%d] empty", i))
+			return nil, registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("grants[%d] empty", i))
 		}
 		grantDigests[i] = DigestBytes([]byte(g))
 	}
@@ -277,13 +366,13 @@ func (p *AccessEvidencePackage) ComputeBindings(allowZeroDeploymentID bool) (*Pa
 		return nil, err
 	}
 
-	ancEntries := make([]evidenceAncEntry, len(p.AncestorCredentials))
-	for i, anc := range p.AncestorCredentials {
+	ancEntries := make([]evidenceAncEntry, len(ancestors))
+	for i, anc := range ancestors {
 		if anc.CredentialID == "" || !strings.HasSuffix(anc.Presentation, "~") {
-			return nil, NewError(ErrCodeInvalidSchema, fmt.Sprintf("ancestorCredentials[%d] invalid or missing trailing '~'", i))
+			return nil, registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("ancestorCredentials[%d] invalid or missing trailing '~'", i))
 		}
-		if i > 0 && CompareUTF16(p.AncestorCredentials[i-1].CredentialID, anc.CredentialID) >= 0 {
-			return nil, NewError(ErrCodeInvalidSchema, "ancestorCredentials must be sorted ascending without duplicates")
+		if i > 0 && CompareUTF16(ancestors[i-1].CredentialID, anc.CredentialID) >= 0 {
+			return nil, registry.NewError(ErrCodeInvalidSchema, "ancestorCredentials must be sorted ascending without duplicates")
 		}
 		ancEntries[i] = evidenceAncEntry{
 			CredentialID: anc.CredentialID,
@@ -291,13 +380,13 @@ func (p *AccessEvidencePackage) ComputeBindings(allowZeroDeploymentID bool) (*Pa
 		}
 	}
 
-	pathEntries := make([]evidenceTrustPathEntry, len(p.TrustPaths))
-	for i, tp := range p.TrustPaths {
+	pathEntries := make([]evidenceTrustPathEntry, len(trustPaths))
+	for i, tp := range trustPaths {
 		if tp.Issuer == "" || tp.DomainCertification == "" {
-			return nil, NewError(ErrCodeInvalidSchema, fmt.Sprintf("trustPaths[%d] empty issuer or domainCertification", i))
+			return nil, registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("trustPaths[%d] empty issuer or domainCertification", i))
 		}
-		if i > 0 && CompareUTF16(p.TrustPaths[i-1].Issuer, tp.Issuer) >= 0 {
-			return nil, NewError(ErrCodeInvalidSchema, "trustPaths must be sorted ascending by issuer without duplicates")
+		if i > 0 && CompareUTF16(trustPaths[i-1].Issuer, tp.Issuer) >= 0 {
+			return nil, registry.NewError(ErrCodeInvalidSchema, "trustPaths must be sorted ascending by issuer without duplicates")
 		}
 		pathEntries[i] = evidenceTrustPathEntry{
 			Issuer:              tp.Issuer,
@@ -327,9 +416,9 @@ func (p *AccessEvidencePackage) ComputeBindings(allowZeroDeploymentID bool) (*Pa
 	}, nil
 }
 
-// AssembleAccessEvidencePackage computes the package bindings for leafPrefix (ending with '~'),
-// sorts ancestorCredentials and trustPaths if unsorted, signs a KB-JWT with holderPriv/holderAuthKeyID,
-// and writes the resulting `leafPrefix + kbJwt` into pkg.LeafPresentation.
+// AssembleAccessEvidencePackage computes package bindings for leafPrefix (ending with '~'),
+// signs a KB-JWT with holderPriv/holderAuthKeyID, and only upon full success writes sorted
+// slices, challengeId, and `leafPrefix + kbJwt` into pkg. Any failure leaves pkg unmodified.
 func AssembleAccessEvidencePackage(
 	pkg *AccessEvidencePackage,
 	leafPrefix string,
@@ -340,27 +429,37 @@ func AssembleAccessEvidencePackage(
 	allowZeroDeploymentID bool,
 ) (*PackageBindings, string, error) {
 	if pkg == nil {
-		return nil, "", NewError(ErrCodeInvalidSchema, "nil AccessEvidencePackage")
+		return nil, "", registry.NewError(ErrCodeInvalidSchema, "nil AccessEvidencePackage")
 	}
 	if !strings.HasSuffix(leafPrefix, "~") {
-		return nil, "", NewError(ErrCodeInvalidSchema, "leafPrefix must end with '~'")
+		return nil, "", registry.NewError(ErrCodeInvalidSchema, "leafPrefix must end with '~'")
 	}
 	if err := ValidateNonce(challenge.Nonce); err != nil {
 		return nil, "", err
 	}
 	if challenge.ChallengeID == "" {
-		return nil, "", NewError(ErrCodeInvalidSchema, "challengeId required")
+		return nil, "", registry.NewError(ErrCodeInvalidSchema, "challengeId required")
 	}
-	slices.SortFunc(pkg.AncestorCredentials, func(a, b AncestorCredential) int {
+
+	sortedAncestors := slices.Clone(pkg.AncestorCredentials)
+	slices.SortFunc(sortedAncestors, func(a, b AncestorCredential) int {
 		return CompareUTF16(a.CredentialID, b.CredentialID)
 	})
-	slices.SortFunc(pkg.TrustPaths, func(a, b TrustPathEntry) int {
+	sortedTrustPaths := slices.Clone(pkg.TrustPaths)
+	slices.SortFunc(sortedTrustPaths, func(a, b TrustPathEntry) int {
 		return CompareUTF16(a.Issuer, b.Issuer)
 	})
 
-	pkg.ChallengeID = challenge.ChallengeID
-	pkg.LeafPresentation = leafPrefix + "pending-kb"
-	bindings, err := pkg.ComputeBindings(allowZeroDeploymentID)
+	bindings, err := computePackageBindings(
+		&pkg.Request,
+		&pkg.TaskSpec,
+		challenge.ChallengeID,
+		leafPrefix,
+		pkg.Grants,
+		sortedAncestors,
+		sortedTrustPaths,
+		allowZeroDeploymentID,
+	)
 	if err != nil {
 		return nil, "", err
 	}
@@ -389,20 +488,53 @@ func AssembleAccessEvidencePackage(
 	if err != nil {
 		return nil, "", err
 	}
+
+	// Commit mutations atomically only after all validation and cryptographic signing succeeded.
+	pkg.AncestorCredentials = sortedAncestors
+	pkg.TrustPaths = sortedTrustPaths
+	pkg.ChallengeID = challenge.ChallengeID
 	pkg.LeafPresentation = leafPrefix + kbJWT
 	return bindings, kbJWT, nil
 }
 
 // VerifyAccessEvidencePackage verifies pkg end-to-end against an immutable fixed-height Ledger SnapshotView,
-// pinned Test-CA DIDWebResolver (with pre-seeded T root), and active ChallengeContext.
+// DIDResolver (with pre-seeded T root), and active ChallengeContext.
 func VerifyAccessEvidencePackage(
 	ctx context.Context,
 	pkg *AccessEvidencePackage,
 	snap *SnapshotView,
-	dids *DIDWebResolver,
+	dids DIDResolver,
 	challenge ChallengeContext,
 ) (*VerifiedEvidenceResult, error) {
 	return VerifyAccessEvidencePackageWithCache(ctx, pkg, snap, dids, challenge, nil)
+}
+
+type evidenceVerifySession struct {
+	ctx            context.Context
+	pkg            *AccessEvidencePackage
+	snap           *SnapshotView
+	dids           DIDResolver
+	challenge      ChallengeContext
+	cache          *SignatureCache
+	now            time.Time
+	margin         time.Duration
+	intervalMargin time.Duration
+
+	documents         map[string]json.RawMessage
+	bindings          *PackageBindings
+	rootPub           *ecdsa.PublicKey
+	task              registry.Task
+	taskDigest        string
+	parsedGrants      []*ParsedGrant
+	minMaxAmountMinor int64
+	leafVerCred       *VerifiedIdentityCredential
+	leafHolderID      *registry.Identity
+	ancestorVerCreds  map[string]*VerifiedIdentityCredential
+	credByID          map[string]*VerifiedIdentityCredential
+	credIssuerMap     map[string]*registry.Identity
+	credHolderMap     map[string]*registry.Identity
+	trustByIssuer     map[string]*DomainAuthorityCredential
+	kbClaims          KBJWTClaims
 }
 
 // VerifyAccessEvidencePackageWithCache verifies pkg end-to-end against an immutable fixed-height Ledger SnapshotView,
@@ -411,21 +543,21 @@ func VerifyAccessEvidencePackageWithCache(
 	ctx context.Context,
 	pkg *AccessEvidencePackage,
 	snap *SnapshotView,
-	dids *DIDWebResolver,
+	dids DIDResolver,
 	challenge ChallengeContext,
 	cache *SignatureCache,
 ) (*VerifiedEvidenceResult, error) {
 	if pkg == nil || snap == nil || dids == nil {
-		return nil, NewError(ErrCodeInvalidSchema, "package, snapshot, and DID resolver are required")
+		return nil, registry.NewError(ErrCodeInvalidSchema, "package, snapshot, and DID resolver are required")
 	}
 	if !IsHexDigest(snap.DeploymentID, false) {
-		return nil, NewError(ErrCodeInvalidSchema, "snapshot deploymentId must be non-zero 64-hex")
+		return nil, registry.NewError(ErrCodeInvalidSchema, "snapshot deploymentId must be non-zero 64-hex")
 	}
 	if err := ValidateNonce(challenge.Nonce); err != nil {
 		return nil, err
 	}
 	if challenge.ChallengeID == "" || pkg.ChallengeID != challenge.ChallengeID {
-		return nil, NewError(ErrCodeChallengeMismatch, fmt.Sprintf("package challengeId %q != %q", pkg.ChallengeID, challenge.ChallengeID))
+		return nil, registry.NewError(ErrCodeChallengeMismatch, fmt.Sprintf("package challengeId %q != %q", pkg.ChallengeID, challenge.ChallengeID))
 	}
 
 	margin := snap.ClockError
@@ -441,99 +573,152 @@ func VerifyAccessEvidencePackageWithCache(
 		now = time.Now().UTC()
 	}
 
-	// 1. Recompute cryptographic package bindings & validate request/taskSpec structural constraints.
-	bindings, err := pkg.ComputeBindings(false)
-	if err != nil {
-		return nil, err
-	}
-	if pkg.Request.DeploymentID != snap.DeploymentID {
-		return nil, NewError(ErrCodeBindingMismatch, fmt.Sprintf("request deploymentId %q != snapshot %q", pkg.Request.DeploymentID, snap.DeploymentID))
+	sess := &evidenceVerifySession{
+		ctx:            ctx,
+		pkg:            pkg,
+		snap:           snap,
+		dids:           dids,
+		challenge:      challenge,
+		cache:          cache,
+		now:            now,
+		margin:         margin,
+		intervalMargin: intervalMargin,
+		documents:      make(map[string]json.RawMessage),
 	}
 
-	// 2. Verify preseeded T root DID document and public key offline.
-	rootDoc, rootPub, err := dids.ResolvePreseededKey(snap.Root.DID, snap.Root.KeyID, snap.Root.KeyVersion, KeyPurposeAssertionMethod, snap.Root.PublicKey)
-	if err != nil {
+	if err := sess.verifyRequestAndChallengeBinding(); err != nil {
 		return nil, err
 	}
-	documents := map[string]json.RawMessage{}
-	documents[snap.Root.DID], _ = json.Marshal(rootDoc)
+	if err := sess.verifyGrantChainAndRoot(); err != nil {
+		return nil, err
+	}
+	if err := sess.verifyCredentialAndDisclosures(); err != nil {
+		return nil, err
+	}
+	if err := sess.verifyTrustPaths(); err != nil {
+		return nil, err
+	}
+	if err := sess.verifyKBJWTBinding(); err != nil {
+		return nil, err
+	}
 
-	// 3. Verify Task anchor and containment of Request within TaskSpec.
-	task, ok := snap.Tasks[pkg.Request.TaskID]
+	rootAuthorityRole := ""
+	if rc := sess.credByID[sess.parsedGrants[0].Claims.IssuerCredentialID]; rc != nil {
+		rootAuthorityRole = rc.Role
+	}
+
+	return &VerifiedEvidenceResult{
+		DIDDocuments:      sess.documents,
+		Bindings:          *sess.bindings,
+		LeafCredential:    sess.leafVerCred,
+		AncestorCreds:     sess.ancestorVerCreds,
+		Grants:            sess.parsedGrants,
+		TrustPathCerts:    sess.trustByIssuer,
+		KBClaims:          sess.kbClaims,
+		TaskSpecDigest:    sess.taskDigest,
+		MinMaxAmountMinor: sess.minMaxAmountMinor,
+		RootAuthorityRole: rootAuthorityRole,
+	}, nil
+}
+
+// Stage 1: Recompute package bindings, verify offline T root, and check Task/TaskSpec containment.
+func (v *evidenceVerifySession) verifyRequestAndChallengeBinding() error {
+	bindings, err := v.pkg.ComputeBindings(false)
+	if err != nil {
+		return err
+	}
+	if v.pkg.Request.DeploymentID != v.snap.DeploymentID {
+		return registry.NewError(ErrCodeBindingMismatch, fmt.Sprintf("request deploymentId %q != snapshot %q", v.pkg.Request.DeploymentID, v.snap.DeploymentID))
+	}
+	v.bindings = bindings
+
+	rootDoc, rootPub, err := v.dids.ResolvePreseededKey(v.snap.Root.DID, v.snap.Root.KeyID, v.snap.Root.KeyVersion, KeyPurposeAssertionMethod, v.snap.Root.PublicKey)
+	if err != nil {
+		return err
+	}
+	v.rootPub = rootPub
+	v.documents[v.snap.Root.DID], _ = json.Marshal(rootDoc)
+
+	task, ok := v.snap.Tasks[v.pkg.Request.TaskID]
 	if !ok {
-		return nil, NewError(ErrCodeGrantChainInvalid, fmt.Sprintf("task %q not found at snapshot height %d", pkg.Request.TaskID, snap.Height))
+		return registry.NewError(ErrCodeGrantChainInvalid, fmt.Sprintf("task %q not found at snapshot height %d", v.pkg.Request.TaskID, v.snap.Height))
 	}
 	if task.Status != registry.Active {
-		msg := fmt.Sprintf("task %q status %q != ACTIVE at height %d", task.ID, task.Status, snap.Height)
-		return nil, WrapError(ErrCodeTaskInactive, msg, NewError(ErrCodeGrantChainInvalid, msg))
+		msg := fmt.Sprintf("task %q status %q != ACTIVE at height %d", task.ID, task.Status, v.snap.Height)
+		return registry.NewErrorWithAliases(ErrCodeTaskInactive, msg, ErrCodeGrantChainInvalid)
 	}
-	if task.DeploymentID != snap.DeploymentID || !task.Interval.Current(now, intervalMargin) {
-		return nil, NewError(ErrCodeGrantChainInvalid, fmt.Sprintf("task %q inactive or expired at height %d", task.ID, snap.Height))
+	if task.DeploymentID != v.snap.DeploymentID || !task.Interval.Current(v.now, v.intervalMargin) {
+		return registry.NewError(ErrCodeGrantChainInvalid, fmt.Sprintf("task %q inactive or expired at height %d", task.ID, v.snap.Height))
 	}
-	taskDigest, err := pkg.TaskSpec.Digest()
+	taskDigest, err := v.pkg.TaskSpec.Digest()
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if task.Digest != taskDigest {
-		return nil, NewError(ErrCodeBindingMismatch, fmt.Sprintf("taskSpecDigest %s mismatches anchored %s", taskDigest, task.Digest))
+		return registry.NewError(ErrCodeBindingMismatch, fmt.Sprintf("taskSpecDigest %s mismatches anchored %s", taskDigest, task.Digest))
 	}
-	if task.Mode != pkg.Request.AuthorizationMode {
-		msg := fmt.Sprintf("request authorizationMode %q mismatches anchored task mode %q", pkg.Request.AuthorizationMode, task.Mode)
-		return nil, WrapError(ErrCodeAuthorizationModeMismatch, msg, NewError(ErrCodeGrantChainInvalid, msg))
+	if task.Mode != v.pkg.Request.AuthorizationMode {
+		msg := fmt.Sprintf("request authorizationMode %q mismatches anchored task mode %q", v.pkg.Request.AuthorizationMode, task.Mode)
+		return registry.NewErrorWithAliases(ErrCodeAuthorizationModeMismatch, msg, ErrCodeGrantChainInvalid)
 	}
-	if task.Domain != pkg.Request.PrincipalDomain {
-		return nil, NewError(ErrCodeGrantChainInvalid, "request principalDomain mismatches anchored task")
+	if task.Domain != v.pkg.Request.PrincipalDomain {
+		return registry.NewError(ErrCodeGrantChainInvalid, "request principalDomain mismatches anchored task")
 	}
-	if err := checkRequestInTaskSpec(&pkg.Request, &pkg.TaskSpec); err != nil {
-		return nil, err
+	if err := checkRequestInTaskSpec(&v.pkg.Request, &v.pkg.TaskSpec); err != nil {
+		return err
 	}
-	if creatorCred, ok := snap.Credentials[task.CreatorCredential]; !ok ||
-		creatorCred.Status != registry.Active || !creatorCred.Interval.Current(now, intervalMargin) ||
+	if creatorCred, ok := v.snap.Credentials[task.CreatorCredential]; !ok ||
+		creatorCred.Status != registry.Active || !creatorCred.Interval.Current(v.now, v.intervalMargin) ||
 		creatorCred.Subject != task.Creator || creatorCred.SubjectKeyVersion != task.CreatorKeyVersion {
-		return nil, NewError(ErrCodeGrantChainInvalid, fmt.Sprintf("task creator credential %q invalid or inactive", task.CreatorCredential))
+		return registry.NewError(ErrCodeGrantChainInvalid, fmt.Sprintf("task creator credential %q invalid or inactive", task.CreatorCredential))
 	}
 
-	// 4. Verify each Grant signature (assertionMethod DID resolution), on-chain Grant anchor, and full Grant chain.
-	parsedGrants := make([]*ParsedGrant, len(pkg.Grants))
-	for i, gRaw := range pkg.Grants {
+	v.task = task
+	v.taskDigest = taskDigest
+	return nil
+}
+
+// Stage 2: Verify grant JWS signatures, on-chain anchors, monotonic chain attenuation, and root authority.
+func (v *evidenceVerifySession) verifyGrantChainAndRoot() error {
+	parsedGrants := make([]*ParsedGrant, len(v.pkg.Grants))
+	for i, gRaw := range v.pkg.Grants {
 		prelim, err := ParseCompactJWS(gRaw, TypeGrantJWS)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		var prelimClaims GrantClaims
-		if err := DecodeStrictJSON(prelim.PayloadBytes, &prelimClaims); err != nil {
-			return nil, err
+		var claims GrantClaims
+		if err := DecodeStrictJSON(prelim.PayloadBytes, &claims); err != nil {
+			return err
 		}
-		sumG := sha256.Sum256([]byte(gRaw))
 		grantCacheKey := SignatureCacheKey{
-			MaterialDigest: hex.EncodeToString(sumG[:]),
+			MaterialDigest: prelim.Digest,
 			Alg:            prelim.Header.Alg,
 			KeyID:          prelim.Header.Kid,
-			KeyVersion:     prelimClaims.IssuerKeyVersion,
+			KeyVersion:     claims.IssuerKeyVersion,
 		}
-		cachedGrantPub, grantCached := cache.lookup(grantCacheKey)
+		cachedGrantPub, grantCached := v.cache.lookup(grantCacheKey)
 
-		issuerID, ok := snap.Identities[prelimClaims.Issuer]
-		if !ok || issuerID.DeploymentID != snap.DeploymentID {
-			return nil, NewError(ErrCodeGrantChainInvalid, fmt.Sprintf("grant[%d] issuer identity %q missing", i, prelimClaims.Issuer))
+		issuerID, ok := v.snap.Identities[claims.Issuer]
+		if !ok || issuerID.DeploymentID != v.snap.DeploymentID {
+			return registry.NewError(ErrCodeGrantChainInvalid, fmt.Sprintf("grant[%d] issuer identity %q missing", i, claims.Issuer))
 		}
 		if issuerID.Status != registry.Active {
-			msg := fmt.Sprintf("grant[%d] issuer identity %q status %q != ACTIVE", i, prelimClaims.Issuer, issuerID.Status)
-			return nil, WrapError(ErrCodeIdentityInactive, msg, NewError(ErrCodeGrantChainInvalid, msg))
+			msg := fmt.Sprintf("grant[%d] issuer identity %q status %q != ACTIVE", i, claims.Issuer, issuerID.Status)
+			return registry.NewErrorWithAliases(ErrCodeIdentityInactive, msg, ErrCodeGrantChainInvalid)
 		}
-		if issuerID.KeyVersion != prelimClaims.IssuerKeyVersion {
-			msg := fmt.Sprintf("grant[%d] issuerKeyVersion %d != registered %d", i, prelimClaims.IssuerKeyVersion, issuerID.KeyVersion)
-			return nil, WrapError(ErrCodeKeyVersionStale, msg, NewError(ErrCodeGrantChainInvalid, msg))
+		if issuerID.KeyVersion != claims.IssuerKeyVersion {
+			msg := fmt.Sprintf("grant[%d] issuerKeyVersion %d != registered %d", i, claims.IssuerKeyVersion, issuerID.KeyVersion)
+			return registry.NewErrorWithAliases(ErrCodeKeyVersionStale, msg, ErrCodeGrantChainInvalid)
 		}
-		issuerDom, ok := snap.Domains[issuerID.Domain]
+		issuerDom, ok := v.snap.Domains[issuerID.Domain]
 		if !ok {
-			return nil, NewError(ErrCodeDomainCertificationInvalid, fmt.Sprintf("grant[%d] issuer domain %q missing", i, issuerID.Domain))
+			return registry.NewError(ErrCodeDomainCertificationInvalid, fmt.Sprintf("grant[%d] issuer domain %q missing", i, issuerID.Domain))
 		}
 		if issuerDom.Status != registry.Active {
 			msg := fmt.Sprintf("grant[%d] issuer domain %q status %q != ACTIVE", i, issuerID.Domain, issuerDom.Status)
-			return nil, WrapError(ErrCodeDomainInactive, msg, NewError(ErrCodeDomainCertificationInvalid, msg))
+			return registry.NewErrorWithAliases(ErrCodeDomainInactive, msg, ErrCodeDomainCertificationInvalid)
 		}
-		issuerDoc, issuerPub, _, err := dids.ResolveDID(ctx, issuerID.ID, DIDResolutionExpectation{
+		issuerDoc, issuerPub, _, err := v.dids.ResolveDID(v.ctx, issuerID.ID, DIDResolutionExpectation{
 			ExpectedDigest:       issuerID.DocumentDigest,
 			ExpectedKeyID:        prelim.Header.Kid,
 			ExpectedKeyVersion:   issuerID.KeyVersion,
@@ -541,73 +726,91 @@ func VerifyAccessEvidencePackageWithCache(
 			RequiredPurpose:      KeyPurposeAssertionMethod,
 		})
 		if err != nil {
-			return nil, err
+			return err
 		}
-		documents[issuerID.ID], _ = json.Marshal(issuerDoc)
+		v.documents[issuerID.ID], _ = json.Marshal(issuerDoc)
 		if !grantCached || cachedGrantPub != issuerID.PublicKey {
-			if err := cache.verifyJWS(grantCacheKey, prelim, issuerPub, prelim.Header.Kid, issuerID.PublicKey, !grantCached); err != nil {
-				return nil, err
+			if err := v.cache.verifyJWS(grantCacheKey, prelim, issuerPub, prelim.Header.Kid, issuerID.PublicKey, !grantCached); err != nil {
+				return err
 			}
 		}
-		pg, err := decodeAndValidateGrantParsed(gRaw, prelim)
-		if err != nil {
-			return nil, err
+		if err := claims.ValidateStructure(); err != nil {
+			return err
 		}
-		onChainGrant, ok := snap.Grants[pg.Claims.ID]
-		if !ok || onChainGrant.DeploymentID != snap.DeploymentID || !onChainGrant.Interval.Current(now, intervalMargin) {
-			return nil, NewError(ErrCodeGrantChainInvalid, fmt.Sprintf("grant %q missing or expired at snapshot height %d", pg.Claims.ID, snap.Height))
+		if !strings.HasPrefix(prelim.Header.Kid, claims.Issuer+"#") {
+			return registry.NewError(ErrCodeDIDDocumentMismatch, fmt.Sprintf("grant kid %q does not belong to issuer %q", prelim.Header.Kid, claims.Issuer))
+		}
+		pg := &ParsedGrant{
+			Raw:    gRaw,
+			Digest: prelim.Digest,
+			KeyID:  prelim.Header.Kid,
+			Claims: claims,
+		}
+		onChainGrant, ok := v.snap.Grants[pg.Claims.ID]
+		if !ok || onChainGrant.DeploymentID != v.snap.DeploymentID || !onChainGrant.Interval.Current(v.now, v.intervalMargin) {
+			return registry.NewError(ErrCodeGrantChainInvalid, fmt.Sprintf("grant %q missing or expired at snapshot height %d", pg.Claims.ID, v.snap.Height))
 		}
 		if onChainGrant.Status != registry.Active {
-			if i < len(pkg.Grants)-1 {
-				msg := fmt.Sprintf("ancestor grant %q status %q != ACTIVE at snapshot height %d", pg.Claims.ID, onChainGrant.Status, snap.Height)
-				return nil, WrapError(ErrCodeAncestorInactive, msg, NewError(ErrCodeGrantChainInvalid, msg))
+			if i < len(v.pkg.Grants)-1 {
+				msg := fmt.Sprintf("ancestor grant %q status %q != ACTIVE at snapshot height %d", pg.Claims.ID, onChainGrant.Status, v.snap.Height)
+				return registry.NewErrorWithAliases(ErrCodeAncestorInactive, msg, ErrCodeGrantChainInvalid)
 			}
-			msg := fmt.Sprintf("grant %q status %q != ACTIVE at snapshot height %d", pg.Claims.ID, onChainGrant.Status, snap.Height)
-			return nil, WrapError(ErrCodeGrantInactive, msg, NewError(ErrCodeGrantChainInvalid, msg))
+			msg := fmt.Sprintf("grant %q status %q != ACTIVE at snapshot height %d", pg.Claims.ID, onChainGrant.Status, v.snap.Height)
+			return registry.NewErrorWithAliases(ErrCodeGrantInactive, msg, ErrCodeGrantChainInvalid)
 		}
 		if err := matchGrantAnchor(&pg.Claims, pg.Digest, onChainGrant); err != nil {
-			return nil, err
+			return err
 		}
 		parsedGrants[i] = pg
 	}
 	if err := VerifyGrantChain(parsedGrants); err != nil {
-		return nil, err
+		return err
 	}
 
 	rootGrant := parsedGrants[0]
 	leafGrant := parsedGrants[len(parsedGrants)-1]
-	rootIssuerID, ok := snap.Identities[rootGrant.Claims.Issuer]
+	rootIssuerID, ok := v.snap.Identities[rootGrant.Claims.Issuer]
 	if !ok {
-		return nil, NewError(ErrCodeRootAuthorityInvalid, fmt.Sprintf("root grant issuer %q missing at snapshot height %d", rootGrant.Claims.Issuer, snap.Height))
+		return registry.NewError(ErrCodeRootAuthorityInvalid, fmt.Sprintf("root grant issuer %q missing at snapshot height %d", rootGrant.Claims.Issuer, v.snap.Height))
 	}
 	switch rootGrant.Claims.AuthorizationMode {
 	case ModeBuyerMandate:
-		rootDom, ok := snap.Domains[rootGrant.Claims.PrincipalDomain]
+		rootDom, ok := v.snap.Domains[rootGrant.Claims.PrincipalDomain]
 		if !ok || rootDom.Status != registry.Active ||
 			rootDom.PurchasingAuthority == "" ||
 			rootDom.PurchasingAuthority != rootGrant.Claims.Issuer ||
 			rootIssuerID.Domain != rootGrant.Claims.PrincipalDomain ||
-			rootIssuerID.Kind != "SERVICE" {
+			rootIssuerID.Kind != registry.EntityService {
 			msg := fmt.Sprintf("BM root issuer %q is not active purchasingAuthority for domain %q", rootGrant.Claims.Issuer, rootGrant.Claims.PrincipalDomain)
-			return nil, WrapError(ErrCodePurchasingAuthorityInvalid, msg, NewError(ErrCodeRootAuthorityInvalid, msg))
+			return registry.NewErrorWithAliases(ErrCodePurchasingAuthorityInvalid, msg, ErrCodeRootAuthorityInvalid)
 		}
 	case ModeResourcePreauthorized:
-		if rootIssuerID.Domain != "C" || rootIssuerID.Kind != "SERVICE" {
-			return nil, NewError(ErrCodeRootAuthorityInvalid, fmt.Sprintf("RP root issuer %q must be a SERVICE in domain C", rootGrant.Claims.Issuer))
+		if rootIssuerID.Kind != registry.EntityService {
+			return registry.NewError(ErrCodeRootAuthorityInvalid, fmt.Sprintf("RP root issuer %q must be a SERVICE identity", rootGrant.Claims.Issuer))
+		}
+		if v.snap.ResourceOwner != "" && rootGrant.Claims.Issuer != v.snap.ResourceOwner {
+			return registry.NewError(ErrCodeRootAuthorityInvalid, fmt.Sprintf("RP root issuer %q mismatches registered resourceOwner %q", rootGrant.Claims.Issuer, v.snap.ResourceOwner))
+		}
+		rootIssuerDom, ok := v.snap.Domains[rootIssuerID.Domain]
+		if !ok || rootIssuerDom.Status != registry.Active {
+			return registry.NewError(ErrCodeRootAuthorityInvalid, fmt.Sprintf("RP root issuer %q domain %q missing or inactive", rootGrant.Claims.Issuer, rootIssuerID.Domain))
+		}
+		if v.snap.ResourceOwner == "" && rootIssuerID.Domain == rootGrant.Claims.PrincipalDomain {
+			return registry.NewError(ErrCodeRootAuthorityInvalid, fmt.Sprintf("RP root issuer %q cannot belong to principalDomain %q", rootGrant.Claims.Issuer, rootGrant.Claims.PrincipalDomain))
 		}
 	default:
-		return nil, NewError(ErrCodeAuthorizationModeMismatch, fmt.Sprintf("unsupported authorizationMode %q", rootGrant.Claims.AuthorizationMode))
+		return registry.NewError(ErrCodeAuthorizationModeMismatch, fmt.Sprintf("unsupported authorizationMode %q", rootGrant.Claims.AuthorizationMode))
 	}
-	if rootGrant.Claims.TaskID != task.ID || rootGrant.Claims.ResourceID != task.Resource ||
-		rootGrant.Claims.PrincipalDomain != task.Domain {
-		return nil, NewError(ErrCodeGrantChainInvalid, "root grant task/resource/domain mismatches anchored task")
+	if rootGrant.Claims.TaskID != v.task.ID || rootGrant.Claims.ResourceID != v.task.Resource ||
+		rootGrant.Claims.PrincipalDomain != v.task.Domain {
+		return registry.NewError(ErrCodeGrantChainInvalid, "root grant task/resource/domain mismatches anchored task")
 	}
-	if rootGrant.Claims.AuthorizationMode != task.Mode {
-		msg := fmt.Sprintf("root grant authorizationMode %q mismatches anchored task mode %q", rootGrant.Claims.AuthorizationMode, task.Mode)
-		return nil, WrapError(ErrCodeAuthorizationModeMismatch, msg, NewError(ErrCodeGrantChainInvalid, msg))
+	if rootGrant.Claims.AuthorizationMode != v.task.Mode {
+		msg := fmt.Sprintf("root grant authorizationMode %q mismatches anchored task mode %q", rootGrant.Claims.AuthorizationMode, v.task.Mode)
+		return registry.NewErrorWithAliases(ErrCodeAuthorizationModeMismatch, msg, ErrCodeGrantChainInvalid)
 	}
-	if !rootGrant.Claims.NBFWithin(task.Interval) {
-		return nil, NewError(ErrCodeGrantChainInvalid, "root grant validity window exceeds anchored task interval")
+	if !rootGrant.Claims.NBFWithin(v.task.Interval) {
+		return registry.NewError(ErrCodeGrantChainInvalid, "root grant validity window exceeds anchored task interval")
 	}
 	minMaxAmountMinor := parsedGrants[0].Claims.MaxAmountMinor
 	for _, g := range parsedGrants[1:] {
@@ -615,14 +818,21 @@ func VerifyAccessEvidencePackageWithCache(
 			minMaxAmountMinor = g.Claims.MaxAmountMinor
 		}
 	}
-	if err := checkRequestInGrant(&pkg.Request, &leafGrant.Claims); err != nil {
-		return nil, err
+	if err := checkRequestInGrant(&v.pkg.Request, &leafGrant.Claims); err != nil {
+		return err
 	}
 
-	// 5. Verify exact referenced credential set (leaf + deduplicated sorted ancestorCredentials) and SD-JWT anchors.
+	v.parsedGrants = parsedGrants
+	v.minMaxAmountMinor = minMaxAmountMinor
+	return nil
+}
+
+// Stage 3: Verify exact referenced SD-JWT credentials, disclosures, ledger anchors, and grant bindings.
+func (v *evidenceVerifySession) verifyCredentialAndDisclosures() error {
+	leafGrant := v.parsedGrants[len(v.parsedGrants)-1]
 	leafCredID := leafGrant.Claims.GranteeCredentialID
 	expectedAncSet := make(map[string]struct{})
-	for _, g := range parsedGrants {
+	for _, g := range v.parsedGrants {
 		if g.Claims.IssuerCredentialID != leafCredID {
 			expectedAncSet[g.Claims.IssuerCredentialID] = struct{}{}
 		}
@@ -636,123 +846,34 @@ func VerifyAccessEvidencePackageWithCache(
 	}
 	slices.SortFunc(expectedAncIDs, CompareUTF16)
 
-	actualAncIDs := make([]string, len(pkg.AncestorCredentials))
-	for i, anc := range pkg.AncestorCredentials {
+	actualAncIDs := make([]string, len(v.pkg.AncestorCredentials))
+	for i, anc := range v.pkg.AncestorCredentials {
 		actualAncIDs[i] = anc.CredentialID
 	}
 	if !slices.Equal(actualAncIDs, expectedAncIDs) {
-		return nil, NewError(ErrCodeGrantChainInvalid, fmt.Sprintf("ancestorCredentials %v mismatch required referenced set %v", actualAncIDs, expectedAncIDs))
+		return registry.NewError(ErrCodeGrantChainInvalid, fmt.Sprintf("ancestorCredentials %v mismatch required referenced set %v", actualAncIDs, expectedAncIDs))
 	}
 
-	verifyOneSDJWT := func(sdJWT string, requireKB bool) (*VerifiedIdentityCredential, *registry.Identity, *registry.Identity, error) {
-		issuerPart, disclosures, kbJWT, err := splitAndCheckSDJWT(sdJWT, requireKB)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		prelim, err := ParseCompactJWS(issuerPart, TypeSDJWT)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		var prelimClaims EnterpriseIdentityCredential
-		if err := DecodeStrictJSON(prelim.PayloadBytes, &prelimClaims); err != nil {
-			return nil, nil, nil, err
-		}
-		sumVC := sha256.Sum256([]byte(issuerPart))
-		vcCacheKey := SignatureCacheKey{
-			MaterialDigest: hex.EncodeToString(sumVC[:]),
-			Alg:            prelim.Header.Alg,
-			KeyID:          prelim.Header.Kid,
-			KeyVersion:     prelimClaims.IssuerKeyVersion,
-		}
-		cachedVCPub, vcCached := cache.lookup(vcCacheKey)
-
-		issuerID, ok := snap.Identities[prelimClaims.Issuer]
-		if !ok || issuerID.DeploymentID != snap.DeploymentID {
-			return nil, nil, nil, NewError(ErrCodeIssuerScopeInvalid, fmt.Sprintf("credential issuer %q missing", prelimClaims.Issuer))
-		}
-		if issuerID.Status != registry.Active {
-			msg := fmt.Sprintf("credential issuer %q status %q != ACTIVE", prelimClaims.Issuer, issuerID.Status)
-			return nil, nil, nil, WrapError(ErrCodeIdentityInactive, msg, NewError(ErrCodeIssuerScopeInvalid, msg))
-		}
-		if issuerID.KeyVersion != prelimClaims.IssuerKeyVersion {
-			msg := fmt.Sprintf("credential issuer %q keyVersion %d != registered %d", prelimClaims.Issuer, prelimClaims.IssuerKeyVersion, issuerID.KeyVersion)
-			return nil, nil, nil, WrapError(ErrCodeKeyVersionStale, msg, NewError(ErrCodeIssuerScopeInvalid, msg))
-		}
-		holderID, ok := snap.Identities[prelimClaims.Sub]
-		if !ok || holderID.DeploymentID != snap.DeploymentID {
-			return nil, nil, nil, NewError(ErrCodeHolderMismatch, fmt.Sprintf("credential holder %q missing", prelimClaims.Sub))
-		}
-		if holderID.Status != registry.Active {
-			msg := fmt.Sprintf("credential holder %q status %q != ACTIVE", prelimClaims.Sub, holderID.Status)
-			return nil, nil, nil, WrapError(ErrCodeIdentityInactive, msg, NewError(ErrCodeHolderMismatch, msg))
-		}
-		if holderID.KeyVersion != prelimClaims.AppKeyVersion {
-			msg := fmt.Sprintf("credential holder %q appKeyVersion %d != registered %d", prelimClaims.Sub, prelimClaims.AppKeyVersion, holderID.KeyVersion)
-			return nil, nil, nil, WrapError(ErrCodeKeyVersionStale, msg, NewError(ErrCodeHolderMismatch, msg))
-		}
-		issuerDoc, issuerPub, _, err := dids.ResolveDID(ctx, issuerID.ID, DIDResolutionExpectation{
-			ExpectedDigest:       issuerID.DocumentDigest,
-			ExpectedKeyID:        prelim.Header.Kid,
-			ExpectedKeyVersion:   issuerID.KeyVersion,
-			ExpectedPublicKeyHex: issuerID.PublicKey,
-			RequiredPurpose:      KeyPurposeAssertionMethod,
-		})
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		documents[issuerID.ID], _ = json.Marshal(issuerDoc)
-		if !vcCached || cachedVCPub != issuerID.PublicKey {
-			if err := cache.verifyJWS(vcCacheKey, prelim, issuerPub, prelim.Header.Kid, issuerID.PublicKey, !vcCached); err != nil {
-				return nil, nil, nil, err
-			}
-		}
-		verCred, err := verifySDJWTPayloadAndDisclosures(sdJWT, prelim, disclosures, kbJWT, holderID.PublicKey)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		chainCred, ok := snap.Credentials[verCred.Claims.ID]
-		if !ok || chainCred.DeploymentID != snap.DeploymentID || chainCred.Status != registry.Active || !chainCred.Interval.Current(now, intervalMargin) {
-			return nil, nil, nil, NewError(ErrCodeCredentialStatusInvalid, fmt.Sprintf("credential %q missing, inactive, or expired on ledger", verCred.Claims.ID))
-		}
-		if chainCred.Digest != verCred.AnchorDigest {
-			return nil, nil, nil, NewError(ErrCodeBindingMismatch, fmt.Sprintf("credential %q issuer-signed JWT digest mismatches ledger anchor", verCred.Claims.ID))
-		}
-		if chainCred.Issuer != verCred.Claims.Issuer || chainCred.Subject != verCred.Claims.Sub ||
-			chainCred.IssuerKeyVersion != verCred.Claims.IssuerKeyVersion || chainCred.SubjectKeyVersion != verCred.Claims.AppKeyVersion ||
-			chainCred.NBF != verCred.Claims.NBF || chainCred.EXP != verCred.Claims.EXP {
-			return nil, nil, nil, NewError(ErrCodeBindingMismatch, fmt.Sprintf("credential %q claims mismatch anchored metadata", verCred.Claims.ID))
-		}
-		if verCred.Domain != holderID.Domain {
-			return nil, nil, nil, NewError(ErrCodeHolderMismatch, fmt.Sprintf("credential %q disclosed domain %q mismatches registered %q", verCred.Claims.ID, verCred.Domain, holderID.Domain))
-		}
-		for name := range verCred.Disclosed {
-			if !slices.Contains(chainCred.ClaimNames, name) {
-				return nil, nil, nil, NewError(ErrCodeIssuerScopeInvalid, fmt.Sprintf("credential %q disclosed unauthorized claim %q", verCred.Claims.ID, name))
-			}
-		}
-		return verCred, &issuerID, &holderID, nil
-	}
-
-	leafVerCred, leafIssuerID, leafHolderID, err := verifyOneSDJWT(pkg.LeafPresentation, true)
+	leafVerCred, leafIssuerID, leafHolderID, err := v.verifyOneSDJWT(v.pkg.LeafPresentation, true)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if leafVerCred.Claims.ID != leafCredID || leafVerCred.Claims.Sub != pkg.Request.Actor || leafVerCred.Claims.AppKeyVersion != leafGrant.Claims.GranteeKeyVersion {
-		return nil, NewError(ErrCodeHolderMismatch, "leafPresentation subject/credentialId mismatches actor or leaf grant grantee")
+	if leafVerCred.Claims.ID != leafCredID || leafVerCred.Claims.Sub != v.pkg.Request.Actor || leafVerCred.Claims.AppKeyVersion != leafGrant.Claims.GranteeKeyVersion {
+		return registry.NewError(ErrCodeHolderMismatch, "leafPresentation subject/credentialId mismatches actor or leaf grant grantee")
 	}
 
 	credByID := map[string]*VerifiedIdentityCredential{leafVerCred.Claims.ID: leafVerCred}
 	credIssuerMap := map[string]*registry.Identity{leafVerCred.Claims.ID: leafIssuerID}
 	credHolderMap := map[string]*registry.Identity{leafVerCred.Claims.ID: leafHolderID}
-	ancestorVerCreds := make(map[string]*VerifiedIdentityCredential, len(pkg.AncestorCredentials))
+	ancestorVerCreds := make(map[string]*VerifiedIdentityCredential, len(v.pkg.AncestorCredentials))
 
-	for _, anc := range pkg.AncestorCredentials {
-		vc, issID, holdID, err := verifyOneSDJWT(anc.Presentation, false)
+	for _, anc := range v.pkg.AncestorCredentials {
+		vc, issID, holdID, err := v.verifyOneSDJWT(anc.Presentation, false)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if vc.Claims.ID != anc.CredentialID {
-			return nil, NewError(ErrCodeBindingMismatch, fmt.Sprintf("ancestorCredentials label %q mismatches signed id %q", anc.CredentialID, vc.Claims.ID))
+			return registry.NewError(ErrCodeBindingMismatch, fmt.Sprintf("ancestorCredentials label %q mismatches signed id %q", anc.CredentialID, vc.Claims.ID))
 		}
 		ancestorVerCreds[anc.CredentialID] = vc
 		credByID[vc.Claims.ID] = vc
@@ -760,27 +881,124 @@ func VerifyAccessEvidencePackageWithCache(
 		credHolderMap[vc.Claims.ID] = holdID
 	}
 
-	// Verify grant <-> credential bindings across all hops.
-	for i, g := range parsedGrants {
+	for i, g := range v.parsedGrants {
 		ic, okIC := credByID[g.Claims.IssuerCredentialID]
 		gc, okGC := credByID[g.Claims.GranteeCredentialID]
 		if !okIC || !okGC {
-			return nil, NewError(ErrCodeGrantChainInvalid, fmt.Sprintf("grant[%d] credential reference missing from package", i))
+			return registry.NewError(ErrCodeGrantChainInvalid, fmt.Sprintf("grant[%d] credential reference missing from package", i))
 		}
 		if ic.Claims.Sub != g.Claims.Issuer || ic.Claims.AppKeyVersion != g.Claims.IssuerKeyVersion {
-			return nil, NewError(ErrCodeGrantChainInvalid, fmt.Sprintf("grant[%d] issuer mismatches %q", i, ic.Claims.ID))
+			return registry.NewError(ErrCodeGrantChainInvalid, fmt.Sprintf("grant[%d] issuer mismatches %q", i, ic.Claims.ID))
 		}
 		if gc.Claims.Sub != g.Claims.Grantee || gc.Claims.AppKeyVersion != g.Claims.GranteeKeyVersion {
-			return nil, NewError(ErrCodeGrantChainInvalid, fmt.Sprintf("grant[%d] grantee mismatches %q", i, gc.Claims.ID))
+			return registry.NewError(ErrCodeGrantChainInvalid, fmt.Sprintf("grant[%d] grantee mismatches %q", i, gc.Claims.ID))
 		}
 		if g.Claims.NBF < ic.Claims.NBF || g.Claims.EXP > ic.Claims.EXP || g.Claims.NBF < gc.Claims.NBF || g.Claims.EXP > gc.Claims.EXP {
-			return nil, NewError(ErrCodeGrantChainInvalid, fmt.Sprintf("grant[%d] interval exceeds credential validity window", i))
+			return registry.NewError(ErrCodeGrantChainInvalid, fmt.Sprintf("grant[%d] interval exceeds credential validity window", i))
 		}
 	}
 
-	// 6. Verify TrustPaths strictly match the exact set of distinct credential issuers and T domain certifications.
+	v.leafVerCred = leafVerCred
+	v.leafHolderID = leafHolderID
+	v.ancestorVerCreds = ancestorVerCreds
+	v.credByID = credByID
+	v.credIssuerMap = credIssuerMap
+	v.credHolderMap = credHolderMap
+	return nil
+}
+
+func (v *evidenceVerifySession) verifyOneSDJWT(sdJWT string, requireKB bool) (*VerifiedIdentityCredential, *registry.Identity, *registry.Identity, error) {
+	issuerPart, disclosures, kbJWT, err := splitAndCheckSDJWT(sdJWT, requireKB)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	prelim, err := ParseCompactJWS(issuerPart, TypeSDJWT)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var prelimClaims EnterpriseIdentityCredential
+	if err := DecodeStrictJSON(prelim.PayloadBytes, &prelimClaims); err != nil {
+		return nil, nil, nil, err
+	}
+	vcCacheKey := SignatureCacheKey{
+		MaterialDigest: prelim.Digest,
+		Alg:            prelim.Header.Alg,
+		KeyID:          prelim.Header.Kid,
+		KeyVersion:     prelimClaims.IssuerKeyVersion,
+	}
+	cachedVCPub, vcCached := v.cache.lookup(vcCacheKey)
+
+	issuerID, ok := v.snap.Identities[prelimClaims.Issuer]
+	if !ok || issuerID.DeploymentID != v.snap.DeploymentID {
+		return nil, nil, nil, registry.NewError(ErrCodeIssuerScopeInvalid, fmt.Sprintf("credential issuer %q missing", prelimClaims.Issuer))
+	}
+	if issuerID.Status != registry.Active {
+		msg := fmt.Sprintf("credential issuer %q status %q != ACTIVE", prelimClaims.Issuer, issuerID.Status)
+		return nil, nil, nil, registry.NewErrorWithAliases(ErrCodeIdentityInactive, msg, ErrCodeIssuerScopeInvalid)
+	}
+	if issuerID.KeyVersion != prelimClaims.IssuerKeyVersion {
+		msg := fmt.Sprintf("credential issuer %q keyVersion %d != registered %d", prelimClaims.Issuer, prelimClaims.IssuerKeyVersion, issuerID.KeyVersion)
+		return nil, nil, nil, registry.NewErrorWithAliases(ErrCodeKeyVersionStale, msg, ErrCodeIssuerScopeInvalid)
+	}
+	holderID, ok := v.snap.Identities[prelimClaims.Sub]
+	if !ok || holderID.DeploymentID != v.snap.DeploymentID {
+		return nil, nil, nil, registry.NewError(ErrCodeHolderMismatch, fmt.Sprintf("credential holder %q missing", prelimClaims.Sub))
+	}
+	if holderID.Status != registry.Active {
+		msg := fmt.Sprintf("credential holder %q status %q != ACTIVE", prelimClaims.Sub, holderID.Status)
+		return nil, nil, nil, registry.NewErrorWithAliases(ErrCodeIdentityInactive, msg, ErrCodeHolderMismatch)
+	}
+	if holderID.KeyVersion != prelimClaims.AppKeyVersion {
+		msg := fmt.Sprintf("credential holder %q appKeyVersion %d != registered %d", prelimClaims.Sub, prelimClaims.AppKeyVersion, holderID.KeyVersion)
+		return nil, nil, nil, registry.NewErrorWithAliases(ErrCodeKeyVersionStale, msg, ErrCodeHolderMismatch)
+	}
+	issuerDoc, issuerPub, _, err := v.dids.ResolveDID(v.ctx, issuerID.ID, DIDResolutionExpectation{
+		ExpectedDigest:       issuerID.DocumentDigest,
+		ExpectedKeyID:        prelim.Header.Kid,
+		ExpectedKeyVersion:   issuerID.KeyVersion,
+		ExpectedPublicKeyHex: issuerID.PublicKey,
+		RequiredPurpose:      KeyPurposeAssertionMethod,
+	})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	v.documents[issuerID.ID], _ = json.Marshal(issuerDoc)
+	if !vcCached || cachedVCPub != issuerID.PublicKey {
+		if err := v.cache.verifyJWS(vcCacheKey, prelim, issuerPub, prelim.Header.Kid, issuerID.PublicKey, !vcCached); err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	verCred, err := verifyDecodedSDJWTPayloadAndDisclosures(sdJWT, prelim, prelimClaims, disclosures, kbJWT, holderID.PublicKey)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	chainCred, ok := v.snap.Credentials[verCred.Claims.ID]
+	if !ok || chainCred.DeploymentID != v.snap.DeploymentID || chainCred.Status != registry.Active || !chainCred.Interval.Current(v.now, v.intervalMargin) {
+		return nil, nil, nil, registry.NewError(ErrCodeCredentialStatusInvalid, fmt.Sprintf("credential %q missing, inactive, or expired on ledger", verCred.Claims.ID))
+	}
+	if chainCred.Digest != verCred.AnchorDigest {
+		return nil, nil, nil, registry.NewError(ErrCodeBindingMismatch, fmt.Sprintf("credential %q issuer-signed JWT digest mismatches ledger anchor", verCred.Claims.ID))
+	}
+	if chainCred.Issuer != verCred.Claims.Issuer || chainCred.Subject != verCred.Claims.Sub ||
+		chainCred.IssuerKeyVersion != verCred.Claims.IssuerKeyVersion || chainCred.SubjectKeyVersion != verCred.Claims.AppKeyVersion ||
+		chainCred.NBF != verCred.Claims.NBF || chainCred.EXP != verCred.Claims.EXP {
+		return nil, nil, nil, registry.NewError(ErrCodeBindingMismatch, fmt.Sprintf("credential %q claims mismatch anchored metadata", verCred.Claims.ID))
+	}
+	if verCred.Domain != holderID.Domain {
+		return nil, nil, nil, registry.NewError(ErrCodeHolderMismatch, fmt.Sprintf("credential %q disclosed domain %q mismatches registered %q", verCred.Claims.ID, verCred.Domain, holderID.Domain))
+	}
+	for name := range verCred.Disclosed {
+		if !slices.Contains(chainCred.ClaimNames, name) {
+			return nil, nil, nil, registry.NewError(ErrCodeIssuerScopeInvalid, fmt.Sprintf("credential %q disclosed unauthorized claim %q", verCred.Claims.ID, name))
+		}
+	}
+	return verCred, &issuerID, &holderID, nil
+}
+
+// Stage 4: Verify TrustPaths cover the exact set of distinct issuers and their active domain certifications.
+func (v *evidenceVerifySession) verifyTrustPaths() error {
 	distinctIssuersSet := make(map[string]struct{})
-	for _, vc := range credByID {
+	for _, vc := range v.credByID {
 		distinctIssuersSet[vc.Claims.Issuer] = struct{}{}
 	}
 	wantIssuers := make([]string, 0, len(distinctIssuersSet))
@@ -789,65 +1007,68 @@ func VerifyAccessEvidencePackageWithCache(
 	}
 	slices.SortFunc(wantIssuers, CompareUTF16)
 
-	gotIssuers := make([]string, len(pkg.TrustPaths))
-	trustByIssuer := make(map[string]*DomainAuthorityCredential, len(pkg.TrustPaths))
-	certDigestCache := make(map[string]string)
-	for i, tp := range pkg.TrustPaths {
+	gotIssuers := make([]string, len(v.pkg.TrustPaths))
+	for i, tp := range v.pkg.TrustPaths {
 		gotIssuers[i] = tp.Issuer
 	}
 	if !slices.Equal(gotIssuers, wantIssuers) {
-		return nil, NewError(ErrCodeIssuerScopeInvalid, fmt.Sprintf("trustPaths issuers %v mismatch credential issuers %v", gotIssuers, wantIssuers))
+		return registry.NewError(ErrCodeIssuerScopeInvalid, fmt.Sprintf("trustPaths issuers %v mismatch credential issuers %v", gotIssuers, wantIssuers))
 	}
 
-	for _, tp := range pkg.TrustPaths {
+	trustByIssuer := make(map[string]*DomainAuthorityCredential, len(v.pkg.TrustPaths))
+	certDigestCache := make(map[string]string)
+
+	for _, tp := range v.pkg.TrustPaths {
 		prelimCert, err := ParseCompactJWS(tp.DomainCertification, TypeDomainAuthorityJWS)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		var peek struct {
-			IssuerKeyVersion uint64 `json:"issuerKeyVersion"`
+		var parsedCert DomainAuthorityCredential
+		if err := DecodeStrictJSON(prelimCert.PayloadBytes, &parsedCert); err != nil {
+			return err
 		}
-		_ = json.Unmarshal(prelimCert.PayloadBytes, &peek)
-		sumDC := sha256.Sum256([]byte(tp.DomainCertification))
 		certCacheKey := SignatureCacheKey{
-			MaterialDigest: hex.EncodeToString(sumDC[:]),
+			MaterialDigest: prelimCert.Digest,
 			Alg:            prelimCert.Header.Alg,
 			KeyID:          prelimCert.Header.Kid,
-			KeyVersion:     peek.IssuerKeyVersion,
+			KeyVersion:     parsedCert.IssuerKeyVersion,
 		}
-		cachedCertPub, certCached := cache.lookup(certCacheKey)
-		if !certCached || cachedCertPub != snap.Root.PublicKey {
-			if err := cache.verifyJWS(certCacheKey, prelimCert, rootPub, snap.Root.KeyID, snap.Root.PublicKey, !certCached); err != nil {
-				return nil, err
+		cachedCertPub, certCached := v.cache.lookup(certCacheKey)
+		if !certCached || cachedCertPub != v.snap.Root.PublicKey {
+			if err := v.cache.verifyJWS(certCacheKey, prelimCert, v.rootPub, v.snap.Root.KeyID, v.snap.Root.PublicKey, !certCached); err != nil {
+				return err
 			}
 		}
-		parsedCert, certDigest, err := decodeAndValidateDomainAuthorityParsed(prelimCert)
-		if err != nil {
-			return nil, err
+		if err := parsedCert.ValidateStructure(); err != nil {
+			return err
 		}
+		if parsedCert.Issuer != "" && !strings.HasPrefix(prelimCert.Header.Kid, parsedCert.Issuer+"#") {
+			return registry.NewError(ErrCodeDIDDocumentMismatch, fmt.Sprintf("JWS kid %q does not belong to issuer %q", prelimCert.Header.Kid, parsedCert.Issuer))
+		}
+		certDigest := prelimCert.Digest
 		if prevDigest, seen := certDigestCache[parsedCert.ID]; seen && prevDigest != certDigest {
-			return nil, NewError(ErrCodeDomainCertificationInvalid, fmt.Sprintf("conflicting certification bytes for %q", parsedCert.ID))
+			return registry.NewError(ErrCodeDomainCertificationInvalid, fmt.Sprintf("conflicting certification bytes for %q", parsedCert.ID))
 		}
 		certDigestCache[parsedCert.ID] = certDigest
 
-		dom, ok := snap.Domains[parsedCert.CredentialSubject.DomainID]
-		if !ok || dom.DeploymentID != snap.DeploymentID {
-			return nil, NewError(ErrCodeDomainCertificationInvalid, fmt.Sprintf("domain %q missing or deployment mismatch", parsedCert.CredentialSubject.DomainID))
+		dom, ok := v.snap.Domains[parsedCert.CredentialSubject.DomainID]
+		if !ok || dom.DeploymentID != v.snap.DeploymentID {
+			return registry.NewError(ErrCodeDomainCertificationInvalid, fmt.Sprintf("domain %q missing or deployment mismatch", parsedCert.CredentialSubject.DomainID))
 		}
 		if dom.Status != registry.Active {
 			msg := fmt.Sprintf("domain %q status %q != ACTIVE", dom.ID, dom.Status)
-			return nil, WrapError(ErrCodeDomainInactive, msg, NewError(ErrCodeDomainCertificationInvalid, msg))
+			return registry.NewErrorWithAliases(ErrCodeDomainInactive, msg, ErrCodeDomainCertificationInvalid)
 		}
 		if dom.Certification != parsedCert.ID {
-			return nil, NewError(ErrCodeDomainCertificationInvalid, fmt.Sprintf("domain %q certification %q mismatches %q", dom.ID, dom.Certification, parsedCert.ID))
+			return registry.NewError(ErrCodeDomainCertificationInvalid, fmt.Sprintf("domain %q certification %q mismatches %q", dom.ID, dom.Certification, parsedCert.ID))
 		}
-		certAnchor, ok := snap.Certifications[parsedCert.ID]
-		if !ok || certAnchor.DeploymentID != snap.DeploymentID || certAnchor.Status != registry.Active || !certAnchor.Interval.Current(now, intervalMargin) {
-			return nil, NewError(ErrCodeDomainCertificationInvalid, fmt.Sprintf("on-chain certification %q missing, inactive, or expired", parsedCert.ID))
+		certAnchor, ok := v.snap.Certifications[parsedCert.ID]
+		if !ok || certAnchor.DeploymentID != v.snap.DeploymentID || certAnchor.Status != registry.Active || !certAnchor.Interval.Current(v.now, v.intervalMargin) {
+			return registry.NewError(ErrCodeDomainCertificationInvalid, fmt.Sprintf("on-chain certification %q missing, inactive, or expired", parsedCert.ID))
 		}
 		if err := parsedCert.VerifyAgainstChain(certDigest, DomainAnchorState{
-			RootDID:            snap.Root.DID,
-			RootKeyVersion:     snap.Root.KeyVersion,
+			RootDID:            v.snap.Root.DID,
+			RootKeyVersion:     v.snap.Root.KeyVersion,
 			DomainID:           dom.ID,
 			DomainDID:          dom.DID,
 			DomainIssuers:      dom.Issuers,
@@ -857,112 +1078,101 @@ func VerifyAccessEvidencePackageWithCache(
 			CertificationDig:   certAnchor.Digest,
 			CertificationScope: certAnchor.Scopes,
 		}); err != nil {
-			return nil, err
+			return err
 		}
-		trustByIssuer[tp.Issuer] = parsedCert
+		certCopy := parsedCert
+		trustByIssuer[tp.Issuer] = &certCopy
 	}
 
-	// Verify every presented credential is covered by its issuer's domain certification scope & domain membership.
-	for credID, vc := range credByID {
+	for credID, vc := range v.credByID {
 		domCert, ok := trustByIssuer[vc.Claims.Issuer]
 		if !ok {
-			return nil, NewError(ErrCodeIssuerScopeInvalid, fmt.Sprintf("missing trustPath for issuer %q", vc.Claims.Issuer))
+			return registry.NewError(ErrCodeIssuerScopeInvalid, fmt.Sprintf("missing trustPath for issuer %q", vc.Claims.Issuer))
 		}
-		issuerID := credIssuerMap[credID]
-		holderID := credHolderMap[credID]
+		issuerID := v.credIssuerMap[credID]
+		holderID := v.credHolderMap[credID]
 		if issuerID.Domain != domCert.CredentialSubject.DomainID || holderID.Domain != domCert.CredentialSubject.DomainID {
-			return nil, NewError(ErrCodeIssuerScopeInvalid, fmt.Sprintf("credential %q issuer/holder domains must belong to certified domain %q", credID, domCert.CredentialSubject.DomainID))
+			return registry.NewError(ErrCodeIssuerScopeInvalid, fmt.Sprintf("credential %q issuer/holder domains must belong to certified domain %q", credID, domCert.CredentialSubject.DomainID))
 		}
 		disclosedNames := make([]string, 0, len(vc.Disclosed))
 		for name := range vc.Disclosed {
 			disclosedNames = append(disclosedNames, name)
 		}
 		if _, err := domCert.FindIssuerScope(vc.Claims.Issuer, vc.Claims.IssuerKeyVersion, CredentialTypeEnterpriseIdentity, disclosedNames); err != nil {
-			return nil, err
+			return err
 		}
 	}
 
-	// 7. Verify KB-JWT (typ="kb+jwt") against actor's DID authentication key and recomputed bindings.
-	parsedKB, err := ParseCompactJWS(leafVerCred.KBJWT, TypeKBJWT)
+	v.trustByIssuer = trustByIssuer
+	return nil
+}
+
+// Stage 5: Verify KB-JWT signature against actor authentication key and recomputed package bindings.
+func (v *evidenceVerifySession) verifyKBJWTBinding() error {
+	parsedKB, err := ParseCompactJWS(v.leafVerCred.KBJWT, TypeKBJWT)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	actorDoc, actorAuthPub, _, err := dids.ResolveDID(ctx, leafHolderID.ID, DIDResolutionExpectation{
-		ExpectedDigest:       leafHolderID.DocumentDigest,
+	actorDoc, actorAuthPub, _, err := v.dids.ResolveDID(v.ctx, v.leafHolderID.ID, DIDResolutionExpectation{
+		ExpectedDigest:       v.leafHolderID.DocumentDigest,
 		ExpectedKeyID:        parsedKB.Header.Kid,
-		ExpectedKeyVersion:   leafHolderID.KeyVersion,
-		ExpectedPublicKeyHex: leafHolderID.PublicKey,
+		ExpectedKeyVersion:   v.leafHolderID.KeyVersion,
+		ExpectedPublicKeyHex: v.leafHolderID.PublicKey,
 		RequiredPurpose:      KeyPurposeAuthentication,
 	})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	documents[leafHolderID.ID], _ = json.Marshal(actorDoc)
+	v.documents[v.leafHolderID.ID], _ = json.Marshal(actorDoc)
 	if err := verifyJWSWithKid(parsedKB, actorAuthPub, parsedKB.Header.Kid); err != nil {
-		return nil, err
+		return err
 	}
 	var kbClaims KBJWTClaims
 	if err := DecodeStrictJSON(parsedKB.PayloadBytes, &kbClaims); err != nil {
-		return nil, err
+		return err
 	}
 	if err := ValidateNonce(kbClaims.Nonce); err != nil {
-		return nil, err
+		return err
 	}
-	if kbClaims.Nonce != challenge.Nonce {
-		return nil, NewError(ErrCodeChallengeMismatch, "KB-JWT nonce mismatches issued challenge nonce")
+	if kbClaims.Nonce != v.challenge.Nonce {
+		return registry.NewError(ErrCodeChallengeMismatch, "KB-JWT nonce mismatches issued challenge nonce")
 	}
-	if kbClaims.Aud != pkg.Request.Audience || (challenge.Audience != "" && kbClaims.Aud != challenge.Audience) {
-		return nil, NewError(ErrCodeBindingMismatch, fmt.Sprintf("KB-JWT aud %q mismatches request audience %q", kbClaims.Aud, pkg.Request.Audience))
+	if kbClaims.Aud != v.pkg.Request.Audience || (v.challenge.Audience != "" && kbClaims.Aud != v.challenge.Audience) {
+		return registry.NewError(ErrCodeBindingMismatch, fmt.Sprintf("KB-JWT aud %q mismatches request audience %q", kbClaims.Aud, v.pkg.Request.Audience))
 	}
-	marginSec := int64(margin / time.Second)
-	nowSec := now.Unix()
-	if kbClaims.IAT < challenge.IssuedAt-marginSec || kbClaims.IAT > nowSec+marginSec || kbClaims.IAT >= challenge.ExpiresAt {
-		return nil, NewError(ErrCodeChallengeMismatch, fmt.Sprintf("KB-JWT iat %d outside challenge window [%d, %d)", kbClaims.IAT, challenge.IssuedAt, challenge.ExpiresAt))
+	marginSec := int64(v.margin / time.Second)
+	nowSec := v.now.Unix()
+	if kbClaims.IAT < v.challenge.IssuedAt-marginSec || kbClaims.IAT > nowSec+marginSec || kbClaims.IAT >= v.challenge.ExpiresAt {
+		return registry.NewError(ErrCodeChallengeMismatch, fmt.Sprintf("KB-JWT iat %d outside challenge window [%d, %d)", kbClaims.IAT, v.challenge.IssuedAt, v.challenge.ExpiresAt))
 	}
-	if !now.Before(time.Unix(challenge.ExpiresAt, 0)) {
-		return nil, NewError(ErrCodeChallengeMismatch, "challenge expired at verification time")
+	if !v.now.Before(time.Unix(v.challenge.ExpiresAt, 0)) {
+		return registry.NewError(ErrCodeChallengeMismatch, "challenge expired at verification time")
 	}
-	if kbClaims.SDHash != bindings.SDHash {
-		return nil, NewError(ErrCodeBindingMismatch, fmt.Sprintf("KB-JWT sd_hash %q mismatches recomputed %q", kbClaims.SDHash, bindings.SDHash))
+	if kbClaims.SDHash != v.bindings.SDHash {
+		return registry.NewError(ErrCodeBindingMismatch, fmt.Sprintf("KB-JWT sd_hash %q mismatches recomputed %q", kbClaims.SDHash, v.bindings.SDHash))
 	}
 	wantBinding := GradBindingClaim{
-		ChallengeID:  pkg.ChallengeID,
-		RequestHash:  bindings.RequestHash,
-		ChainHash:    bindings.ChainHash,
-		EvidenceHash: bindings.EvidenceHash,
+		ChallengeID:  v.pkg.ChallengeID,
+		RequestHash:  v.bindings.RequestHash,
+		ChainHash:    v.bindings.ChainHash,
+		EvidenceHash: v.bindings.EvidenceHash,
 	}
 	if kbClaims.GradBinding != wantBinding {
-		return nil, NewError(ErrCodeBindingMismatch, "KB-JWT urn:grad:binding digests mismatch recomputed evidence bindings")
+		return registry.NewError(ErrCodeBindingMismatch, "KB-JWT urn:grad:binding digests mismatch recomputed evidence bindings")
 	}
-
-	rootAuthorityRole := ""
-	if rc := credByID[rootGrant.Claims.IssuerCredentialID]; rc != nil {
-		rootAuthorityRole = rc.Role
-	}
-
-	return &VerifiedEvidenceResult{
-		DIDDocuments:      documents,
-		Bindings:          *bindings,
-		LeafCredential:    leafVerCred,
-		AncestorCreds:     ancestorVerCreds,
-		Grants:            parsedGrants,
-		TrustPathCerts:    trustByIssuer,
-		KBClaims:          kbClaims,
-		TaskSpecDigest:    taskDigest,
-		MinMaxAmountMinor: minMaxAmountMinor,
-		RootAuthorityRole: rootAuthorityRole,
-	}, nil
+	v.kbClaims = kbClaims
+	return nil
 }
 
 func checkRequestInTaskSpec(req *AccessRequest, spec *TaskSpec) error {
 	if req.SupplierID != spec.SupplierID || req.ProductID != spec.ProductID || req.Currency != spec.Currency {
-		return NewError(ErrCodeBindingMismatch, "request supplier/product/currency mismatches taskSpec")
+		return registry.NewError(ErrCodeBindingMismatch, "request supplier/product/currency mismatches taskSpec")
 	}
 	if req.Quantity > spec.MaxQuantity {
-		return NewError(ErrCodeBindingMismatch, fmt.Sprintf("request quantity %d exceeds taskSpec maxQuantity %d", req.Quantity, spec.MaxQuantity))
+		return registry.NewError(ErrCodeBindingMismatch, fmt.Sprintf("request quantity %d exceeds taskSpec maxQuantity %d", req.Quantity, spec.MaxQuantity))
 	}
 	if !slices.Contains(spec.Resources, req.Resource) || !slices.Contains(spec.Actions, req.Action) {
-		return NewError(ErrCodeBindingMismatch, "request resource/action outside taskSpec")
+		return registry.NewError(ErrCodeBindingMismatch, "request resource/action outside taskSpec")
 	}
 	return nil
 }
@@ -970,35 +1180,35 @@ func checkRequestInTaskSpec(req *AccessRequest, spec *TaskSpec) error {
 func checkRequestInGrant(req *AccessRequest, g *GrantClaims) error {
 	if req.DeploymentID != g.DeploymentID || req.AuthorizationMode != g.AuthorizationMode ||
 		req.PrincipalDomain != g.PrincipalDomain || req.TaskID != g.TaskID {
-		return NewError(ErrCodeGrantChainInvalid, "request deployment/mode/domain/task mismatches leaf grant")
+		return registry.NewError(ErrCodeGrantChainInvalid, "request deployment/mode/domain/task mismatches leaf grant")
 	}
 	if req.Actor != g.Grantee {
-		return NewError(ErrCodeHolderMismatch, fmt.Sprintf("request actor %q != leaf grant grantee %q", req.Actor, g.Grantee))
+		return registry.NewError(ErrCodeHolderMismatch, fmt.Sprintf("request actor %q != leaf grant grantee %q", req.Actor, g.Grantee))
 	}
 	if req.Audience != g.Aud || req.Currency != g.Currency {
-		return NewError(ErrCodeBindingMismatch, "request audience/currency mismatches leaf grant")
+		return registry.NewError(ErrCodeBindingMismatch, "request audience/currency mismatches leaf grant")
 	}
 	if req.Action != ActionOrderCreate && req.AmountMinor > g.MaxAmountMinor {
 		msg := fmt.Sprintf("request amountMinor %d exceeds grant maxAmountMinor %d", req.AmountMinor, g.MaxAmountMinor)
-		return WrapError(ErrCodeAmountLimitExceeded, msg, NewError(ErrCodeBindingMismatch, msg))
+		return registry.NewErrorWithAliases(ErrCodeAmountLimitExceeded, msg, ErrCodeBindingMismatch)
 	}
 	if !slices.Contains(g.Resources, req.Resource) || !slices.Contains(g.Actions, req.Action) || !slices.Contains(g.Suppliers, req.SupplierID) {
-		return NewError(ErrCodeGrantChainInvalid, "request resource/action/supplier outside leaf grant scope")
+		return registry.NewError(ErrCodeGrantChainInvalid, "request resource/action/supplier outside leaf grant scope")
 	}
 	return nil
 }
 
 func matchGrantAnchor(c *GrantClaims, digest string, onChain registry.Grant) error {
 	if onChain.Digest != digest {
-		return NewError(ErrCodeBindingMismatch, fmt.Sprintf("grant %q JWS digest %s mismatches anchored %s", c.ID, digest, onChain.Digest))
+		return registry.NewError(ErrCodeBindingMismatch, fmt.Sprintf("grant %q JWS digest %s mismatches anchored %s", c.ID, digest, onChain.Digest))
 	}
 	if c.ParentID == nil {
 		if onChain.Parent != "" || onChain.ParentDigest != "" {
-			return NewError(ErrCodeBindingMismatch, "root grant parent fields mismatch on-chain grant")
+			return registry.NewError(ErrCodeBindingMismatch, "root grant parent fields mismatch on-chain grant")
 		}
 	} else {
 		if onChain.Parent != *c.ParentID || onChain.ParentDigest != *c.ParentDigest {
-			return NewError(ErrCodeBindingMismatch, "child grant parentId/parentDigest mismatch on-chain grant")
+			return registry.NewError(ErrCodeBindingMismatch, "child grant parentId/parentDigest mismatch on-chain grant")
 		}
 	}
 	if onChain.Schema != c.SchemaVersion || onChain.Root != c.RootID || onChain.Task != c.TaskID ||
@@ -1006,8 +1216,8 @@ func matchGrantAnchor(c *GrantClaims, digest string, onChain registry.Grant) err
 		onChain.Issuer != c.Issuer || onChain.Grantee != c.Grantee ||
 		onChain.IssuerKeyVersion != c.IssuerKeyVersion || onChain.GranteeKeyVersion != c.GranteeKeyVersion ||
 		onChain.IssuerCredential != c.IssuerCredentialID || onChain.GranteeCredential != c.GranteeCredentialID ||
-		int64(onChain.Depth) != c.RemainingDepth || onChain.NBF != c.NBF || onChain.EXP != c.EXP {
-		return NewError(ErrCodeBindingMismatch, fmt.Sprintf("grant %q signed claims mismatch on-chain record", c.ID))
+		onChain.Depth != c.RemainingDepth || onChain.NBF != c.NBF || onChain.EXP != c.EXP {
+		return registry.NewError(ErrCodeBindingMismatch, fmt.Sprintf("grant %q signed claims mismatch on-chain record", c.ID))
 	}
 	return nil
 }

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"grad/platform/internal/didweb"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
@@ -62,8 +63,8 @@ func TransportRole(domain string) (role, did string) {
 
 // BuildSecureTransport loads the local mTLS keypair and internal CA, validates all A/B/C peer
 // bindings with leaf-certificate SHA-256 pinning over TLS 1.3, and constructs a pre-seeded
-// mTLS DIDWebResolver.
-func BuildSecureTransport(cfg TransportConfig) (*tls.Config, map[string]*http.Client, *protocol.DIDWebResolver, error) {
+// mTLS protocol.DIDResolver.
+func BuildSecureTransport(cfg TransportConfig) (*tls.Config, map[string]*http.Client, protocol.DIDResolver, error) {
 	if cfg.DomainID != "A" && cfg.DomainID != "B" && cfg.DomainID != "C" {
 		return nil, nil, nil, fmt.Errorf("invalid transport domain %q", cfg.DomainID)
 	}
@@ -75,7 +76,7 @@ func BuildSecureTransport(cfg TransportConfig) (*tls.Config, map[string]*http.Cl
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	roots, err := protocol.ParseTestCAPublic(rawCA)
+	roots, err := didweb.ParseTestCAPublic(rawCA)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -128,7 +129,7 @@ func BuildSecureTransport(cfg TransportConfig) (*tls.Config, map[string]*http.Cl
 		}
 	}
 
-	resolver, err := protocol.NewMTLSDIDWebResolver(roots, routes, cert)
+	resolver, err := didweb.NewMTLSResolver(roots, routes, cert)
 	if err != nil {
 		return nil, nil, nil, err
 	}

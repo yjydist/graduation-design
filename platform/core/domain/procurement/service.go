@@ -17,16 +17,15 @@ import (
 	"grad/platform/core/dao"
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/domain/wallet"
-	"grad/platform/core/ledger"
-	"grad/protocol"
+	"grad/platform/core/ledger/fabric"
 	preg "grad/protocol/registry"
 )
 
 // ServiceConfig configures the Domain A procurement coordinator and Domain C root/context handlers.
 type ServiceConfig struct {
 	DB          *pgxpool.Pool
-	Deployment  *ledger.Deployment
-	Instance    *ledger.Instance
+	Deployment  *fabric.Deployment
+	Instance    *fabric.Instance
 	DomainID    string
 	DelegateDID string
 	Actors      map[string]GrantActor
@@ -99,7 +98,7 @@ func newObjectID() (string, error) {
 func (s *Service) ChatDraft(ctx context.Context, principal Principal, message, draftID string) (string, Draft, error) {
 	msg := strings.TrimSpace(message)
 	if msg == "" || utf8.RuneCountInString(message) > MaxChatMessageLength {
-		return "", Draft{}, protocol.NewError(preg.ErrCodeInvalidSchema, "invalid message")
+		return "", Draft{}, preg.NewError(preg.ErrCodeInvalidSchema, "invalid message")
 	}
 	if s.cfg.Advisor == nil {
 		return "", Draft{}, ErrUnavailable
@@ -313,7 +312,7 @@ func (s *Service) ResumeRun(ctx context.Context, owner, runID, requestKey string
 
 func (s *Service) controlRun(ctx context.Context, owner, runID, requestKey, method string) (Run, error) {
 	if requestKey == "" {
-		return Run{}, protocol.NewError(preg.ErrCodeInvalidSchema, "idempotency key required")
+		return Run{}, preg.NewError(preg.ErrCodeInvalidSchema, "idempotency key required")
 	}
 	var terminal bool
 	run, err := s.withRun(ctx, owner, runID, true, func(ctx context.Context, conn *pgxpool.Conn, run *Run) error {
@@ -363,7 +362,7 @@ func (s *Service) grantMutation(ctx context.Context, run Run) (preg.Mutation, er
 		return preg.Mutation{}, err
 	}
 	if g.Task != run.TaskID || g.Issuer != s.cfg.Deployment.Bootstrap.TaskCreator.Subject {
-		return preg.Mutation{}, protocol.NewError(preg.ErrCodeBindingMismatch, "grant differs from current run")
+		return preg.Mutation{}, preg.NewError(preg.ErrCodeBindingMismatch, "grant differs from current run")
 	}
 	return preg.Mutation{Bound: g.Bound, ID: g.ID, ExpectedRevision: g.Revision, ExpectedDigest: g.Digest}, nil
 }
@@ -380,8 +379,8 @@ func (s *Service) readGrantFromLedger(ctx context.Context, grantID string) (preg
 		return preg.Grant{}, err
 	}
 	defer p.Close()
-	g, err := ledger.ReadLedgerRecord[preg.Grant](ctx, p, "grant", grantID)
-	if ledger.IsMissingRecord(err) {
+	g, err := fabric.ReadLedgerRecord[preg.Grant](ctx, p, "grant", grantID)
+	if fabric.IsMissingRecord(err) {
 		return preg.Grant{}, ErrNotFound
 	}
 	return g, err
@@ -393,7 +392,7 @@ func (s *Service) submitControl(ctx context.Context, owner, key, method string, 
 	}
 	u, ok := s.cfg.Actors["U"]
 	if !ok || owner != u.Signer.DID || (method != "SuspendGrant" && method != "ResumeGrant") {
-		return nil, protocol.NewError(preg.ErrCodeBindingMismatch, "invalid workbench grant control")
+		return nil, preg.NewError(preg.ErrCodeBindingMismatch, "invalid workbench grant control")
 	}
 	return s.cfg.Management.Submit(ctx, u.Management, method, key, mutation)
 }
@@ -480,7 +479,7 @@ func (s *Service) advanceRun(ctx context.Context, owner, id string) error {
 		result, err := s.AdvanceStage(ctx, owner, *run)
 		if err != nil {
 			result.Status = run.Status
-			result.Code = protocol.CodeOf(err)
+			result.Code = preg.CodeOf(err)
 			if result.Code == "" {
 				result.Code = preg.ErrCodeStateUnavailable
 			}
@@ -713,7 +712,7 @@ func (s *Service) obtainRoot(ctx context.Context, run Run) (StageResult, error) 
 		return stageError(step, err)
 	}
 	if result.Code != "" {
-		return stageError(step, protocol.NewError(result.Code, "root publication awaiting verification"))
+		return stageError(step, preg.NewError(result.Code, "root publication awaiting verification"))
 	}
 	if result.Delivery == nil {
 		if result.Operation == nil || result.Operation.Status != "FAILED" {
@@ -730,7 +729,7 @@ func (s *Service) obtainRoot(ctx context.Context, run Run) (StageResult, error) 
 		expectedIssuer = s.recipient("C").DID
 	}
 	if bundle.Claims.TaskID != run.TaskID || bundle.Claims.AuthorizationMode != run.Task.Mode || bundle.Claims.Issuer != expectedIssuer {
-		return stageError(step, protocol.NewError(preg.ErrCodeBindingMismatch, "root receipt differs from confirmed task"))
+		return stageError(step, preg.NewError(preg.ErrCodeBindingMismatch, "root receipt differs from confirmed task"))
 	}
 	if run.Task.Mode == preg.BM {
 		err = s.cfg.Grants.MarkReceived(ctx, *result.Delivery, receipt)
@@ -745,11 +744,11 @@ func (s *Service) obtainRoot(ctx context.Context, run Run) (StageResult, error) 
 }
 
 func stageError(step StageResult, err error) (StageResult, error) {
-	switch protocol.CodeOf(err) {
+	switch preg.CodeOf(err) {
 	case preg.ErrCodeInvalidSchema, preg.ErrCodeBindingMismatch, preg.ErrCodeTaskInactive,
 		preg.ErrCodeRootAuthorityInvalid, preg.ErrCodePurchasingAuthorityInvalid,
 		preg.ErrCodeCredentialStatusInvalid, preg.ErrCodeMaterialInvalid, preg.ErrCodeDeliveryConflict:
-		step.Status, step.Code = RunFailed, protocol.CodeOf(err)
+		step.Status, step.Code = RunFailed, preg.CodeOf(err)
 		return step, nil
 	default:
 		return step, err
@@ -788,7 +787,7 @@ func (s *Service) issueG1(ctx context.Context, run Run) (StageResult, error) {
 			step.Status = RunFailed
 			return step, nil
 		}
-		if delivery == nil && (step.Operation != nil || !protocol.HasCode(err, preg.ErrCodeMaterialNotSynced)) {
+		if delivery == nil && (step.Operation != nil || !preg.HasCode(err, preg.ErrCodeMaterialNotSynced)) {
 			if err != nil {
 				return stageError(step, err)
 			}
@@ -845,7 +844,7 @@ func (s *Service) delegateDispatch(ctx context.Context, run Run) (StageResult, e
 			step.Status = RunFailed
 			return step, nil
 		}
-		if delivery == nil && (step.Operation != nil || !protocol.HasCode(err, preg.ErrCodeMaterialNotSynced)) {
+		if delivery == nil && (step.Operation != nil || !preg.HasCode(err, preg.ErrCodeMaterialNotSynced)) {
 			if err != nil {
 				return stageError(step, err)
 			}
@@ -932,7 +931,7 @@ func (s *Service) delegateDispatch(ctx context.Context, run Run) (StageResult, e
 	}
 	if err != nil {
 		step.Operation = &delivery.Operation
-		if protocol.HasCode(err, preg.ErrCodeTaskInactive) {
+		if preg.HasCode(err, preg.ErrCodeTaskInactive) {
 			// Let the expiry path check for an existing acceptance after an overlapping POST.
 			return step, err
 		}
@@ -949,7 +948,7 @@ func (s *Service) resumeExpiredDispatch(ctx context.Context, run Run, now time.T
 	result, err := s.cfg.Peers.GetDispatch(ctx, run.RunID)
 	if err != nil {
 		// Allow both domains' clock error before treating absence as final.
-		if run.Status != RunUnknown && (errors.Is(err, ErrNotFound) || protocol.HasCode(err, "NOT_FOUND")) &&
+		if run.Status != RunUnknown && (errors.Is(err, ErrNotFound) || preg.HasCode(err, "NOT_FOUND")) &&
 			!now.Before(time.Unix(run.Task.ExpiresAt, 0).Add(2*preg.ClockError)) {
 			step.Status, step.Code = RunFailed, preg.ErrCodeTaskInactive
 			return step, nil
@@ -966,7 +965,7 @@ func (s *Service) resumeExpiredDispatch(ctx context.Context, run Run, now time.T
 func (s *Service) applyDispatchReceipt(ctx context.Context, step StageResult, delivery GrantDelivery, result DispatchStatusView) (StageResult, error) {
 	step.Operation = &delivery.Operation
 	if result.Receipt != delivery.Digest {
-		return stageError(step, protocol.NewError(preg.ErrCodeBindingMismatch, "dispatch receipt differs from delivery"))
+		return stageError(step, preg.NewError(preg.ErrCodeBindingMismatch, "dispatch receipt differs from delivery"))
 	}
 	if !delivery.Operation.Delivered {
 		if err := s.cfg.Grants.MarkReceived(ctx, delivery, result.Receipt); err != nil {
@@ -1006,7 +1005,7 @@ func (s *Service) storeModelRun(ctx context.Context, runID string, result ModelR
 func (s *Service) IssueRemoteRoot(ctx context.Context, req RootGrantRequest) (*GrantDelivery, *domreg.OperationView, error) {
 	if req.Recipient != s.recipient("U") || req.GrantID != (Run{TaskID: req.TaskID}).GrantID("G0") ||
 		req.Depth != 2 || req.TaskSpec.SupplierID != DefaultSupplierID {
-		return nil, nil, protocol.NewError(preg.ErrCodeBindingMismatch, "root request outside workbench scope")
+		return nil, nil, preg.NewError(preg.ErrCodeBindingMismatch, "root request outside workbench scope")
 	}
 	if s.cfg.Grants == nil {
 		return nil, nil, ErrUnavailable
@@ -1027,10 +1026,10 @@ func (s *Service) AckRemoteRootReceipt(ctx context.Context, grantID, digest stri
 	return s.cfg.Grants.MarkReceived(ctx, *delivery, digest)
 }
 
-// ReadWorkbenchTask reads a confirmed Domain A buyer task from the pinned peer ledger.
+// ReadWorkbenchTask reads a confirmed Domain A buyer task from the pinned peer fabric.
 func (s *Service) ReadWorkbenchTask(ctx context.Context, taskID string) (preg.Task, error) {
 	if !preg.IsDigest(taskID) {
-		return preg.Task{}, protocol.NewError(preg.ErrCodeInvalidSchema, "invalid workbench task ID")
+		return preg.Task{}, preg.NewError(preg.ErrCodeInvalidSchema, "invalid workbench task ID")
 	}
 	var task preg.Task
 	var err error
@@ -1045,13 +1044,13 @@ func (s *Service) ReadWorkbenchTask(ctx context.Context, taskID string) (preg.Ta
 			return preg.Task{}, peerErr
 		}
 		defer p.Close()
-		task, err = ledger.ReadLedgerRecord[preg.Task](ctx, p, "task", taskID)
-		if ledger.IsMissingRecord(err) {
+		task, err = fabric.ReadLedgerRecord[preg.Task](ctx, p, "task", taskID)
+		if fabric.IsMissingRecord(err) {
 			return preg.Task{}, ErrNotFound
 		}
 	}
 	if err == nil && (task.Creator != s.cfg.Deployment.Bootstrap.TaskCreator.Subject || task.Domain != "A" || task.DeploymentID != s.deploymentID()) {
-		err = protocol.NewError(preg.ErrCodeBindingMismatch, "task is outside the workbench owner scope")
+		err = preg.NewError(preg.ErrCodeBindingMismatch, "task is outside the workbench owner scope")
 	}
 	return task, err
 }
@@ -1061,21 +1060,21 @@ func (s *Service) ReadWorkbenchTask(ctx context.Context, taskID string) (preg.Ta
 func (s *Service) EnsureSupplierContext(ctx context.Context, taskID string, updater ContextUpdater) error {
 	task, err := s.ReadWorkbenchTask(ctx, taskID)
 	if err != nil {
-		return protocol.WrapError(preg.ErrCodeStateUnavailable, "confirmed workbench task unavailable", err)
+		return preg.WrapError(preg.ErrCodeStateUnavailable, "confirmed workbench task unavailable", err)
 	}
 	current := s.now()
 	if !task.Interval.Current(current, 0) || task.Status != preg.Active {
-		return protocol.NewError(preg.ErrCodeTaskInactive, "workbench task is no longer active")
+		return preg.NewError(preg.ErrCodeTaskInactive, "workbench task is no longer active")
 	}
 	if updater == nil {
-		return protocol.NewError(preg.ErrCodeStateUnavailable, "supplier context updater unavailable")
+		return preg.NewError(preg.ErrCodeStateUnavailable, "supplier context updater unavailable")
 	}
 	if err := updater(ctx, task.ID, 0, riskLevelNormal, task.EXP); err != nil {
 		var exists bool
 		readErr := s.cfg.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM trusted_contexts
 			WHERE deployment_id=$1 AND task_id=$2)`, s.deploymentID(), taskID).Scan(&exists)
 		if readErr != nil || !exists {
-			return protocol.NewError(preg.ErrCodeStateUnavailable, "supplier environment unavailable")
+			return preg.NewError(preg.ErrCodeStateUnavailable, "supplier environment unavailable")
 		}
 	}
 	return nil

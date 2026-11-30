@@ -20,17 +20,12 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"grad/platform/core/dao"
-	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
 	"grad/protocol"
 	preg "grad/protocol/registry"
 )
 
 var errOperationQueryForbidden = errors.New("operation query forbidden")
-
-// EnsureSchema applies embedded PostgreSQL migrations required by registry tables.
-func EnsureSchema(ctx context.Context, db *pgxpool.Pool) error {
-	return dao.Up(ctx, db)
-}
 
 // OperationView represents the management operation status projection returned on
 // admission and status queries.
@@ -51,7 +46,7 @@ type OperationView struct {
 }
 
 // OutcomeHandler persists the latest journal observation for an accepted operation.
-type OutcomeHandler func(stage, status, txID string, commit *ledger.Outcome, failure *string, delivered bool) error
+type OutcomeHandler func(stage, status, txID string, commit *fabric.Outcome, failure *string, delivered bool) error
 
 // OperationSubmitBackend executes pre-acceptance revision lookup and asynchronous
 // endorse/broadcast/commit recovery steps on behalf of Service.
@@ -67,19 +62,22 @@ type OperationSubmitBackend interface {
 	)
 }
 
-// FabricBackend bridges Service to ledger.Journal using the original-transaction journal.
+// FabricBackend bridges Service to fabric.Journal using the original-transaction journal.
 type FabricBackend struct {
-	journal         ledger.Journal
+	journal         fabric.Journal
 	roles           map[preg.Management]string
 	BeforeBroadcast func(context.Context, string)
 }
 
 // NewFabricBackend constructs a FabricBackend indexed by all configured local Fabric role certificates.
-func NewFabricBackend(j ledger.Journal) (*FabricBackend, error) {
-	return newFabricBackend(j, ledger.AllRoles())
+func NewFabricBackend(j fabric.Journal) (*FabricBackend, error) {
+	if j.Instance == nil {
+		return nil, fmt.Errorf("registry: fabric instance is required")
+	}
+	return newFabricBackend(j, j.Instance.Roles())
 }
 
-func newFabricBackend(j ledger.Journal, roles []string) (*FabricBackend, error) {
+func newFabricBackend(j fabric.Journal, roles []string) (*FabricBackend, error) {
 	if j.Instance == nil {
 		return nil, fmt.Errorf("registry: fabric instance is required")
 	}
@@ -88,7 +86,7 @@ func newFabricBackend(j ledger.Journal, roles []string) (*FabricBackend, error) 
 		roles:   make(map[preg.Management]string),
 	}
 	for _, role := range roles {
-		_, caller, _, err := j.Instance.Role(role)
+		caller, _, err := j.Instance.Role(role)
 		if err != nil {
 			return nil, err
 		}
@@ -117,43 +115,43 @@ func (b *FabricBackend) AuthorizeRecovery(ctx context.Context, caller preg.Manag
 	}
 	defer p.Close()
 
-	domain, err := ledger.ReadLedgerRecord[preg.Domain](ctx, p, "domain", c.DomainID)
+	domain, err := fabric.ReadLedgerRecord[preg.Domain](ctx, p, "domain", c.DomainID)
 	if err != nil {
-		if ledger.IsMissingRecord(err) {
-			return protocol.WrapError(preg.ErrCodeRecoveryProofInvalid, "recovery domain missing", err)
+		if fabric.IsMissingRecord(err) {
+			return preg.WrapError(preg.ErrCodeRecoveryProofInvalid, "recovery domain missing", err)
 		}
 		return err
 	}
 	if caller != domain.Registrar || c.NewManagementIdentity.MSPID != domain.ID+"Msp" {
-		return protocol.NewError(preg.ErrCodeIdentityManagementForbidden, "current domain registrar required")
+		return preg.NewError(preg.ErrCodeIdentityManagementForbidden, "current domain registrar required")
 	}
-	id, err := ledger.ReadLedgerRecord[preg.Identity](ctx, p, "identity", c.SubjectID)
+	id, err := fabric.ReadLedgerRecord[preg.Identity](ctx, p, "identity", c.SubjectID)
 	if err != nil {
-		if ledger.IsMissingRecord(err) {
-			return protocol.WrapError(preg.ErrCodeRecoveryProofInvalid, "recovery subject missing", err)
+		if fabric.IsMissingRecord(err) {
+			return preg.WrapError(preg.ErrCodeRecoveryProofInvalid, "recovery subject missing", err)
 		}
 		return err
 	}
 	if id.Domain != domain.ID || (id.Kind != "USER" && id.Kind != "AGENT" && id.Kind != "SERVICE") ||
 		(id.Status != preg.Active && id.Status != preg.Suspended) || id.Management != recoveryMutation(c).OldManagement ||
 		id.AccountCommitment != c.AccountCommitment || id.KeyVersion != c.ExpectedKeyVersion {
-		return protocol.NewError(preg.ErrCodeRecoveryProofInvalid, "recovery approval does not match current ordinary identity")
+		return preg.NewError(preg.ErrCodeRecoveryProofInvalid, "recovery approval does not match current ordinary identity")
 	}
-	certification, err := ledger.ReadLedgerRecord[preg.Certification](ctx, p, "certification", domain.Certification)
+	certification, err := fabric.ReadLedgerRecord[preg.Certification](ctx, p, "certification", domain.Certification)
 	if err != nil {
-		if ledger.IsMissingRecord(err) {
-			return protocol.WrapError(preg.ErrCodeRecoveryProofInvalid, "domain certification missing", err)
+		if fabric.IsMissingRecord(err) {
+			return preg.WrapError(preg.ErrCodeRecoveryProofInvalid, "domain certification missing", err)
 		}
 		return err
 	}
 	if domain.Status != preg.Active || certification.Status != preg.Active ||
 		!certification.Interval.Current(time.Now(), preg.PeerTimeWindow+preg.ClockError) {
-		return protocol.NewError(preg.ErrCodeRecoveryProofInvalid, "domain qualification inactive")
+		return preg.NewError(preg.ErrCodeRecoveryProofInvalid, "domain qualification inactive")
 	}
 	switch domain.ID {
 	case "A", "B", "C":
 	default:
-		return protocol.NewError(preg.ErrCodeRecoveryProofInvalid, "unknown recovery domain")
+		return preg.NewError(preg.ErrCodeRecoveryProofInvalid, "unknown recovery domain")
 	}
 	paths, err := filepath.Glob(filepath.Join(b.journal.Instance.OrgDir(strings.ToLower(domain.ID)), "msp", "cacerts", "*.pem"))
 	if err != nil {
@@ -176,15 +174,15 @@ func (b *FabricBackend) AuthorizeRecovery(ctx context.Context, caller preg.Manag
 		authorized = append(authorized, ca)
 	}
 	if len(authorized) == 0 {
-		return protocol.NewError(preg.ErrCodeStateUnavailable, "recovery MSP CA unavailable")
+		return preg.NewError(preg.ErrCodeStateUnavailable, "recovery MSP CA unavailable")
 	}
 	der, err := protocol.DecodeStrictBase64URL(bundle.NewManagementCertificateDER)
 	if err != nil {
-		return protocol.WrapError(preg.ErrCodeRecoveryProofInvalid, "decode new management certificate", err)
+		return preg.WrapError(preg.ErrCodeRecoveryProofInvalid, "decode new management certificate", err)
 	}
 	leaf, err := x509.ParseCertificate(der)
 	if err != nil {
-		return protocol.WrapError(preg.ErrCodeRecoveryProofInvalid, "parse new management certificate", err)
+		return preg.WrapError(preg.ErrCodeRecoveryProofInvalid, "parse new management certificate", err)
 	}
 	return verifyAuthorizedMgmtCert(leaf, authorized)
 }
@@ -241,9 +239,9 @@ func (b *FabricBackend) CurrentRevision(ctx context.Context, kind, id string) (u
 		return 0, false, err
 	}
 	defer p.Close()
-	version, err := ledger.ReadLedgerRecord[preg.Version](ctx, p, kind, id)
+	version, err := fabric.ReadLedgerRecord[preg.Version](ctx, p, kind, id)
 	if err != nil {
-		if ledger.IsMissingRecord(err) {
+		if fabric.IsMissingRecord(err) {
 			return 0, false, nil
 		}
 		return 0, false, err
@@ -251,7 +249,7 @@ func (b *FabricBackend) CurrentRevision(ctx context.Context, kind, id string) (u
 	return version.Revision, true, nil
 }
 
-// SubmitAsync prepares, endorses, broadcasts, and observes the original Fabric transaction via ledger.Journal.
+// SubmitAsync prepares, endorses, broadcasts, and observes the original Fabric transaction via fabric.Journal.
 func (b *FabricBackend) SubmitAsync(
 	ctx context.Context,
 	key, opID string,
@@ -282,7 +280,7 @@ func (b *FabricBackend) SubmitAsync(
 			return
 		case <-time.After(100 * time.Millisecond):
 		}
-		op, err = b.journal.Recover(ctx, opID, nil)
+		op, err = b.journal.Recover(ctx, opID)
 	}
 	// Transport failures leave the persisted request and original journal PENDING.
 }
@@ -320,7 +318,7 @@ func NewService(db *pgxpool.Pool, deploymentID string, rootMgmt preg.Management,
 // NewFabricService opens a durable Service backed by an existing Fabric instance directory.
 // The caller owns invoking the returned cleanup function and running RunRecovery.
 func NewFabricService(ctx context.Context, dir string) (*Service, func(), error) {
-	inst, err := ledger.OpenInstance(dir)
+	inst, err := fabric.OpenInstance(dir)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -332,7 +330,7 @@ func NewFabricService(ctx context.Context, dir string) (*Service, func(), error)
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := EnsureSchema(ctx, db); err != nil {
+	if err := dao.Up(ctx, db); err != nil {
 		db.Close()
 		return nil, nil, err
 	}
@@ -345,16 +343,19 @@ func NewFabricService(ctx context.Context, dir string) (*Service, func(), error)
 }
 
 // NewFabricServiceWithDB constructs a Service and its FabricBackend using an already open pool and deployment.
-func NewFabricServiceWithDB(db *pgxpool.Pool, inst *ledger.Instance, dep *ledger.Deployment) (*Service, *FabricBackend, error) {
-	return NewFabricServiceForRoles(db, inst, dep, ledger.AllRoles())
+func NewFabricServiceWithDB(db *pgxpool.Pool, inst *fabric.Instance, dep *fabric.Deployment) (*Service, *FabricBackend, error) {
+	if inst == nil {
+		return nil, nil, fmt.Errorf("registry: fabric instance is required")
+	}
+	return NewFabricServiceForRoles(db, inst, dep, inst.Roles())
 }
 
 // NewFabricServiceForRoles binds the management service to the configured local signers.
-func NewFabricServiceForRoles(db *pgxpool.Pool, inst *ledger.Instance, dep *ledger.Deployment, roles []string) (*Service, *FabricBackend, error) {
+func NewFabricServiceForRoles(db *pgxpool.Pool, inst *fabric.Instance, dep *fabric.Deployment, roles []string) (*Service, *FabricBackend, error) {
 	if db == nil || inst == nil || dep == nil {
 		return nil, nil, fmt.Errorf("registry: db, instance, and deployment are required")
 	}
-	backend, err := newFabricBackend(ledger.NewJournal(inst, db, dep.DeploymentID), roles)
+	backend, err := newFabricBackend(fabric.NewJournal(inst, db, dep.DeploymentID), roles)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -481,11 +482,11 @@ func ManagementOperationID(deployment string, caller preg.Management, method, ke
 // Submit accepts a typed management request using the same journal as the API layer.
 func (s *Service) Submit(ctx context.Context, caller preg.Management, method, key string, input any) (*OperationView, error) {
 	if !caller.Valid() {
-		return nil, protocol.NewError(preg.ErrCodeIdentityManagementForbidden, "verified management caller required")
+		return nil, preg.NewError(preg.ErrCodeIdentityManagementForbidden, "verified management caller required")
 	}
 	raw, err := json.Marshal(input)
 	if err != nil {
-		return nil, protocol.WrapError(preg.ErrCodeInvalidSchema, "encode management request", err)
+		return nil, preg.WrapError(preg.ErrCodeInvalidSchema, "encode management request", err)
 	}
 	return s.Accept(ctx, key, caller, method, raw, true)
 }
@@ -493,16 +494,16 @@ func (s *Service) Submit(ctx context.Context, caller preg.Management, method, ke
 // Operation reads the original transaction for its owner or an authorized local auditor.
 func (s *Service) Operation(ctx context.Context, caller preg.Management, opID string) (*OperationView, error) {
 	if s == nil || s.db == nil {
-		return nil, protocol.NewError(preg.ErrCodeStateUnavailable, "operation store unavailable")
+		return nil, preg.NewError(preg.ErrCodeStateUnavailable, "operation store unavailable")
 	}
 	if !caller.Valid() {
-		return nil, protocol.NewError(preg.ErrCodeIdentityManagementForbidden, "verified management caller required")
+		return nil, preg.NewError(preg.ErrCodeIdentityManagementForbidden, "verified management caller required")
 	}
 	if err := s.authorizeOperationQuery(ctx, opID, caller); err != nil {
 		if errors.Is(err, errOperationQueryForbidden) {
-			return nil, protocol.NewError(preg.ErrCodeIdentityManagementForbidden, "operation query forbidden")
+			return nil, preg.NewError(preg.ErrCodeIdentityManagementForbidden, "operation query forbidden")
 		}
-		return nil, protocol.WrapError(preg.ErrCodeStateUnavailable, "operation authorization store unavailable", err)
+		return nil, preg.WrapError(preg.ErrCodeStateUnavailable, "operation authorization store unavailable", err)
 	}
 	return s.GetOperation(ctx, opID)
 }
@@ -519,10 +520,10 @@ func (s *Service) Accept(
 	triggerBackend bool,
 ) (*OperationView, error) {
 	if s == nil || s.db == nil {
-		return nil, protocol.NewError(preg.ErrCodeStateUnavailable, "operation store unavailable")
+		return nil, preg.NewError(preg.ErrCodeStateUnavailable, "operation store unavailable")
 	}
 	if opKey == "" || method == "" {
-		return nil, protocol.NewError(preg.ErrCodeInvalidSchema, "operationKey and method required")
+		return nil, preg.NewError(preg.ErrCodeInvalidSchema, "operationKey and method required")
 	}
 
 	// Recovery accepts the complete dual-proof bundle, never raw caller-supplied ledger mutations.
@@ -536,8 +537,8 @@ func (s *Service) Accept(
 		}
 		hashInput, err = protocol.MarshalJCS(recovery)
 		if err != nil {
-			if protocol.CodeOf(err) == "" {
-				return nil, protocol.WrapError(preg.ErrCodeInvalidSchema, "canonicalize recovery bundle", err)
+			if preg.CodeOf(err) == "" {
+				return nil, preg.WrapError(preg.ErrCodeInvalidSchema, "canonicalize recovery bundle", err)
 			}
 			return nil, err
 		}
@@ -546,13 +547,13 @@ func (s *Service) Accept(
 	// Trust management endpoints are restricted to T (rootMgmt) at the admission boundary.
 	if (method == "CertifyDomain" || method == "RevokeCertification" || method == "SetDomainStatus" || method == "UpdateAuthorityIdentity") &&
 		s.rootMgmt.Valid() && caller != s.rootMgmt {
-		return nil, protocol.NewError(preg.ErrCodeTrustManagementForbidden, fmt.Sprintf("caller %s not permitted for %s", caller, method))
+		return nil, preg.NewError(preg.ErrCodeTrustManagementForbidden, fmt.Sprintf("caller %s not permitted for %s", caller, method))
 	}
 
 	canonInput, err := protocol.CanonicalizeJSON(input)
 	if err != nil {
-		if protocol.CodeOf(err) == "" {
-			return nil, protocol.WrapError(preg.ErrCodeInvalidSchema, "canonicalize management request", err)
+		if preg.CodeOf(err) == "" {
+			return nil, preg.WrapError(preg.ErrCodeInvalidSchema, "canonicalize management request", err)
 		}
 		return nil, err
 	}
@@ -580,7 +581,7 @@ func (s *Service) Accept(
 		existing, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[operationAcceptRow])
 		if err == nil {
 			if existing.PayloadHash != payloadHash {
-				return protocol.NewError(preg.ErrCodeIdempotencyConflict, fmt.Sprintf("operationKey %q reused with different payload", opKey))
+				return preg.NewError(preg.ErrCodeIdempotencyConflict, fmt.Sprintf("operationKey %q reused with different payload", opKey))
 			}
 			view = existing.OperationView
 			matched = true
@@ -594,18 +595,18 @@ func (s *Service) Accept(
 		if s.backend != nil {
 			kind, id, expected, err := revisionTarget(method, canonInput)
 			if err != nil {
-				return protocol.WrapError(preg.ErrCodeInvalidSchema, "invalid revision target", err)
+				return preg.WrapError(preg.ErrCodeInvalidSchema, "invalid revision target", err)
 			}
 			if expected != nil {
 				curRev, found, rErr := s.backend.CurrentRevision(ctx, kind, id)
 				if rErr != nil {
-					if protocol.CodeOf(rErr) == "" {
-						return protocol.WrapError(preg.ErrCodeStateUnavailable, "current revision lookup failed", rErr)
+					if preg.CodeOf(rErr) == "" {
+						return preg.WrapError(preg.ErrCodeStateUnavailable, "current revision lookup failed", rErr)
 					}
 					return rErr
 				}
 				if found && curRev != *expected {
-					return protocol.NewError(preg.ErrCodeStateChanged,
+					return preg.NewError(preg.ErrCodeStateChanged,
 						fmt.Sprintf("pre-acceptance revision conflict: expected %d, current %d", *expected, curRev))
 				}
 			}
@@ -614,7 +615,7 @@ func (s *Service) Accept(
 		if recovery != nil {
 			validator, ok := s.backend.(recoveryAuthorizer)
 			if !ok {
-				return protocol.NewError(preg.ErrCodeStateUnavailable, "recovery authority verifier unavailable")
+				return preg.NewError(preg.ErrCodeStateUnavailable, "recovery authority verifier unavailable")
 			}
 			if err := validator.AuthorizeRecovery(ctx, caller, recovery); err != nil {
 				return err
@@ -644,8 +645,8 @@ func (s *Service) Accept(
 		return nil
 	})
 	if err != nil {
-		if protocol.CodeOf(err) == "" {
-			return nil, protocol.WrapError(preg.ErrCodeStateUnavailable, "accept management operation", err)
+		if preg.CodeOf(err) == "" {
+			return nil, preg.WrapError(preg.ErrCodeStateUnavailable, "accept management operation", err)
 		}
 		return nil, err
 	}
@@ -667,7 +668,7 @@ func (s *Service) Accept(
 	return &view, nil
 }
 
-func hasValidCommit(txID string, commit *ledger.Outcome) bool {
+func hasValidCommit(txID string, commit *fabric.Outcome) bool {
 	return txID != "" && commit != nil && commit.Code == "VALID" && commit.Hash != "" && commit.ObservedPeer != ""
 }
 
@@ -676,7 +677,7 @@ func hasValidCommit(txID string, commit *ledger.Outcome) bool {
 func (s *Service) RecordOutcome(
 	ctx context.Context,
 	opID, stage, statusStr, txID string,
-	commit *ledger.Outcome,
+	commit *fabric.Outcome,
 	failCode *string,
 	delivered bool,
 ) error {
@@ -725,7 +726,7 @@ func (s *Service) RecordOutcome(
 		}
 
 		if statusStr == "CONFIRMED" && !hasValidCommit(txID, commit) {
-			return protocol.NewError(preg.ErrCodeInvalidState, "confirmed operation requires original VALID commit evidence")
+			return preg.NewError(preg.ErrCodeInvalidState, "confirmed operation requires original VALID commit evidence")
 		}
 
 		// Normalize failureCode when not explicitly set.
@@ -763,7 +764,7 @@ func (s *Service) RecordOutcome(
 // as PENDING/null while visibility is suppressed.
 func (s *Service) GetOperation(ctx context.Context, opID string) (*OperationView, error) {
 	if s == nil || s.db == nil {
-		return nil, protocol.NewError(preg.ErrCodeStateUnavailable, "operation store unavailable")
+		return nil, preg.NewError(preg.ErrCodeStateUnavailable, "operation store unavailable")
 	}
 	rows, err := s.db.Query(ctx, `SELECT operation_id, operation_key, method, tx_id, stage, status, validation_code, failure_code, block_no, block_hash, transaction_index, observed_peer, delivered
 		FROM operations WHERE deployment_id=$1 AND operation_id=$2`,
@@ -773,7 +774,7 @@ func (s *Service) GetOperation(ctx context.Context, opID string) (*OperationView
 	}
 	out, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[OperationView])
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, protocol.NewError(preg.ErrCodeOperationUnknown, fmt.Sprintf("unknown operationId %q", opID))
+		return nil, preg.NewError(preg.ErrCodeOperationUnknown, fmt.Sprintf("unknown operationId %q", opID))
 	}
 	if err != nil {
 		return nil, err
@@ -824,14 +825,14 @@ func (s *Service) submitPending(ctx context.Context, key, id string, caller preg
 
 	if method == "RecoverIdentity" {
 		if err := s.verifyRecoveryAdmission(ctx, key, id, caller, input); err != nil {
-			if protocol.HasCode(err, preg.ErrCodeRecoveryProofInvalid) {
+			if preg.HasCode(err, preg.ErrCodeRecoveryProofInvalid) {
 				code := preg.ErrCodeRecoveryProofInvalid
 				_ = s.RecordOutcome(ctx, id, "ACCEPT", "FAILED", "", nil, &code, false)
 			}
 			return
 		}
 	}
-	s.backend.SubmitAsync(ctx, key, id, caller, method, input, func(stage, status, txID string, commit *ledger.Outcome, fail *string, delivered bool) error {
+	s.backend.SubmitAsync(ctx, key, id, caller, method, input, func(stage, status, txID string, commit *fabric.Outcome, fail *string, delivered bool) error {
 		return s.RecordOutcome(ctx, id, stage, status, txID, commit, fail, delivered)
 	})
 }

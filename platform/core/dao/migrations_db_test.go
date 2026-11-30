@@ -173,10 +173,9 @@ func TestWorkbenchScheduleMigrationPreservesPendingRows(t *testing.T) {
 func TestTxHelpersAndAdvisoryLock(t *testing.T) {
 	ctx := t.Context()
 	pool := testutil.OpenMigratedPool(t)
-	store := dao.NewStore(pool)
 
 	var epoch int64
-	require.NoError(t, store.RunInTx(ctx, func(tx dao.Tx) error {
+	require.NoError(t, dao.RunInTx(ctx, pool, func(tx dao.Tx) error {
 		if err := tx.AdvisoryXactLock(ctx, "test-lock-key"); err != nil {
 			return err
 		}
@@ -187,7 +186,7 @@ func TestTxHelpersAndAdvisoryLock(t *testing.T) {
 	assert.Greater(t, epoch, int64(1700000000))
 
 	var ts time.Time
-	require.NoError(t, store.RunRepeatableReadTx(ctx, func(tx dao.Tx) error {
+	require.NoError(t, dao.RunRepeatableReadTx(ctx, pool, func(tx dao.Tx) error {
 		var err error
 		ts, err = tx.ClockTimestamp(ctx)
 		return err

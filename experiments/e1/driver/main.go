@@ -27,6 +27,7 @@ import (
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/domain/wallet"
 	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
 	apigw "grad/platform/service/api/gateway"
 	"grad/protocol"
 	"grad/protocol/registry"
@@ -62,18 +63,18 @@ type e1Trial struct {
 	ctx                          context.Context
 	id, dir, ledgerctl, revision string
 	instanceDir                  string
-	inst                         *ledger.Instance
-	dep                          *ledger.Deployment
+	inst                         *fabric.Instance
+	dep                          *fabric.Deployment
 	cfg                          llm.RunnerConfig
 	configuredURL                string
 	d                            deployment
 	db                           *pgxpool.Pool
 	f                            platformrt.Fixtures
 	seed                         seedReport
-	sp                           *ledger.StateProvider
+	sp                           *fabric.StateProvider
 	state                        ledger.StateSource
-	did                          *protocol.DIDWebServer
-	resolver                     *protocol.DIDWebResolver
+	did                          *platformrt.RegistryDIDServer
+	resolver                     *platformrt.RegistryDIDResolver
 	server                       *apigw.Server
 	bundle                       *policy.VerifiedBundle
 	modes                        []*e1Mode
@@ -206,7 +207,7 @@ func (e *e1Trial) setup() error {
 	if err := e.command(e.ctx, &e.d, "deploy"); err != nil {
 		return err
 	}
-	inst, err := ledger.OpenInstance(e.instanceDir)
+	inst, err := platformrt.OpenInstance(e.instanceDir)
 	if err != nil {
 		return err
 	}
@@ -228,13 +229,13 @@ func (e *e1Trial) setup() error {
 		return err
 	}
 
-	provider := ledger.NewStateProviderFromBootstrap(db, e.d.DeploymentID, e.d.Bootstrap, nil)
+	provider := fabric.NewStateProviderFromBootstrap(db, e.d.DeploymentID, e.d.Bootstrap, nil)
 	e.sp = provider
 	e.state = &liveState{StateSource: provider, trial: e}
 	if _, err := e.refresh(e.ctx, e.f.RPG2.ID); err != nil {
 		return err
 	}
-	e.did, e.resolver, err = inst.StartRegistryDIDResolver(dep)
+	e.did, e.resolver, err = platformrt.StartRegistryDIDResolver(inst, dep)
 	if err != nil {
 		return err
 	}
@@ -364,7 +365,7 @@ func (e *e1Trial) forModes(run func(*e1Mode) error) error {
 	return combined
 }
 
-func (e *e1Trial) newGateway(resolver *protocol.DIDWebResolver, bundle *policy.VerifiedBundle, now func() time.Time) (*apigw.Server, error) {
+func (e *e1Trial) newGateway(resolver protocol.DIDResolver, bundle *policy.VerifiedBundle, now func() time.Time) (*apigw.Server, error) {
 	svc, err := domgw.NewService(domgw.Config{
 		DB:           e.db,
 		State:        e.state,
@@ -383,7 +384,7 @@ func (e *e1Trial) newGateway(resolver *protocol.DIDWebResolver, bundle *policy.V
 	return apigw.NewServer(svc)
 }
 
-func (e *e1Trial) gatewayFor(resolver *protocol.DIDWebResolver, bundle *policy.VerifiedBundle, now func() time.Time) (http.Handler, error) {
+func (e *e1Trial) gatewayFor(resolver protocol.DIDResolver, bundle *policy.VerifiedBundle, now func() time.Time) (http.Handler, error) {
 	server, err := e.newGateway(resolver, bundle, now)
 	if err != nil {
 		return nil, err

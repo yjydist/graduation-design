@@ -17,7 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"grad/platform/core/dao"
-	"grad/platform/core/dao/central"
+	"grad/platform/core/ledger/central"
 	domgw "grad/platform/core/domain/gateway"
 	"grad/protocol"
 	"grad/protocol/registry"

@@ -20,6 +20,8 @@ const (
 	RegistrationChallengePurpose = "grad-identity-registration-v1"
 	// RecoveryChallengePurpose is the fixed purpose for ordinary management account recovery challenges.
 	RecoveryChallengePurpose = "grad-identity-recovery-v1"
+	// MaxDualProofChallengeTTLSeconds caps the challenge validity window for both registration and recovery dual proofs.
+	MaxDualProofChallengeTTLSeconds = int64(300)
 )
 
 // ManagementIdentity aliases registry.Management (MSPID + DER certificate SHA-256).
@@ -31,13 +33,13 @@ type DeploymentBinding = registry.DeploymentFields
 // ComputeDeploymentID validates b and computes deploymentId = SHA256(JCS(DeploymentBinding)).
 func ComputeDeploymentID(b DeploymentBinding) (string, error) {
 	if b.Purpose != "" && b.Purpose != DeploymentPurpose {
-		return "", NewError(ErrCodeInvalidSchema, fmt.Sprintf("deployment purpose must be %q", DeploymentPurpose))
+		return "", registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("deployment purpose must be %q", DeploymentPurpose))
 	}
 	if b.SchemaVersion != SchemaVersion {
-		return "", NewError(ErrCodeInvalidSchema, fmt.Sprintf("deployment schemaVersion must be %q", SchemaVersion))
+		return "", registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("deployment schemaVersion must be %q", SchemaVersion))
 	}
 	if b.ChannelID == "" || b.RegistryName == "" || !IsHexDigest(b.GenesisHash, false) || !IsHexDigest(b.InstanceID, false) {
-		return "", NewError(ErrCodeInvalidSchema, "invalid deployment binding fields")
+		return "", registry.NewError(ErrCodeInvalidSchema, "invalid deployment binding fields")
 	}
 	return b.DeploymentID(), nil
 }
@@ -72,20 +74,20 @@ func ParseTaskSpec(raw []byte) (*TaskSpec, string, error) {
 // Validate enforces grad-auth-v1 TaskSpec schema, positive quantity, canonical resource URIs, and sorted non-wildcard sets.
 func (s *TaskSpec) Validate() error {
 	if s == nil {
-		return NewError(ErrCodeInvalidSchema, "nil TaskSpec")
+		return registry.NewError(ErrCodeInvalidSchema, "nil TaskSpec")
 	}
 	if s.SupplierID == "" || s.ProductID == "" || s.Currency == "" || s.Description == "" {
-		return NewError(ErrCodeInvalidSchema, "TaskSpec string fields must be non-empty")
+		return registry.NewError(ErrCodeInvalidSchema, "TaskSpec string fields must be non-empty")
 	}
 	if s.MaxQuantity <= 0 || s.MaxQuantity > MaxSafeInt {
-		return NewError(ErrCodeInvalidSchema, fmt.Sprintf("TaskSpec maxQuantity %d out of range", s.MaxQuantity))
+		return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("TaskSpec maxQuantity %d out of range", s.MaxQuantity))
 	}
 	if err := ValidateStringSet(s.Resources, MaxGrantSetSize); err != nil {
 		return err
 	}
 	for _, res := range s.Resources {
 		if !IsCanonicalResource(res) {
-			return NewError(ErrCodeInvalidSchema, fmt.Sprintf("TaskSpec.resources contains non-canonical resource URI %q", res))
+			return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("TaskSpec.resources contains non-canonical resource URI %q", res))
 		}
 	}
 	if err := ValidateStringSet(s.Actions, MaxGrantSetSize); err != nil {
@@ -142,16 +144,16 @@ func ParseAccessRequest(raw []byte, allowZeroDeploymentID bool) (*AccessRequest,
 // and action-specific quoteId/amountMinor invariants on AccessRequest.
 func (r *AccessRequest) Validate(allowZeroDeploymentID bool) error {
 	if r == nil {
-		return NewError(ErrCodeInvalidSchema, "nil AccessRequest")
+		return registry.NewError(ErrCodeInvalidSchema, "nil AccessRequest")
 	}
 	if r.SchemaVersion != SchemaVersion {
-		return NewError(ErrCodeInvalidSchema, fmt.Sprintf("unexpected schemaVersion %q", r.SchemaVersion))
+		return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("unexpected schemaVersion %q", r.SchemaVersion))
 	}
 	if !IsHexDigest(r.DeploymentID, allowZeroDeploymentID) {
-		return NewError(ErrCodeInvalidSchema, fmt.Sprintf("invalid deploymentId %q", r.DeploymentID))
+		return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("invalid deploymentId %q", r.DeploymentID))
 	}
 	if r.AuthorizationMode != ModeResourcePreauthorized && r.AuthorizationMode != ModeBuyerMandate {
-		return NewError(ErrCodeInvalidSchema, fmt.Sprintf("invalid authorizationMode %q", r.AuthorizationMode))
+		return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("invalid authorizationMode %q", r.AuthorizationMode))
 	}
 	requiredStrings := []struct {
 		name string
@@ -170,32 +172,32 @@ func (r *AccessRequest) Validate(allowZeroDeploymentID bool) error {
 	}
 	for _, f := range requiredStrings {
 		if f.val == "" || strings.ContainsRune(f.val, '*') {
-			return NewError(ErrCodeInvalidSchema, fmt.Sprintf("AccessRequest.%s invalid or empty", f.name))
+			return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("AccessRequest.%s invalid or empty", f.name))
 		}
 	}
 	if err := ValidateCanonicalResource(r.Action, r.Resource); err != nil {
 		return err
 	}
 	if r.Quantity <= 0 || r.Quantity > MaxSafeInt {
-		return NewError(ErrCodeInvalidSchema, fmt.Sprintf("AccessRequest.quantity %d out of range", r.Quantity))
+		return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("AccessRequest.quantity %d out of range", r.Quantity))
 	}
 	if r.AmountMinor < 0 || r.AmountMinor > MaxSafeInt {
-		return NewError(ErrCodeInvalidSchema, fmt.Sprintf("AccessRequest.amountMinor %d out of range", r.AmountMinor))
+		return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("AccessRequest.amountMinor %d out of range", r.AmountMinor))
 	}
 	switch r.Action {
 	case ActionQuoteRead:
 		if r.QuoteID != nil {
-			return NewError(ErrCodeInvalidSchema, "quote.read request must set quoteId to null")
+			return registry.NewError(ErrCodeInvalidSchema, "quote.read request must set quoteId to null")
 		}
 		if r.AmountMinor != 0 {
-			return NewError(ErrCodeInvalidSchema, "quote.read request must set amountMinor to 0")
+			return registry.NewError(ErrCodeInvalidSchema, "quote.read request must set amountMinor to 0")
 		}
 	case ActionOrderCreate:
 		if r.QuoteID == nil || *r.QuoteID == "" {
-			return NewError(ErrCodeInvalidSchema, "order.create request requires non-empty quoteId")
+			return registry.NewError(ErrCodeInvalidSchema, "order.create request requires non-empty quoteId")
 		}
 		if r.AmountMinor <= 0 {
-			return NewError(ErrCodeInvalidSchema, "order.create request requires positive amountMinor")
+			return registry.NewError(ErrCodeInvalidSchema, "order.create request requires positive amountMinor")
 		}
 	}
 	return nil
@@ -213,7 +215,7 @@ func (r *AccessRequest) Hash(allowZeroDeploymentID bool) (string, error) {
 type RegistrationChallenge struct {
 	AccountCommitment  string             `json:"accountCommitment"`
 	AppKeyID           string             `json:"appKeyId"`
-	AppKeyVersion      int64              `json:"appKeyVersion"`
+	AppKeyVersion      uint64             `json:"appKeyVersion"`
 	AppPublicKey       string             `json:"appPublicKey"`
 	ChallengeID        string             `json:"challengeId"`
 	DeploymentID       string             `json:"deploymentId"`
@@ -239,6 +241,175 @@ type ManagementDualProofBundle struct {
 	ManagementSignatureDER   string                `json:"managementSignatureDer"`
 }
 
+type dualProofSpec struct {
+	expectedPurpose      string
+	structErrCode        string
+	challengeHashErrCode string
+	signatureErrCode     string
+	maxTTLSeconds        int64
+}
+
+var (
+	registrationDualProofSpec = dualProofSpec{
+		expectedPurpose:      RegistrationChallengePurpose,
+		structErrCode:        ErrCodeInvalidSchema,
+		challengeHashErrCode: ErrCodeBindingMismatch,
+		signatureErrCode:     ErrCodeSignatureInvalid,
+		maxTTLSeconds:        MaxDualProofChallengeTTLSeconds,
+	}
+	recoveryDualProofSpec = dualProofSpec{
+		expectedPurpose:      RecoveryChallengePurpose,
+		structErrCode:        ErrCodeRecoveryProofInvalid,
+		challengeHashErrCode: ErrCodeChallengeMismatch,
+		signatureErrCode:     ErrCodeRecoveryProofInvalid,
+		maxTTLSeconds:        MaxDualProofChallengeTTLSeconds,
+	}
+)
+
+type dualProofSigned struct {
+	deployment      DeploymentBinding
+	deploymentID    string
+	challengeSha256 string
+	mgmtCertDERB64  string
+	mgmtSigDERB64   string
+	appJWSProtected string
+	appJWSSignature string
+}
+
+type dualProofVerifyInput struct {
+	deployment      DeploymentBinding
+	deploymentID    string
+	challengeDepID  string
+	purpose         string
+	nonce           string
+	issuedAt        int64
+	expiresAt       int64
+	appKeyID        string
+	appPublicKeyHex string
+	mgmtCertSHA256  string
+	challengeValue  any
+	challengeSha256 string
+	mgmtCertDERB64  string
+	mgmtSigDERB64   string
+	appJWSProtected string
+	appJWSSignature string
+}
+
+func signDualProof(
+	spec dualProofSpec,
+	dep DeploymentBinding,
+	challengeValue any,
+	appKeyID string,
+	mgmtCertDER []byte,
+	mgmtPriv *ecdsa.PrivateKey,
+	appPriv *ecdsa.PrivateKey,
+) (*dualProofSigned, error) {
+	if mgmtPriv == nil || mgmtPriv.Curve != elliptic.P256() {
+		return nil, registry.NewError(spec.structErrCode, "management private key must be ECDSA P-256")
+	}
+	if appPriv == nil || appPriv.Curve != elliptic.P256() {
+		return nil, registry.NewError(spec.structErrCode, "application private key must be ECDSA P-256")
+	}
+	if dep.Purpose == "" {
+		dep.Purpose = DeploymentPurpose
+	}
+	depID, err := ComputeDeploymentID(dep)
+	if err != nil {
+		return nil, err
+	}
+	chalJCS, err := MarshalJCS(challengeValue)
+	if err != nil {
+		return nil, err
+	}
+	chalSum := sha256.Sum256(chalJCS)
+	chalHex := hex.EncodeToString(chalSum[:])
+
+	mgmtSigDER, err := ecdsa.SignASN1(rand.Reader, mgmtPriv, chalSum[:])
+	if err != nil {
+		return nil, err
+	}
+	protectedB64, sigB64, err := SignDetachedJWS(appPriv, TypeManagementProofJWS, appKeyID, chalJCS)
+	if err != nil {
+		return nil, err
+	}
+	return &dualProofSigned{
+		deployment:      dep,
+		deploymentID:    depID,
+		challengeSha256: chalHex,
+		mgmtCertDERB64:  base64.RawURLEncoding.EncodeToString(mgmtCertDER),
+		mgmtSigDERB64:   base64.RawURLEncoding.EncodeToString(mgmtSigDER),
+		appJWSProtected: protectedB64,
+		appJWSSignature: sigB64,
+	}, nil
+}
+
+func verifyDualProof(spec dualProofSpec, in dualProofVerifyInput) error {
+	derivedDepID, err := ComputeDeploymentID(in.deployment)
+	if err != nil {
+		return err
+	}
+	if in.deploymentID != derivedDepID || in.challengeDepID != derivedDepID {
+		return registry.NewError(ErrCodeBindingMismatch, fmt.Sprintf("deploymentId mismatch: computed %s", derivedDepID))
+	}
+	if in.purpose != spec.expectedPurpose {
+		return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("unexpected challenge purpose %q", in.purpose))
+	}
+	if err := ValidateNonce(in.nonce); err != nil {
+		return err
+	}
+	if in.issuedAt <= 0 || in.expiresAt <= in.issuedAt || in.expiresAt-in.issuedAt > spec.maxTTLSeconds {
+		return registry.NewError(spec.structErrCode, fmt.Sprintf("dual-proof challenge TTL must be in (0, %d] seconds", spec.maxTTLSeconds))
+	}
+	appPub, err := ParseAppPublicKey(in.appPublicKeyHex)
+	if err != nil {
+		if spec.structErrCode != ErrCodeInvalidSchema {
+			return registry.WrapError(spec.structErrCode, "invalid application public key", err)
+		}
+		return err
+	}
+
+	chalJCS, err := MarshalJCS(in.challengeValue)
+	if err != nil {
+		return err
+	}
+	chalSum := sha256.Sum256(chalJCS)
+	chalHex := hex.EncodeToString(chalSum[:])
+	if in.challengeSha256 != chalHex {
+		return registry.NewError(spec.challengeHashErrCode, fmt.Sprintf("challengeSha256 mismatch: computed %s, got %s", chalHex, in.challengeSha256))
+	}
+
+	certDER, err := DecodeStrictBase64URL(in.mgmtCertDERB64)
+	if err != nil {
+		return registry.WrapError(spec.structErrCode, "decode management certificate DER", err)
+	}
+	if DigestBytes(certDER) != in.mgmtCertSHA256 {
+		return registry.NewError(ErrCodeBindingMismatch, "management certificate SHA-256 fingerprint mismatch")
+	}
+	cert, err := x509.ParseCertificate(certDER)
+	if err != nil {
+		return registry.WrapError(spec.structErrCode, "parse management X.509 certificate", err)
+	}
+	mgmtPub, ok := cert.PublicKey.(*ecdsa.PublicKey)
+	if !ok || mgmtPub.Curve != elliptic.P256() {
+		return registry.NewError(spec.structErrCode, "management certificate must carry P-256 ECDSA public key")
+	}
+	mgmtSigDER, err := DecodeStrictBase64URL(in.mgmtSigDERB64)
+	if err != nil {
+		return registry.WrapError(spec.structErrCode, "decode management signature DER", err)
+	}
+	if !ecdsa.VerifyASN1(mgmtPub, chalSum[:], mgmtSigDER) {
+		return registry.NewError(spec.signatureErrCode, "management ASN.1 DER signature verification failed")
+	}
+
+	if err := VerifyDetachedJWS(in.appJWSProtected, chalJCS, in.appJWSSignature, appPub, TypeManagementProofJWS, in.appKeyID); err != nil {
+		if spec.signatureErrCode != ErrCodeSignatureInvalid {
+			return registry.WrapError(spec.signatureErrCode, "verify application key JWS proof", err)
+		}
+		return err
+	}
+	return nil
+}
+
 // SignManagementDualProofBundle constructs and signs both proofs for a registration challenge:
 // the Fabric management X.509 ECDSA ASN.1 DER signature and the application ES256 JWS proof.
 func SignManagementDualProofBundle(
@@ -248,12 +419,6 @@ func SignManagementDualProofBundle(
 	mgmtPriv *ecdsa.PrivateKey,
 	appPriv *ecdsa.PrivateKey,
 ) (*ManagementDualProofBundle, error) {
-	if mgmtPriv == nil || mgmtPriv.Curve != elliptic.P256() {
-		return nil, NewError(ErrCodeInvalidSchema, "management private key must be ECDSA P-256")
-	}
-	if appPriv == nil || appPriv.Curve != elliptic.P256() {
-		return nil, NewError(ErrCodeInvalidSchema, "application private key must be ECDSA P-256")
-	}
 	if dep.Purpose == "" {
 		dep.Purpose = DeploymentPurpose
 	}
@@ -265,30 +430,19 @@ func SignManagementDualProofBundle(
 	chal.Purpose = RegistrationChallengePurpose
 	chal.ManagementIdentity.CertificateSHA256 = DigestBytes(mgmtCertDER)
 
-	chalJCS, err := MarshalJCS(chal)
-	if err != nil {
-		return nil, err
-	}
-	chalSum := sha256.Sum256(chalJCS)
-	chalHex := hex.EncodeToString(chalSum[:])
-
-	mgmtSigDER, err := ecdsa.SignASN1(rand.Reader, mgmtPriv, chalSum[:])
-	if err != nil {
-		return nil, err
-	}
-	protectedB64, sigB64, err := SignDetachedJWS(appPriv, TypeManagementProofJWS, chal.AppKeyID, chalJCS)
+	signed, err := signDualProof(registrationDualProofSpec, dep, chal, chal.AppKeyID, mgmtCertDER, mgmtPriv, appPriv)
 	if err != nil {
 		return nil, err
 	}
 	bundle := &ManagementDualProofBundle{
-		AppJWSProtected:          protectedB64,
-		AppJWSSignature:          sigB64,
+		AppJWSProtected:          signed.appJWSProtected,
+		AppJWSSignature:          signed.appJWSSignature,
 		Challenge:                chal,
-		ChallengeSha256:          chalHex,
-		Deployment:               dep,
-		DeploymentID:             depID,
-		ManagementCertificateDER: base64.RawURLEncoding.EncodeToString(mgmtCertDER),
-		ManagementSignatureDER:   base64.RawURLEncoding.EncodeToString(mgmtSigDER),
+		ChallengeSha256:          signed.challengeSha256,
+		Deployment:               signed.deployment,
+		DeploymentID:             signed.deploymentID,
+		ManagementCertificateDER: signed.mgmtCertDERB64,
+		ManagementSignatureDER:   signed.mgmtSigDERB64,
 	}
 	if err := bundle.Verify(); err != nil {
 		return nil, err
@@ -296,75 +450,39 @@ func SignManagementDualProofBundle(
 	return bundle, nil
 }
 
-// Verify checks deploymentId derivation, challenge SHA-256, non-padded challenge nonce,
+// Verify checks deploymentId derivation, challenge SHA-256, non-padded challenge nonce, 300s TTL cap,
 // management X.509 ASN.1 DER ECDSA signature, and ES256 application key detached JWS proof.
 func (b *ManagementDualProofBundle) Verify() error {
 	if b == nil {
-		return NewError(ErrCodeInvalidSchema, "nil ManagementDualProofBundle")
+		return registry.NewError(ErrCodeInvalidSchema, "nil ManagementDualProofBundle")
 	}
-	derivedDepID, err := ComputeDeploymentID(b.Deployment)
-	if err != nil {
-		return err
-	}
-	if b.DeploymentID != derivedDepID || b.Challenge.DeploymentID != derivedDepID {
-		return NewError(ErrCodeBindingMismatch, fmt.Sprintf("deploymentId mismatch: computed %s", derivedDepID))
-	}
-	if b.Challenge.Purpose != RegistrationChallengePurpose {
-		return NewError(ErrCodeInvalidSchema, fmt.Sprintf("unexpected challenge purpose %q", b.Challenge.Purpose))
-	}
-	if err := ValidateNonce(b.Challenge.Nonce); err != nil {
-		return err
-	}
-	if b.Challenge.AppKeyVersion <= 0 || !strings.HasPrefix(b.Challenge.AppKeyID, b.Challenge.SubjectID+"#") {
-		return NewError(ErrCodeInvalidSchema, "invalid appKeyId or appKeyVersion in challenge")
+	if b.Challenge.AppKeyVersion == 0 || !strings.HasPrefix(b.Challenge.AppKeyID, b.Challenge.SubjectID+"#") {
+		return registry.NewError(ErrCodeInvalidSchema, "invalid appKeyId or appKeyVersion in challenge")
 	}
 	if !IsHexDigest(b.Challenge.AccountCommitment, false) || !IsHexDigest(b.Challenge.DIDDocumentDigest, false) {
-		return NewError(ErrCodeInvalidSchema, "invalid hex digest in challenge")
+		return registry.NewError(ErrCodeInvalidSchema, "invalid hex digest in challenge")
 	}
 	if !b.Challenge.ManagementIdentity.Valid() {
-		return NewError(ErrCodeInvalidSchema, "invalid managementIdentity in challenge")
+		return registry.NewError(ErrCodeInvalidSchema, "invalid managementIdentity in challenge")
 	}
-	appPub, err := ParseAppPublicKey(b.Challenge.AppPublicKey)
-	if err != nil {
-		return err
-	}
-
-	challengeJCS, err := MarshalJCS(b.Challenge)
-	if err != nil {
-		return err
-	}
-	challengeSum := sha256.Sum256(challengeJCS)
-	challengeHex := hex.EncodeToString(challengeSum[:])
-	if b.ChallengeSha256 != challengeHex {
-		return NewError(ErrCodeBindingMismatch, fmt.Sprintf("challengeSha256 mismatch: computed %s, got %s", challengeHex, b.ChallengeSha256))
-	}
-
-	// 1. Verify Fabric management X.509 certificate fingerprint and ASN.1 DER signature over challengeSha256.
-	certDER, err := DecodeStrictBase64URL(b.ManagementCertificateDER)
-	if err != nil {
-		return WrapError(ErrCodeInvalidSchema, "decode managementCertificateDer", err)
-	}
-	if DigestBytes(certDER) != b.Challenge.ManagementIdentity.CertificateSHA256 {
-		return NewError(ErrCodeBindingMismatch, "management certificate SHA-256 fingerprint mismatch")
-	}
-	cert, err := x509.ParseCertificate(certDER)
-	if err != nil {
-		return WrapError(ErrCodeInvalidSchema, "parse management X.509 certificate", err)
-	}
-	mgmtPub, ok := cert.PublicKey.(*ecdsa.PublicKey)
-	if !ok || mgmtPub.Curve != elliptic.P256() {
-		return NewError(ErrCodeInvalidSchema, "management certificate must carry P-256 ECDSA public key")
-	}
-	mgmtSigDER, err := DecodeStrictBase64URL(b.ManagementSignatureDER)
-	if err != nil {
-		return WrapError(ErrCodeInvalidSchema, "decode managementSignatureDer", err)
-	}
-	if !ecdsa.VerifyASN1(mgmtPub, challengeSum[:], mgmtSigDER) {
-		return NewError(ErrCodeSignatureInvalid, "management ASN.1 DER signature verification failed")
-	}
-
-	// 2. Verify ES256 application JWS proof over JCS(challenge).
-	return VerifyDetachedJWS(b.AppJWSProtected, challengeJCS, b.AppJWSSignature, appPub, TypeManagementProofJWS, b.Challenge.AppKeyID)
+	return verifyDualProof(registrationDualProofSpec, dualProofVerifyInput{
+		deployment:      b.Deployment,
+		deploymentID:    b.DeploymentID,
+		challengeDepID:  b.Challenge.DeploymentID,
+		purpose:         b.Challenge.Purpose,
+		nonce:           b.Challenge.Nonce,
+		issuedAt:        b.Challenge.IssuedAt,
+		expiresAt:       b.Challenge.ExpiresAt,
+		appKeyID:        b.Challenge.AppKeyID,
+		appPublicKeyHex: b.Challenge.AppPublicKey,
+		mgmtCertSHA256:  b.Challenge.ManagementIdentity.CertificateSHA256,
+		challengeValue:  b.Challenge,
+		challengeSha256: b.ChallengeSha256,
+		mgmtCertDERB64:  b.ManagementCertificateDER,
+		mgmtSigDERB64:   b.ManagementSignatureDER,
+		appJWSProtected: b.AppJWSProtected,
+		appJWSSignature: b.AppJWSSignature,
+	})
 }
 
 // RecoveryChallenge models the canonical dual-proof challenge object for ordinary management recovery.
@@ -408,12 +526,6 @@ func SignRecoveryDualProofBundle(
 	newMgmtPriv *ecdsa.PrivateKey,
 	newAppPriv *ecdsa.PrivateKey,
 ) (*RecoveryDualProofBundle, error) {
-	if newMgmtPriv == nil || newMgmtPriv.Curve != elliptic.P256() {
-		return nil, NewError(ErrCodeRecoveryProofInvalid, "new management private key must be ECDSA P-256")
-	}
-	if newAppPriv == nil || newAppPriv.Curve != elliptic.P256() {
-		return nil, NewError(ErrCodeRecoveryProofInvalid, "new application private key must be ECDSA P-256")
-	}
 	if dep.Purpose == "" {
 		dep.Purpose = DeploymentPurpose
 	}
@@ -425,30 +537,19 @@ func SignRecoveryDualProofBundle(
 	chal.Purpose = RecoveryChallengePurpose
 	chal.NewManagementIdentity.CertificateSHA256 = DigestBytes(newMgmtCertDER)
 
-	chalJCS, err := MarshalJCS(chal)
-	if err != nil {
-		return nil, err
-	}
-	chalSum := sha256.Sum256(chalJCS)
-	chalHex := hex.EncodeToString(chalSum[:])
-
-	mgmtSigDER, err := ecdsa.SignASN1(rand.Reader, newMgmtPriv, chalSum[:])
-	if err != nil {
-		return nil, err
-	}
-	protectedB64, sigB64, err := SignDetachedJWS(newAppPriv, TypeManagementProofJWS, chal.NewAppKeyID, chalJCS)
+	signed, err := signDualProof(recoveryDualProofSpec, dep, chal, chal.NewAppKeyID, newMgmtCertDER, newMgmtPriv, newAppPriv)
 	if err != nil {
 		return nil, err
 	}
 	bundle := &RecoveryDualProofBundle{
 		Challenge:                   chal,
-		ChallengeSha256:             chalHex,
-		Deployment:                  dep,
-		DeploymentID:                depID,
-		NewAppJWSProtected:          protectedB64,
-		NewAppJWSSignature:          sigB64,
-		NewManagementCertificateDER: base64.RawURLEncoding.EncodeToString(newMgmtCertDER),
-		NewManagementSignatureDER:   base64.RawURLEncoding.EncodeToString(mgmtSigDER),
+		ChallengeSha256:             signed.challengeSha256,
+		Deployment:                  signed.deployment,
+		DeploymentID:                signed.deploymentID,
+		NewAppJWSProtected:          signed.appJWSProtected,
+		NewAppJWSSignature:          signed.appJWSSignature,
+		NewManagementCertificateDER: signed.mgmtCertDERB64,
+		NewManagementSignatureDER:   signed.mgmtSigDERB64,
 	}
 	if err := bundle.Verify(); err != nil {
 		return nil, err
@@ -460,78 +561,38 @@ func SignRecoveryDualProofBundle(
 // and dual proofs for both the new management X.509 certificate and new application key.
 func (b *RecoveryDualProofBundle) Verify() error {
 	if b == nil {
-		return NewError(ErrCodeInvalidSchema, "nil RecoveryDualProofBundle")
-	}
-	derivedDepID, err := ComputeDeploymentID(b.Deployment)
-	if err != nil {
-		return err
-	}
-	if b.DeploymentID != derivedDepID || b.Challenge.DeploymentID != derivedDepID {
-		return NewError(ErrCodeBindingMismatch, fmt.Sprintf("deploymentId mismatch: computed %s", derivedDepID))
-	}
-	if b.Challenge.Purpose != RecoveryChallengePurpose {
-		return NewError(ErrCodeInvalidSchema, fmt.Sprintf("unexpected challenge purpose %q", b.Challenge.Purpose))
-	}
-	if err := ValidateNonce(b.Challenge.Nonce); err != nil {
-		return err
-	}
-	if b.Challenge.ExpiresAt <= b.Challenge.IssuedAt || b.Challenge.ExpiresAt-b.Challenge.IssuedAt > 300 {
-		return NewError(ErrCodeRecoveryProofInvalid, "recovery challenge TTL must be in (0, 300] seconds")
+		return registry.NewError(ErrCodeInvalidSchema, "nil RecoveryDualProofBundle")
 	}
 	if b.Challenge.ExpectedRevision == 0 || b.Challenge.ExpectedKeyVersion == 0 ||
 		b.Challenge.NewAppKeyVersion != b.Challenge.ExpectedKeyVersion+1 ||
 		!strings.HasPrefix(b.Challenge.NewAppKeyID, b.Challenge.SubjectID+"#") {
-		return NewError(ErrCodeRecoveryProofInvalid, "invalid expectedRevision, expectedKeyVersion, or newAppKeyId")
+		return registry.NewError(ErrCodeRecoveryProofInvalid, "invalid expectedRevision, expectedKeyVersion, or newAppKeyId")
 	}
 	if !IsHexDigest(b.Challenge.AccountCommitment, false) || !IsHexDigest(b.Challenge.DIDDocumentDigest, false) {
-		return NewError(ErrCodeRecoveryProofInvalid, "invalid hex digest in recovery challenge")
+		return registry.NewError(ErrCodeRecoveryProofInvalid, "invalid hex digest in recovery challenge")
 	}
 	if !b.Challenge.OldManagementIdentity.Valid() || !b.Challenge.NewManagementIdentity.Valid() ||
 		b.Challenge.NewManagementIdentity == b.Challenge.OldManagementIdentity {
-		return NewError(ErrCodeRecoveryProofInvalid, "invalid old/new managementIdentity in recovery challenge")
+		return registry.NewError(ErrCodeRecoveryProofInvalid, "invalid old/new managementIdentity in recovery challenge")
 	}
-	appPub, err := ParseAppPublicKey(b.Challenge.NewAppPublicKey)
-	if err != nil {
-		return WrapError(ErrCodeRecoveryProofInvalid, "invalid newAppPublicKey", err)
-	}
-
-	chalJCS, err := MarshalJCS(b.Challenge)
-	if err != nil {
-		return err
-	}
-	chalSum := sha256.Sum256(chalJCS)
-	chalHex := hex.EncodeToString(chalSum[:])
-	if b.ChallengeSha256 != chalHex {
-		return NewError(ErrCodeChallengeMismatch, fmt.Sprintf("recovery challengeSha256 mismatch: computed %s, got %s", chalHex, b.ChallengeSha256))
-	}
-
-	certDER, err := DecodeStrictBase64URL(b.NewManagementCertificateDER)
-	if err != nil {
-		return WrapError(ErrCodeRecoveryProofInvalid, "decode newManagementCertificateDer", err)
-	}
-	if DigestBytes(certDER) != b.Challenge.NewManagementIdentity.CertificateSHA256 {
-		return NewError(ErrCodeBindingMismatch, "new management certificate SHA-256 fingerprint mismatch")
-	}
-	cert, err := x509.ParseCertificate(certDER)
-	if err != nil {
-		return WrapError(ErrCodeRecoveryProofInvalid, "parse new management certificate", err)
-	}
-	mgmtPub, ok := cert.PublicKey.(*ecdsa.PublicKey)
-	if !ok || mgmtPub.Curve != elliptic.P256() {
-		return NewError(ErrCodeRecoveryProofInvalid, "new management certificate must carry P-256 ECDSA key")
-	}
-	mgmtSigDER, err := DecodeStrictBase64URL(b.NewManagementSignatureDER)
-	if err != nil {
-		return WrapError(ErrCodeRecoveryProofInvalid, "decode newManagementSignatureDer", err)
-	}
-	if !ecdsa.VerifyASN1(mgmtPub, chalSum[:], mgmtSigDER) {
-		return NewError(ErrCodeRecoveryProofInvalid, "new management ASN.1 DER signature verification failed")
-	}
-
-	if err := VerifyDetachedJWS(b.NewAppJWSProtected, chalJCS, b.NewAppJWSSignature, appPub, TypeManagementProofJWS, b.Challenge.NewAppKeyID); err != nil {
-		return WrapError(ErrCodeRecoveryProofInvalid, "verify new application key JWS proof", err)
-	}
-	return nil
+	return verifyDualProof(recoveryDualProofSpec, dualProofVerifyInput{
+		deployment:      b.Deployment,
+		deploymentID:    b.DeploymentID,
+		challengeDepID:  b.Challenge.DeploymentID,
+		purpose:         b.Challenge.Purpose,
+		nonce:           b.Challenge.Nonce,
+		issuedAt:        b.Challenge.IssuedAt,
+		expiresAt:       b.Challenge.ExpiresAt,
+		appKeyID:        b.Challenge.NewAppKeyID,
+		appPublicKeyHex: b.Challenge.NewAppPublicKey,
+		mgmtCertSHA256:  b.Challenge.NewManagementIdentity.CertificateSHA256,
+		challengeValue:  b.Challenge,
+		challengeSha256: b.ChallengeSha256,
+		mgmtCertDERB64:  b.NewManagementCertificateDER,
+		mgmtSigDERB64:   b.NewManagementSignatureDER,
+		appJWSProtected: b.NewAppJWSProtected,
+		appJWSSignature: b.NewAppJWSSignature,
+	})
 }
 
 // IdentityLinkProposal models the canonical cross-domain identity link proposal signed by both endpoints.
@@ -559,7 +620,7 @@ func (p IdentityLinkProposal) Digest() ([]byte, string, error) {
 		!IsHexDigest(p.DeploymentID, false) || !IsHexDigest(p.SourceAccountCommitment, false) ||
 		!IsHexDigest(p.TargetAccountCommitment, false) || p.SourceKeyVersion == 0 || p.TargetKeyVersion == 0 ||
 		p.ProposedAt <= 0 || p.ExpiresAt <= p.ProposedAt {
-		return nil, "", NewError(ErrCodeLinkProofInvalid, "invalid IdentityLinkProposal fields")
+		return nil, "", registry.NewError(ErrCodeLinkProofInvalid, "invalid IdentityLinkProposal fields")
 	}
 	raw, err := MarshalJCS(p)
 	if err != nil {
@@ -583,7 +644,7 @@ func SignIdentityLinkProofBundle(
 	dstPriv *ecdsa.PrivateKey,
 ) (*IdentityLinkProofBundle, error) {
 	if srcPriv == nil || dstPriv == nil {
-		return nil, NewError(ErrCodeLinkProofInvalid, "both source and target private keys are required")
+		return nil, registry.NewError(ErrCodeLinkProofInvalid, "both source and target private keys are required")
 	}
 	raw, dig, err := proposal.Digest()
 	if err != nil {
@@ -608,14 +669,14 @@ func SignIdentityLinkProofBundle(
 // Verify checks both endpoints' PoP signatures and proposal digest consistency.
 func (b *IdentityLinkProofBundle) Verify(srcPub, dstPub *ecdsa.PublicKey) error {
 	if b == nil {
-		return NewError(ErrCodeLinkProofInvalid, "nil IdentityLinkProofBundle")
+		return registry.NewError(ErrCodeLinkProofInvalid, "nil IdentityLinkProofBundle")
 	}
 	raw, dig, err := b.Proposal.Digest()
 	if err != nil {
 		return err
 	}
 	if b.ProposalDigest != dig {
-		return NewError(ErrCodeLinkProposalMismatch, "proposalDigest mismatch")
+		return registry.NewError(ErrCodeLinkProposalMismatch, "proposalDigest mismatch")
 	}
 	for _, check := range []struct {
 		jws string
@@ -627,13 +688,13 @@ func (b *IdentityLinkProofBundle) Verify(srcPub, dstPub *ecdsa.PublicKey) error 
 	} {
 		parsed, err := ParseCompactJWS(check.jws, TypeLinkProofJWS)
 		if err != nil {
-			return WrapError(ErrCodeLinkProofInvalid, "parse link proof JWS", err)
+			return registry.WrapError(ErrCodeLinkProofInvalid, "parse link proof JWS", err)
 		}
 		if err := verifyJWSWithKid(parsed, check.pub, check.kid); err != nil {
-			return WrapError(ErrCodeLinkProofInvalid, "verify link proof signature", err)
+			return registry.WrapError(ErrCodeLinkProofInvalid, "verify link proof signature", err)
 		}
 		if !bytes.Equal(parsed.PayloadBytes, raw) {
-			return NewError(ErrCodeLinkProofInvalid, "link proof payload mismatches canonical proposal")
+			return registry.NewError(ErrCodeLinkProofInvalid, "link proof payload mismatches canonical proposal")
 		}
 	}
 	return nil

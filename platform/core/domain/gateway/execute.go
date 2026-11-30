@@ -18,43 +18,56 @@ import (
 	"grad/protocol/registry"
 )
 
-// QuotePayload is the immutable quote response returned by quote.read.
-type QuotePayload struct {
-	QuoteID          string `json:"quoteId" db:"quote_id"`
-	TaskID           string `json:"taskId" db:"task_id"`
-	Actor            string `json:"actor" db:"actor"`
-	SupplierID       string `json:"supplierId" db:"supplier_id"`
-	ProductID        string `json:"productId" db:"product_id"`
-	Quantity         int64  `json:"quantity" db:"quantity"`
-	Currency         string `json:"currency" db:"currency"`
-	UnitPriceMinor   int64  `json:"unitPriceMinor" db:"unit_price_minor"`
-	TotalAmountMinor int64  `json:"totalAmountMinor" db:"total_amount_minor"`
-	IssuedAt         int64  `json:"issuedAt" db:"issued_at"`
-	ValidUntil       int64  `json:"validUntil" db:"valid_until"`
+// Shared access execution wire protocol DTOs from grad/protocol.
+type (
+	QuotePayload    = protocol.QuotePayload
+	OrderPayload    = protocol.OrderPayload
+	ExecuteResponse = protocol.ExecuteResponse
+)
+
+type quoteDBRow struct {
+	QuoteID          string `db:"quote_id"`
+	TaskID           string `db:"task_id"`
+	Actor            string `db:"actor"`
+	SupplierID       string `db:"supplier_id"`
+	ProductID        string `db:"product_id"`
+	Quantity         int64  `db:"quantity"`
+	Currency         string `db:"currency"`
+	UnitPriceMinor   int64  `db:"unit_price_minor"`
+	TotalAmountMinor int64  `db:"total_amount_minor"`
+	IssuedAt         int64  `db:"issued_at"`
+	ValidUntil       int64  `db:"valid_until"`
 }
 
-// OrderPayload is the immutable order response returned by order.create.
-type OrderPayload struct {
-	OrderID          string `json:"orderId" db:"order_id"`
-	QuoteID          string `json:"quoteId" db:"quote_id"`
-	TaskID           string `json:"taskId" db:"task_id"`
-	Actor            string `json:"actor" db:"actor"`
-	SupplierID       string `json:"supplierId" db:"supplier_id"`
-	ProductID        string `json:"productId" db:"product_id"`
-	Quantity         int64  `json:"quantity" db:"quantity"`
-	Currency         string `json:"currency" db:"currency"`
-	TotalAmountMinor int64  `json:"totalAmountMinor" db:"total_amount_minor"`
-	IdempotencyKey   string `json:"idempotencyKey" db:"idempotency_key"`
-	Status           string `json:"status" db:"status"`
-	CreatedAt        int64  `json:"createdAt" db:"created_at"`
+type orderDBRow struct {
+	OrderID          string `db:"order_id"`
+	QuoteID          string `db:"quote_id"`
+	TaskID           string `db:"task_id"`
+	Actor            string `db:"actor"`
+	SupplierID       string `db:"supplier_id"`
+	ProductID        string `db:"product_id"`
+	Quantity         int64  `db:"quantity"`
+	Currency         string `db:"currency"`
+	TotalAmountMinor int64  `db:"total_amount_minor"`
+	IdempotencyKey   string `db:"idempotency_key"`
+	Status           string `db:"status"`
+	CreatedAt        int64  `db:"created_at"`
 }
 
-// ExecuteResponse models an ALLOW decision result from ExecuteAccess.
-type ExecuteResponse struct {
-	DecisionID string        `json:"decisionId"`
-	Code       string        `json:"code"`
-	Quote      *QuotePayload `json:"quote,omitempty"`
-	Order      *OrderPayload `json:"order,omitempty"`
+func scanQuotePayload(row pgx.CollectableRow) (QuotePayload, error) {
+	r, err := pgx.RowToStructByName[quoteDBRow](row)
+	if err != nil {
+		return QuotePayload{}, err
+	}
+	return QuotePayload(r), nil
+}
+
+func scanOrderPayload(row pgx.CollectableRow) (OrderPayload, error) {
+	r, err := pgx.RowToStructByName[orderDBRow](row)
+	if err != nil {
+		return OrderPayload{}, err
+	}
+	return OrderPayload(r), nil
 }
 
 type precheckResult struct {
@@ -81,7 +94,7 @@ type precheckResult struct {
 // *DecisionError when a DENY decision was persisted).
 func (s *Service) ExecuteAccess(ctx context.Context, requestID string, rawBody []byte) (*ExecuteResponse, error) {
 	if int64(len(rawBody)) > MaxExecuteBodyBytes {
-		return nil, protocol.NewError(protocol.ErrCodePayloadTooLarge, fmt.Sprintf("request body exceeds %d bytes", MaxExecuteBodyBytes))
+		return nil, registry.NewError(protocol.ErrCodePayloadTooLarge, fmt.Sprintf("request body exceeds %d bytes", MaxExecuteBodyBytes))
 	}
 	pkg, err := protocol.ParseAccessEvidencePackage(rawBody)
 	if err != nil {
@@ -110,7 +123,7 @@ func (s *Service) ExecuteAccess(ctx context.Context, requestID string, rawBody [
 		if err != nil {
 			if s.cfg.RecordWorkbenchEvidence && pre != nil {
 				if auditErr := s.recordInactiveRejection(ctx, pkg, pre.view, leafGrantID, requestID, nowTime, err); auditErr != nil {
-					return nil, protocol.WrapError(protocol.ErrCodeStateUnavailable, "record supplier rejection", auditErr)
+					return nil, registry.WrapError(protocol.ErrCodeStateUnavailable, "record supplier rejection", auditErr)
 				}
 			}
 			return nil, err
@@ -137,12 +150,12 @@ func (s *Service) ExecuteAccess(ctx context.Context, requestID string, rawBody [
 		return &resp, nil
 	}
 
-	return nil, protocol.NewError(protocol.ErrCodeStateChanged, "checkpoint changed across maximum retries")
+	return nil, registry.NewError(protocol.ErrCodeStateChanged, "checkpoint changed across maximum retries")
 }
 
 func validateExecuteSchema(pkg *protocol.AccessEvidencePackage, expectedDepID, expectedAudience string) error {
 	if pkg == nil {
-		return protocol.NewError(protocol.ErrCodeInvalidSchema, "missing AccessEvidencePackage")
+		return registry.NewError(protocol.ErrCodeInvalidSchema, "missing AccessEvidencePackage")
 	}
 	req := pkg.Request
 	// Enforce canonical action-to-resource URI mapping strictly before touching challenges or DB state.
@@ -153,26 +166,26 @@ func validateExecuteSchema(pkg *protocol.AccessEvidencePackage, expectedDepID, e
 		return err
 	}
 	if !idempotencyKeyRe.MatchString(req.IdempotencyKey) {
-		return protocol.NewError(protocol.ErrCodeInvalidSchema, "idempotencyKey must match ^[A-Za-z0-9_-]{1,64}$")
+		return registry.NewError(protocol.ErrCodeInvalidSchema, "idempotencyKey must match ^[A-Za-z0-9_-]{1,64}$")
 	}
 	if req.Quantity <= 0 {
-		return protocol.NewError(protocol.ErrCodeInvalidSchema, fmt.Sprintf("%s requires quantity > 0", req.Action))
+		return registry.NewError(protocol.ErrCodeInvalidSchema, fmt.Sprintf("%s requires quantity > 0", req.Action))
 	}
 	if expectedDepID != "" && req.DeploymentID != expectedDepID {
-		return protocol.NewError(protocol.ErrCodeBindingMismatch, fmt.Sprintf("request deploymentId %q != %q", req.DeploymentID, expectedDepID))
+		return registry.NewError(protocol.ErrCodeBindingMismatch, fmt.Sprintf("request deploymentId %q != %q", req.DeploymentID, expectedDepID))
 	}
 	if expectedAudience != "" && req.Audience != expectedAudience {
-		return protocol.NewError(protocol.ErrCodeBindingMismatch, fmt.Sprintf("request audience %q != %q", req.Audience, expectedAudience))
+		return registry.NewError(protocol.ErrCodeBindingMismatch, fmt.Sprintf("request audience %q != %q", req.Audience, expectedAudience))
 	}
 	if pkg.ChallengeID == "" || pkg.LeafPresentation == "" || len(pkg.Grants) == 0 || len(pkg.TrustPaths) == 0 {
-		return protocol.NewError(protocol.ErrCodeInvalidSchema, "challengeId, leafPresentation, grants, and trustPaths are required")
+		return registry.NewError(protocol.ErrCodeInvalidSchema, "challengeId, leafPresentation, grants, and trustPaths are required")
 	}
 	return nil
 }
 
 func extractLeafGrantID(grants []string) (string, error) {
 	if len(grants) == 0 {
-		return "", protocol.NewError(protocol.ErrCodeInvalidSchema, "grants must be non-empty")
+		return "", registry.NewError(protocol.ErrCodeInvalidSchema, "grants must be non-empty")
 	}
 	prelim, err := protocol.ParseCompactJWS(grants[len(grants)-1], protocol.TypeGrantJWS)
 	if err != nil {
@@ -183,7 +196,7 @@ func extractLeafGrantID(grants []string) (string, error) {
 		return "", err
 	}
 	if claims.ID == "" {
-		return "", protocol.NewError(protocol.ErrCodeInvalidSchema, "leaf grant id is empty")
+		return "", registry.NewError(protocol.ErrCodeInvalidSchema, "leaf grant id is empty")
 	}
 	return claims.ID, nil
 }
@@ -205,20 +218,20 @@ func (s *Service) runPrecheck(
 		s.cfg.DeploymentID, pkg.ChallengeID,
 	).Scan(&nonce, &chalActor, &chalTaskID, &chalReqHash, &chalAud, &chalIssuedAt, &chalExpiresAt, &consumedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, protocol.NewError(protocol.ErrCodeChallengeUnknown, fmt.Sprintf("challenge %q not found", pkg.ChallengeID))
+		return nil, registry.NewError(protocol.ErrCodeChallengeUnknown, fmt.Sprintf("challenge %q not found", pkg.ChallengeID))
 	}
 	if err != nil {
-		return nil, protocol.WrapError(protocol.ErrCodeStateUnavailable, "read challenge", err)
+		return nil, registry.WrapError(protocol.ErrCodeStateUnavailable, "read challenge", err)
 	}
 	if consumedAt != nil {
-		return nil, protocol.NewError(protocol.ErrCodeChallengeReplay, fmt.Sprintf("challenge %q already consumed", pkg.ChallengeID))
+		return nil, registry.NewError(protocol.ErrCodeChallengeReplay, fmt.Sprintf("challenge %q already consumed", pkg.ChallengeID))
 	}
 	if chalActor != pkg.Request.Actor || chalTaskID != pkg.Request.TaskID || chalReqHash != reqHash || chalAud != pkg.Request.Audience {
-		return nil, protocol.NewError(protocol.ErrCodeChallengeMismatch, "challenge binding mismatches request actor/taskId/requestHash/audience")
+		return nil, registry.NewError(protocol.ErrCodeChallengeMismatch, "challenge binding mismatches request actor/taskId/requestHash/audience")
 	}
 	nowSec := nowTime.Unix()
 	if nowSec >= chalExpiresAt {
-		return nil, protocol.NewError(protocol.ErrCodeChallengeExpired, fmt.Sprintf("challenge %q expired at %d (now=%d)", pkg.ChallengeID, chalExpiresAt, nowSec))
+		return nil, registry.NewError(protocol.ErrCodeChallengeExpired, fmt.Sprintf("challenge %q expired at %d (now=%d)", pkg.ChallengeID, chalExpiresAt, nowSec))
 	}
 	chalCtx := protocol.ChallengeContext{
 		ChallengeID: pkg.ChallengeID,
@@ -244,7 +257,7 @@ func (s *Service) runPrecheck(
 				continue
 			}
 			if _, ok := snap.Certifications[dom.Certification]; !ok {
-				return nil, protocol.NewError(protocol.ErrCodeMaterialNotSynced, fmt.Sprintf("active certification %q missing for domain %q", dom.Certification, domID))
+				return nil, registry.NewError(protocol.ErrCodeMaterialNotSynced, fmt.Sprintf("active certification %q missing for domain %q", dom.Certification, domID))
 			}
 			if err := s.checkSyncedCertification(ctx, domID); err != nil {
 				return nil, err
@@ -263,7 +276,7 @@ func (s *Service) runPrecheck(
 		return nil, err
 	}
 	if pkg.Request.SupplierID != s.cfg.SupplierID || pkg.Request.Quantity > pkg.TaskSpec.MaxQuantity {
-		return nil, protocol.NewError(protocol.ErrCodeTaskScopeMismatch, "request supplierId or quantity exceeds task/service scope")
+		return nil, registry.NewError(protocol.ErrCodeTaskScopeMismatch, "request supplierId or quantity exceeds task/service scope")
 	}
 
 	// Compute grantPath and tightest credential/grant/cert/task/policy expiry bound.
@@ -319,7 +332,7 @@ func (s *Service) runPrecheck(
 
 func verifyRootAuthority(snap *protocol.SnapshotView, verified *protocol.VerifiedEvidenceResult, serviceDID string) error {
 	if len(verified.Grants) == 0 {
-		return protocol.NewError(protocol.ErrCodeRootAuthorityInvalid, "missing root grant")
+		return registry.NewError(protocol.ErrCodeRootAuthorityInvalid, "missing root grant")
 	}
 	rootGrant := verified.Grants[0].Claims
 	var rootCred *protocol.VerifiedIdentityCredential
@@ -329,16 +342,16 @@ func verifyRootAuthority(snap *protocol.SnapshotView, verified *protocol.Verifie
 		rootCred = verified.AncestorCreds[rootGrant.IssuerCredentialID]
 	}
 	if rootCred == nil {
-		return protocol.NewError(protocol.ErrCodeRootAuthorityInvalid, "missing root issuer credential")
+		return registry.NewError(protocol.ErrCodeRootAuthorityInvalid, "missing root issuer credential")
 	}
 
 	switch rootGrant.AuthorizationMode {
 	case protocol.ModeResourcePreauthorized:
 		if rootGrant.Issuer != serviceDID {
-			return protocol.NewError(protocol.ErrCodeRootAuthorityInvalid, fmt.Sprintf("RP root issuer %q != service DID %q", rootGrant.Issuer, serviceDID))
+			return registry.NewError(protocol.ErrCodeRootAuthorityInvalid, fmt.Sprintf("RP root issuer %q != service DID %q", rootGrant.Issuer, serviceDID))
 		}
 		if rootCred.Role != "supplier-service" && rootCred.Role != "RESOURCE_AUTHORITY" && rootCred.Role != "SERVICE" && rootCred.Role != "ResourceOwner" {
-			return protocol.NewError(protocol.ErrCodeRootAuthorityInvalid, fmt.Sprintf("RP root role %q is not an authorized resource service role", rootCred.Role))
+			return registry.NewError(protocol.ErrCodeRootAuthorityInvalid, fmt.Sprintf("RP root role %q is not an authorized resource service role", rootCred.Role))
 		}
 		return nil
 	case protocol.ModeBuyerMandate:
@@ -346,11 +359,11 @@ func verifyRootAuthority(snap *protocol.SnapshotView, verified *protocol.Verifie
 		if !ok || dom.Status != registry.Active || dom.PurchasingAuthority != rootGrant.Issuer ||
 			rootCred.Domain != dom.ID || (rootCred.Role != "procurement-authority" && rootCred.Role != "PURCHASING_AUTHORITY") {
 			msg := "BM root issuer does not hold active purchasingAuthority credential in principalDomain"
-			return protocol.WrapError(protocol.ErrCodePurchasingAuthorityInvalid, msg, protocol.NewError(protocol.ErrCodeRootAuthorityInvalid, msg))
+			return registry.NewErrorWithAliases(protocol.ErrCodePurchasingAuthorityInvalid, msg, protocol.ErrCodeRootAuthorityInvalid)
 		}
 		return nil
 	default:
-		return protocol.NewError(protocol.ErrCodeRootAuthorityInvalid, fmt.Sprintf("unsupported authorizationMode %q", rootGrant.AuthorizationMode))
+		return registry.NewError(protocol.ErrCodeRootAuthorityInvalid, fmt.Sprintf("unsupported authorizationMode %q", rootGrant.AuthorizationMode))
 	}
 }
 
@@ -385,16 +398,16 @@ func (s *Service) executeInTx(
 			s.cfg.DeploymentID, pre.pkg.ChallengeID,
 		).Scan(&chalActor, &chalTaskID, &chalReqHash, &chalAud, &chalExpiresAt, &consumedAt)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return protocol.NewError(protocol.ErrCodeChallengeUnknown, "challenge not found in lock tx")
+			return registry.NewError(protocol.ErrCodeChallengeUnknown, "challenge not found in lock tx")
 		}
 		if err != nil {
-			return protocol.WrapError(protocol.ErrCodeStateUnavailable, "lock challenge row", err)
+			return registry.WrapError(protocol.ErrCodeStateUnavailable, "lock challenge row", err)
 		}
 		if consumedAt != nil {
-			return protocol.NewError(protocol.ErrCodeChallengeReplay, fmt.Sprintf("challenge %q already consumed", pre.pkg.ChallengeID))
+			return registry.NewError(protocol.ErrCodeChallengeReplay, fmt.Sprintf("challenge %q already consumed", pre.pkg.ChallengeID))
 		}
 		if chalActor != pre.pkg.Request.Actor || chalTaskID != pre.pkg.Request.TaskID || chalReqHash != pre.reqHash || chalAud != pre.pkg.Request.Audience {
-			return protocol.NewError(protocol.ErrCodeChallengeMismatch, "locked challenge mismatches request binding")
+			return registry.NewError(protocol.ErrCodeChallengeMismatch, "locked challenge mismatches request binding")
 		}
 
 		// Step 2: Acquire or insert business_keys placeholder BEFORE reading contexts/checkpoint.
@@ -415,7 +428,7 @@ func (s *Service) executeInTx(
 				s.cfg.DeploymentID, pre.pkg.Request.Actor, pre.pkg.Request.TaskID, pre.pkg.Request.Action, pre.pkg.Request.IdempotencyKey, pre.reqHash,
 			)
 			if insErr != nil {
-				return protocol.WrapError(protocol.ErrCodeStateUnavailable, "insert idempotency placeholder", insErr)
+				return registry.WrapError(protocol.ErrCodeStateUnavailable, "insert idempotency placeholder", insErr)
 			}
 			if tag.RowsAffected() == 1 {
 				insertedPlaceholder = true
@@ -429,14 +442,14 @@ func (s *Service) executeInTx(
 					s.cfg.DeploymentID, pre.pkg.Request.Actor, pre.pkg.Request.TaskID, pre.pkg.Request.Action, pre.pkg.Request.IdempotencyKey,
 				).Scan(&existingHash, &existingStatus, &existingResourceID)
 				if err != nil {
-					return protocol.WrapError(protocol.ErrCodeStateUnavailable, "relock business key", err)
+					return registry.WrapError(protocol.ErrCodeStateUnavailable, "relock business key", err)
 				}
 			}
 		} else if err != nil {
-			return protocol.WrapError(protocol.ErrCodeStateUnavailable, "lock business key", err)
+			return registry.WrapError(protocol.ErrCodeStateUnavailable, "lock business key", err)
 		}
 		if existingHash != pre.reqHash {
-			return protocol.NewError(protocol.ErrCodeIdempotencyConflict, "idempotencyKey already bound to a different requestHash")
+			return registry.NewError(protocol.ErrCodeIdempotencyConflict, "idempotencyKey already bound to a different requestHash")
 		}
 
 		// Step 3: Shared lock trusted_contexts row IN PLACE until transaction end.
@@ -448,10 +461,10 @@ func (s *Service) executeInTx(
 			s.cfg.DeploymentID, pre.pkg.Request.TaskID,
 		).Scan(&ctxVersion, &ctxSourceID, &ctxObservedAt, &ctxRiskLevel, &ctxDeadline)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return protocol.NewError(protocol.ErrCodeContextStale, "trusted context row missing")
+			return registry.NewError(protocol.ErrCodeContextStale, "trusted context row missing")
 		}
 		if err != nil {
-			return protocol.WrapError(protocol.ErrCodeStateUnavailable, "lock trusted_contexts row", err)
+			return registry.WrapError(protocol.ErrCodeStateUnavailable, "lock trusted_contexts row", err)
 		}
 
 		// Step 4: Shared lock catalog_prices row for productId.
@@ -462,13 +475,13 @@ func (s *Service) executeInTx(
 			s.cfg.DeploymentID, pre.pkg.Request.ProductID,
 		).Scan(&catSupplierID, &catCurrency, &unitPriceMinor)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return protocol.NewError(protocol.ErrCodePriceUnavailable, fmt.Sprintf("catalog price missing for %q", pre.pkg.Request.ProductID))
+			return registry.NewError(protocol.ErrCodePriceUnavailable, fmt.Sprintf("catalog price missing for %q", pre.pkg.Request.ProductID))
 		}
 		if err != nil {
-			return protocol.WrapError(protocol.ErrCodeStateUnavailable, "lock catalog_prices row", err)
+			return registry.WrapError(protocol.ErrCodeStateUnavailable, "lock catalog_prices row", err)
 		}
 		if catSupplierID != pre.pkg.Request.SupplierID || catCurrency != pre.pkg.Request.Currency {
-			return protocol.NewError(protocol.ErrCodeTaskScopeMismatch, "catalog price supplier/currency mismatches request")
+			return registry.NewError(protocol.ErrCodeTaskScopeMismatch, "catalog price supplier/currency mismatches request")
 		}
 
 		// Step 4b: For fresh order.create, lock referenced quote row IN PLACE prior to locking checkpoint.
@@ -487,13 +500,13 @@ func (s *Service) executeInTx(
 				s.cfg.DeploymentID, targetQuoteID,
 			)
 			if qErr != nil {
-				return protocol.WrapError(protocol.ErrCodeStateUnavailable, "lock referenced quote row", qErr)
+				return registry.WrapError(protocol.ErrCodeStateUnavailable, "lock referenced quote row", qErr)
 			}
-			lockedQuote, qErr = pgx.CollectOneRow(qRows, pgx.RowToStructByName[QuotePayload])
+			lockedQuote, qErr = pgx.CollectOneRow(qRows, scanQuotePayload)
 			if qErr == nil {
 				quoteFound = true
 			} else if !errors.Is(qErr, pgx.ErrNoRows) {
-				return protocol.WrapError(protocol.ErrCodeStateUnavailable, "scan referenced quote row", qErr)
+				return registry.WrapError(protocol.ErrCodeStateUnavailable, "scan referenced quote row", qErr)
 			}
 		}
 
@@ -503,19 +516,19 @@ func (s *Service) executeInTx(
 		}
 
 		// Step 5: Lock and compare the state checkpoint AFTER acquiring all business row locks.
-		unchanged, err := s.cfg.State.LockCheckpoint(ctx, tx.Unwrap(), pre.view)
+		unchanged, err := s.cfg.State.LockCheckpoint(ctx, tx, pre.view)
 		if err != nil {
 			return err
 		}
 		if !unchanged {
 			retryCheckpoint = true
-			return protocol.NewError(protocol.ErrCodeStateChanged, "state checkpoint changed after precheck")
+			return registry.NewError(protocol.ErrCodeStateChanged, "state checkpoint changed after precheck")
 		}
 
 		// Step 6: Post-lock explicit clock_timestamp() query and monotonic probe freshness verification.
 		dbClockSec, err := tx.ClockEpochSeconds(ctx)
 		if err != nil {
-			return protocol.WrapError(protocol.ErrCodeStateUnavailable, "query clock_timestamp()", err)
+			return registry.WrapError(protocol.ErrCodeStateUnavailable, "query clock_timestamp()", err)
 		}
 		decisionTime := time.Now().UTC()
 		decisionSec := dbClockSec
@@ -525,10 +538,15 @@ func (s *Service) executeInTx(
 		}
 		decisionAtNs := decisionTime.UnixNano()
 
-		probe, err := s.cfg.State.CheckFresh(ctx, pre.view)
+		fresh, err := s.cfg.State.CheckFresh(ctx, pre.view)
 		if err != nil {
 			return err
 		}
+		var probe ledger.ProbeLease
+		if fresh.FabricProbe != nil {
+			probe = *fresh.FabricProbe
+		}
+		blockNo, blockHash := fabricCoords(pre.view)
 
 		effectiveDeadline := pre.effectiveExpiry
 		if ctxDeadline < effectiveDeadline {
@@ -537,10 +555,10 @@ func (s *Service) executeInTx(
 
 		// Transient/staleness failures abort via rollback without consuming the challenge or writing DENY.
 		if decisionSec >= chalExpiresAt {
-			return protocol.NewError(protocol.ErrCodeChallengeExpired, fmt.Sprintf("challenge expired at %d (decisionAt=%d)", chalExpiresAt, decisionSec))
+			return registry.NewError(protocol.ErrCodeChallengeExpired, fmt.Sprintf("challenge expired at %d (decisionAt=%d)", chalExpiresAt, decisionSec))
 		}
 		if ctxObservedAt > decisionSec || decisionSec >= ctxDeadline {
-			return protocol.NewError(protocol.ErrCodeContextStale, fmt.Sprintf("trusted context stale/expired at %d (decisionAt=%d)", ctxDeadline, decisionSec))
+			return registry.NewError(protocol.ErrCodeContextStale, fmt.Sprintf("trusted context stale/expired at %d (decisionAt=%d)", ctxDeadline, decisionSec))
 		}
 
 		// Verified-holder business rejections record a DENY decision and consume the challenge.
@@ -550,14 +568,14 @@ func (s *Service) executeInTx(
 				WHERE deployment_id=$3 AND challenge_id=$4`,
 				decisionSec, decID, s.cfg.DeploymentID, pre.pkg.ChallengeID,
 			); err != nil {
-				return protocol.WrapError(protocol.ErrCodeStateUnavailable, "consume challenge on deny", err)
+				return registry.WrapError(protocol.ErrCodeStateUnavailable, "consume challenge on deny", err)
 			}
 			if insertedPlaceholder {
 				if _, err := tx.Exec(ctx, `DELETE FROM business_keys
 					WHERE deployment_id=$1 AND actor=$2 AND task_id=$3 AND action=$4 AND idempotency_key=$5`,
 					s.cfg.DeploymentID, pre.pkg.Request.Actor, pre.pkg.Request.TaskID, pre.pkg.Request.Action, pre.pkg.Request.IdempotencyKey,
 				); err != nil {
-					return protocol.WrapError(protocol.ErrCodeStateUnavailable, "cleanup placeholder business key on deny", err)
+					return registry.WrapError(protocol.ErrCodeStateUnavailable, "cleanup placeholder business key on deny", err)
 				}
 			}
 			if err := insertDecisionRow(ctx, tx, DecisionRecord{
@@ -576,9 +594,8 @@ func (s *Service) executeInTx(
 				Outcome:               "DENY",
 				Code:                  code,
 				Reason:                reason,
-				BlockNumber:           pre.view.BlockNumber,
-				BlockHash:             pre.view.BlockHash,
-				RevocationEpoch:       pre.view.RevocationEpoch,
+				BlockNumber:           blockNo,
+				BlockHash:             blockHash,
 				ProbeTxID:             probe.TxID,
 				ProbeBlock:            int64(probe.ProbeBlock),
 				ProbeSentAt:           probe.SentAt.Unix(),
@@ -606,10 +623,10 @@ func (s *Service) executeInTx(
 				GrantPath:             pre.grantPath,
 				FailedObjectID:        failedObj,
 			}); err != nil {
-				return protocol.WrapError(protocol.ErrCodeStateUnavailable, "insert deny decision", err)
+				return registry.WrapError(protocol.ErrCodeStateUnavailable, "insert deny decision", err)
 			}
 			outcome = &txExecOutcome{decisionID: decID}
-			denyErr = protocol.NewError(code, reason)
+			denyErr = registry.NewError(code, reason)
 			committedTiming = &DecisionTiming{
 				DecisionID:          decID,
 				RequestID:           reqID,
@@ -618,8 +635,8 @@ func (s *Service) executeInTx(
 				Outcome:             "DENY",
 				Code:                code,
 				StateSource:         pre.view.StateSource,
-				BlockNumber:         pre.view.BlockNumber,
-				BlockHash:           pre.view.BlockHash,
+				BlockNumber:         blockNo,
+				BlockHash:           blockHash,
 				ProbeTxID:           probe.TxID,
 				ProbeBlock:          int64(probe.ProbeBlock),
 				ProbeSentAt:         probe.SentAt.UTC(),
@@ -755,16 +772,16 @@ func (s *Service) executeInTx(
 					s.cfg.DeploymentID, *existingResourceID,
 				)
 				if qErr != nil {
-					return protocol.WrapError(protocol.ErrCodeStateUnavailable, "load idempotent existing quote", qErr)
+					return registry.WrapError(protocol.ErrCodeStateUnavailable, "load idempotent existing quote", qErr)
 				}
-				quote, qErr = pgx.CollectOneRow(qRows, pgx.RowToStructByName[QuotePayload])
+				quote, qErr = pgx.CollectOneRow(qRows, scanQuotePayload)
 				if qErr != nil {
-					return protocol.WrapError(protocol.ErrCodeStateUnavailable, "scan idempotent existing quote", qErr)
+					return registry.WrapError(protocol.ErrCodeStateUnavailable, "scan idempotent existing quote", qErr)
 				}
 			} else {
 				qty := pre.pkg.Request.Quantity
 				if unitPriceMinor > 0 && qty > math.MaxInt64/unitPriceMinor {
-					return protocol.NewError(protocol.ErrCodeInvalidSchema, "quote total amount overflow")
+					return registry.NewError(protocol.ErrCodeInvalidSchema, "quote total amount overflow")
 				}
 				totalAmount := unitPriceMinor * qty
 				validUntil := decisionSec + 300
@@ -791,7 +808,7 @@ func (s *Service) executeInTx(
 					s.cfg.DeploymentID, quote.QuoteID, quote.TaskID, quote.Actor, quote.SupplierID, quote.ProductID,
 					quote.Quantity, quote.Currency, quote.UnitPriceMinor, quote.TotalAmountMinor, quote.IssuedAt, quote.ValidUntil, decID,
 				); err != nil {
-					return protocol.WrapError(protocol.ErrCodeStateUnavailable, "insert quote", err)
+					return registry.WrapError(protocol.ErrCodeStateUnavailable, "insert quote", err)
 				}
 			}
 			quotePayload = &quote
@@ -808,11 +825,11 @@ func (s *Service) executeInTx(
 					s.cfg.DeploymentID, *existingResourceID,
 				)
 				if oErr != nil {
-					return protocol.WrapError(protocol.ErrCodeStateUnavailable, "load idempotent existing order", oErr)
+					return registry.WrapError(protocol.ErrCodeStateUnavailable, "load idempotent existing order", oErr)
 				}
-				order, oErr = pgx.CollectOneRow(oRows, pgx.RowToStructByName[OrderPayload])
+				order, oErr = pgx.CollectOneRow(oRows, scanOrderPayload)
 				if oErr != nil {
-					return protocol.WrapError(protocol.ErrCodeStateUnavailable, "scan idempotent existing order", oErr)
+					return registry.WrapError(protocol.ErrCodeStateUnavailable, "scan idempotent existing order", oErr)
 				}
 			} else {
 				order = OrderPayload{
@@ -836,7 +853,7 @@ func (s *Service) executeInTx(
 					s.cfg.DeploymentID, order.OrderID, order.QuoteID, order.TaskID, order.Actor, order.SupplierID, order.ProductID,
 					order.Quantity, order.Currency, order.TotalAmountMinor, order.IdempotencyKey, order.Status, order.CreatedAt, decID,
 				); err != nil {
-					return protocol.WrapError(protocol.ErrCodeStateUnavailable, "insert order", err)
+					return registry.WrapError(protocol.ErrCodeStateUnavailable, "insert order", err)
 				}
 			}
 			orderPayload = &order
@@ -851,7 +868,7 @@ func (s *Service) executeInTx(
 			WHERE deployment_id=$3 AND challenge_id=$4`,
 			decisionSec, decID, s.cfg.DeploymentID, pre.pkg.ChallengeID,
 		); err != nil {
-			return protocol.WrapError(protocol.ErrCodeStateUnavailable, "consume challenge on allow", err)
+			return registry.WrapError(protocol.ErrCodeStateUnavailable, "consume challenge on allow", err)
 		}
 
 		if err := insertDecisionRow(ctx, tx, DecisionRecord{
@@ -871,9 +888,8 @@ func (s *Service) executeInTx(
 			Code:                  "ALLOW",
 			QuoteID:               quoteIDPtr,
 			OrderID:               orderIDPtr,
-			BlockNumber:           pre.view.BlockNumber,
-			BlockHash:             pre.view.BlockHash,
-			RevocationEpoch:       pre.view.RevocationEpoch,
+			BlockNumber:           blockNo,
+			BlockHash:             blockHash,
 			ProbeTxID:             probe.TxID,
 			ProbeBlock:            int64(probe.ProbeBlock),
 			ProbeSentAt:           probe.SentAt.Unix(),
@@ -900,12 +916,12 @@ func (s *Service) executeInTx(
 			EffectiveDeadline:     effectiveDeadline,
 			GrantPath:             pre.grantPath,
 		}); err != nil {
-			return protocol.WrapError(protocol.ErrCodeStateUnavailable, "insert allow decision", err)
+			return registry.WrapError(protocol.ErrCodeStateUnavailable, "insert allow decision", err)
 		}
 
 		if s.cfg.RecordWorkbenchEvidence {
 			if err := recordWorkbenchProof(ctx, tx, pre, decID); err != nil {
-				return protocol.WrapError(protocol.ErrCodeStateUnavailable, "record allow evidence", err)
+				return registry.WrapError(protocol.ErrCodeStateUnavailable, "record allow evidence", err)
 			}
 		}
 
@@ -923,14 +939,14 @@ func (s *Service) executeInTx(
 		) VALUES($1,$2,$3,$4,$5)`,
 			s.cfg.DeploymentID, decID, evidenceJSON, docsJSON, checkedProbe(pre.view, probe),
 		); err != nil {
-			return protocol.WrapError(protocol.ErrCodeStateUnavailable, "insert decision_evidence", err)
+			return registry.WrapError(protocol.ErrCodeStateUnavailable, "insert decision_evidence", err)
 		}
 
 		if _, err := tx.Exec(ctx, `UPDATE business_keys SET status='COMPLETED', resource_id=$1, decision_id=$2, updated_at=NOW()
 			WHERE deployment_id=$3 AND actor=$4 AND task_id=$5 AND action=$6 AND idempotency_key=$7`,
 			createdResourceID, decID, s.cfg.DeploymentID, pre.pkg.Request.Actor, pre.pkg.Request.TaskID, pre.pkg.Request.Action, pre.pkg.Request.IdempotencyKey,
 		); err != nil {
-			return protocol.WrapError(protocol.ErrCodeStateUnavailable, "finalize business key", err)
+			return registry.WrapError(protocol.ErrCodeStateUnavailable, "finalize business key", err)
 		}
 
 		outcome = &txExecOutcome{
@@ -950,8 +966,8 @@ func (s *Service) executeInTx(
 			Outcome:             "ALLOW",
 			Code:                "ALLOW",
 			StateSource:         pre.view.StateSource,
-			BlockNumber:         pre.view.BlockNumber,
-			BlockHash:           pre.view.BlockHash,
+			BlockNumber:         blockNo,
+			BlockHash:           blockHash,
 			ProbeTxID:           probe.TxID,
 			ProbeBlock:          int64(probe.ProbeBlock),
 			ProbeSentAt:         probe.SentAt.UTC(),
@@ -965,8 +981,8 @@ func (s *Service) executeInTx(
 		return nil
 	})
 	if txErr != nil {
-		if protocol.CodeOf(txErr) == "" {
-			txErr = protocol.WrapError(protocol.ErrCodeStateUnavailable, "execute transaction", txErr)
+		if registry.CodeOf(txErr) == "" {
+			txErr = registry.WrapError(protocol.ErrCodeStateUnavailable, "execute transaction", txErr)
 		}
 		return nil, retryCheckpoint, txErr
 	}
@@ -1027,19 +1043,26 @@ func insertDecisionRow(ctx context.Context, tx dao.Tx, d DecisionRecord) error {
 	return err
 }
 
+func fabricCoords(view *ledger.StateSnapshot) (int64, string) {
+	if view == nil || view.Fabric == nil {
+		return 0, ""
+	}
+	return view.Fabric.BlockNumber, view.Fabric.BlockHash
+}
+
 func centralRevision(view *ledger.StateSnapshot) *int64 {
-	if view.StateSource != ledger.SourceCentralized {
+	if view == nil || view.StateSource != ledger.SourceCentralized || view.Centralized == nil {
 		return nil
 	}
-	v := view.Revision
+	v := view.Centralized.Revision
 	return &v
 }
 
 func centralReadAt(view *ledger.StateSnapshot) *time.Time {
-	if view.StateSource != ledger.SourceCentralized {
+	if view == nil || view.StateSource != ledger.SourceCentralized || view.Centralized == nil {
 		return nil
 	}
-	v := view.StateReadAt
+	v := view.Centralized.StateReadAt
 	return &v
 }
 

@@ -163,14 +163,14 @@ func (s *Service) ReadDecision(ctx context.Context, id, actor string, auditor bo
 	rows, err := s.cfg.DB.Query(ctx, `SELECT `+selectDecisionColumns+` FROM decisions
 		WHERE deployment_id=$1 AND decision_id=$2 AND (actor=$3 OR $4)`, s.cfg.DeploymentID, id, actor, auditor)
 	if err != nil {
-		return nil, protocol.WrapError(protocol.ErrCodeStateUnavailable, "query scoped decision", err)
+		return nil, registry.WrapError(protocol.ErrCodeStateUnavailable, "query scoped decision", err)
 	}
 	rec, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[DecisionRecord])
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, protocol.WrapError(protocol.ErrCodeInvalidSchema, "decision not found", ErrDecisionNotFound)
+		return nil, registry.WrapError(protocol.ErrCodeInvalidSchema, "decision not found", ErrDecisionNotFound)
 	}
 	if err != nil {
-		return nil, protocol.WrapError(protocol.ErrCodeStateUnavailable, "scan scoped decision", err)
+		return nil, registry.WrapError(protocol.ErrCodeStateUnavailable, "scan scoped decision", err)
 	}
 	return &rec, nil
 }
@@ -239,7 +239,7 @@ func (s *Service) ReadTaskEvidence(ctx context.Context, actor, taskID string) (*
 		if err != nil {
 			return err
 		}
-		out.Quotes, err = pgx.CollectRows(rows, pgx.RowToStructByName[QuotePayload])
+		out.Quotes, err = pgx.CollectRows(rows, scanQuotePayload)
 		if err != nil {
 			return err
 		}
@@ -248,7 +248,7 @@ func (s *Service) ReadTaskEvidence(ctx context.Context, actor, taskID string) (*
 		if err != nil {
 			return err
 		}
-		out.Orders, err = pgx.CollectRows(rows, pgx.RowToStructByName[OrderPayload])
+		out.Orders, err = pgx.CollectRows(rows, scanOrderPayload)
 		return err
 	})
 	if err != nil {
@@ -260,7 +260,7 @@ func (s *Service) ReadTaskEvidence(ctx context.Context, actor, taskID string) (*
 // recordInactiveRejection records an actual precheck rejection without
 // consuming the challenge or assigning a business decision ID.
 func (s *Service) recordInactiveRejection(ctx context.Context, pkg *protocol.AccessEvidencePackage, view *ledger.StateSnapshot, leaf, requestID string, now time.Time, err error) error {
-	code := protocol.CodeOf(err)
+	code := registry.CodeOf(err)
 	if code != protocol.ErrCodeAncestorInactive && code != protocol.ErrCodeGrantInactive {
 		return nil
 	}
@@ -282,10 +282,17 @@ func (s *Service) recordInactiveRejection(ctx context.Context, pkg *protocol.Acc
 	if failed == nil {
 		return nil
 	}
+	blockNo, blockHash := fabricCoords(view)
+	var probeTxID string
+	var probeDeadline int64
+	if view.Fabric != nil && view.Fabric.Probe != nil {
+		probeTxID = view.Fabric.Probe.TxID
+		probeDeadline = view.Fabric.Probe.Deadline.Unix()
+	}
 	item := DecisionSummary{
 		RequestID: requestID, Action: pkg.Request.Action, Outcome: "REJECTED", Code: code, FailedObjectID: failed,
-		BlockNumber: view.BlockNumber, BlockHash: view.BlockHash, DecisionAt: now.Unix(),
-		ProbeTxID: view.Probe.TxID, ProbeDeadline: view.Probe.Deadline.Unix(),
+		BlockNumber: blockNo, BlockHash: blockHash, DecisionAt: now.Unix(),
+		ProbeTxID: probeTxID, ProbeDeadline: probeDeadline,
 	}
 	_, writeErr := s.cfg.DB.Exec(ctx, `INSERT INTO workbench_gateway_rejections(deployment_id,request_id,actor,task_id,observed_at,body)
 		VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`, s.cfg.DeploymentID, requestID, pkg.Request.Actor, pkg.Request.TaskID, now.Unix(), item)

@@ -11,7 +11,7 @@ import (
 
 	"grad/platform/core/dao"
 	"grad/platform/core/domain/wallet"
-	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
 	"grad/protocol"
 	preg "grad/protocol/registry"
 )
@@ -19,7 +19,7 @@ import (
 // DispatchConfig configures the Domain B dispatch & execution coordinator.
 type DispatchConfig struct {
 	DB          *pgxpool.Pool
-	Deployment  *ledger.Deployment
+	Deployment  *fabric.Deployment
 	DomainID    string
 	DelegateDID string
 	ActorB1     GrantRecipient
@@ -70,7 +70,7 @@ func (s *DispatchService) AcceptDispatch(ctx context.Context, req DispatchReques
 	run := Run{RunID: req.Run.RunID, TaskID: req.Run.TaskID, Task: req.Run.Task}
 	if !ValidDispatchID(s.deploymentID(), run) || req.Delivery.Package.GrantID != run.GrantID("G2") ||
 		run.Task.DelegateDID != s.cfg.DelegateDID {
-		return DispatchStatusView{}, false, protocol.NewError(preg.ErrCodeBindingMismatch, "dispatch binding rejected")
+		return DispatchStatusView{}, false, preg.NewError(preg.ErrCodeBindingMismatch, "dispatch binding rejected")
 	}
 	if view, found, err := s.checkDispatchReplay(ctx, run, req.Delivery.Digest); found || err != nil {
 		return view, found, err
@@ -90,7 +90,7 @@ func (s *DispatchService) AcceptDispatch(ctx context.Context, req DispatchReques
 		claims.TaskID != run.TaskID || claims.AuthorizationMode != run.Task.Mode || claims.ParentID == nil ||
 		*claims.ParentID != run.GrantID("G1") || claims.RootID != run.GrantID("G0") ||
 		claims.MaxAmountMinor > run.Task.MaxAmountMinor || claims.EXP > run.Task.ExpiresAt {
-		return DispatchStatusView{}, false, protocol.NewError(preg.ErrCodeBindingMismatch, "dispatch does not match delivered G2")
+		return DispatchStatusView{}, false, preg.NewError(preg.ErrCodeBindingMismatch, "dispatch does not match delivered G2")
 	}
 	pending := DispatchStatusView{Receipt: receipt, Status: RunPending}
 	tag, err := s.cfg.DB.Exec(ctx, `INSERT INTO workbench_dispatch(deployment_id,run_id,task_id,status,body,result)
@@ -103,7 +103,7 @@ func (s *DispatchService) AcceptDispatch(ctx context.Context, req DispatchReques
 		if view, found, err := s.checkDispatchReplay(ctx, run, req.Delivery.Digest); found || err != nil {
 			return view, found, err
 		}
-		return DispatchStatusView{}, false, protocol.NewError(preg.ErrCodeTaskInactive, "dispatch deadline passed")
+		return DispatchStatusView{}, false, preg.NewError(preg.ErrCodeTaskInactive, "dispatch deadline passed")
 	}
 	return pending, false, nil
 }
@@ -117,7 +117,7 @@ func (s *DispatchService) checkDispatchReplay(ctx context.Context, run Run, rece
 		return DispatchStatusView{}, false, err
 	}
 	if existing.TaskID != run.TaskID || existing.Task != run.Task || result.Receipt != receipt {
-		return DispatchStatusView{}, false, protocol.NewError(preg.ErrCodeBindingMismatch, "dispatch differs from original binding")
+		return DispatchStatusView{}, false, preg.NewError(preg.ErrCodeBindingMismatch, "dispatch differs from original binding")
 	}
 	traces, err := s.ExecutionTraces(ctx, run.RunID)
 	if err != nil {
@@ -138,7 +138,7 @@ func (s *DispatchService) storedDispatch(ctx context.Context, id string) (Run, D
 // GetDispatchStatus reads Domain B's persisted dispatch projection and bounded execution traces.
 func (s *DispatchService) GetDispatchStatus(ctx context.Context, runID string) (DispatchStatusView, error) {
 	if !preg.IsDigest(runID) {
-		return DispatchStatusView{}, protocol.NewError(preg.ErrCodeInvalidSchema, "invalid workbench run ID")
+		return DispatchStatusView{}, preg.NewError(preg.ErrCodeInvalidSchema, "invalid workbench run ID")
 	}
 	_, result, err := s.storedDispatch(ctx, runID)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -229,7 +229,7 @@ func (s *DispatchService) localGrant(ctx context.Context, grantID string) error 
 
 func (s *DispatchService) loadB1(ctx context.Context, run Run, ensureContext bool) (*wallet.BoundOperations, error) {
 	if s.cfg.Grants == nil || s.cfg.Wallet == nil {
-		return nil, protocol.NewError(preg.ErrCodeMaterialNotSynced, "grant operations or wallet unavailable")
+		return nil, preg.NewError(preg.ErrCodeMaterialNotSynced, "grant operations or wallet unavailable")
 	}
 	bundle, err := s.cfg.Grants.LoadRetained(ctx, s.cfg.ActorB1, run.GrantID("G2"))
 	if err != nil {
@@ -262,7 +262,7 @@ func (s *DispatchService) executeB1(ctx context.Context, run Run) (string, strin
 		return RunFailed, preg.ErrCodeTaskInactive
 	}
 	if err := s.localGrant(ctx, run.GrantID("G2")); err != nil {
-		if code := protocol.CodeOf(err); code == preg.ErrCodeGrantInactive || code == preg.ErrCodeAncestorInactive {
+		if code := preg.CodeOf(err); code == preg.ErrCodeGrantInactive || code == preg.ErrCodeAncestorInactive {
 			return RunFailed, code
 		}
 		return RunPending, statusCode(err)
@@ -334,7 +334,7 @@ func invokeBoundOperation[In, Out any](
 ) (Out, error) {
 	var zero Out
 	if !preg.IsDigest(runID) {
-		return zero, protocol.NewError(preg.ErrCodeInvalidSchema, "invalid workbench run ID")
+		return zero, preg.NewError(preg.ErrCodeInvalidSchema, "invalid workbench run ID")
 	}
 	var out Out
 	acquired, err := s.withDispatchLock(ctx, runID, func(ctx context.Context, conn *pgxpool.Conn) error {
@@ -349,7 +349,7 @@ func invokeBoundOperation[In, Out any](
 			return err
 		}
 		if status != RunPending && status != RunDecided {
-			return protocol.NewError(preg.ErrCodeInvalidState, "dispatch is outside its execution stage")
+			return preg.NewError(preg.ErrCodeInvalidState, "dispatch is outside its execution stage")
 		}
 		ops, err := s.loadB1(ctx, run, true)
 		if err != nil {
@@ -377,7 +377,7 @@ func invokeBoundOperation[In, Out any](
 		return zero, err
 	}
 	if !acquired {
-		return zero, protocol.NewError(preg.ErrCodeStateChanged, "dispatch is executing")
+		return zero, preg.NewError(preg.ErrCodeStateChanged, "dispatch is executing")
 	}
 	return out, nil
 }
@@ -393,7 +393,7 @@ func (s *DispatchService) OrderIntent(ctx context.Context, run Run) (status, cod
 
 func (s *DispatchService) orderIntentWithOps(ctx context.Context, run Run, ops *wallet.BoundOperations) (status, code string, found bool) {
 	action, err := s.cfg.Wallet.GetClientActionByKey(ctx, s.cfg.ActorB1.DID, run.TaskID, protocol.ActionOrderCreate, ops.OrderKey())
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, dao.ErrNotFound) {
 		return "", "", false
 	}
 	if err != nil {
@@ -443,7 +443,7 @@ func (s *DispatchService) orderIntentWithOps(ctx context.Context, run Run, ops *
 // RunProbe executes deterministic B1 bound quote/order probes for the authenticated dispatch origin.
 func (s *DispatchService) RunProbe(ctx context.Context, req ProbeRequest) (ProbeResponse, error) {
 	if !preg.IsDigest(req.RunID) || !preg.IsDigest(req.Key) {
-		return ProbeResponse{}, protocol.NewError(preg.ErrCodeInvalidSchema, "invalid probe binding")
+		return ProbeResponse{}, preg.NewError(preg.ErrCodeInvalidSchema, "invalid probe binding")
 	}
 	var run Run
 	err := s.cfg.DB.QueryRow(ctx, `SELECT body FROM workbench_dispatch WHERE deployment_id=$1 AND run_id=$2`,
@@ -545,7 +545,7 @@ func (s *DispatchService) storeModelRun(ctx context.Context, runID string, resul
 }
 
 func statusCode(err error) string {
-	code := protocol.CodeOf(err)
+	code := preg.CodeOf(err)
 	if code == "" {
 		return preg.ErrCodeStateUnavailable
 	}

@@ -21,6 +21,7 @@ import (
 	"grad/experiments/harness"
 	domgw "grad/platform/core/domain/gateway"
 	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
@@ -34,7 +35,7 @@ func newBaselineTestRun(t *testing.T) *baselineRun {
 	return &baselineRun{
 		inputs:   in,
 		evidence: e,
-		d:        &ledger.Deployment{DeploymentID: "test"},
+		d:        &fabric.Deployment{DeploymentID: "test"},
 		options:  Options{RequestTimeout: time.Nanosecond, Timeout: time.Minute},
 	}
 }

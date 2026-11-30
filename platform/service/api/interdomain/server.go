@@ -149,7 +149,7 @@ func (s *Server) handleAcceptDispatch(w http.ResponseWriter, r *http.Request) {
 	}
 	view, replayed, err := s.cfg.Dispatch.AcceptDispatch(r.Context(), in)
 	if err != nil {
-		if protocol.HasCode(err, registry.ErrCodeBindingMismatch) {
+		if registry.HasCode(err, registry.ErrCodeBindingMismatch) {
 			status := http.StatusForbidden
 			if strings.Contains(err.Error(), "differs from original binding") {
 				status = http.StatusConflict
@@ -186,7 +186,7 @@ func (s *Server) handleDispatchStatus(w http.ResponseWriter, r *http.Request) {
 		writeServiceError(w, r, http.StatusNotFound, "NOT_FOUND", "dispatch not found")
 		return
 	}
-	if protocol.HasCode(err, registry.ErrCodeInvalidSchema) {
+	if registry.HasCode(err, registry.ErrCodeInvalidSchema) {
 		writeServiceError(w, r, http.StatusBadRequest, registry.ErrCodeInvalidSchema, "invalid workbench run ID")
 		return
 	}
@@ -263,7 +263,7 @@ func (s *Server) handleRunProbe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out, err := s.cfg.Dispatch.RunProbe(r.Context(), in)
-	if protocol.HasCode(err, registry.ErrCodeInvalidSchema) {
+	if registry.HasCode(err, registry.ErrCodeInvalidSchema) {
 		writeServiceError(w, r, http.StatusBadRequest, registry.ErrCodeInvalidSchema, "invalid probe binding")
 		return
 	}
@@ -294,13 +294,13 @@ func (s *Server) handleRemoteRoot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	delivery, op, err := s.cfg.Procurement.IssueRemoteRoot(r.Context(), req)
-	if err != nil && op == nil && delivery == nil && protocol.HasCode(err, registry.ErrCodeBindingMismatch) {
+	if err != nil && op == nil && delivery == nil && registry.HasCode(err, registry.ErrCodeBindingMismatch) {
 		writeServiceError(w, r, http.StatusForbidden, registry.ErrCodeBindingMismatch, "root request outside workbench scope")
 		return
 	}
 	out := procurement.RootGrantResponse{Operation: op, Delivery: delivery}
 	if err != nil {
-		out.Code = protocol.CodeOf(err)
+		out.Code = registry.CodeOf(err)
 		if out.Code == "" {
 			out.Code = registry.ErrCodeStateUnavailable
 		}
@@ -339,7 +339,7 @@ func (s *Server) handleRemoteRootAmount(w http.ResponseWriter, r *http.Request) 
 		writeServiceError(w, r, http.StatusNotFound, "NOT_FOUND", "workbench RP root not found")
 		return
 	}
-	if protocol.HasCode(err, registry.ErrCodeInvalidSchema) {
+	if registry.HasCode(err, registry.ErrCodeInvalidSchema) {
 		writeServiceError(w, r, http.StatusBadRequest, registry.ErrCodeInvalidSchema, "invalid workbench task ID")
 		return
 	}
@@ -372,7 +372,7 @@ func (s *Server) handleRemoteContext(w http.ResponseWriter, r *http.Request) {
 		return err
 	}
 	if err := s.cfg.Procurement.EnsureSupplierContext(r.Context(), in.TaskID, updater); err != nil {
-		switch protocol.CodeOf(err) {
+		switch registry.CodeOf(err) {
 		case registry.ErrCodeTaskInactive:
 			writeServiceError(w, r, http.StatusConflict, registry.ErrCodeTaskInactive, "workbench task is no longer active")
 		case registry.ErrCodeStateUnavailable:
@@ -461,7 +461,7 @@ func (s *Server) lookupOrderOutcomeCase(ctx context.Context, caseID, actor, task
 		return s.hasOrderOutcomeCase(ctx, caseID, actor, taskID, requestHash)
 	}
 	if s.cfg.Gateway == nil || s.cfg.Gateway.Service() == nil {
-		return false, protocol.NewError(registry.ErrCodeStateUnavailable, "gateway service unavailable")
+		return false, registry.NewError(registry.ErrCodeStateUnavailable, "gateway service unavailable")
 	}
 	return s.cfg.Gateway.Service().HasOrderOutcomeCase(ctx, caseID, actor, taskID, requestHash)
 }
@@ -492,7 +492,7 @@ func writeServiceError(w http.ResponseWriter, r *http.Request, status int, code,
 }
 
 func writeInternalError(w http.ResponseWriter, r *http.Request, err error) {
-	code := protocol.CodeOf(err)
+	code := registry.CodeOf(err)
 	if code == "" {
 		code = registry.ErrCodeStateUnavailable
 	}

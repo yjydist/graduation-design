@@ -53,34 +53,9 @@ func (t Tx) ClockTimestamp(ctx context.Context) (time.Time, error) {
 	return ts.UTC(), nil
 }
 
-// Store wraps a *pgxpool.Pool with explicit transaction helpers.
-type Store struct {
-	pool *pgxpool.Pool
-}
-
-// NewStore wraps pool in a Store.
-func NewStore(pool *pgxpool.Pool) *Store {
-	return &Store{pool: pool}
-}
-
-// Pool returns the underlying *pgxpool.Pool.
-func (s *Store) Pool() *pgxpool.Pool {
-	if s == nil {
-		return nil
-	}
-	return s.pool
-}
-
-// RunInTx executes fn within a ReadCommitted read-write transaction and commits
-// when fn returns nil.
-func (s *Store) RunInTx(ctx context.Context, fn func(Tx) error) error {
-	return RunInTx(ctx, s.Pool(), fn)
-}
-
-// RunRepeatableReadTx executes fn within a RepeatableRead read-only transaction.
-func (s *Store) RunRepeatableReadTx(ctx context.Context, fn func(Tx) error) error {
-	return RunRepeatableReadTx(ctx, s.Pool(), fn)
-}
+// advisoryUnlockTimeout bounds the cleanup query and raw connection close when
+// releasing or discarding a session advisory lock connection.
+const advisoryUnlockTimeout = 5 * time.Second
 
 // RunInTx executes fn inside a ReadCommitted transaction on pool.
 func RunInTx(ctx context.Context, pool *pgxpool.Pool, fn func(Tx) error) error {
@@ -108,46 +83,91 @@ func RunTx(ctx context.Context, pool *pgxpool.Pool, opts pgx.TxOptions, fn func(
 	return raw.Commit(ctx)
 }
 
-// WithSessionAdvisoryLock acquires a session-scoped advisory lock on a dedicated
-// pool connection for the duration of fn.
+// WithSessionAdvisoryLock acquires a PostgreSQL session-scoped advisory lock on a
+// dedicated pool connection for the duration of fn.
+//
+// Precondition: pool and fn must be non-nil.
+// Concurrency and failure safety:
+//   - If pg_advisory_lock fails (for example due to context timeout/cancellation where
+//     the backend session may still hold or acquire the lock), the connection is
+//     hijacked from the pool and closed rather than released.
+//   - On exit (including panic), pg_advisory_unlock is verified to return true; if the
+//     unlock fails or reports false, the connection is hijacked and closed so a locked
+//     or corrupted session is never returned to pgxpool.
 func WithSessionAdvisoryLock(ctx context.Context, pool *pgxpool.Pool, key string, fn func(context.Context, *pgxpool.Conn) error) error {
 	if pool == nil {
 		return fmt.Errorf("dao: database pool is required")
 	}
+	if fn == nil {
+		return fmt.Errorf("dao: advisory lock callback is required")
+	}
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return err
 	}
-	defer conn.Release()
 	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1, 0))`, key); err != nil {
+		discardPoolConn(conn)
 		return err
 	}
-	defer func() {
-		_, _ = conn.Exec(context.Background(), `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, key)
-	}()
+	defer releaseOrDiscardAdvisoryConn(conn, key)
 	return fn(ctx, conn)
 }
 
-// TryWithSessionAdvisoryLock attempts to acquire a session-scoped advisory lock
-// without blocking. Returns acquired=false without calling fn if already locked.
+// TryWithSessionAdvisoryLock attempts to acquire a PostgreSQL session-scoped
+// advisory lock without blocking. Returns acquired=false without calling fn if
+// another session holds the lock.
+//
+// Failure safety matches WithSessionAdvisoryLock: any error during lock acquisition
+// or unlock (including unlocked=false) hijacks and closes the underlying connection
+// rather than returning it to pgxpool.
 func TryWithSessionAdvisoryLock(ctx context.Context, pool *pgxpool.Pool, key string, fn func(context.Context, *pgxpool.Conn) error) (bool, error) {
 	if pool == nil {
 		return false, fmt.Errorf("dao: database pool is required")
 	}
+	if fn == nil {
+		return false, fmt.Errorf("dao: advisory lock callback is required")
+	}
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return false, err
 	}
-	defer conn.Release()
 	var acquired bool
 	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, key).Scan(&acquired); err != nil {
+		discardPoolConn(conn)
 		return false, err
 	}
 	if !acquired {
+		conn.Release()
 		return false, nil
 	}
-	defer func() {
-		_, _ = conn.Exec(context.Background(), `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, key)
-	}()
+	defer releaseOrDiscardAdvisoryConn(conn, key)
 	return true, fn(ctx, conn)
+}
+
+func releaseOrDiscardAdvisoryConn(conn *pgxpool.Conn, key string) {
+	if conn == nil {
+		return
+	}
+	unlockCtx, cancel := context.WithTimeout(context.Background(), advisoryUnlockTimeout)
+	defer cancel()
+	var unlocked bool
+	err := conn.QueryRow(unlockCtx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, key).Scan(&unlocked)
+	if err != nil || !unlocked {
+		discardPoolConn(conn)
+		return
+	}
+	conn.Release()
+}
+
+func discardPoolConn(conn *pgxpool.Conn) {
+	if conn == nil {
+		return
+	}
+	raw := conn.Hijack()
+	if raw == nil {
+		return
+	}
+	closeCtx, cancel := context.WithTimeout(context.Background(), advisoryUnlockTimeout)
+	defer cancel()
+	_ = raw.Close(closeCtx)
 }

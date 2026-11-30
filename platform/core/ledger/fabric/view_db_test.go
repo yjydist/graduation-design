@@ -1,6 +1,6 @@
 //go:build db
 
-package ledger
+package fabric
 
 import (
 	"context"
@@ -13,9 +13,16 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"grad/platform/core/dao"
+	"grad/platform/core/ledger"
 	"grad/platform/internal/testutil"
 	"grad/protocol"
 	"grad/protocol/registry"
+)
+
+const (
+	testSubjectU = "did:web:a.local:u"
+	testSubjectC = "did:web:c.local:supplier"
 )
 
 func TestMain(m *testing.M) {
@@ -23,19 +30,18 @@ func TestMain(m *testing.M) {
 }
 
 type testFixtureSet struct {
-	dep     *Deployment
-	domA    registry.Domain
-	domB    registry.Domain
-	domC    registry.Domain
-	certA   registry.Certification
-	certB   registry.Certification
-	certC   registry.Certification
-	ids     map[string]registry.Identity
-	creds   map[string]registry.Credential
-	task    registry.Task
-	g0      registry.Grant
-	g1      registry.Grant
-	certJWS string
+	dep   *Deployment
+	domA  registry.Domain
+	domB  registry.Domain
+	domC  registry.Domain
+	certA registry.Certification
+	certB registry.Certification
+	certC registry.Certification
+	ids   map[string]registry.Identity
+	creds map[string]registry.Credential
+	task  registry.Task
+	g0    registry.Grant
+	g1    registry.Grant
 }
 
 func makeTestFixtureSet(t *testing.T, label string) *testFixtureSet {
@@ -74,9 +80,9 @@ func makeTestFixtureSet(t *testing.T, label string) *testFixtureSet {
 			PublicKey:      mkPub(),
 		},
 		Initializer:        mkMgmt("AMsp", "init"),
-		TaskCreator:        registry.TaskAuthority{Domain: "A", Subject: SubjectU, Management: mkMgmt("AMsp", "U")},
-		ResourceID:         registry.Digest([]byte("resource:" + SubjectC)),
-		ResourceOwner:      SubjectC,
+		TaskCreator:        registry.TaskAuthority{Domain: "A", Subject: testSubjectU, Management: mkMgmt("AMsp", "U")},
+		ResourceID:         registry.Digest([]byte("resource:" + testSubjectC)),
+		ResourceOwner:      testSubjectC,
 		ResourceManagement: mkMgmt("CMsp", "C"),
 	}
 	bootRaw, err := json.Marshal(boot)
@@ -105,17 +111,17 @@ func makeTestFixtureSet(t *testing.T, label string) *testFixtureSet {
 	}
 
 	ids := map[string]registry.Identity{
-		"domA": mkID("did:web:a.local", "A", "DOMAIN", "AMsp", "domA"),
-		"domB": mkID("did:web:b.local", "B", "DOMAIN", "BMsp", "domB"),
-		"domC": mkID("did:web:c.local", "C", "DOMAIN", "CMsp", "domC"),
-		"IA":   mkID("did:web:a.local:ia", "A", "ISSUER", "AMsp", "IA"),
-		"IB":   mkID("did:web:b.local:ib", "B", "ISSUER", "BMsp", "IB"),
-		"IC":   mkID("did:web:c.local:ic", "C", "ISSUER", "CMsp", "IC"),
-		"U":    mkID(SubjectU, "A", "USER", "AMsp", "U"),
-		"A1":   mkID("did:web:a.local:a1", "A", "AGENT", "AMsp", "A1"),
-		"PA":   mkID("did:web:a.local:pa", "A", "SERVICE", "AMsp", "PA"),
-		"B1":   mkID("did:web:b.local:b1", "B", "AGENT", "BMsp", "B1"),
-		"C":    mkID(SubjectC, "C", "SERVICE", "CMsp", "C"),
+		"domA": mkID("did:web:a.local", "A", registry.EntityDomain, "AMsp", "domA"),
+		"domB": mkID("did:web:b.local", "B", registry.EntityDomain, "BMsp", "domB"),
+		"domC": mkID("did:web:c.local", "C", registry.EntityDomain, "CMsp", "domC"),
+		"IA":   mkID("did:web:a.local:ia", "A", registry.EntityIssuer, "AMsp", "IA"),
+		"IB":   mkID("did:web:b.local:ib", "B", registry.EntityIssuer, "BMsp", "IB"),
+		"IC":   mkID("did:web:c.local:ic", "C", registry.EntityIssuer, "CMsp", "IC"),
+		"U":    mkID(testSubjectU, "A", registry.EntityUser, "AMsp", "U"),
+		"A1":   mkID("did:web:a.local:a1", "A", registry.EntityAgent, "AMsp", "A1"),
+		"PA":   mkID("did:web:a.local:pa", "A", registry.EntityService, "AMsp", "PA"),
+		"B1":   mkID("did:web:b.local:b1", "B", registry.EntityAgent, "BMsp", "B1"),
+		"C":    mkID(testSubjectC, "C", registry.EntityService, "CMsp", "C"),
 	}
 
 	certA := registry.Certification{
@@ -197,7 +203,6 @@ func makeTestFixtureSet(t *testing.T, label string) *testFixtureSet {
 		dep: dep, domA: domA, domB: domB, domC: domC,
 		certA: certA, certB: certB, certC: certC,
 		ids: ids, creds: creds, task: task, g0: g0, g1: g1,
-		certJWS: "eyJhbGciOiJFUzI1NiJ9.eyJkb21haW4iOiJDIn0.sig",
 	}
 }
 
@@ -238,13 +243,6 @@ func seedViewState(t *testing.T, pool *pgxpool.Pool, f *testFixtureSet, blockNo 
 	putKV(registry.Key("grant", f.g0.ID), f.g0)
 	putKV(registry.Key("grant", f.g1.ID), f.g1)
 
-	_, err = tx.Exec(ctx, `INSERT INTO certification_receipts(
-		deployment_id, domain_id, certification_id, recipient, cert_jws, cert_digest, received_at
-	) VALUES($1,'C',$2,$3,$4,$5,$6)
-	ON CONFLICT(deployment_id, domain_id, certification_id, recipient) DO UPDATE SET cert_jws=EXCLUDED.cert_jws`,
-		f.dep.DeploymentID, f.certC.ID, f.ids["U"].ID, f.certJWS, f.certC.Digest, time.Now().UTC().Unix())
-	require.NoError(t, err)
-
 	require.NoError(t, tx.Commit(ctx))
 }
 
@@ -255,22 +253,19 @@ func TestStateProviderAssembleSnapshotAndLockCheckpoint(t *testing.T) {
 
 	sp := NewStateProvider(pool, f.dep, nil)
 
-	// 1. Empty fabric_head -> STATE_UNAVAILABLE without falling back to Peer.
 	_, err := sp.AssembleSnapshot(ctx, f.g1.ID, time.Now().UTC())
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeStateUnavailable))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeStateUnavailable))
 
-	// Populate height 5.
 	h5Hash := registry.Digest([]byte("block-5"))
 	seedViewState(t, pool, f, 5, h5Hash)
 
-	// 2. Missing probe or exact monotonic deadline -> STATE_STALE.
 	_, err = sp.AssembleSnapshot(ctx, f.g1.ID, time.Now().UTC())
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeStateStale))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeStateStale))
 
 	baseMono := time.Now()
-	sp.SetStaticProbe(&ProbeLease{
+	sp.SetStaticProbe(&ledger.ProbeLease{
 		TxID:           registry.Digest([]byte("probe-tx-1")),
 		ProbeBlock:     5,
 		SentAt:         baseMono,
@@ -281,9 +276,8 @@ func TestStateProviderAssembleSnapshotAndLockCheckpoint(t *testing.T) {
 	sp.SetMonoClock(func() time.Time { return baseMono.Add(5 * time.Second) })
 	_, err = sp.AssembleSnapshot(ctx, f.g1.ID, time.Now().UTC())
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeStateStale))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeStateStale))
 
-	// 3. Fresh monotonic deadline + concurrent revocation mid-REPEATABLE READ keeps snapshot pinned at block 5!
 	sp.SetMonoClock(func() time.Time { return baseMono.Add(2 * time.Second) })
 	h6Hash := registry.Digest([]byte("block-6"))
 	sp.SetAfterRootHook(func() error {
@@ -306,51 +300,55 @@ func TestStateProviderAssembleSnapshotAndLockCheckpoint(t *testing.T) {
 	snap5, err := sp.AssembleSnapshot(ctx, f.g1.ID, time.Now().UTC())
 	sp.SetAfterRootHook(nil)
 	require.NoError(t, err)
-	assert.Equal(t, SourceFabric, snap5.StateSource)
-	assert.Equal(t, int64(5), snap5.BlockNumber)
-	assert.Equal(t, h5Hash, snap5.BlockHash)
+	assert.Equal(t, ledger.SourceFabric, snap5.StateSource)
+	require.NotNil(t, snap5.Fabric)
+	assert.Nil(t, snap5.Centralized)
+	assert.Equal(t, int64(5), snap5.Fabric.BlockNumber)
+	assert.Equal(t, h5Hash, snap5.Fabric.BlockHash)
+	require.NotNil(t, snap5.Fabric.Probe)
 	assert.Equal(t, registry.Active, snap5.Snapshot.Grants[f.g1.ID].Status)
-	assert.Equal(t, f.certJWS, snap5.CertJWSByDom["C"])
-	assert.Equal(t, f.certJWS, snap5.CertJWSByID[f.certC.ID])
+	assert.Equal(t, f.dep.Bootstrap.ResourceOwner, snap5.Snapshot.ResourceOwner)
 
-	// 4. LockCheckpoint detects that fabric_head moved to block 6.
-	tx1, err := pool.Begin(ctx)
-	require.NoError(t, err)
-	same, err := sp.LockCheckpoint(ctx, tx1, snap5)
-	require.NoError(t, err)
-	assert.False(t, same)
-	require.NoError(t, tx1.Rollback(context.Background()))
+	require.NoError(t, dao.RunInTx(ctx, pool, func(tx dao.Tx) error {
+		same, err := sp.LockCheckpoint(ctx, tx, snap5)
+		require.NoError(t, err)
+		assert.False(t, same)
+		return nil
+	}))
 
 	snap6, err := sp.AssembleSnapshot(ctx, f.g1.ID, time.Now().UTC())
 	require.NoError(t, err)
-	assert.Equal(t, int64(6), snap6.BlockNumber)
+	require.NotNil(t, snap6.Fabric)
+	assert.Equal(t, int64(6), snap6.Fabric.BlockNumber)
 	assert.Equal(t, registry.Revoked, snap6.Snapshot.Grants[f.g1.ID].Status)
 
-	tx2, err := pool.Begin(ctx)
-	require.NoError(t, err)
-	same, err = sp.LockCheckpoint(ctx, tx2, snap6)
-	require.NoError(t, err)
-	assert.True(t, same)
-	require.NoError(t, tx2.Commit(ctx))
+	require.NoError(t, dao.RunInTx(ctx, pool, func(tx dao.Tx) error {
+		same, err := sp.LockCheckpoint(ctx, tx, snap6)
+		require.NoError(t, err)
+		assert.True(t, same)
+		return nil
+	}))
 
-	// CheckFresh succeeds before deadline and rejects at deadline.
-	lease, err := sp.CheckFresh(ctx, snap6)
+	fresh, err := sp.CheckFresh(ctx, snap6)
 	require.NoError(t, err)
-	assert.Equal(t, snap6.Probe.TxID, lease.TxID)
+	assert.Equal(t, ledger.SourceFabric, fresh.StateSource)
+	require.NotNil(t, fresh.FabricProbe)
+	assert.Nil(t, fresh.Centralized)
+	assert.Equal(t, snap6.Fabric.Probe.TxID, fresh.FabricProbe.TxID)
 
 	sp.SetMonoClock(func() time.Time { return baseMono.Add(5 * time.Second) })
 	_, err = sp.CheckFresh(ctx, snap6)
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeStateStale))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeStateStale))
 
-	// 5. Deleting a required dependency returns STATE_UNAVAILABLE.
 	sp.SetMonoClock(func() time.Time { return baseMono.Add(2 * time.Second) })
 	_, err = pool.Exec(ctx, "DELETE FROM fabric_current WHERE deployment=$1 AND key=$2",
 		f.dep.DeploymentID, registry.Key("credential", f.creds["C"].ID))
 	require.NoError(t, err)
 	_, err = sp.AssembleSnapshot(ctx, f.g1.ID, time.Now().UTC())
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeStateUnavailable))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeStateUnavailable))
+	assert.True(t, registry.HasCode(err, registry.ErrCodeMissingDependency))
 }
 
 func TestStateProviderBMRootAndIdentityLink(t *testing.T) {
@@ -360,7 +358,7 @@ func TestStateProviderBMRootAndIdentityLink(t *testing.T) {
 
 	sp := NewStateProvider(pool, f.dep, nil)
 	baseMono := time.Now()
-	sp.SetStaticProbe(&ProbeLease{
+	sp.SetStaticProbe(&ledger.ProbeLease{
 		TxID:       registry.Digest([]byte("probe-tx-bm")),
 		ProbeBlock: 10,
 		SentAt:     baseMono,
@@ -391,11 +389,9 @@ func TestStateProviderBMRootAndIdentityLink(t *testing.T) {
 	putRec(registry.Key("task", bmTask.ID), bmTask)
 	putRec(registry.Key("grant", bmG0.ID), bmG0)
 
-	// Without PurchasingAuthority on Domain A, BM snapshot assembly must fail.
 	_, err := sp.AssembleSnapshot(ctx, bmG0.ID, time.Now().UTC())
 	require.Error(t, err)
 
-	// Configure PurchasingAuthority = PA and insert ACTIVE IdentityLink.
 	domA := f.domA
 	domA.PurchasingAuthority = f.ids["PA"].ID
 	domA.Revision = 2
@@ -425,7 +421,6 @@ func TestStateProviderBMRootAndIdentityLink(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, snap.Snapshot.IsIdentityLinkEffective(link.ID))
 
-	// Revoking link disables EffectiveActive in subsequent snapshot.
 	link.Status = registry.Revoked
 	link.EffectiveActive = false
 	putRec(registry.Key("link", link.ID), link)
@@ -439,7 +434,6 @@ func TestStateProviderHistoricalSnapshotAndFindInactiveBlock(t *testing.T) {
 	ctx := t.Context()
 	f := makeTestFixtureSet(t, "hist")
 
-	// Insert contiguous blocks [0..4] and head=4.
 	var hashes [5]string
 	for n := 0; n <= 4; n++ {
 		hashes[n] = registry.Digest([]byte{byte('b'), byte(n)})
@@ -462,7 +456,6 @@ func TestStateProviderHistoricalSnapshotAndFindInactiveBlock(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	// Block 1: bootstrap, domains, certs, identities, credentials, task.
 	putVer(1, 0, "tx-boot", registry.BootstrapKey, f.dep.Bootstrap)
 	putVer(1, 1, "tx-domA", registry.Key("domain", "A"), f.domA)
 	putVer(1, 2, "tx-domC", registry.Key("domain", "C"), f.domC)
@@ -478,12 +471,9 @@ func TestStateProviderHistoricalSnapshotAndFindInactiveBlock(t *testing.T) {
 		idx++
 	}
 	putVer(1, idx, "tx-task", registry.Key("task", f.task.ID), f.task)
-
-	// Block 2: G0 and G1 ACTIVE.
 	putVer(2, 0, "tx-g0", registry.Key("grant", f.g0.ID), f.g0)
 	putVer(2, 1, "tx-g1-active", registry.Key("grant", f.g1.ID), f.g1)
 
-	// Block 4: G1 REVOKED.
 	g1Rev := f.g1
 	g1Rev.Status = registry.Revoked
 	g1Rev.Revision = 2
@@ -493,45 +483,87 @@ func TestStateProviderHistoricalSnapshotAndFindInactiveBlock(t *testing.T) {
 	sp := NewStateProvider(pool, f.dep, nil)
 	now := time.Now().UTC()
 
-	// Historical snapshot at block 2 sees G1 ACTIVE (no online probe required).
 	hist2, err := sp.AssembleHistoricalSnapshot(ctx, f.g1.ID, 2, now)
 	require.NoError(t, err)
-	assert.Equal(t, int64(2), hist2.BlockNumber)
-	assert.Equal(t, hashes[2], hist2.BlockHash)
+	require.NotNil(t, hist2.Fabric)
+	assert.Nil(t, hist2.Fabric.Probe)
+	assert.Equal(t, int64(2), hist2.Fabric.BlockNumber)
+	assert.Equal(t, hashes[2], hist2.Fabric.BlockHash)
 	assert.Equal(t, registry.Active, hist2.Snapshot.Grants[f.g1.ID].Status)
 
-	// Historical snapshot at block 4 sees G1 REVOKED.
 	hist4, err := sp.AssembleHistoricalSnapshot(ctx, f.g1.ID, 4, now)
 	require.NoError(t, err)
-	assert.Equal(t, int64(4), hist4.BlockNumber)
+	require.NotNil(t, hist4.Fabric)
+	assert.Equal(t, int64(4), hist4.Fabric.BlockNumber)
 	assert.Equal(t, registry.Revoked, hist4.Snapshot.Grants[f.g1.ID].Status)
 
-	// Boundary checks: block 0 and block > head must fail with STATE_UNAVAILABLE.
 	_, err = sp.AssembleHistoricalSnapshot(ctx, f.g1.ID, 0, now)
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeStateUnavailable))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeStateUnavailable))
 	_, err = sp.AssembleHistoricalSnapshot(ctx, f.g1.ID, 5, now)
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeStateUnavailable))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeStateUnavailable))
 
-	// FindInactiveBlock locates block 4 and revokeTxID for G1.
 	blk, txID, found, err := sp.FindInactiveBlock(ctx, "grant", f.g1.ID, 1)
 	require.NoError(t, err)
 	assert.True(t, found)
 	assert.Equal(t, int64(4), blk)
 	assert.Equal(t, revokeTxID, txID)
 
-	// Searching after block 4 finds nothing.
 	_, _, found, err = sp.FindInactiveBlock(ctx, "grant", f.g1.ID, 5)
 	require.NoError(t, err)
 	assert.False(t, found)
 
-	// Introducing a history gap at block 3 causes block 4 historical snapshot to fail.
 	_, err = pool.Exec(ctx, "DELETE FROM fabric_block WHERE deployment=$1 AND block_no=3", f.dep.DeploymentID)
 	require.NoError(t, err)
 	_, err = sp.AssembleHistoricalSnapshot(ctx, f.g1.ID, 4, now)
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeStateUnavailable))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeStateUnavailable))
+}
+
+func TestStateProviderFailClosedOnCorruptOrBrokenLinks(t *testing.T) {
+	pool := testutil.OpenMigratedPool(t)
+	ctx := t.Context()
+	f := makeTestFixtureSet(t, "link-fail-closed")
+	seedViewState(t, pool, f, 12, registry.Digest([]byte("block-12")))
+
+	sp := NewStateProvider(pool, f.dep, nil)
+	baseMono := time.Now()
+	sp.SetStaticProbe(&ledger.ProbeLease{
+		TxID:       registry.Digest([]byte("probe-tx-link")),
+		ProbeBlock: 12,
+		SentAt:     baseMono,
+		Deadline:   baseMono.Add(30 * time.Second),
+	})
+	sp.SetMonoClock(func() time.Time { return baseMono })
+
+	badLinkKey := registry.Key(registry.KeyKindLink, "urn:grad:link:corrupt")
+	_, err := pool.Exec(ctx, `INSERT INTO fabric_current(deployment, key, value) VALUES($1,$2,$3)`,
+		f.dep.DeploymentID, badLinkKey, []byte(`{"id":"corrupt",`))
+	require.NoError(t, err)
+
+	_, err = sp.AssembleSnapshot(ctx, f.g1.ID, time.Now().UTC())
+	require.Error(t, err)
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeStateUnavailable))
+
+	missingDomLink, err := json.Marshal(registry.IdentityLink{
+		Bound:         registry.Bound{DeploymentID: f.dep.DeploymentID},
+		ID:            "urn:grad:link:dangling",
+		SourceDomain:  "A",
+		SourceSubject: f.ids["U"].ID,
+		TargetDomain:  "NO_SUCH_DOMAIN",
+		TargetSubject: f.ids["B1"].ID,
+		Version:       registry.Version{Status: registry.Active, Revision: 1},
+	})
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `UPDATE fabric_current SET value=$3 WHERE deployment=$1 AND key=$2`,
+		f.dep.DeploymentID, badLinkKey, missingDomLink)
+	require.NoError(t, err)
+
+	_, err = sp.AssembleSnapshot(ctx, f.g1.ID, time.Now().UTC())
+	require.Error(t, err)
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeStateUnavailable))
+	assert.True(t, registry.HasCode(err, registry.ErrCodeMissingDependency))
 }
 
 func TestViewFirstVersionCommitAndAppliedVersionValue(t *testing.T) {
@@ -562,15 +594,12 @@ func TestViewFirstVersionCommitAndAppliedVersionValue(t *testing.T) {
 	grantRaw, err := json.Marshal(f.g1)
 	require.NoError(t, err)
 
-	// Block 1 tx 0: NULL value (must be skipped by FirstVersionCommit).
 	_, err = pool.Exec(ctx, `INSERT INTO fabric_version(deployment, key, block_no, tx_index, tx_id, value) VALUES($1,$2,1,0,$3,NULL)`,
 		f.dep.DeploymentID, certKey, registry.Digest([]byte("tx-null")))
 	require.NoError(t, err)
-	// Block 2 tx 1: first non-null certification commit.
 	_, err = pool.Exec(ctx, `INSERT INTO fabric_version(deployment, key, block_no, tx_index, tx_id, value) VALUES($1,$2,2,1,$3,$4)`,
 		f.dep.DeploymentID, certKey, certTx1, certRaw)
 	require.NoError(t, err)
-	// Block 3 tx 0: later certification commit and grant commit.
 	_, err = pool.Exec(ctx, `INSERT INTO fabric_version(deployment, key, block_no, tx_index, tx_id, value) VALUES($1,$2,3,0,$3,$4)`,
 		f.dep.DeploymentID, certKey, certTx2, certRaw)
 	require.NoError(t, err)
@@ -580,37 +609,31 @@ func TestViewFirstVersionCommitAndAppliedVersionValue(t *testing.T) {
 
 	v := View{DB: pool, Deployment: f.dep}
 
-	// Unbounded FirstVersionCommit skips NULL row and returns block 2 tx 1.
 	txID, blk, found, err := v.FirstVersionCommit(ctx, certKey, 0)
 	require.NoError(t, err)
 	assert.True(t, found)
 	assert.Equal(t, certTx1, txID)
 	assert.Equal(t, int64(2), blk)
 
-	// Bounded by maxBlock=1 does not see block 2 write.
 	_, _, found, err = v.FirstVersionCommit(ctx, certKey, 1)
 	require.NoError(t, err)
 	assert.False(t, found)
 
-	// Bounded by maxBlock=2 returns block 2 write.
 	txID, blk, found, err = v.FirstVersionCommit(ctx, certKey, 2)
 	require.NoError(t, err)
 	assert.True(t, found)
 	assert.Equal(t, certTx1, txID)
 	assert.Equal(t, int64(2), blk)
 
-	// Absent key returns found=false without error.
 	_, _, found, err = v.FirstVersionCommit(ctx, registry.Key("certification", "missing"), 0)
 	require.NoError(t, err)
 	assert.False(t, found)
 
-	// AppliedVersionValue matches exact (key, txID, blockNo, blockHash, txIndex).
 	gotRaw, found, err := v.AppliedVersionValue(ctx, grantKey, grantTx, 3, hashes[3], 2)
 	require.NoError(t, err)
 	assert.True(t, found)
 	assert.JSONEq(t, string(grantRaw), string(gotRaw))
 
-	// Mismatched hash, txIndex, txID, or blockNo returns found=false.
 	_, found, err = v.AppliedVersionValue(ctx, grantKey, grantTx, 3, hashes[2], 2)
 	require.NoError(t, err)
 	assert.False(t, found)

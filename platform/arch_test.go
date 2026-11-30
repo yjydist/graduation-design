@@ -160,6 +160,7 @@ func checkFileArchitecture(f archFileSpec) []string {
 
 		case layerCoreDAO:
 			if hasAnyPrefix(imp,
+				platformModule+"/core/ledger",
 				platformModule+"/core/domain",
 				platformModule+"/service",
 				platformModule+"/agent",
@@ -167,11 +168,6 @@ func checkFileArchitecture(f archFileSpec) []string {
 				platformModule+"/cmd",
 			) {
 				addViolation("L2 core/dao must not import " + imp)
-			}
-			// Root core/dao must stay below core/ledger; core/dao/central may
-			// import core/ledger solely to satisfy ledger.StateSource.
-			if f.PkgRel == "core/dao" && hasImportPrefix(imp, platformModule+"/core/ledger") {
-				addViolation("L2 core/dao root must not import " + imp)
 			}
 			if hasAnyPrefix(imp, fabricPrefixes...) ||
 				hasAnyPrefix(imp, llmSDKPrefixes...) ||
@@ -195,6 +191,12 @@ func checkFileArchitecture(f archFileSpec) []string {
 				hasAnyPrefix(imp, opaPrefixes...) {
 				addViolation("L2 core/ledger must not import " + imp)
 			}
+			if f.PkgRel == "core/ledger" && hasAnyPrefix(imp, pgxPrefixes...) {
+				addViolation("L2 core/ledger root contract must not import database driver " + imp)
+			}
+			if f.PkgRel != "core/ledger/fabric" && hasAnyPrefix(imp, fabricPrefixes...) {
+				addViolation("L2 " + f.PkgRel + " must not import Fabric SDK " + imp)
+			}
 
 		case layerCoreDomain:
 			if hasAnyPrefix(imp,
@@ -202,8 +204,9 @@ func checkFileArchitecture(f archFileSpec) []string {
 				platformModule+"/agent",
 				platformModule+"/bootstrap",
 				platformModule+"/cmd",
+				platformModule+"/core/ledger/provision",
 			) {
-				addViolation("L2 core/domain must not import upper layer " + imp)
+				addViolation("L2 core/domain must not import " + imp)
 			}
 			if hasAnyPrefix(imp, llmSDKPrefixes...) ||
 				hasAnyPrefix(imp, mcpPrefixes...) ||
@@ -559,10 +562,19 @@ func TestArchRulesEngine(t *testing.T) {
 			wantError: true,
 		},
 		{
-			name: "core/dao/central implementing ledger.StateSource is allowed",
+			name: "core/dao subpackage importing core/ledger is rejected",
 			spec: archFileSpec{
 				RelPath: "core/dao/central/source.go",
 				PkgRel:  "core/dao/central",
+				Imports: []string{"grad/platform/core/dao", "grad/platform/core/ledger"},
+			},
+			wantError: true,
+		},
+		{
+			name: "core/ledger/central implementing ledger.StateSource is allowed",
+			spec: archFileSpec{
+				RelPath: "core/ledger/central/source.go",
+				PkgRel:  "core/ledger/central",
 				Imports: []string{"grad/platform/core/dao", "grad/platform/core/ledger"},
 			},
 			wantError: false,

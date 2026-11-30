@@ -20,6 +20,7 @@ import (
 	"grad/platform/internal/httpx"
 	"grad/platform/internal/mtls"
 	"grad/protocol"
+	"grad/protocol/registry"
 )
 
 type stubDomainService struct {
@@ -402,25 +403,25 @@ func TestErrorStatusCodesAndErrorBodyDecisionID(t *testing.T) {
 				if strings.Contains(string(rawBody), "conflict") {
 					return nil, &domgw.DecisionError{
 						DecisionID: "urn:grad:decision:deny-conflict",
-						Err:        protocol.NewError(protocol.ErrCodeAmountMismatch, "amount mismatch"),
+						Err:        registry.NewError(protocol.ErrCodeAmountMismatch, "amount mismatch"),
 					}
 				}
 				return nil, &domgw.DecisionError{
 					DecisionID: "urn:grad:decision:deny-policy",
-					Err:        protocol.NewError(protocol.ErrCodePolicyDenied, "blocked by risk policy"),
+					Err:        registry.NewError(protocol.ErrCodePolicyDenied, "blocked by risk policy"),
 				}
 			},
 			getDecisionFn: func(_ context.Context, _ string) (*domgw.DecisionRecord, error) {
-				return nil, protocol.WrapError(protocol.ErrCodeInvalidSchema, "decision not found", domgw.ErrDecisionNotFound)
+				return nil, registry.WrapError(protocol.ErrCodeInvalidSchema, "decision not found", domgw.ErrDecisionNotFound)
 			},
 			updateContextFn: func(_ context.Context, _ string, _ domgw.ContextUpdateRequest) (*domgw.ContextResponse, error) {
-				return nil, protocol.NewError(protocol.ErrCodeStateChanged, "expectedContextVersion mismatch")
+				return nil, registry.NewError(protocol.ErrCodeStateChanged, "expectedContextVersion mismatch")
 			},
 			checkReadyFn: func(_ context.Context) (*domgw.ReadyStatus, error) {
-				return nil, protocol.NewError(protocol.ErrCodeStateStale, "fabric probe lease expired")
+				return nil, registry.NewError(protocol.ErrCodeStateStale, "fabric probe lease expired")
 			},
 			auditOrderOutcomeFn: func(_ context.Context, _ domgw.CallerIdentity, _ domgw.AuditOrderOutcomeRequest) (*domgw.AuditOrderOutcomeResponse, error) {
-				return nil, protocol.NewError(protocol.ErrCodeAuditForbidden, "caller lacks C_AUDITOR role")
+				return nil, registry.NewError(protocol.ErrCodeAuditForbidden, "caller lacks C_AUDITOR role")
 			},
 		}
 

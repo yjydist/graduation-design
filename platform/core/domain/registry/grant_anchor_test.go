@@ -11,7 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
 	"grad/protocol"
 	preg "grad/protocol/registry"
 )
@@ -87,24 +87,24 @@ func TestGrantAnchorServiceAnchorAndReplace(t *testing.T) {
 		raw               []byte
 	}
 	var writes []writeCall
-	var awaited []ledger.Outcome
+	var awaited []fabric.Outcome
 
 	svc, err := NewGrantAnchorService(GrantAnchorConfig{
 		DeploymentID: depID,
-		WriteOperation: func(_ context.Context, key, role, method string, raw []byte) (*ledger.Operation, error) {
+		WriteOperation: func(_ context.Context, key, role, method string, raw []byte) (*fabric.Operation, error) {
 			writes = append(writes, writeCall{key: key, role: role, method: method, raw: append([]byte(nil), raw...)})
-			return &ledger.Operation{
+			return &fabric.Operation{
 				Key:    key,
 				Method: method,
 				TxID:   "tx-" + method,
 				Status: "CONFIRMED",
-				Commit: &ledger.Outcome{
-					Point: ledger.Point{Number: uint64(len(writes) + 10)},
+				Commit: &fabric.Outcome{
+					Point: fabric.Point{Number: uint64(len(writes) + 10)},
 					Code:  "VALID",
 				},
 			}, nil
 		},
-		AwaitEndorsers: func(_ context.Context, commit ledger.Outcome) error {
+		AwaitEndorsers: func(_ context.Context, commit fabric.Outcome) error {
 			awaited = append(awaited, commit)
 			return nil
 		},
@@ -173,7 +173,7 @@ func TestGrantAnchorServiceAnchorAndReplace(t *testing.T) {
 	assert.True(t, repRes.Anchored)
 	assert.Equal(t, g2PrimeID, repRes.Grant.ID)
 	require.Len(t, writes, 2)
-	assert.Equal(t, "mcp-replace/"+preg.Digest([]byte(g2ID+"/"+g2PrimeID))[:24], writes[1].key)
+	assert.Equal(t, "mcp-replace/"+preg.Digest([]byte(g2ID + "/" + g2PrimeID))[:24], writes[1].key)
 	assert.Equal(t, "A1", writes[1].role)
 	assert.Equal(t, "ReplaceGrant", writes[1].method)
 	var repPayload preg.Replacement
@@ -194,13 +194,13 @@ func TestGrantAnchorServiceRejectsInvalidCommitAndEndorserFailure(t *testing.T) 
 	t.Run("non-VALID commit rejected", func(t *testing.T) {
 		svc, err := NewGrantAnchorService(GrantAnchorConfig{
 			DeploymentID: depID,
-			WriteOperation: func(_ context.Context, key, _, method string, _ []byte) (*ledger.Operation, error) {
-				return &ledger.Operation{
+			WriteOperation: func(_ context.Context, key, _, method string, _ []byte) (*fabric.Operation, error) {
+				return &fabric.Operation{
 					Key:    key,
 					Method: method,
 					TxID:   "tx-invalid",
 					Status: "FAILED",
-					Commit: &ledger.Outcome{Point: ledger.Point{Number: 5}, Code: "MVCC_READ_CONFLICT"},
+					Commit: &fabric.Outcome{Point: fabric.Point{Number: 5}, Code: "MVCC_READ_CONFLICT"},
 				}, nil
 			},
 		})
@@ -216,16 +216,16 @@ func TestGrantAnchorServiceRejectsInvalidCommitAndEndorserFailure(t *testing.T) 
 		wantErr := errors.New("endorser lagging")
 		svc, err := NewGrantAnchorService(GrantAnchorConfig{
 			DeploymentID: depID,
-			WriteOperation: func(_ context.Context, key, _, method string, _ []byte) (*ledger.Operation, error) {
-				return &ledger.Operation{
+			WriteOperation: func(_ context.Context, key, _, method string, _ []byte) (*fabric.Operation, error) {
+				return &fabric.Operation{
 					Key:    key,
 					Method: method,
 					TxID:   "tx-ok",
 					Status: "CONFIRMED",
-					Commit: &ledger.Outcome{Point: ledger.Point{Number: 6}, Code: "VALID"},
+					Commit: &fabric.Outcome{Point: fabric.Point{Number: 6}, Code: "VALID"},
 				}, nil
 			},
-			AwaitEndorsers: func(_ context.Context, _ ledger.Outcome) error {
+			AwaitEndorsers: func(_ context.Context, _ fabric.Outcome) error {
 				return wantErr
 			},
 		})

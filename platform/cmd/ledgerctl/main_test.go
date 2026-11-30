@@ -24,7 +24,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"grad/platform/bootstrap"
-	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
+	"grad/platform/core/ledger/provision"
 	"grad/protocol/registry"
 )
 
@@ -33,7 +34,7 @@ func prepareOfflineInstanceDir(t *testing.T) (string, *bootstrap.Fixtures) {
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "network.env"), []byte("FABRIC_DB=5432\n"), 0644))
 
-	inst, err := ledger.OpenInstance(dir)
+	inst, err := bootstrap.OpenInstance(dir)
 	require.NoError(t, err)
 
 	type loc struct{ org, user string }
@@ -81,12 +82,12 @@ func prepareOfflineInstanceDir(t *testing.T) (string, *bootstrap.Fixtures) {
 		require.NoError(t, os.WriteFile(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0644))
 	}
 
-	mat, err := inst.EnsureBootstrapMaterials(now)
+	mat, err := provision.EnsureBootstrapMaterials(inst, now)
 	require.NoError(t, err)
 
 	bindings := map[string]registry.Management{}
 	for _, role := range []string{"init", "T", "U", "C"} {
-		_, m, _, err := inst.Role(role)
+		m, _, err := inst.Role(role)
 		require.NoError(t, err)
 		bindings[role] = m
 	}
@@ -109,16 +110,16 @@ func prepareOfflineInstanceDir(t *testing.T) (string, *bootstrap.Fixtures) {
 			PublicKey:      mat.RootPubHex,
 		},
 		Initializer:        bindings["init"],
-		TaskCreator:        registry.TaskAuthority{Domain: "A", Subject: ledger.SubjectU, Management: bindings["U"]},
-		ResourceID:         registry.Digest([]byte("resource:" + ledger.SubjectC)),
-		ResourceOwner:      ledger.SubjectC,
+		TaskCreator:        registry.TaskAuthority{Domain: "A", Subject: bootstrap.SubjectU, Management: bindings["U"]},
+		ResourceID:         registry.Digest([]byte("resource:" + bootstrap.SubjectC)),
+		ResourceOwner:      bootstrap.SubjectC,
 		ResourceManagement: bindings["C"],
 	}
 	bootRaw, err := json.Marshal(boot)
 	require.NoError(t, err)
-	require.NoError(t, ledger.WritePublicFile(inst.RegistryPath("bootstrap.json"), bootRaw))
+	require.NoError(t, provision.WritePublicFile(inst.RegistryPath("bootstrap.json"), bootRaw))
 
-	dep := &ledger.Deployment{
+	dep := &fabric.Deployment{
 		DeploymentFields: fields,
 		DeploymentID:     fields.DeploymentID(),
 		ConfigDigest:     registry.Digest([]byte("cli-config")),
@@ -131,12 +132,12 @@ func prepareOfflineInstanceDir(t *testing.T) (string, *bootstrap.Fixtures) {
 			"c": "authregistry_c:" + registry.Digest([]byte("pkg-c")),
 		},
 		DefinitionDigest: registry.Digest([]byte("cli-def")),
-		DefinitionBlock:  ledger.Point{Number: 1, Hash: registry.Digest([]byte("b1"))},
+		DefinitionBlock:  fabric.Point{Number: 1, Hash: registry.Digest([]byte("b1"))},
 		DefinitionTxID:   registry.Digest([]byte("tx1")),
-		InitBlock:        ledger.Point{Number: 2, Hash: registry.Digest([]byte("b2"))},
+		InitBlock:        fabric.Point{Number: 2, Hash: registry.Digest([]byte("b2"))},
 		Bootstrap:        boot,
 	}
-	require.NoError(t, ledger.WriteJSON(inst.RegistryPath("deployment.json"), dep))
+	require.NoError(t, provision.WriteJSON(inst.RegistryPath("deployment.json"), dep))
 
 	f, err := bootstrap.PrepareFixtures(inst, dep, nil)
 	require.NoError(t, err)

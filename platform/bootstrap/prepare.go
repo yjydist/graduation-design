@@ -20,7 +20,9 @@ import (
 	"time"
 
 	"grad/platform/core/domain/procurement"
-	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
+	"grad/platform/core/ledger/provision"
+	"grad/platform/internal/didweb"
 	"grad/platform/service/api/interdomain"
 	"grad/protocol"
 	"grad/protocol/registry"
@@ -90,7 +92,7 @@ func workbenchAccountNames(domain string) []workbenchAccount {
 	}
 	switch domain {
 	case "A":
-		return []workbenchAccount{admin, {Username: "u", Role: procurement.RoleBuyer, Subject: ledger.SubjectU, FabricRole: "U", PasswordFile: "buyer-password"}}
+		return []workbenchAccount{admin, {Username: "u", Role: procurement.RoleBuyer, Subject: SubjectU, FabricRole: "U", PasswordFile: "buyer-password"}}
 	case "C":
 		auditor := admin
 		auditor.Username, auditor.Role, auditor.PasswordFile = "auditor", procurement.RoleAuditor, "auditor-password"
@@ -102,7 +104,7 @@ func workbenchAccountNames(domain string) []workbenchAccount {
 
 // PrepareWorkbench provisions isolated demo mounts from a dedicated, already seeded Fabric instance.
 func PrepareWorkbench(ctx context.Context, fabricPath, output string) error {
-	inst, err := ledger.OpenInstance(fabricPath)
+	inst, err := OpenInstance(fabricPath)
 	if err != nil {
 		return err
 	}
@@ -120,7 +122,7 @@ func PrepareWorkbench(ctx context.Context, fabricPath, output string) error {
 	if err := os.Mkdir(output, 0o700); err != nil {
 		return err
 	}
-	ca, err := protocol.GenerateTestCA(time.Now())
+	ca, err := didweb.GenerateTestCA(time.Now())
 	if err != nil {
 		return err
 	}
@@ -145,7 +147,7 @@ func PrepareWorkbench(ctx context.Context, fabricPath, output string) error {
 	return nil
 }
 
-func ensureWorkbenchBService(ctx context.Context, inst *ledger.Instance, dep *ledger.Deployment) error {
+func ensureWorkbenchBService(ctx context.Context, inst *fabric.Instance, dep *fabric.Deployment) error {
 	reader, err := inst.ForDomain("B", "domainB", "")
 	if err != nil {
 		return err
@@ -158,26 +160,26 @@ func ensureWorkbenchBService(ctx context.Context, inst *ledger.Instance, dep *le
 	if err := dep.ValidatePeer(ctx, peer); err != nil {
 		return err
 	}
-	existing, err := ledger.ReadLedgerRecord[registry.Identity](ctx, peer, "identity", workbenchBService)
+	existing, err := fabric.ReadLedgerRecord[registry.Identity](ctx, peer, "identity", workbenchBService)
 	if err == nil {
 		if existing.Domain != "B" || existing.Kind != "SERVICE" || existing.Status != registry.Active {
 			return fmt.Errorf("configured B purchasing authority is ineligible")
 		}
 		return nil
 	}
-	if !ledger.IsMissingRecord(err) {
+	if !fabric.IsMissingRecord(err) {
 		return err
 	}
-	_, mgmt, _, err := inst.Role("wrongB")
+	mgmt, _, err := inst.Role("wrongB")
 	if err != nil {
 		return err
 	}
 	key := workbenchBService + "#key-1"
-	_, public, document, _, err := inst.EnsureAppKey("workbench-pa-b", workbenchBService, key, protocol.KeyPurposeAuthentication, protocol.KeyPurposeAssertionMethod)
+	_, public, document, _, err := provision.EnsureAppKey(inst, "workbench-pa-b", workbenchBService, key, protocol.KeyPurposeAuthentication, protocol.KeyPurposeAssertionMethod)
 	if err != nil {
 		return err
 	}
-	if err := inst.UpdateDIDIndex(map[string]string{workbenchBService: ledger.DIDRelPath(workbenchBService)}); err != nil {
+	if err := provision.UpdateDIDIndex(inst, map[string]string{workbenchBService: provision.DIDRelPath(workbenchBService)}); err != nil {
 		return err
 	}
 	db, err := inst.Database(ctx)
@@ -194,17 +196,17 @@ func ensureWorkbenchBService(ctx context.Context, inst *ledger.Instance, dep *le
 	if err != nil {
 		return err
 	}
-	op, err := ledger.NewJournal(reader, db, dep.DeploymentID).Write(ctx, "workbench/provision/pa-b", "registrarB", "RegisterIdentity", body)
+	op, err := fabric.NewJournal(reader, db, dep.DeploymentID).Write(ctx, "workbench/provision/pa-b", "registrarB", "RegisterIdentity", body)
 	if err != nil {
 		return err
 	}
-	if err := ledger.ExpectOperation(op, "VALID"); err != nil {
+	if err := fabric.ExpectOperation(op, "VALID"); err != nil {
 		return err
 	}
 	return inst.AwaitEndorsers(ctx, *op.Commit)
 }
 
-func prepareWorkbenchTLS(ca *protocol.TestCA, dir, domain string) (interdomain.PeerBinding, error) {
+func prepareWorkbenchTLS(ca *didweb.TestCA, dir, domain string) (interdomain.PeerBinding, error) {
 	org := strings.ToLower(domain)
 	name := "workbench-" + org
 	role, did := interdomain.TransportRole(domain)
@@ -243,14 +245,14 @@ func prepareWorkbenchTLS(ca *protocol.TestCA, dir, domain string) (interdomain.P
 		{"internal.key", pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: key})},
 		{"internal-ca.crt", ca.CertPEM},
 	} {
-		if err := ledger.WritePrivateFile(filepath.Join(dir, file.name), file.raw); err != nil {
+		if err := provision.WritePrivateFile(filepath.Join(dir, file.name), file.raw); err != nil {
 			return interdomain.PeerBinding{}, err
 		}
 	}
 	return interdomain.PeerBinding{URL: "https://" + name + ":8081", Fingerprint: registry.Digest(der)}, nil
 }
 
-func prepareWorkbenchDomain(inst *ledger.Instance, dep *ledger.Deployment, fixtures *Fixtures, dir, domain string, peers map[string]interdomain.PeerBinding) error {
+func prepareWorkbenchDomain(inst *fabric.Instance, dep *fabric.Deployment, fixtures *Fixtures, dir, domain string, peers map[string]interdomain.PeerBinding) error {
 	cfg := workbenchConfig{
 		DomainID: domain, DeploymentID: dep.DeploymentID, FabricDir: "fabric", BrowserAddr: ":8080", InternalAddr: ":8081",
 		DatabaseHost: "127.0.0.1:5432", Peers: peers, Accounts: workbenchAccountNames(domain),
@@ -260,7 +262,7 @@ func prepareWorkbenchDomain(inst *ledger.Instance, dep *ledger.Deployment, fixtu
 		cfg.Actors[actor] = workbenchActor{DID: fixtures.Identities[actor].ID, CredentialID: fixtures.Credentials[actor].ID}
 	}
 	for _, role := range workbenchLocalRoles(domain) {
-		_, binding, path, err := inst.Role(role)
+		binding, path, err := inst.Role(role)
 		if err != nil {
 			return err
 		}
@@ -285,12 +287,12 @@ func prepareWorkbenchDomain(inst *ledger.Instance, dep *ledger.Deployment, fixtu
 		inst.RegistryPath("deployment.json"),
 		inst.RegistryPath("did", "index.json"),
 	}
-	docs, err := inst.LoadAllDIDDocs()
+	docs, err := provision.LoadAllDIDDocs(inst)
 	if err != nil {
 		return err
 	}
 	for did := range docs {
-		files = append(files, inst.RegistryPath(ledger.DIDRelPath(did)))
+		files = append(files, inst.RegistryPath(provision.DIDRelPath(did)))
 	}
 	for _, dom := range []string{"A", "B", "C"} {
 		files = append(files, inst.RegistryPath("certifications", dom+".jws"))
@@ -312,11 +314,11 @@ func prepareWorkbenchDomain(inst *ledger.Instance, dep *ledger.Deployment, fixtu
 		if _, err := rand.Read(random[:]); err != nil {
 			return err
 		}
-		if err := ledger.WritePrivateFile(filepath.Join(dir, name), []byte(hex.EncodeToString(random[:])+"\n")); err != nil {
+		if err := provision.WritePrivateFile(filepath.Join(dir, name), []byte(hex.EncodeToString(random[:])+"\n")); err != nil {
 			return err
 		}
 	}
-	return ledger.WriteJSON(filepath.Join(dir, "config.json"), cfg)
+	return provision.WriteJSON(filepath.Join(dir, "config.json"), cfg)
 }
 
 func copyWorkbenchFile(sourceRoot, targetRoot, source string) error {
@@ -328,5 +330,5 @@ func copyWorkbenchFile(sourceRoot, targetRoot, source string) error {
 	if err != nil {
 		return err
 	}
-	return ledger.WritePrivateFile(filepath.Join(targetRoot, rel), raw)
+	return provision.WritePrivateFile(filepath.Join(targetRoot, rel), raw)
 }

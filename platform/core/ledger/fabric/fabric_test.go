@@ -1,4 +1,4 @@
-package ledger
+package fabric
 
 import (
 	"os"
@@ -12,6 +12,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"grad/platform/core/ledger"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
@@ -49,79 +50,6 @@ func TestOperationRejectedBeforeSigning(t *testing.T) {
 			assert.False(t, op.RejectedBeforeSigning())
 		})
 	}
-}
-
-func TestRegistrySourceDigestScope(t *testing.T) {
-	// Real repo root digest must succeed regardless of cwd.
-	realDigest, err := RegistrySourceDigest()
-	require.NoError(t, err)
-	assert.True(t, registry.IsDigest(realDigest))
-
-	// Construct isolated synthetic repo layout to assert exact hashed file scope.
-	root := t.TempDir()
-	writeFile := func(rel, content string) {
-		p := filepath.Join(root, filepath.FromSlash(rel))
-		require.NoError(t, os.MkdirAll(filepath.Dir(p), 0755))
-		require.NoError(t, os.WriteFile(p, []byte(content), 0644))
-	}
-	writeFile("chaincode/go.mod", "module grad/chaincode\n")
-	writeFile("chaincode/go.sum", "sum-v1\n")
-	writeFile("chaincode/registry/main.go", "package main\n")
-	writeFile("chaincode/registry/main_test.go", "package main\n")
-	writeFile("protocol/registry/types.go", "package registry\n")
-	writeFile("protocol/registry/types_test.go", "package registry\n")
-	writeFile("protocol/other.go", "package protocol\n")
-	writeFile("platform/go.mod", "module grad/platform\n")
-
-	base, err := registrySourceDigestAt(root)
-	require.NoError(t, err)
-	assert.True(t, registry.IsDigest(base))
-
-	// Ignored files must NOT change digest.
-	for _, ignored := range []string{
-		"chaincode/registry/main_test.go",
-		"protocol/registry/types_test.go",
-		"protocol/other.go",
-		"platform/go.mod",
-	} {
-		writeFile(ignored, "// mutated ignored file\n")
-		got, err := registrySourceDigestAt(root)
-		require.NoError(t, err)
-		assert.Equal(t, base, got, "modifying %s must not change registrySourceDigest", ignored)
-	}
-
-	// Tracked files MUST change digest.
-	for _, tracked := range []string{
-		"chaincode/go.mod",
-		"chaincode/go.sum",
-		"chaincode/registry/main.go",
-		"protocol/registry/types.go",
-	} {
-		orig, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(tracked)))
-		require.NoError(t, err)
-		writeFile(tracked, string(orig)+"// changed\n")
-		got, err := registrySourceDigestAt(root)
-		require.NoError(t, err)
-		assert.NotEqual(t, base, got, "modifying %s must change registrySourceDigest", tracked)
-		writeFile(tracked, string(orig))
-	}
-}
-
-func TestBuildChaincodePackageDeterminism(t *testing.T) {
-	cert := []byte("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n")
-	approval := []byte(`{"deploymentId":"abc"}`)
-
-	id1, data1, err := BuildChaincodePackage("a", cert, approval)
-	require.NoError(t, err)
-	id2, data2, err := BuildChaincodePackage("a", cert, approval)
-	require.NoError(t, err)
-	assert.Equal(t, id1, id2)
-	assert.Equal(t, data1, data2)
-
-	id3, data3, err := BuildChaincodePackage("a", cert, []byte(`{"deploymentId":"def"}`))
-	require.NoError(t, err)
-	assert.NotEqual(t, id1, id3)
-	assert.NotEqual(t, data1, data3)
 }
 
 type stubEndorseError struct {
@@ -182,7 +110,7 @@ func TestIsMissingRecordCanonicalOnly(t *testing.T) {
 func TestPostLockProbePreservesOriginalDeadline(t *testing.T) {
 	start := time.Now()
 	now := start.Add(4 * time.Second)
-	old := ProbeLease{
+	old := ledger.ProbeLease{
 		TxID:           "old",
 		SentAt:         start,
 		Deadline:       start.Add(5 * time.Second),
@@ -207,14 +135,14 @@ func TestPostLockProbePreservesOriginalDeadline(t *testing.T) {
 	assert.Equal(t, old.DeadlineMonoNs, got.DeadlineMonoNs)
 
 	// Adopting a newer probe must NOT extend the original request's deadline.
-	newProbe := ProbeLease{TxID: "new", SentAt: now, Deadline: now.Add(5 * time.Second)}
+	newProbe := ledger.ProbeLease{TxID: "new", SentAt: now, Deadline: now.Add(5 * time.Second)}
 	rt.attempts["new"] = now
 	sp.lastProbe = &newProbe
 	now = old.Deadline
 
 	_, err = sp.IsProbeFresh(old)
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeStateStale))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeStateStale))
 
 	gotNew, err := sp.IsProbeFresh()
 	require.NoError(t, err)
@@ -223,5 +151,41 @@ func TestPostLockProbePreservesOriginalDeadline(t *testing.T) {
 	rt.ready = false
 	_, err = sp.IsProbeFresh(newProbe)
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeStateUnavailable))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeStateUnavailable))
+}
+
+func TestOpenInstanceConfigurableRolesAndDirectSpec(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "network.env"), []byte("FABRIC_PEER_A=7051\nFABRIC_PEER_C=9051\n"), 0600))
+
+	// Without WithRoles or roles.json, there is no hardcoded 29-role test map.
+	inst, err := OpenInstance(dir)
+	require.NoError(t, err)
+	assert.Empty(t, inst.Roles())
+	_, ok := inst.resolveRoleSpec("wrongA")
+	assert.False(t, ok)
+
+	// Explicit "<org>:<user>" specs work out of the box and reject traversal.
+	spec, ok := inst.resolveRoleSpec("c:User8")
+	require.True(t, ok)
+	assert.Equal(t, RoleSpec{Org: "c", User: "User8"}, spec)
+	_, ok = inst.resolveRoleSpec("c:../evil")
+	assert.False(t, ok)
+
+	// ForDomain accepts structured specs matching the domain org and rejects cross-org mismatch.
+	domA, err := inst.ForDomain("A", "a:User2", "127.0.0.1:7051")
+	require.NoError(t, err)
+	assert.Equal(t, "a", domA.clientOrg)
+	assert.Equal(t, "a:User2", domA.readRole)
+	_, err = inst.ForDomain("A", "b:User2", "")
+	require.Error(t, err)
+
+	// Injected WithRoles enables named role resolution.
+	withNamed := inst.WithRoles(map[string]RoleSpec{
+		"readerA": {Org: "a", User: "User2"},
+	})
+	assert.Equal(t, []string{"readerA"}, withNamed.Roles())
+	domNamed, err := withNamed.ForDomain("A", "readerA", "")
+	require.NoError(t, err)
+	assert.Equal(t, "readerA", domNamed.readRole)
 }

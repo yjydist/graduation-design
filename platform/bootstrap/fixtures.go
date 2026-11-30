@@ -24,6 +24,8 @@ import (
 	"grad/platform/core/dao"
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
+	"grad/platform/core/ledger/provision"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
@@ -105,7 +107,7 @@ type fixtureBody = Fixtures
 // SeedReport summarizes the seeded protocol fixtures and confirmed Fabric operations.
 type SeedReport struct {
 	*fixtureBody
-	Operations []*ledger.Operation `json:"operations"`
+	Operations []*fabric.Operation `json:"operations"`
 	Scope      string              `json:"scope"`
 }
 
@@ -119,7 +121,7 @@ func (r *SeedReport) Fixtures() *Fixtures {
 
 // RegistrationSnapshot builds an active protocol.SnapshotView from r for delivery verification
 // or centralized registry preloading.
-func (r *SeedReport) RegistrationSnapshot(d *ledger.Deployment) *protocol.SnapshotView {
+func (r *SeedReport) RegistrationSnapshot(d *fabric.Deployment) *protocol.SnapshotView {
 	if r == nil || r.fixtureBody == nil {
 		return nil
 	}
@@ -127,7 +129,7 @@ func (r *SeedReport) RegistrationSnapshot(d *ledger.Deployment) *protocol.Snapsh
 }
 
 // LoadFixtures reads and strictly validates <instance>/registry/fixtures.json.
-func LoadFixtures(inst *ledger.Instance) (*Fixtures, error) {
+func LoadFixtures(inst *fabric.Instance) (*Fixtures, error) {
 	if inst == nil {
 		return nil, fmt.Errorf("fabric instance is required")
 	}
@@ -151,7 +153,7 @@ func LoadFixtures(inst *ledger.Instance) (*Fixtures, error) {
 // PrepareFixtures loads persisted verifiable fixtures or generates a fresh complete set
 // (domains A/B/C, T-signed certifications, 8 actors + SD-JWTs, base RP task/grants,
 // dual-root RP/BM 2-hop procurement chains, identity link, PA binding, and sample evidence).
-func PrepareFixtures(inst *ledger.Instance, d *ledger.Deployment, setup *ProcurementSetup) (*Fixtures, error) {
+func PrepareFixtures(inst *fabric.Instance, d *fabric.Deployment, setup *ProcurementSetup) (*Fixtures, error) {
 	if inst == nil || d == nil {
 		return nil, fmt.Errorf("fabric instance and deployment are required")
 	}
@@ -182,14 +184,14 @@ func PrepareFixtures(inst *ledger.Instance, d *ledger.Deployment, setup *Procure
 	}
 
 	now := time.Now().UTC().Truncate(time.Second)
-	mat, err := inst.EnsureBootstrapMaterials(now)
+	mat, err := provision.EnsureBootstrapMaterials(inst, now)
 	if err != nil {
 		return nil, err
 	}
 	if d.Bootstrap.Root.PublicKey != mat.RootPubHex || d.Bootstrap.Root.DocumentDigest != mat.RootDIDDigest {
 		return nil, fmt.Errorf("%w: bootstrap root materials mismatch persisted DID/key", ledger.ErrDeploymentMismatch)
 	}
-	privT, err := ledger.LoadECPrivateKeyPEM(inst.PrivatePath("app", "T.key.pem"))
+	privT, err := provision.LoadECPrivateKeyPEM(inst.PrivatePath("app", "T.key.pem"))
 	if err != nil {
 		return nil, err
 	}
@@ -206,24 +208,24 @@ func PrepareFixtures(inst *ledger.Instance, d *ledger.Deployment, setup *Procure
 		Certifications: make(map[string]registry.Certify, 3),
 		Identities:     make(map[string]registry.Identity, 8),
 		Credentials:    make(map[string]registry.Credential, 8),
-		DIDDocuments:   map[string]string{"did:web:t.local": ledger.DIDRelPath("did:web:t.local")},
+		DIDDocuments:   map[string]string{"did:web:t.local": provision.DIDRelPath("did:web:t.local")},
 	}
 
 	appPrivKeys := make(map[string]*ecdsa.PrivateKey, 16)
-	appDIDIndex := map[string]string{"did:web:t.local": ledger.DIDRelPath("did:web:t.local")}
+	appDIDIndex := map[string]string{"did:web:t.local": provision.DIDRelPath("did:web:t.local")}
 	certJWSByDomain := make(map[string]string, 3)
 
 	makeIdentity := func(role, did, domain, kind string, purposes ...string) (registry.Identity, *ecdsa.PrivateKey, error) {
-		_, mgmt, _, err := inst.Role(role)
+		mgmt, _, err := inst.Role(role)
 		if err != nil {
 			return registry.Identity{}, nil, err
 		}
 		keyID := did + "#key-1"
-		priv, pubHex, docDigest, _, err := inst.EnsureAppKey(role, did, keyID, purposes...)
+		priv, pubHex, docDigest, _, err := provision.EnsureAppKey(inst, role, did, keyID, purposes...)
 		if err != nil {
 			return registry.Identity{}, nil, err
 		}
-		rel := ledger.DIDRelPath(did)
+		rel := provision.DIDRelPath(did)
 		appPrivKeys[role] = priv
 		appDIDIndex[did] = rel
 		f.DIDDocuments[did] = rel
@@ -253,7 +255,7 @@ func PrepareFixtures(inst *ledger.Instance, d *ledger.Deployment, setup *Procure
 		if err != nil {
 			return nil, err
 		}
-		_, registrar, _, err := inst.Role("registrar" + dom)
+		registrar, _, err := inst.Role("registrar" + dom)
 		if err != nil {
 			return nil, err
 		}
@@ -287,7 +289,7 @@ func PrepareFixtures(inst *ledger.Instance, d *ledger.Deployment, setup *Procure
 			return nil, err
 		}
 		certJWSByDomain[dom] = certJWS
-		if err := ledger.WritePublicFile(inst.RegistryPath("certifications", dom+".jws"), []byte(certJWS)); err != nil {
+		if err := provision.WritePublicFile(inst.RegistryPath("certifications", dom+".jws"), []byte(certJWS)); err != nil {
 			return nil, err
 		}
 		f.Domains[dom] = registry.DomainBootstrap{
@@ -312,14 +314,14 @@ func PrepareFixtures(inst *ledger.Instance, d *ledger.Deployment, setup *Procure
 	// 2. All ordinary identities and standardized SD-JWT credentials (C uses key "C" with role "supplier-service").
 	sdCreds := make(map[string]*protocol.SignedSDJWTCredential, 8)
 	actorSpecs := []struct{ role, did, domain, kind, sdRole string }{
-		{"U", ledger.SubjectU, "A", "USER", "procurement-owner"},
+		{"U", SubjectU, "A", "USER", "procurement-owner"},
 		{"PA", "did:web:a.local:pa", "A", "SERVICE", "procurement-authority"},
 		{"U-in-B", "did:web:b.local:u-in-b", "B", "USER", "procurement-owner"},
 		{"A1", "did:web:a.local:a1", "A", "AGENT", "procurement-agent"},
 		{"alt", "did:web:a.local:other", "A", "USER", "procurement-owner"},
 		{"B1", "did:web:b.local:b1", "B", "AGENT", "broker-agent"},
 		{"B2", "did:web:b.local:b2", "B", "AGENT", "broker-agent"},
-		{"C", ledger.SubjectC, "C", "SERVICE", "supplier-service"},
+		{"C", SubjectC, "C", "SERVICE", "supplier-service"},
 	}
 	for _, r := range actorSpecs {
 		idRec, priv, err := makeIdentity(r.role, r.did, r.domain, r.kind, protocol.KeyPurposeAuthentication, protocol.KeyPurposeAssertionMethod)
@@ -363,7 +365,7 @@ func PrepareFixtures(inst *ledger.Instance, d *ledger.Deployment, setup *Procure
 			return nil, err
 		}
 		sdCreds[r.role] = signedSD
-		if err := ledger.WritePublicFile(inst.RegistryPath("credentials", r.role+".sdjwt"), []byte(signedSD.PresentationPrefix)); err != nil {
+		if err := provision.WritePublicFile(inst.RegistryPath("credentials", r.role+".sdjwt"), []byte(signedSD.PresentationPrefix)); err != nil {
 			return nil, err
 		}
 		f.Credentials[r.role] = registry.Credential{
@@ -380,7 +382,7 @@ func PrepareFixtures(inst *ledger.Instance, d *ledger.Deployment, setup *Procure
 		}
 	}
 
-	if err := inst.UpdateDIDIndex(appDIDIndex); err != nil {
+	if err := provision.UpdateDIDIndex(inst, appDIDIndex); err != nil {
 		return nil, err
 	}
 
@@ -405,7 +407,7 @@ func PrepareFixtures(inst *ledger.Instance, d *ledger.Deployment, setup *Procure
 		return nil, err
 	}
 
-	if err := ledger.WritePublicJSON(path, &f); err != nil {
+	if err := provision.WritePublicJSON(path, &f); err != nil {
 		return nil, err
 	}
 	return &f, nil
@@ -467,8 +469,8 @@ func initIdentityLink(
 }
 
 func initBaseRPSamples(
-	inst *ledger.Instance,
-	d *ledger.Deployment,
+	inst *fabric.Instance,
+	d *fabric.Deployment,
 	f *Fixtures,
 	bound registry.Bound,
 	valid registry.Interval,
@@ -494,14 +496,14 @@ func initBaseRPSamples(
 	if err != nil {
 		return err
 	}
-	if err := ledger.WritePublicFile(inst.RegistryPath("taskspec.json"), append(taskSpecJCS, '\n')); err != nil {
+	if err := provision.WritePublicFile(inst.RegistryPath("taskspec.json"), append(taskSpecJCS, '\n')); err != nil {
 		return err
 	}
 	f.TaskSpec = taskSpec
 	f.Task = registry.Task{
 		Bound:             bound,
 		ID:                registry.Digest([]byte(d.DeploymentID + "/task")),
-		Creator:           ledger.SubjectU,
+		Creator:           SubjectU,
 		CreatorCredential: f.Credentials["U"].ID,
 		CreatorKeyVersion: f.Identities["U"].KeyVersion,
 		Domain:            "A",
@@ -615,7 +617,7 @@ func initBaseRPSamples(
 	if err != nil {
 		return err
 	}
-	if err := ledger.WritePublicJSON(inst.RegistryPath("evidence-sample.json"), EvidenceSample{
+	if err := provision.WritePublicJSON(inst.RegistryPath("evidence-sample.json"), EvidenceSample{
 		ChallengeID: chal.ChallengeID,
 		Nonce:       chal.Nonce,
 		Audience:    chal.Audience,
@@ -680,7 +682,7 @@ func initBaseRPSamples(
 	if err != nil {
 		return err
 	}
-	return ledger.WritePublicJSON(inst.RegistryPath("u-quote-sample.json"), EvidenceSample{
+	return provision.WritePublicJSON(inst.RegistryPath("u-quote-sample.json"), EvidenceSample{
 		ChallengeID: uChal.ChallengeID,
 		Nonce:       uChal.Nonce,
 		Audience:    uChal.Audience,
@@ -692,8 +694,8 @@ func initBaseRPSamples(
 }
 
 func initDualModeProcurement(
-	inst *ledger.Instance,
-	d *ledger.Deployment,
+	inst *fabric.Instance,
+	d *fabric.Deployment,
 	f *Fixtures,
 	bound registry.Bound,
 	valid registry.Interval,
@@ -823,14 +825,14 @@ type grantSignSpec struct {
 	granteeCred  string
 	spec         protocol.TaskSpec
 	maxAmount    int64
-	depth        int64
+	depth        uint8
 	priv         *ecdsa.PrivateKey
 	filename     string
 }
 
 func signAnchoredGrant(
-	inst *ledger.Instance,
-	d *ledger.Deployment,
+	inst *fabric.Instance,
+	d *fabric.Deployment,
 	bound registry.Bound,
 	valid registry.Interval,
 	gs grantSignSpec,
@@ -866,7 +868,7 @@ func signAnchoredGrant(
 	if err != nil {
 		return "", registry.Grant{}, err
 	}
-	if err := ledger.WritePublicFile(inst.RegistryPath("grants", gs.filename), []byte(jws)); err != nil {
+	if err := provision.WritePublicFile(inst.RegistryPath("grants", gs.filename), []byte(jws)); err != nil {
 		return "", registry.Grant{}, err
 	}
 	var parentID, parentDigest string
@@ -893,153 +895,151 @@ func signAnchoredGrant(
 		GranteeKeyVersion: gs.grantee.KeyVersion,
 		IssuerCredential:  gs.issuerCred,
 		GranteeCredential: gs.granteeCred,
-		Depth:             uint8(gs.depth),
+		Depth:             gs.depth,
 		Digest:            digest,
 		Interval:          valid,
 	}, nil
 }
 
 // Seed registers the default protocol fixtures on Fabric and syncs outbox/receipt deliveries.
-func Seed(ctx context.Context, inst *ledger.Instance, db *pgxpool.Pool, d *ledger.Deployment) (*SeedReport, error) {
+func Seed(ctx context.Context, inst *fabric.Instance, db *pgxpool.Pool, d *fabric.Deployment) (*SeedReport, error) {
 	return seedInternal(ctx, inst, db, d, nil)
 }
 
 // SeedProcurement registers protocol fixtures using an explicit ProcurementSetup and syncs deliveries.
-func SeedProcurement(ctx context.Context, inst *ledger.Instance, db *pgxpool.Pool, d *ledger.Deployment, setup ProcurementSetup) (*SeedReport, error) {
+func SeedProcurement(ctx context.Context, inst *fabric.Instance, db *pgxpool.Pool, d *fabric.Deployment, setup ProcurementSetup) (*SeedReport, error) {
 	return seedInternal(ctx, inst, db, d, &setup)
 }
 
-func seedInternal(ctx context.Context, inst *ledger.Instance, db *pgxpool.Pool, d *ledger.Deployment, setup *ProcurementSetup) (*SeedReport, error) {
+func seedInternal(ctx context.Context, inst *fabric.Instance, db *pgxpool.Pool, d *fabric.Deployment, setup *ProcurementSetup) (*SeedReport, error) {
 	if inst == nil || db == nil || d == nil {
 		return nil, fmt.Errorf("instance, database pool, and deployment are required")
 	}
 	if err := dao.Up(ctx, db); err != nil {
 		return nil, err
 	}
-	j := ledger.NewJournal(inst, db, d.DeploymentID)
-	_, unlock, err := j.Lock(ctx, "seed/fixture-generation")
-	if err != nil {
-		return nil, err
-	}
-	defer unlock()
-
-	f, err := PrepareFixtures(inst, d, setup)
-	if err != nil {
-		return nil, err
-	}
-	report := &SeedReport{
-		fixtureBody: f,
-		Scope:       "Verifiable protocol anchors and Fabric management transactions",
-	}
-	writeOp := func(key, role, method string, arg any) error {
-		raw, err := json.Marshal(arg)
+	j := fabric.NewJournal(inst, db, d.DeploymentID)
+	var report *SeedReport
+	err := j.WithLock(ctx, "seed/fixture-generation", func(lockCtx context.Context) error {
+		f, err := PrepareFixtures(inst, d, setup)
 		if err != nil {
 			return err
 		}
-		op, err := j.Write(ctx, "seed/"+key, role, method, raw)
-		if op != nil {
-			report.Operations = append(report.Operations, op)
+		report = &SeedReport{
+			fixtureBody: f,
+			Scope:       "Verifiable protocol anchors and Fabric management transactions",
 		}
-		if err != nil {
-			return err
+		writeOp := func(key, role, method string, arg any) error {
+			raw, err := json.Marshal(arg)
+			if err != nil {
+				return err
+			}
+			op, err := j.Write(lockCtx, "seed/"+key, role, method, raw)
+			if op != nil {
+				report.Operations = append(report.Operations, op)
+			}
+			if err != nil {
+				return err
+			}
+			if op.Status != "CONFIRMED" || op.Commit == nil || op.Commit.Code != "VALID" {
+				return fmt.Errorf("seed/%s: %s: %s", key, op.Status, op.Observation)
+			}
+			return inst.AwaitEndorsers(lockCtx, *op.Commit)
 		}
-		if op.Status != "CONFIRMED" || op.Commit == nil || op.Commit.Code != "VALID" {
-			return fmt.Errorf("seed/%s: %s: %s", key, op.Status, op.Observation)
-		}
-		return inst.AwaitEndorsers(ctx, *op.Commit)
-	}
 
-	for _, dom := range []string{"A", "B", "C"} {
-		if err := writeOp("domain-"+dom, "T", "BootstrapDomain", f.Domains[dom]); err != nil {
-			return report, err
-		}
-		if err := writeOp("cert-"+dom, "T", "CertifyDomain", f.Certifications[dom]); err != nil {
-			return report, err
-		}
-	}
-	for _, role := range []string{"U", "PA", "U-in-B", "A1", "alt", "B1", "B2", "C"} {
-		id, ok := f.Identities[role]
-		if !ok {
-			continue
-		}
-		if err := writeOp("identity-"+role, "registrar"+id.Domain, "RegisterIdentity", id); err != nil {
-			return report, err
-		}
-		if err := writeOp("credential-"+role, "I"+id.Domain, "RegisterCredential", f.Credentials[role]); err != nil {
-			return report, err
-		}
-	}
-	if f.PurchasingAuthority.DomainID != "" {
-		rp, err := inst.Peer("c", "read")
-		if err != nil {
-			return report, err
-		}
-		domA, err := ledger.ReadLedgerRecord[registry.Domain](ctx, rp, "domain", "A")
-		rp.Close()
-		if err != nil {
-			return report, err
-		}
-		if domA.PurchasingAuthority != f.PurchasingAuthority.PurchasingAuthority {
-			paUpdate := f.PurchasingAuthority
-			paUpdate.ExpectedRevision = domA.Revision
-			opKey := "domain-A-pa"
-			if domA.Revision != f.PurchasingAuthority.ExpectedRevision {
-				opKey = fmt.Sprintf("domain-A-pa-rev%d", domA.Revision)
+		for _, dom := range []string{"A", "B", "C"} {
+			if err := writeOp("domain-"+dom, "T", "BootstrapDomain", f.Domains[dom]); err != nil {
+				return err
 			}
-			if err := writeOp(opKey, "domainA", "SetPurchasingAuthority", paUpdate); err != nil {
-				return report, err
+			if err := writeOp("cert-"+dom, "T", "CertifyDomain", f.Certifications[dom]); err != nil {
+				return err
 			}
 		}
-	}
-	if f.IdentityLink.ID != "" {
-		if err := writeOp("link-propose", "registrarA", "ProposeIdentityLink", f.IdentityLink); err != nil {
-			return report, err
+		for _, role := range []string{"U", "PA", "U-in-B", "A1", "alt", "B1", "B2", "C"} {
+			id, ok := f.Identities[role]
+			if !ok {
+				continue
+			}
+			if err := writeOp("identity-"+role, "registrar"+id.Domain, "RegisterIdentity", id); err != nil {
+				return err
+			}
+			if err := writeOp("credential-"+role, "I"+id.Domain, "RegisterCredential", f.Credentials[role]); err != nil {
+				return err
+			}
 		}
-		if err := writeOp("link-approve", "registrarB", "ApproveIdentityLink", f.IdentityLinkApproval); err != nil {
-			return report, err
+		if f.PurchasingAuthority.DomainID != "" {
+			rp, err := inst.ReadPeer()
+			if err != nil {
+				return err
+			}
+			domA, err := fabric.ReadLedgerRecord[registry.Domain](lockCtx, rp, "domain", "A")
+			rp.Close()
+			if err != nil {
+				return err
+			}
+			if domA.PurchasingAuthority != f.PurchasingAuthority.PurchasingAuthority {
+				paUpdate := f.PurchasingAuthority
+				paUpdate.ExpectedRevision = domA.Revision
+				opKey := "domain-A-pa"
+				if domA.Revision != f.PurchasingAuthority.ExpectedRevision {
+					opKey = fmt.Sprintf("domain-A-pa-rev%d", domA.Revision)
+				}
+				if err := writeOp(opKey, "domainA", "SetPurchasingAuthority", paUpdate); err != nil {
+					return err
+				}
+			}
 		}
-	}
-	for _, step := range []struct {
-		name, role, method string
-		input              any
-	}{
-		{"task", "U", "RegisterTask", f.Task},
-		{"G0", "C", "RegisterGrant", f.G0},
-		{"G1", "U", "RegisterGrant", f.G1},
-	} {
-		if err := writeOp(step.name, step.role, step.method, step.input); err != nil {
-			return report, err
+		if f.IdentityLink.ID != "" {
+			if err := writeOp("link-propose", "registrarA", "ProposeIdentityLink", f.IdentityLink); err != nil {
+				return err
+			}
+			if err := writeOp("link-approve", "registrarB", "ApproveIdentityLink", f.IdentityLinkApproval); err != nil {
+				return err
+			}
 		}
-	}
-	if f.RPTask.ID != "" {
 		for _, step := range []struct {
 			name, role, method string
 			input              any
 		}{
-			{"rp-task", "U", "RegisterTask", f.RPTask},
-			{"rp-G0", "C", "RegisterGrant", f.RPG0},
-			{"rp-G1", "U", "RegisterGrant", f.RPG1},
-			{"rp-G2", "A1", "RegisterGrant", f.RPG2},
-			{"bm-task", "U", "RegisterTask", f.BMTask},
-			{"bm-G0", "PA", "RegisterGrant", f.BMG0},
-			{"bm-G1", "U", "RegisterGrant", f.BMG1},
-			{"bm-G2", "A1", "RegisterGrant", f.BMG2},
+			{"task", "U", "RegisterTask", f.Task},
+			{"G0", "C", "RegisterGrant", f.G0},
+			{"G1", "U", "RegisterGrant", f.G1},
 		} {
 			if err := writeOp(step.name, step.role, step.method, step.input); err != nil {
-				return report, err
+				return err
 			}
 		}
-	}
+		if f.RPTask.ID != "" {
+			for _, step := range []struct {
+				name, role, method string
+				input              any
+			}{
+				{"rp-task", "U", "RegisterTask", f.RPTask},
+				{"rp-G0", "C", "RegisterGrant", f.RPG0},
+				{"rp-G1", "U", "RegisterGrant", f.RPG1},
+				{"rp-G2", "A1", "RegisterGrant", f.RPG2},
+				{"bm-task", "U", "RegisterTask", f.BMTask},
+				{"bm-G0", "PA", "RegisterGrant", f.BMG0},
+				{"bm-G1", "U", "RegisterGrant", f.BMG1},
+				{"bm-G2", "A1", "RegisterGrant", f.BMG2},
+			} {
+				if err := writeOp(step.name, step.role, step.method, step.input); err != nil {
+					return err
+				}
+			}
+		}
 
-	if err := SyncSeedDeliveries(ctx, inst, db, d, report); err != nil {
-		return report, err
-	}
-	return report, ledger.WritePublicJSON(inst.RegistryPath("seed.json"), report)
+		if err := SyncSeedDeliveries(lockCtx, inst, db, d, report); err != nil {
+			return err
+		}
+		return provision.WritePublicJSON(inst.RegistryPath("seed.json"), report)
+	})
+	return report, err
 }
 
 // SyncSeedDeliveries verifies and persists seeded domain certifications and grant delivery
 // packages into certification_outbox, certification_receipts, grant_outbox, and wallet_receipts.
-func SyncSeedDeliveries(ctx context.Context, inst *ledger.Instance, db *pgxpool.Pool, d *ledger.Deployment, report *SeedReport) error {
+func SyncSeedDeliveries(ctx context.Context, inst *fabric.Instance, db *pgxpool.Pool, d *fabric.Deployment, report *SeedReport) error {
 	if inst == nil || db == nil || d == nil || report == nil || report.Fixtures() == nil {
 		return fmt.Errorf("instance, db, deployment, and seed report with fixtures are required")
 	}
@@ -1229,7 +1229,7 @@ func SyncSeedDeliveries(ctx context.Context, inst *ledger.Instance, db *pgxpool.
 
 // BuildFixtureSnapshot constructs the shared active protocol.SnapshotView for delivery
 // verification and centralized registry initialization.
-func BuildFixtureSnapshot(d *ledger.Deployment, f *Fixtures, at time.Time) *protocol.SnapshotView {
+func BuildFixtureSnapshot(d *fabric.Deployment, f *Fixtures, at time.Time) *protocol.SnapshotView {
 	activateTask := func(t registry.Task) registry.Task {
 		t.Version = registry.Version{Status: registry.Active, Revision: 1}
 		return t
@@ -1245,6 +1245,7 @@ func BuildFixtureSnapshot(d *ledger.Deployment, f *Fixtures, at time.Time) *prot
 		ClockError:     registry.ClockError,
 		DeploymentID:   d.DeploymentID,
 		Root:           d.Bootstrap.Root,
+		ResourceOwner:  d.Bootstrap.ResourceOwner,
 		Domains:        make(map[string]registry.Domain, len(f.Domains)),
 		Certifications: make(map[string]registry.Certification, len(f.Certifications)),
 		Identities:     make(map[string]registry.Identity, len(f.Identities)+len(f.Domains)*2),
@@ -1348,7 +1349,7 @@ func ScanDirForPrivateKeys(dir string) ([]string, error) {
 
 // CollectRegistryPublicFiles returns sorted relative paths of public registry artifacts under <instance>/registry.
 // Any unexpected non-certificate file under registry/tls is rejected.
-func CollectRegistryPublicFiles(inst *ledger.Instance) ([]string, error) {
+func CollectRegistryPublicFiles(inst *fabric.Instance) ([]string, error) {
 	if inst == nil {
 		return nil, fmt.Errorf("fabric instance is required")
 	}
@@ -1400,7 +1401,7 @@ func CollectRegistryPublicFiles(inst *ledger.Instance) ([]string, error) {
 // waits for a fresh original probe, and returns the assembled grant snapshot as a JSON-ready map.
 func CheckRegistryAccess(
 	ctx context.Context,
-	inst *ledger.Instance,
+	inst *fabric.Instance,
 	grantID, probeRole string,
 	probeInterval, probeLifetime time.Duration,
 ) (map[string]any, error) {
@@ -1435,11 +1436,11 @@ func CheckRegistryAccess(
 		return nil, err
 	}
 	defer db.Close()
-	if err := ledger.EnsureSchema(ctx, db); err != nil {
+	if err := dao.Up(ctx, db); err != nil {
 		return nil, err
 	}
-	rt := &ledger.Online{
-		View:      ledger.View{DB: db, Deployment: d},
+	rt := &fabric.Online{
+		View:      fabric.View{DB: db, Deployment: d},
 		Instance:  inst,
 		Role:      probeRole,
 		Interval:  probeInterval,
@@ -1459,7 +1460,7 @@ func CheckRegistryAccess(
 }
 
 // InspectHistory reconstructs an immutable historical Fabric view snapshot for grantID at blockNo.
-func InspectHistory(ctx context.Context, inst *ledger.Instance, grantID string, blockNo int64) (map[string]any, error) {
+func InspectHistory(ctx context.Context, inst *fabric.Instance, grantID string, blockNo int64) (map[string]any, error) {
 	if inst == nil {
 		return nil, fmt.Errorf("fabric instance is required")
 	}
@@ -1482,10 +1483,10 @@ func InspectHistory(ctx context.Context, inst *ledger.Instance, grantID string, 
 		return nil, err
 	}
 	defer db.Close()
-	if err := ledger.EnsureSchema(ctx, db); err != nil {
+	if err := dao.Up(ctx, db); err != nil {
 		return nil, err
 	}
-	v := ledger.View{DB: db, Deployment: d}
+	v := fabric.View{DB: db, Deployment: d}
 	n := uint64(blockNo)
 	snap, err := v.RawSnapshot(ctx, grantID, &n, nil, nil)
 	if err != nil {
@@ -1494,7 +1495,7 @@ func InspectHistory(ctx context.Context, inst *ledger.Instance, grantID string, 
 	return rawSnapshotToMap(snap)
 }
 
-func rawSnapshotToMap(snap *ledger.RawSnapshot) (map[string]any, error) {
+func rawSnapshotToMap(snap *fabric.RawSnapshot) (map[string]any, error) {
 	b, err := json.Marshal(snap)
 	if err != nil {
 		return nil, err

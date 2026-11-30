@@ -11,6 +11,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"grad/protocol/registry"
 )
 
 func TestLocalVCv2ContextAndValidation(t *testing.T) {
@@ -25,7 +27,7 @@ func TestLocalVCv2ContextAndValidation(t *testing.T) {
 	tampered := bytes.Clone(raw)
 	tampered[0] = ' '
 	_, _, err = verifyBundledContext(tampered, PinnedVCv2ContextSHA256)
-	assert.True(t, HasCode(err, ErrCodeInvalidSchema), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodeInvalidSchema), "got %v", err)
 
 	// Default context validates cleanly.
 	require.NoError(t, ValidateCredentialContext(DefaultCredentialContext()))
@@ -45,7 +47,7 @@ func TestLocalVCv2ContextAndValidation(t *testing.T) {
 	for _, tc := range badContexts {
 		t.Run(tc.name, func(t *testing.T) {
 			err := ValidateCredentialContext(tc.ctx)
-			assert.True(t, HasCode(err, ErrCodeInvalidSchema), "got %v", err)
+			assert.True(t, registry.HasCode(err, ErrCodeInvalidSchema), "got %v", err)
 		})
 	}
 }
@@ -123,7 +125,7 @@ func TestDomainAuthorityCredentialSignVerifyAndChainConsistency(t *testing.T) {
 	// Negative 1: wrong signature key rejected.
 	wrongPriv, _ := mustGenKeyPair(t)
 	_, _, err = ParseAndVerifyDomainAuthorityCredential(jws, &wrongPriv.PublicKey, "did:web:t.local#key-1")
-	assert.True(t, HasCode(err, ErrCodeSignatureInvalid), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodeSignatureInvalid), "got %v", err)
 
 	// Negative 2: wrong JWS typ rejected.
 	payload, err := MarshalJCS(&cred)
@@ -131,13 +133,13 @@ func TestDomainAuthorityCredentialSignVerifyAndChainConsistency(t *testing.T) {
 	wrongTypJWS, err := SignCompactJWS(privT, TypeGrantJWS, "did:web:t.local#key-1", payload)
 	require.NoError(t, err)
 	_, _, err = ParseAndVerifyDomainAuthorityCredential(wrongTypJWS, &privT.PublicKey, "did:web:t.local#key-1")
-	assert.True(t, HasCode(err, ErrCodeInvalidSchema), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodeInvalidSchema), "got %v", err)
 
 	// Negative 3: unsorted identityIssuers rejected.
 	badCred := cred
 	badCred.CredentialSubject.IdentityIssuers = []IssuerScope{scopes[1], scopes[0]}
 	_, _, err = SignDomainAuthorityCredential(privT, "did:web:t.local#key-1", &badCred)
-	assert.True(t, HasCode(err, ErrCodeInvalidSchema), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodeInvalidSchema), "got %v", err)
 
 	// Negative 4: identityIssuers > 8 rejected.
 	tooMany := make([]IssuerScope, 9)
@@ -151,13 +153,13 @@ func TestDomainAuthorityCredentialSignVerifyAndChainConsistency(t *testing.T) {
 	}
 	badCred.CredentialSubject.IdentityIssuers = tooMany
 	_, _, err = SignDomainAuthorityCredential(privT, "did:web:t.local#key-1", &badCred)
-	assert.True(t, HasCode(err, ErrCodeInvalidSchema), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodeInvalidSchema), "got %v", err)
 
 	// Negative 5: on-chain digest mismatch rejected.
 	badState := chainState
 	badState.CertificationDig = strings.Repeat("c", 64)
 	err = verified.VerifyAgainstChain(verifiedDigest, badState)
-	assert.True(t, HasCode(err, ErrCodeDomainCertificationInvalid), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodeDomainCertificationInvalid), "got %v", err)
 }
 
 func TestEnterpriseIdentityCredentialSDJWTAndNegatives(t *testing.T) {
@@ -230,7 +232,7 @@ func TestEnterpriseIdentityCredentialSDJWTAndNegatives(t *testing.T) {
 	// Negative 1: missing mandatory role disclosure rejected.
 	missingRole := signed.IssuerSignedJWT + "~" + signed.DisclosureByClaim["domain"] + "~"
 	_, err = VerifySDJWTCredential(missingRole, &privIA.PublicKey, "did:web:a.local:ia#key-1", pubUHex, false)
-	assert.True(t, HasCode(err, ErrCodeInvalidDisclosure), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodeInvalidDisclosure), "got %v", err)
 
 	// Negative 2: unreferenced extra disclosure rejected.
 	orphanBytes, err := MarshalJCS([]string{"salt123456", "extra", "val"})
@@ -238,15 +240,15 @@ func TestEnterpriseIdentityCredentialSDJWTAndNegatives(t *testing.T) {
 	orphanDisc := base64.RawURLEncoding.EncodeToString(orphanBytes)
 	withOrphan := signed.PresentationPrefix + orphanDisc + "~"
 	_, err = VerifySDJWTCredential(withOrphan, &privIA.PublicKey, "did:web:a.local:ia#key-1", pubUHex, false)
-	assert.True(t, HasCode(err, ErrCodeInvalidDisclosure), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodeInvalidDisclosure), "got %v", err)
 
 	// Negative 3: duplicate disclosure rejected.
 	withDup := signed.IssuerSignedJWT + "~" + signed.DisclosureByClaim["domain"] + "~" + signed.DisclosureByClaim["domain"] + "~" + signed.DisclosureByClaim["role"] + "~"
 	_, err = VerifySDJWTCredential(withDup, &privIA.PublicKey, "did:web:a.local:ia#key-1", pubUHex, false)
-	assert.True(t, HasCode(err, ErrCodeInvalidDisclosure), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodeInvalidDisclosure), "got %v", err)
 
 	// Negative 4: mismatched cnf.jwk holder key rejected.
 	_, otherPubHex := mustGenKeyPair(t)
 	_, err = VerifySDJWTCredential(signed.PresentationPrefix, &privIA.PublicKey, "did:web:a.local:ia#key-1", otherPubHex, false)
-	assert.True(t, HasCode(err, ErrCodeHolderMismatch), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodeHolderMismatch), "got %v", err)
 }

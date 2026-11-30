@@ -22,7 +22,7 @@ import (
 
 func TestBuildAccessTrustPathsDedupAndOrder(t *testing.T) {
 	_, err := BuildAccessTrustPaths(nil, nil, "did:web:a.local:ia")
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeStateUnavailable))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeStateUnavailable))
 
 	snap := &protocol.SnapshotView{
 		Identities: map[string]preg.Identity{
@@ -40,10 +40,10 @@ func TestBuildAccessTrustPathsDedupAndOrder(t *testing.T) {
 	assert.Equal(t, protocol.TrustPathEntry{Issuer: "did:web:b.local:ib", DomainCertification: "cert-B"}, tp[1])
 
 	_, err = BuildAccessTrustPaths(certs, snap, "did:web:unknown:issuer")
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeIssuerScopeInvalid))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeIssuerScopeInvalid))
 
 	_, err = BuildAccessTrustPaths(certs, snap, "did:web:c.local:ic")
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeMaterialNotSynced))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeMaterialNotSynced))
 }
 
 func TestGrantDeliveryPackageDigest(t *testing.T) {
@@ -123,10 +123,10 @@ func TestVerifyAuthorizedMgmtCert(t *testing.T) {
 	require.NoError(t, verifyAuthorizedMgmtCert(leafCert, []*x509.Certificate{leafCert}))
 
 	err = verifyAuthorizedMgmtCert(rogueCert, []*x509.Certificate{caCert})
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeSignatureInvalid))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeSignatureInvalid))
 
 	err = verifyAuthorizedMgmtCert(rogueCert, []*x509.Certificate{leafCert})
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeSignatureInvalid))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeSignatureInvalid))
 }
 
 func TestServiceWithoutDBAndCallerResolution(t *testing.T) {
@@ -142,10 +142,10 @@ func TestServiceWithoutDBAndCallerResolution(t *testing.T) {
 	assert.False(t, svcNoBackend.HasBackend())
 
 	_, err := svcNoBackend.Accept(ctx, "k1", callerA, "RotateIdentity", json.RawMessage(`{}`), true)
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeStateUnavailable))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeStateUnavailable))
 
 	_, err = svcNoBackend.Operation(ctx, callerA, "op-1")
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeStateUnavailable))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeStateUnavailable))
 
 	// Fallback caller resolution (backend does not expose ManagementForFingerprint).
 	got, ok := svcNoBackend.ResolveManagementCaller(fpA, "AMsp")

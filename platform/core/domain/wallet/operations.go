@@ -11,6 +11,7 @@ import (
 
 	"grad/platform/internal/httpx"
 	"grad/protocol"
+	"grad/protocol/registry"
 )
 
 // InspectWalletInput filters wallet metadata returned to a caller without exposing private keys or salts.
@@ -221,11 +222,11 @@ func (w *WalletContext) InspectWallet(ctx context.Context, in InspectWalletInput
 		return strings.Compare(a.OrderID, b.OrderID)
 	})
 
-	actions, err := w.store.ListClientActions(ctx, actorDID, in.TaskID)
+	actions, err := w.repo.ListClientActions(ctx, actorDID, in.TaskID)
 	if err == nil && len(actions) > 0 {
 		out.ClientActions = make([]ClientActionView, len(actions))
 		for i, a := range actions {
-			out.ClientActions[i] = a.View()
+			out.ClientActions[i] = NewClientActionView(a)
 		}
 	}
 	return out, nil
@@ -299,8 +300,8 @@ func (w *WalletContext) DelegateGrant(ctx context.Context, in DelegateGrantInput
 			RequestedLifetimeSeconds: in.ExpiresInSeconds,
 		})
 		if err != nil {
-			if code := protocol.CodeOf(err); code != "" {
-				return DelegateGrantOutput{}, protocol.NewError(code, w.SanitizeString(err.Error()))
+			if code := registry.CodeOf(err); code != "" {
+				return DelegateGrantOutput{}, registry.NewError(code, w.SanitizeString(err.Error()))
 			}
 			return DelegateGrantOutput{}, fmt.Errorf("anchor child grant: %s", w.SanitizeString(err.Error()))
 		}
@@ -534,7 +535,7 @@ func (w *WalletContext) requestQuote(ctx context.Context, in RequestQuoteInput, 
 		Currency:   req.Currency,
 	}
 	if code == http.StatusOK && execResp != nil {
-		if persistBoundQuote && w.store.Pool() != nil {
+		if persistBoundQuote {
 			if err := w.saveBoundQuote(ctx, req, execResp.Quote); err != nil {
 				return RequestQuoteOutput{}, err
 			}
@@ -651,7 +652,7 @@ func (w *WalletContext) CreateOrder(ctx context.Context, in CreateOrderInput) (C
 	}
 
 	// Persist durable OUTCOME_UNKNOWN intent lock BEFORE contacting gateway.
-	actionRec, err := w.store.BeginClientAction(ctx, signerCopy.DID, in.TaskID, protocol.ActionOrderCreate, in.IdempotencyKey, reqHash, string(reqBytes))
+	actionRec, err := w.repo.BeginClientAction(ctx, signerCopy.DID, in.TaskID, protocol.ActionOrderCreate, in.IdempotencyKey, reqHash, string(reqBytes))
 	if err != nil {
 		return CreateOrderOutput{}, errors.New(w.SanitizeString(err.Error()))
 	}
@@ -693,7 +694,7 @@ func (w *WalletContext) CreateOrder(ctx context.Context, in CreateOrderInput) (C
 	code, execResp, gwErr, chalID, callErr := w.submitAccessExecute(ctx, &signerCopy, &grantCopy, req, reqHash, actionRec.ActionID, actionRec.SendRevision, string(reqBytes))
 
 	// A stale/stopped worker rejected by STATE_CHANGED MUST NOT overwrite client_actions status.
-	if protocol.HasCode(callErr, protocol.ErrCodeStateChanged) || (gwErr != nil && gwErr.Code == protocol.ErrCodeStateChanged && code == http.StatusConflict) {
+	if registry.HasCode(callErr, protocol.ErrCodeStateChanged) || (gwErr != nil && gwErr.Code == protocol.ErrCodeStateChanged && code == http.StatusConflict) {
 		msg := "intent stopped before dispatch"
 		if callErr != nil {
 			msg = w.SanitizeString(callErr.Error())
@@ -763,7 +764,7 @@ func (w *WalletContext) CreateOrder(ctx context.Context, in CreateOrderInput) (C
 		out.Quantity = execResp.Order.Quantity
 		out.TotalAmountMinor = execResp.Order.TotalAmountMinor
 		out.Currency = execResp.Order.Currency
-		if err := w.store.UpdateClientAction(ctx, actionRec.ActionID, ActionStatusCompleted, chalID, in.QuoteID, execResp.Order.OrderID, execResp.DecisionID); err != nil {
+		if err := w.repo.UpdateClientAction(ctx, actionRec.ActionID, ActionStatusCompleted, chalID, in.QuoteID, execResp.Order.OrderID, execResp.DecisionID); err != nil {
 			return CreateOrderOutput{}, errors.New(w.SanitizeString(err.Error()))
 		}
 		w.mu.Lock()
@@ -794,7 +795,7 @@ func (w *WalletContext) CreateOrder(ctx context.Context, in CreateOrderInput) (C
 		out.ErrorCode = gwErr.Code
 		out.ErrorMessage = w.SanitizeString(gwErr.Message)
 	}
-	if err := w.store.UpdateClientAction(ctx, actionRec.ActionID, ActionStatusFailed, chalID, in.QuoteID, "", out.DecisionID); err != nil {
+	if err := w.repo.UpdateClientAction(ctx, actionRec.ActionID, ActionStatusFailed, chalID, in.QuoteID, "", out.DecisionID); err != nil {
 		return CreateOrderOutput{}, errors.New(w.SanitizeString(err.Error()))
 	}
 	return out, nil
@@ -820,7 +821,7 @@ func (w *WalletContext) ReconcileOrder(ctx context.Context, in ReconcileOrderInp
 	actorDID := signer.DID
 	w.mu.Unlock()
 
-	existing, err := w.store.GetClientActionByKey(ctx, actorDID, in.TaskID, action, in.IdempotencyKey)
+	existing, err := w.repo.GetClientActionByKey(ctx, actorDID, in.TaskID, action, in.IdempotencyKey)
 	if err != nil {
 		return ReconcileOrderOutput{}, errors.New(w.SanitizeString(err.Error()))
 	}
@@ -849,7 +850,7 @@ func (w *WalletContext) ReconcileOrder(ctx context.Context, in ReconcileOrderInp
 	}
 	w.mu.Unlock()
 
-	stopped, err := w.store.StopClientActionSend(ctx, actorDID, in.TaskID, action, in.IdempotencyKey, in.CaseID, fallbackJSON)
+	stopped, err := w.StopClientActionSend(ctx, actorDID, in.TaskID, action, in.IdempotencyKey, in.CaseID, fallbackJSON)
 	if err != nil {
 		return ReconcileOrderOutput{}, errors.New(w.SanitizeString(err.Error()))
 	}
@@ -863,7 +864,7 @@ func (w *WalletContext) ReconcileOrder(ctx context.Context, in ReconcileOrderInp
 		return ReconcileOrderOutput{}, errors.New(w.SanitizeString(err.Error()))
 	}
 
-	caseReq := OrderOutcomeCaseRequest{
+	caseReq := protocol.OrderOutcomeCaseRequest{
 		CaseID:       stopped.CaseID,
 		SendRevision: stopped.SendRevision,
 		DeploymentID: w.cfg.DeploymentID,
@@ -893,7 +894,7 @@ func (w *WalletContext) ReconcileOrder(ctx context.Context, in ReconcileOrderInp
 		}, nil
 	}
 
-	auditReq := AuditOrderOutcomeRequest{
+	auditReq := protocol.AuditOrderOutcomeRequest{
 		CaseID:       stopped.CaseID,
 		DeploymentID: w.cfg.DeploymentID,
 		Request:      &reqObj,
@@ -924,7 +925,7 @@ func (w *WalletContext) ReconcileOrder(ctx context.Context, in ReconcileOrderInp
 		}, nil
 	}
 
-	var recResp *OrderOutcomeReceiptResponse
+	var recResp *protocol.OrderOutcomeReceiptResponse
 	switch {
 	case w.cfg.ReceiptDelivery != nil:
 		recResp, err = w.cfg.ReceiptDelivery(ctx, auditResp.Receipt)
@@ -947,7 +948,7 @@ func (w *WalletContext) ReconcileOrder(ctx context.Context, in ReconcileOrderInp
 		recResp, err = w.ApplyOrderOutcomeReceipt(ctx, auditResp.Receipt)
 	}
 	if err != nil {
-		errCode := protocol.CodeOf(err)
+		errCode := registry.CodeOf(err)
 		if errCode == "" {
 			errCode = "RECEIPT_DELIVERY_FAILED"
 		}
@@ -1018,8 +1019,8 @@ func (w *WalletContext) submitAccessExecute(
 	actionID string,
 	expectedSendRevision int64,
 	requestJSON string,
-) (int, *ExecuteResponse, *GatewayError, string, error) {
-	chal, chalCode, gwErr, err := w.client.CreateChallenge(ctx, ChallengeRequest{
+) (int, *protocol.ExecuteResponse, *GatewayError, string, error) {
+	chal, chalCode, gwErr, err := w.client.CreateChallenge(ctx, protocol.ChallengeRequest{
 		Actor:       req.Actor,
 		TaskID:      req.TaskID,
 		RequestHash: reqHash,
@@ -1032,7 +1033,7 @@ func (w *WalletContext) submitAccessExecute(
 	}
 
 	if actionID != "" {
-		if _, err := w.store.RecordClientActionChallenge(ctx, actionID, expectedSendRevision, chal.ChallengeID, requestJSON); err != nil {
+		if _, err := w.repo.RecordClientActionChallenge(ctx, actionID, expectedSendRevision, chal.ChallengeID, requestJSON); err != nil {
 			return http.StatusConflict, nil, &GatewayError{
 				StatusCode: http.StatusConflict,
 				ErrorEnvelope: httpx.ErrorEnvelope{
@@ -1074,7 +1075,7 @@ func (w *WalletContext) submitAccessExecute(
 	}
 
 	var (
-		execResp *ExecuteResponse
+		execResp *protocol.ExecuteResponse
 		execCode int
 		execErr  *GatewayError
 	)
@@ -1086,10 +1087,10 @@ func (w *WalletContext) submitAccessExecute(
 	if actionID == "" {
 		err = send()
 	} else {
-		err = w.store.DispatchClientAction(ctx, actionID, expectedSendRevision, send)
+		err = w.DispatchClientAction(ctx, actionID, expectedSendRevision, send)
 	}
 	if err != nil {
-		if protocol.HasCode(err, protocol.ErrCodeStateChanged) {
+		if registry.HasCode(err, protocol.ErrCodeStateChanged) {
 			return http.StatusConflict, nil, &GatewayError{
 				StatusCode: http.StatusConflict,
 				ErrorEnvelope: httpx.ErrorEnvelope{
@@ -1147,8 +1148,8 @@ func (w *WalletContext) signChildGrantLocked(
 	remainingDepth int,
 	expiresInSeconds int64,
 ) (*signedChildGrant, error) {
-	if int64(remainingDepth) >= parent.Claims.RemainingDepth {
-		return nil, fmt.Errorf("remainingDepth %d must be strictly less than parent %s remainingDepth %d", remainingDepth, parent.Claims.ID, parent.Claims.RemainingDepth)
+	if remainingDepth < 0 || remainingDepth >= int(parent.Claims.RemainingDepth) {
+		return nil, fmt.Errorf("remainingDepth %d must be non-negative and strictly less than parent %s remainingDepth %d", remainingDepth, parent.Claims.ID, parent.Claims.RemainingDepth)
 	}
 	if maxAmountMinor > parent.Claims.MaxAmountMinor {
 		return nil, fmt.Errorf("maxAmountMinor %d exceeds parent %s ceiling %d", maxAmountMinor, parent.Claims.ID, parent.Claims.MaxAmountMinor)
@@ -1221,7 +1222,7 @@ func (w *WalletContext) signChildGrantLocked(
 		MaxAmountMinor:      maxAmountMinor,
 		NBF:                 nbf,
 		EXP:                 exp,
-		RemainingDepth:      int64(remainingDepth),
+		RemainingDepth:      uint8(remainingDepth),
 	}
 	rawJWS, digest, err := protocol.SignGrant(issuer.PrivateKey, issuer.KeyID, &claims)
 	if err != nil {

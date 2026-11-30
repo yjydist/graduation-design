@@ -1,4 +1,4 @@
-package ledger
+package fabric
 
 import (
 	"context"
@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"strings"
 	"sync"
 	"time"
 
@@ -18,21 +17,17 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"grad/platform/core/dao"
+	"grad/platform/core/ledger"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
 
 var (
-	// ErrStale indicates that no unexpired original liveness probe has been applied to the view.
-	ErrStale = errors.New("STATE_STALE: no applied original probe within its deadline")
-	// ErrUnavailable indicates that the PostgreSQL view has not been continuously replayed or is missing dependencies.
-	ErrUnavailable = errors.New("STATE_UNAVAILABLE: view requires trusted continuous replay")
-
-	_ StateSource           = (*StateProvider)(nil)
-	_ HistoricalStateSource = (*StateProvider)(nil)
+	_ ledger.StateSource           = (*StateProvider)(nil)
+	_ ledger.HistoricalStateSource = (*StateProvider)(nil)
 )
 
-// RowReader abstracts *pgxpool.Pool, *pgxpool.Conn, and pgx.Tx for single-row queries.
+// RowReader abstracts *pgxpool.Pool, *pgxpool.Conn, and dao.Tx for single-row queries.
 type RowReader interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }
@@ -43,14 +38,9 @@ type View struct {
 	Deployment *Deployment
 }
 
-// EnsureSchema applies embedded PostgreSQL migrations required by Fabric view and journal tables.
-func EnsureSchema(ctx context.Context, db *pgxpool.Pool) error {
-	return dao.Up(ctx, db)
-}
-
 // OpenView ensures the schema is migrated and returns a View bound to db and d.
 func OpenView(ctx context.Context, db *pgxpool.Pool, d *Deployment) (*View, error) {
-	if err := EnsureSchema(ctx, db); err != nil {
+	if err := dao.Up(ctx, db); err != nil {
 		return nil, err
 	}
 	return &View{DB: db, Deployment: d}, nil
@@ -78,18 +68,18 @@ func (v View) Apply(ctx context.Context, b *Block, beforeCommit func() error) er
 	}
 	if b.Number == 0 && (b.Hash != v.Deployment.GenesisHash || b.ConfigDigest != v.Deployment.ConfigDigest) ||
 		b.ConfigDigest != "" && b.ConfigDigest != v.Deployment.ConfigDigest {
-		return fmt.Errorf("%w: channel configuration at %d", ErrDeploymentMismatch, b.Number)
+		return fmt.Errorf("%w: channel configuration at %d", ledger.ErrDeploymentMismatch, b.Number)
 	}
 	for _, tx := range b.Transactions {
 		if tx.DefinitionChange && (tx.ID != v.Deployment.DefinitionTxID || b.Point != v.Deployment.DefinitionBlock) {
-			return fmt.Errorf("%w: registry definition at %d", ErrDeploymentMismatch, b.Number)
+			return fmt.Errorf("%w: registry definition at %d", ledger.ErrDeploymentMismatch, b.Number)
 		}
 	}
 	if b.Number == v.Deployment.DefinitionBlock.Number && b.Point != v.Deployment.DefinitionBlock ||
 		b.Number == v.Deployment.InitBlock.Number && b.Point != v.Deployment.InitBlock {
-		return fmt.Errorf("%w: pinned definition or initialization block", ErrDeploymentMismatch)
+		return fmt.Errorf("%w: pinned definition or initialization block", ledger.ErrDeploymentMismatch)
 	}
-	raw, err := proto.Marshal(b.Raw)
+	raw, err := proto.Marshal(b.raw)
 	if err != nil {
 		return err
 	}
@@ -120,10 +110,10 @@ func (v View) Apply(ctx context.Context, b *Block, beforeCommit func() error) er
 			return err
 		}
 		for _, source := range b.Transactions {
-			if source.Code != pb.TxValidationCode_VALID {
+			if source.code != pb.TxValidationCode_VALID {
 				continue
 			}
-			for _, w := range source.Writes {
+			for _, w := range source.writes {
 				var value []byte
 				if !w.IsDelete {
 					value = w.Value
@@ -164,49 +154,125 @@ type RawSnapshot struct {
 	Probe   *ProbeEvidence             `json:"probe,omitempty"`
 }
 
-type viewReader struct {
-	ctx      context.Context
-	tx       pgx.Tx
-	d        *Deployment
-	snapshot *RawSnapshot
+// fabricSQLReader adapts a PostgreSQL REPEATABLE READ transaction over fabric_current
+// or fabric_version to the shared ledger.StateReader interface. Every database or scan
+// error is returned immediately without swallowing.
+type fabricSQLReader struct {
+	ctx             context.Context
+	tx              dao.Tx
+	deploymentID    string
+	historicalBlock *uint64
 }
 
-func readViewRecord[T any](r viewReader, key string) (T, error) {
-	var value T
-	raw, exists := r.snapshot.Records[key]
-	if !exists {
-		var err error
-		if r.snapshot.Mode == "historical" {
-			err = r.tx.QueryRow(r.ctx, `SELECT value FROM fabric_version WHERE deployment=$1 AND key=$2 AND block_no<=$3
-				ORDER BY block_no DESC, tx_index DESC LIMIT 1`, r.d.DeploymentID, key, r.snapshot.Number).Scan(&raw)
-		} else {
-			err = r.tx.QueryRow(r.ctx, "SELECT value FROM fabric_current WHERE deployment=$1 AND key=$2", r.d.DeploymentID, key).Scan(&raw)
-		}
-		if errors.Is(err, pgx.ErrNoRows) || (err == nil && raw == nil) {
-			return value, fmt.Errorf("%s: %s at block %d", registry.ErrCodeMissingDependency, key, r.snapshot.Number)
-		}
-		if err != nil {
-			return value, err
-		}
-		r.snapshot.Records[key] = raw
+func (r fabricSQLReader) ReadRecord(key string) ([]byte, error) {
+	var raw []byte
+	var err error
+	if r.historicalBlock != nil {
+		err = r.tx.QueryRow(r.ctx, `SELECT value FROM fabric_version WHERE deployment=$1 AND key=$2 AND block_no<=$3
+			ORDER BY block_no DESC, tx_index DESC LIMIT 1`, r.deploymentID, key, *r.historicalBlock).Scan(&raw)
+	} else {
+		err = r.tx.QueryRow(r.ctx, "SELECT value FROM fabric_current WHERE deployment=$1 AND key=$2", r.deploymentID, key).Scan(&raw)
 	}
-	return value, json.Unmarshal(raw, &value)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && len(raw) == 0) {
+		return nil, ledger.ErrRecordNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return raw, nil
 }
 
-// RawSnapshot assembles the raw ledger records for grant at the current online head or at historical block height.
+func (r fabricSQLReader) ListPrefix(prefix string) (map[string][]byte, error) {
+	upper, hasUpper := prefixUpperBound(prefix)
+	var rows pgx.Rows
+	var err error
+	if r.historicalBlock != nil {
+		if hasUpper {
+			rows, err = r.tx.Query(r.ctx, `SELECT DISTINCT ON (key) key, value FROM fabric_version
+				WHERE deployment=$1 AND key >= $2 AND key < $3 AND block_no <= $4
+				ORDER BY key, block_no DESC, tx_index DESC`, r.deploymentID, prefix, upper, *r.historicalBlock)
+		} else {
+			rows, err = r.tx.Query(r.ctx, `SELECT DISTINCT ON (key) key, value FROM fabric_version
+				WHERE deployment=$1 AND key >= $2 AND block_no <= $3
+				ORDER BY key, block_no DESC, tx_index DESC`, r.deploymentID, prefix, *r.historicalBlock)
+		}
+	} else {
+		if hasUpper {
+			rows, err = r.tx.Query(r.ctx, `SELECT key, value FROM fabric_current
+				WHERE deployment=$1 AND key >= $2 AND key < $3 ORDER BY key`, r.deploymentID, prefix, upper)
+		} else {
+			rows, err = r.tx.Query(r.ctx, `SELECT key, value FROM fabric_current
+				WHERE deployment=$1 AND key >= $2 ORDER BY key`, r.deploymentID, prefix)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string][]byte)
+	for rows.Next() {
+		var key string
+		var val []byte
+		if err := rows.Scan(&key, &val); err != nil {
+			return nil, err
+		}
+		out[key] = val
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func prefixUpperBound(prefix string) (string, bool) {
+	b := []byte(prefix)
+	for i := len(b) - 1; i >= 0; i-- {
+		if b[i] < 0xff {
+			b[i]++
+			return string(b[:i+1]), true
+		}
+	}
+	return "", false
+}
+
+func readVerifiedBootstrap(reader ledger.StateReader, expected registry.Bootstrap, expectedDigest string) (registry.Bootstrap, []byte, error) {
+	raw, err := reader.ReadRecord(registry.BootstrapKey)
+	if errors.Is(err, ledger.ErrRecordNotFound) {
+		return registry.Bootstrap{}, nil, registry.NewErrorWithAliases(
+			protocol.ErrCodeStateUnavailable,
+			"missing dependency bootstrap",
+			registry.ErrCodeMissingDependency,
+		)
+	}
+	if err != nil {
+		return registry.Bootstrap{}, nil, registry.WrapError(protocol.ErrCodeStateUnavailable, "read view bootstrap", err)
+	}
+	var boot registry.Bootstrap
+	if err := json.Unmarshal(raw, &boot); err != nil {
+		return registry.Bootstrap{}, nil, registry.WrapError(protocol.ErrCodeStateUnavailable, "decode view bootstrap", err)
+	}
+	if boot != expected || (expectedDigest != "" && registry.Digest(raw) != expectedDigest) {
+		return registry.Bootstrap{}, nil, registry.WrapError(protocol.ErrCodeStateUnavailable, "view bootstrap mismatch", ledger.ErrDeploymentMismatch)
+	}
+	return boot, raw, nil
+}
+
+// RawSnapshot assembles the raw ledger records for grant at the current online head or at historical block height
+// using the shared ledger.AssembleDependencyClosure assembler.
 func (v View) RawSnapshot(ctx context.Context, grant string, historical *uint64, runtime *Online, afterRoot func() error) (*RawSnapshot, error) {
 	var s *RawSnapshot
 	var epoch uint64
 	err := dao.RunRepeatableReadTx(ctx, v.DB, func(tx dao.Tx) error {
 		h, err := v.Head(ctx, tx, false)
 		if err != nil {
-			return err
+			return registry.WrapError(protocol.ErrCodeStateUnavailable, "query fabric_head", err)
 		}
 		if h == nil {
 			if historical != nil {
-				return fmt.Errorf("HISTORY_UNAVAILABLE: no replayed blocks")
+				return registry.WrapError(protocol.ErrCodeStateUnavailable, "no replayed blocks", ledger.ErrHistoryUnavailable)
 			}
-			return ErrUnavailable
+			return registry.WrapError(protocol.ErrCodeStateUnavailable, "fabric_head missing", ledger.ErrUnavailable)
 		}
 		snap := &RawSnapshot{
 			DeploymentID: v.Deployment.DeploymentID,
@@ -217,27 +283,46 @@ func (v View) RawSnapshot(ctx context.Context, grant string, historical *uint64,
 		}
 		if historical != nil {
 			snap.Mode, snap.Number = "historical", *historical
-			if err := v.HistoricalPoint(ctx, tx.Unwrap(), &snap.Point, *h); err != nil {
+			if err := v.HistoricalPoint(ctx, tx, &snap.Point, *h); err != nil {
 				return err
 			}
 		} else {
-			lease, generation, err := runtime.lease(ctx, tx.Unwrap(), *h)
+			if runtime == nil {
+				return registry.WrapError(protocol.ErrCodeStateStale, "online runtime is required for online raw snapshot", ledger.ErrStale)
+			}
+			lease, generation, err := runtime.lease(ctx, tx, *h)
 			if err != nil {
 				return err
 			}
 			snap.Probe, epoch = lease, generation
 		}
-		r := viewReader{ctx: ctx, tx: tx.Unwrap(), d: v.Deployment, snapshot: snap}
-		boot, err := readViewRecord[registry.Bootstrap](r, registry.BootstrapKey)
+		reader := fabricSQLReader{
+			ctx:             ctx,
+			tx:              tx,
+			deploymentID:    v.Deployment.DeploymentID,
+			historicalBlock: historical,
+		}
+		boot, bootRaw, err := readVerifiedBootstrap(reader, v.Deployment.Bootstrap, v.Deployment.BootstrapDigest)
 		if err != nil {
 			return err
 		}
-		if boot != v.Deployment.Bootstrap || registry.Digest(snap.Records[registry.BootstrapKey]) != v.Deployment.BootstrapDigest {
-			return fmt.Errorf("%w: view bootstrap", ErrDeploymentMismatch)
-		}
+		snap.Records[registry.BootstrapKey] = bootRaw
+
 		if grant != "" {
-			if err := r.assemble(grant, afterRoot); err != nil {
+			closure, err := ledger.AssembleDependencyClosure(reader, grant, ledger.ClosureOptions{
+				DeploymentID:  v.Deployment.DeploymentID,
+				Root:          boot.Root,
+				ResourceOwner: boot.ResourceOwner,
+				Height:        snap.Number,
+				IncludeLinks:  true,
+				AfterRoot:     afterRoot,
+			})
+			if err != nil {
 				return err
+			}
+			snap.Grants = closure.OrderedGrants
+			for k, raw := range closure.Records {
+				snap.Records[k] = raw
 			}
 		}
 		s = snap
@@ -256,16 +341,27 @@ func (v View) RawSnapshot(ctx context.Context, grant string, historical *uint64,
 }
 
 // HistoricalPoint verifies uninterrupted replayed block history [0..h.Number] and fills h.Hash.
-func (v View) HistoricalPoint(ctx context.Context, tx pgx.Tx, h *Point, last Point) error {
+func (v View) HistoricalPoint(ctx context.Context, tx dao.Tx, h *Point, last Point) error {
 	if h.Number > last.Number {
-		return fmt.Errorf("HISTORY_UNAVAILABLE: requested %d after applied %d", h.Number, last.Number)
+		return registry.WrapError(
+			protocol.ErrCodeStateUnavailable,
+			fmt.Sprintf("requested block %d after applied %d", h.Number, last.Number),
+			ledger.ErrHistoryUnavailable,
+		)
 	}
 	var count uint64
 	err := tx.QueryRow(ctx, "SELECT count(*) FROM fabric_block WHERE deployment=$1 AND block_no<=$2", v.Deployment.DeploymentID, h.Number).Scan(&count)
 	if err != nil || count != h.Number+1 {
-		return fmt.Errorf("HISTORY_UNAVAILABLE: gap before or at block %d: %v", h.Number, err)
+		return registry.WrapError(
+			protocol.ErrCodeStateUnavailable,
+			fmt.Sprintf("history gap before or at block %d: %v", h.Number, err),
+			ledger.ErrHistoryUnavailable,
+		)
 	}
-	return tx.QueryRow(ctx, "SELECT hash FROM fabric_block WHERE deployment=$1 AND block_no=$2", v.Deployment.DeploymentID, h.Number).Scan(&h.Hash)
+	if err := tx.QueryRow(ctx, "SELECT hash FROM fabric_block WHERE deployment=$1 AND block_no=$2", v.Deployment.DeploymentID, h.Number).Scan(&h.Hash); err != nil {
+		return registry.WrapError(protocol.ErrCodeStateUnavailable, fmt.Sprintf("read historical block hash %d", h.Number), errors.Join(ledger.ErrHistoryUnavailable, err))
+	}
+	return nil
 }
 
 // FirstVersionCommit returns the earliest non-null VALID write transaction ID and block number
@@ -273,7 +369,7 @@ func (v View) HistoricalPoint(ctx context.Context, tx pgx.Tx, h *Point, last Poi
 // Returns found=false, err=nil when no matching version exists in the local applied view.
 func (v View) FirstVersionCommit(ctx context.Context, key string, maxBlock uint64) (txID string, blockNo int64, found bool, err error) {
 	if v.DB == nil || v.Deployment == nil {
-		return "", 0, false, fmt.Errorf("%w: view database or deployment is nil", ErrUnavailable)
+		return "", 0, false, registry.WrapError(protocol.ErrCodeStateUnavailable, "view database or deployment is nil", ledger.ErrUnavailable)
 	}
 	if maxBlock > 0 {
 		err = v.DB.QueryRow(ctx, `SELECT tx_id, block_no FROM fabric_version
@@ -298,7 +394,7 @@ func (v View) FirstVersionCommit(ctx context.Context, key string, maxBlock uint6
 // history. Returns found=false, err=nil when the write is absent from the local applied view.
 func (v View) AppliedVersionValue(ctx context.Context, key, txID string, blockNo int64, blockHash string, txIndex int) (raw []byte, found bool, err error) {
 	if v.DB == nil || v.Deployment == nil {
-		return nil, false, fmt.Errorf("%w: view database or deployment is nil", ErrUnavailable)
+		return nil, false, registry.WrapError(protocol.ErrCodeStateUnavailable, "view database or deployment is nil", ledger.ErrUnavailable)
 	}
 	err = v.DB.QueryRow(ctx, `SELECT v.value FROM fabric_version v
 		JOIN fabric_block b ON b.deployment=v.deployment AND b.block_no=v.block_no
@@ -311,100 +407,6 @@ func (v View) AppliedVersionValue(ctx context.Context, key, txID string, blockNo
 		return nil, false, err
 	}
 	return raw, true, nil
-}
-
-func (r viewReader) assemble(id string, afterRoot func() error) error {
-	leaf, err := readViewRecord[registry.Grant](r, registry.Key("grant", id))
-	if err != nil {
-		return err
-	}
-	root, err := readViewRecord[registry.Grant](r, registry.Key("grant", leaf.Root))
-	if err != nil {
-		return err
-	}
-	if afterRoot != nil {
-		// Deterministic test hook runs after reading root and before re-reading leaf and dependencies.
-		delete(r.snapshot.Records, registry.Key("grant", id))
-		if err := afterRoot(); err != nil {
-			return err
-		}
-		leaf, err = readViewRecord[registry.Grant](r, registry.Key("grant", id))
-		if err != nil {
-			return err
-		}
-	}
-	if root.Parent != "" || root.ID != leaf.Root {
-		return fmt.Errorf("%s: invalid root reference", registry.ErrCodeInvalidState)
-	}
-	if root.Mode == registry.BM {
-		dom, err := readViewRecord[registry.Domain](r, registry.Key("domain", root.Domain))
-		if err != nil {
-			return err
-		}
-		if dom.Status != registry.Active || dom.PurchasingAuthority == "" || root.Issuer != dom.PurchasingAuthority {
-			return fmt.Errorf("%s: %s: root issuer %s != domain %s PA %q", registry.ErrCodeInvalidState, registry.ErrCodePurchasingAuthorityInvalid, root.Issuer, dom.ID, dom.PurchasingAuthority)
-		}
-	} else if root.Mode != registry.RP {
-		return fmt.Errorf("%s: unsupported authorizationMode %q", registry.ErrCodeInvalidState, root.Mode)
-	}
-	for g, count := leaf, 0; ; count++ {
-		if count > 32 || g.Root != root.ID || g.Task != root.Task || g.DeploymentID != r.d.DeploymentID {
-			return fmt.Errorf("%s: broken delegation path", registry.ErrCodeInvalidState)
-		}
-		r.snapshot.Grants = append(r.snapshot.Grants, g)
-		if err := r.credential(g.IssuerCredential, g.Issuer); err != nil {
-			return err
-		}
-		if err := r.credential(g.GranteeCredential, g.Grantee); err != nil {
-			return err
-		}
-		if g.Parent == "" {
-			if g.ID != root.ID {
-				return fmt.Errorf("%s: delegation path did not reach its root", registry.ErrCodeInvalidState)
-			}
-			break
-		}
-		p, err := readViewRecord[registry.Grant](r, registry.Key("grant", g.Parent))
-		if err != nil {
-			return err
-		}
-		if p.Digest != g.ParentDigest {
-			return fmt.Errorf("%s: parent digest mismatch", registry.ErrCodeInvalidState)
-		}
-		g = p
-	}
-	t, err := readViewRecord[registry.Task](r, registry.Key("task", root.Task))
-	if err != nil {
-		return err
-	}
-	return r.credential(t.CreatorCredential, t.Creator)
-}
-
-func (r viewReader) credential(id, holder string) error {
-	c, err := readViewRecord[registry.Credential](r, registry.Key("credential", id))
-	if err != nil {
-		return err
-	}
-	if c.Subject != holder {
-		return fmt.Errorf("%s: credential subject mismatch", registry.ErrCodeInvalidState)
-	}
-	for _, subject := range []string{holder, c.Issuer} {
-		i, err := readViewRecord[registry.Identity](r, registry.Key("identity", subject))
-		if err != nil {
-			return err
-		}
-		d, err := readViewRecord[registry.Domain](r, registry.Key("domain", i.Domain))
-		if err != nil {
-			return err
-		}
-		if _, err := readViewRecord[registry.Identity](r, registry.Key("identity", d.DID)); err != nil {
-			return err
-		}
-		if _, err := readViewRecord[registry.Certification](r, registry.Key("certification", d.Certification)); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // Online runs continuous full-block Deliver replay and periodic liveness probing against the pinned peer.
@@ -478,7 +480,7 @@ func (v *Online) followOnce(ctx context.Context, peer *PeerClient) error {
 	}
 	if err := v.Deployment.ValidatePeer(ctx, peer); err != nil {
 		// Retry unavailable queries. A mismatch in the retrieved evidence blocks reads.
-		if errors.Is(err, ErrDeploymentMismatch) {
+		if errors.Is(err, ledger.ErrDeploymentMismatch) {
 			v.inhibit(err)
 		}
 		return err
@@ -509,7 +511,7 @@ func (v *Online) followOnce(ctx context.Context, peer *PeerClient) error {
 	v.resume()
 	c, cancel := context.WithCancel(ctx)
 	defer cancel()
-	stream, err := peer.Deliver(c, next, math.MaxUint64)
+	stream, err := peer.deliver(c, next, math.MaxUint64)
 	if err != nil {
 		return err
 	}
@@ -523,7 +525,7 @@ func (v *Online) followOnce(ctx context.Context, peer *PeerClient) error {
 			v.inhibit(err)
 			return err
 		}
-		b, err := ParseBlock(resp.GetBlock())
+		b, err := parseBlock(resp.GetBlock())
 		if err == nil {
 			err = v.Apply(ctx, b, nil)
 		}
@@ -546,14 +548,14 @@ func (v *Online) WaitOnline(ctx context.Context, grant string) (*RawSnapshot, er
 		if err == nil {
 			return s, nil
 		}
-		if !errors.Is(err, ErrStale) && !errors.Is(err, ErrUnavailable) {
+		if !errors.Is(err, ledger.ErrStale) && !errors.Is(err, ledger.ErrUnavailable) {
 			return nil, err
 		}
 		v.mu.Lock()
 		hard := v.hardError
 		v.mu.Unlock()
 		if hard != nil && !errors.Is(hard, context.DeadlineExceeded) {
-			return nil, errors.Join(ErrUnavailable, hard)
+			return nil, registry.WrapError(protocol.ErrCodeStateUnavailable, "online view inhibited", errors.Join(ledger.ErrUnavailable, hard))
 		}
 		last = err
 		select {
@@ -565,8 +567,8 @@ func (v *Online) WaitOnline(ctx context.Context, grant string) (*RawSnapshot, er
 }
 
 func compareCheckpoint(raw []byte, b *Block) bool {
-	known, err := decodeProto(raw, b.Raw.ProtoReflect().New().Interface())
-	return err == nil && proto.Equal(known, b.Raw)
+	known, err := decodeProto(raw, b.raw.ProtoReflect().New().Interface())
+	return err == nil && proto.Equal(known, b.raw)
 }
 
 func checkSourceHeight(height uint64, last *Point) error {
@@ -576,14 +578,13 @@ func checkSourceHeight(height uint64, last *Point) error {
 	return nil
 }
 
-// Checkpoint captures the Fabric block height, hash, and revocation epoch anchored in fabric_head.
+// Checkpoint captures the committed Fabric block height and hash anchored in fabric_head.
 type Checkpoint struct {
-	Height          int64  `json:"blockNumber"`
-	Hash            string `json:"blockHash"`
-	RevocationEpoch int64  `json:"revocationEpoch"`
+	Height int64  `json:"blockNumber"`
+	Hash   string `json:"blockHash"`
 }
 
-// BlockAppliedEvent reports a validated Fabric block applied to C's PostgreSQL view.
+// BlockAppliedEvent reports a validated Fabric block applied to the PostgreSQL view.
 type BlockAppliedEvent struct {
 	BlockNumber uint64    `json:"blockNumber"`
 	BlockHash   string    `json:"blockHash"`
@@ -612,21 +613,19 @@ type RegistryReadback struct {
 	Records map[string]json.RawMessage
 }
 
-// ConsistentProtocolView holds all protocol records, synced domain certification JWS documents,
-// checkpoint metadata, and original probe lease assembled inside a single REPEATABLE READ transaction.
+// ConsistentProtocolView holds all protocol records, checkpoint metadata, and optional original
+// probe evidence assembled inside a single REPEATABLE READ transaction.
 type ConsistentProtocolView struct {
 	DeploymentID string
 	Checkpoint   Checkpoint
 	Probe        ProbeEvidence
 	Bootstrap    registry.Bootstrap
 	Snapshot     *protocol.SnapshotView
-	CertJWSByID  map[string]string
-	CertJWSByDom map[string]string
 }
 
 // StateProvider assembles consistent protocol snapshots purely from PostgreSQL state views
-// without ever falling back to querying Peer latest state. It directly implements
-// StateSource and HistoricalStateSource.
+// without ever falling back to querying Peer latest state. It implements ledger.StateSource
+// and ledger.HistoricalStateSource.
 type StateProvider struct {
 	db           *pgxpool.Pool
 	deploymentID string
@@ -635,8 +634,8 @@ type StateProvider struct {
 	runtime      *Online
 
 	mu          sync.RWMutex
-	staticProbe *ProbeLease
-	lastProbe   *ProbeLease
+	staticProbe *ledger.ProbeLease
+	lastProbe   *ledger.ProbeLease
 	monoClock   func() time.Time
 	afterRoot   func() error
 }
@@ -743,9 +742,9 @@ func (i *Instance) StartObservedStateProvider(
 	return NewStateProvider(db, d, rt), stop, nil
 }
 
-// ApplyCommittedRegistry pulls and applies the committed block prefix reported by the trusted peer C.
+// ApplyCommittedRegistry ensures migrations and pulls the committed block prefix reported by the trusted peer.
 func (i *Instance) ApplyCommittedRegistry(ctx context.Context, db *pgxpool.Pool, d *Deployment) error {
-	if err := EnsureSchema(ctx, db); err != nil {
+	if err := dao.Up(ctx, db); err != nil {
 		return err
 	}
 	return i.SyncCommittedRegistry(ctx, db, d)
@@ -774,14 +773,14 @@ func (i *Instance) SyncCommittedRegistry(ctx context.Context, db *pgxpool.Pool, 
 	var start uint64
 	if head != nil {
 		if head.Number >= height {
-			return fmt.Errorf("%w: local peer is behind applied registry", ErrUnavailable)
+			return registry.WrapError(protocol.ErrCodeStateUnavailable, "local peer is behind applied registry", ledger.ErrUnavailable)
 		}
 		block, err := peer.GetBlock(ctx, head.Number)
 		if err != nil {
 			return err
 		}
 		if block.Point != *head {
-			return fmt.Errorf("%w: committed checkpoint changed", ErrDeploymentMismatch)
+			return fmt.Errorf("%w: committed checkpoint changed", ledger.ErrDeploymentMismatch)
 		}
 		start = head.Number + 1
 	}
@@ -804,27 +803,34 @@ func ReadAppliedRegistry(ctx context.Context, db *pgxpool.Pool, d *Deployment, k
 		v := View{DB: db, Deployment: d}
 		head, err := v.Head(ctx, tx, false)
 		if err != nil {
-			return err
+			return registry.WrapError(protocol.ErrCodeStateUnavailable, "query fabric_head", err)
 		}
 		if head == nil {
-			return ErrUnavailable
+			return registry.WrapError(protocol.ErrCodeStateUnavailable, "fabric_head missing", ledger.ErrUnavailable)
 		}
-		snap := &RawSnapshot{Point: *head, Records: make(map[string]json.RawMessage)}
-		r := viewReader{ctx: ctx, tx: tx.Unwrap(), d: d, snapshot: snap}
-		boot, err := readViewRecord[registry.Bootstrap](r, registry.BootstrapKey)
+		reader := fabricSQLReader{
+			ctx:          ctx,
+			tx:           tx,
+			deploymentID: d.DeploymentID,
+		}
+		boot, _, err := readVerifiedBootstrap(reader, d.Bootstrap, d.BootstrapDigest)
 		if err != nil {
 			return err
 		}
-		if boot != d.Bootstrap || registry.Digest(snap.Records[registry.BootstrapKey]) != d.BootstrapDigest {
-			return fmt.Errorf("%w: view bootstrap", ErrDeploymentMismatch)
-		}
 		records := make(map[string]json.RawMessage, len(keys))
 		for _, key := range keys {
-			value, err := readViewRecord[json.RawMessage](r, key)
-			if err != nil {
-				return err
+			raw, err := reader.ReadRecord(key)
+			if errors.Is(err, ledger.ErrRecordNotFound) {
+				return registry.NewErrorWithAliases(
+					protocol.ErrCodeStateUnavailable,
+					fmt.Sprintf("missing dependency %s at block %d", key, head.Number),
+					registry.ErrCodeMissingDependency,
+				)
 			}
-			records[key] = value
+			if err != nil {
+				return registry.WrapError(protocol.ErrCodeStateUnavailable, fmt.Sprintf("read %s", key), err)
+			}
+			records[key] = json.RawMessage(raw)
 		}
 		out = &RegistryReadback{Number: head.Number, Hash: head.Hash, Root: boot.Root, Records: records}
 		return nil
@@ -835,57 +841,77 @@ func ReadAppliedRegistry(ctx context.Context, db *pgxpool.Pool, d *Deployment, k
 	return out, nil
 }
 
-// AssembleSnapshot implements StateSource directly against the PostgreSQL Fabric view.
-func (sp *StateProvider) AssembleSnapshot(ctx context.Context, leafGrantID string, now time.Time) (*StateSnapshot, error) {
+// AssembleSnapshot implements ledger.StateSource directly against the PostgreSQL Fabric view.
+func (sp *StateProvider) AssembleSnapshot(ctx context.Context, leafGrantID string, now time.Time) (*ledger.StateSnapshot, error) {
 	view, err := sp.AssembleProtocolSnapshot(ctx, leafGrantID, now)
 	if err != nil {
 		return nil, err
 	}
-	return toStateSnapshot(view), nil
+	return toStateSnapshot(view, false), nil
 }
 
-// LockCheckpoint implements StateSource by acquiring a FOR SHARE lock on fabric_head inside tx.
-func (sp *StateProvider) LockCheckpoint(ctx context.Context, tx pgx.Tx, original *StateSnapshot) (bool, error) {
+// LockCheckpoint implements ledger.StateSource by acquiring a FOR SHARE lock on fabric_head inside tx.
+func (sp *StateProvider) LockCheckpoint(ctx context.Context, tx dao.Tx, original *ledger.StateSnapshot) (bool, error) {
 	var height int64
 	var hash string
 	err := tx.QueryRow(ctx, `SELECT block_no, hash FROM fabric_head WHERE deployment=$1 FOR SHARE`, sp.deploymentID).Scan(&height, &hash)
 	if err != nil {
-		return false, protocol.WrapError(protocol.ErrCodeStateUnavailable, "lock Fabric checkpoint", err)
+		return false, registry.WrapError(protocol.ErrCodeStateUnavailable, "lock Fabric checkpoint", err)
 	}
-	return original != nil && original.StateSource == SourceFabric && height == original.BlockNumber && hash == original.BlockHash, nil
+	return original != nil &&
+		original.StateSource == ledger.SourceFabric &&
+		original.Fabric != nil &&
+		height == original.Fabric.BlockNumber &&
+		hash == original.Fabric.BlockHash, nil
 }
 
-// CheckFresh implements StateSource by validating original's monotonic probe deadline.
-func (sp *StateProvider) CheckFresh(ctx context.Context, original *StateSnapshot) (ProbeLease, error) {
+// CheckFresh implements ledger.StateSource by validating original's immutable monotonic probe deadline.
+func (sp *StateProvider) CheckFresh(ctx context.Context, original *ledger.StateSnapshot) (ledger.FreshnessCheck, error) {
+	var lease ledger.ProbeLease
+	var err error
 	if original == nil {
-		return sp.IsProbeFresh()
+		lease, err = sp.IsProbeFresh()
+	} else {
+		if original.StateSource != ledger.SourceFabric || original.Fabric == nil || original.Fabric.Probe == nil {
+			return ledger.FreshnessCheck{}, registry.WrapError(protocol.ErrCodeStateStale, "fabric snapshot missing original probe lease", ledger.ErrStale)
+		}
+		lease, err = sp.IsProbeFresh(*original.Fabric.Probe)
 	}
-	return sp.IsProbeFresh(original.Probe)
+	if err != nil {
+		return ledger.FreshnessCheck{}, err
+	}
+	return ledger.FreshnessCheck{
+		StateSource: ledger.SourceFabric,
+		FabricProbe: &lease,
+	}, nil
 }
 
-// AssembleHistoricalSnapshot implements HistoricalStateSource at an exact committed block height.
-func (sp *StateProvider) AssembleHistoricalSnapshot(ctx context.Context, leafGrantID string, blockNo int64, now time.Time) (*StateSnapshot, error) {
+// AssembleHistoricalSnapshot implements ledger.HistoricalStateSource at an exact committed block height.
+func (sp *StateProvider) AssembleHistoricalSnapshot(ctx context.Context, leafGrantID string, blockNo int64, now time.Time) (*ledger.StateSnapshot, error) {
 	if blockNo <= 0 {
-		return nil, protocol.NewError(protocol.ErrCodeStateUnavailable, "HISTORY_UNAVAILABLE: blockNo must be >= 1")
+		return nil, registry.WrapError(protocol.ErrCodeStateUnavailable, "blockNo must be >= 1", ledger.ErrHistoryUnavailable)
 	}
 	view, err := sp.AssembleHistoricalProtocolSnapshot(ctx, leafGrantID, uint64(blockNo), now)
 	if err != nil {
 		return nil, err
 	}
-	return toStateSnapshot(view), nil
+	return toStateSnapshot(view, true), nil
 }
 
-func toStateSnapshot(view *ConsistentProtocolView) *StateSnapshot {
-	return &StateSnapshot{
-		DeploymentID:    view.DeploymentID,
-		StateSource:     SourceFabric,
-		BlockNumber:     view.Checkpoint.Height,
-		BlockHash:       view.Checkpoint.Hash,
-		RevocationEpoch: view.Checkpoint.RevocationEpoch,
-		Probe:           view.Probe.Lease(),
-		Snapshot:        view.Snapshot,
-		CertJWSByID:     view.CertJWSByID,
-		CertJWSByDom:    view.CertJWSByDom,
+func toStateSnapshot(view *ConsistentProtocolView, historical bool) *ledger.StateSnapshot {
+	cp := &ledger.FabricCheckpoint{
+		BlockNumber: view.Checkpoint.Height,
+		BlockHash:   view.Checkpoint.Hash,
+	}
+	if !historical {
+		lease := view.Probe.Lease()
+		cp.Probe = &lease
+	}
+	return &ledger.StateSnapshot{
+		DeploymentID: view.DeploymentID,
+		StateSource:  ledger.SourceFabric,
+		Fabric:       cp,
+		Snapshot:     view.Snapshot,
 	}
 }
 
@@ -900,41 +926,38 @@ func (sp *StateProvider) AssembleProtocolSnapshot(ctx context.Context, leafGrant
 // inside a single REPEATABLE READ transaction after verifying continuous replayed block history up to blockNo.
 func (sp *StateProvider) AssembleHistoricalProtocolSnapshot(ctx context.Context, leafGrantID string, blockNo uint64, now time.Time) (*ConsistentProtocolView, error) {
 	if blockNo == 0 {
-		return nil, protocol.NewError(protocol.ErrCodeStateUnavailable, "HISTORY_UNAVAILABLE: blockNo must be >= 1")
+		return nil, registry.WrapError(protocol.ErrCodeStateUnavailable, "blockNo must be >= 1", ledger.ErrHistoryUnavailable)
 	}
 	return sp.assembleAtHeight(ctx, leafGrantID, &blockNo, now)
 }
 
 func (sp *StateProvider) assembleAtHeight(ctx context.Context, leafGrantID string, historicalBlock *uint64, now time.Time) (*ConsistentProtocolView, error) {
 	if sp == nil || sp.db == nil {
-		return nil, protocol.NewError(protocol.ErrCodeStateUnavailable, "state provider database is nil")
+		return nil, registry.WrapError(protocol.ErrCodeStateUnavailable, "state provider database is nil", ledger.ErrUnavailable)
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
 
 	var (
-		rt           *Online
-		snapPoint    Point
-		probeEv      ProbeEvidence
-		boot         registry.Bootstrap
-		snapView     *protocol.SnapshotView
-		certJWSByID  map[string]string
-		certJWSByDom map[string]string
-		inTx         bool
+		rt        *Online
+		snapPoint Point
+		probeEv   ProbeEvidence
+		boot      registry.Bootstrap
+		snapView  *protocol.SnapshotView
+		inTx      bool
 	)
 
 	err := dao.RunRepeatableReadTx(ctx, sp.db, func(tx dao.Tx) error {
 		inTx = true
-		rawTx := tx.Unwrap()
 
 		var h Point
 		err := tx.QueryRow(ctx, "SELECT block_no, hash FROM fabric_head WHERE deployment=$1", sp.deploymentID).Scan(&h.Number, &h.Hash)
 		if errors.Is(err, pgx.ErrNoRows) || h.Hash == "" {
-			return protocol.NewError(protocol.ErrCodeStateUnavailable, "fabric_head checkpoint missing")
+			return registry.WrapError(protocol.ErrCodeStateUnavailable, "fabric_head checkpoint missing", ledger.ErrUnavailable)
 		}
 		if err != nil {
-			return protocol.WrapError(protocol.ErrCodeStateUnavailable, "query fabric_head", err)
+			return registry.WrapError(protocol.ErrCodeStateUnavailable, "query fabric_head", err)
 		}
 
 		sp.mu.RLock()
@@ -950,28 +973,26 @@ func (sp *StateProvider) assembleAtHeight(ctx context.Context, leafGrantID strin
 		d := &Deployment{DeploymentID: sp.deploymentID, Bootstrap: sp.boot, BootstrapDigest: sp.bootDigest}
 		v := View{DB: sp.db, Deployment: d}
 
-		mode := "online"
 		snapPoint = h
 		if historicalBlock != nil {
-			mode = "historical"
 			snapPoint.Number = *historicalBlock
-			if err := v.HistoricalPoint(ctx, rawTx, &snapPoint, h); err != nil {
-				return mapViewErr(err)
+			if err := v.HistoricalPoint(ctx, tx, &snapPoint, h); err != nil {
+				return err
 			}
 			hook = nil
 		} else if rt != nil {
-			lease, epoch, lErr := rt.lease(ctx, rawTx, h)
+			lease, epoch, lErr := rt.lease(ctx, tx, h)
 			if lErr != nil {
-				return mapViewErr(lErr)
+				return lErr
 			}
 			if cErr := rt.checkLease(lease, epoch, clock()); cErr != nil {
-				return mapViewErr(cErr)
+				return cErr
 			}
 			probeEv = *lease
 		} else if staticP != nil {
 			nowMono := clock()
 			if !nowMono.Before(staticP.Deadline) {
-				return protocol.NewError(protocol.ErrCodeStateStale, "original probe monotonic deadline reached")
+				return registry.WrapError(protocol.ErrCodeStateStale, "original probe monotonic deadline reached", ledger.ErrStale)
 			}
 			probeEv = ProbeEvidence{
 				TxID:         staticP.TxID,
@@ -985,208 +1006,38 @@ func (sp *StateProvider) assembleAtHeight(ctx context.Context, leafGrantID strin
 				AdoptedMono:  staticP.SentMonoNs + nowMono.Sub(staticP.SentAt).Nanoseconds(),
 			}
 		} else {
-			return protocol.NewError(protocol.ErrCodeStateStale, "STATE_STALE: no active original probe lease")
+			return registry.WrapError(protocol.ErrCodeStateStale, "no active original probe lease", ledger.ErrStale)
 		}
 
-		s := &RawSnapshot{
-			DeploymentID: sp.deploymentID,
-			Mode:         mode,
-			Point:        snapPoint,
-			GrantID:      leafGrantID,
-			Records:      map[string]json.RawMessage{},
+		reader := fabricSQLReader{
+			ctx:             ctx,
+			tx:              tx,
+			deploymentID:    sp.deploymentID,
+			historicalBlock: historicalBlock,
 		}
-		r := viewReader{ctx: ctx, tx: rawTx, d: d, snapshot: s}
-
-		boot, err = readViewRecord[registry.Bootstrap](r, registry.BootstrapKey)
+		boot, _, err = readVerifiedBootstrap(reader, sp.boot, sp.bootDigest)
 		if err != nil {
-			return mapViewErr(err)
-		}
-		if boot != sp.boot {
-			return protocol.NewError(protocol.ErrCodeStateUnavailable, "DEPLOYMENT_MISMATCH: view bootstrap")
+			return err
 		}
 
-		if leafGrantID != "" {
-			if err := r.assemble(leafGrantID, hook); err != nil {
-				return mapViewErr(err)
-			}
-		} else {
-			for _, id := range []string{"A", "C"} {
-				dom, err := readViewRecord[registry.Domain](r, registry.Key("domain", id))
-				if err != nil {
-					return mapViewErr(err)
-				}
-				if _, err := readViewRecord[registry.Certification](r, registry.Key("certification", dom.Certification)); err != nil {
-					return mapViewErr(err)
-				}
-			}
+		closure, err := ledger.AssembleDependencyClosure(reader, leafGrantID, ledger.ClosureOptions{
+			DeploymentID:  sp.deploymentID,
+			Root:          boot.Root,
+			ResourceOwner: boot.ResourceOwner,
+			Height:        snapPoint.Number,
+			Now:           now,
+			IncludeLinks:  true,
+			AfterRoot:     hook,
+		})
+		if err != nil {
+			return err
 		}
-
-		snapView = &protocol.SnapshotView{
-			Height:              snapPoint.Number,
-			Now:                 now.UTC(),
-			ClockError:          registry.ClockError,
-			ExactIntervalBounds: true,
-			DeploymentID:        sp.deploymentID,
-			Root:                boot.Root,
-			Domains:             make(map[string]registry.Domain),
-			Certifications:      make(map[string]registry.Certification),
-			Identities:          make(map[string]registry.Identity),
-			Credentials:         make(map[string]registry.Credential),
-			Tasks:               make(map[string]registry.Task),
-			Grants:              make(map[string]registry.Grant),
-			Links:               make(map[string]registry.IdentityLink),
-		}
-
-		certJWSByID = make(map[string]string)
-		certJWSByDom = make(map[string]string)
-
-		for key, raw := range s.Records {
-			kind, _, ok := strings.Cut(key, "/")
-			if !ok {
-				continue
-			}
-			switch kind {
-			case "domain":
-				var rec registry.Domain
-				if err := json.Unmarshal(raw, &rec); err != nil {
-					return err
-				}
-				snapView.Domains[rec.ID] = rec
-			case "certification":
-				var rec registry.Certification
-				if err := json.Unmarshal(raw, &rec); err != nil {
-					return err
-				}
-				snapView.Certifications[rec.ID] = rec
-			case "identity":
-				var rec registry.Identity
-				if err := json.Unmarshal(raw, &rec); err != nil {
-					return err
-				}
-				snapView.Identities[rec.ID] = rec
-			case "credential":
-				var rec registry.Credential
-				if err := json.Unmarshal(raw, &rec); err != nil {
-					return err
-				}
-				snapView.Credentials[rec.ID] = rec
-			case "task":
-				var rec registry.Task
-				if err := json.Unmarshal(raw, &rec); err != nil {
-					return err
-				}
-				snapView.Tasks[rec.ID] = rec
-			case "grant":
-				var rec registry.Grant
-				if err := json.Unmarshal(raw, &rec); err != nil {
-					return err
-				}
-				snapView.Grants[rec.ID] = rec
-			case "link":
-				var rec registry.IdentityLink
-				if err := json.Unmarshal(raw, &rec); err != nil {
-					return err
-				}
-				snapView.Links[rec.ID] = rec
-			}
-		}
-
-		// Load any identity links at the same REPEATABLE READ snapshot height so dual-domain link state is visible.
-		var linkRows pgx.Rows
-		if mode == "historical" {
-			linkRows, err = tx.Query(ctx, `SELECT DISTINCT ON (key) value FROM fabric_version
-				WHERE deployment=$1 AND key LIKE 'link/%' AND block_no <= $2
-				ORDER BY key, block_no DESC, tx_index DESC`, sp.deploymentID, snapPoint.Number)
-		} else {
-			linkRows, err = tx.Query(ctx, "SELECT value FROM fabric_current WHERE deployment=$1 AND key LIKE 'link/%'", sp.deploymentID)
-		}
-		if err == nil {
-			rawLinks, collectErr := pgx.CollectRows(linkRows, pgx.RowTo[[]byte])
-			if collectErr == nil {
-				var links []registry.IdentityLink
-				for _, raw := range rawLinks {
-					if len(raw) == 0 {
-						continue
-					}
-					var l registry.IdentityLink
-					if json.Unmarshal(raw, &l) == nil && l.ID != "" {
-						snapView.Links[l.ID] = l
-						links = append(links, l)
-					}
-				}
-				for _, l := range links {
-					for _, domID := range []string{l.SourceDomain, l.TargetDomain} {
-						if _, exists := snapView.Domains[domID]; !exists && domID != "" {
-							if dRaw, dErr := loadOptionalAt(ctx, rawTx, sp.deploymentID, registry.Key("domain", domID), historicalBlock); dErr == nil && len(dRaw) > 0 {
-								var dom registry.Domain
-								if json.Unmarshal(dRaw, &dom) == nil {
-									snapView.Domains[dom.ID] = dom
-								}
-							}
-						}
-					}
-					for _, subID := range []string{l.SourceSubject, l.TargetSubject} {
-						if _, exists := snapView.Identities[subID]; !exists && subID != "" {
-							if iRaw, iErr := loadOptionalAt(ctx, rawTx, sp.deploymentID, registry.Key("identity", subID), historicalBlock); iErr == nil && len(iRaw) > 0 {
-								var id registry.Identity
-								if json.Unmarshal(iRaw, &id) == nil {
-									snapView.Identities[id.ID] = id
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-
-		// Optional PA identity (not directly on RP grant path, needed when checking BM/authority presence).
-		if paRaw, err := loadOptionalAt(ctx, rawTx, sp.deploymentID, registry.Key("identity", "did:web:a.local:pa"), historicalBlock); err == nil && len(paRaw) > 0 {
-			var paID registry.Identity
-			if json.Unmarshal(paRaw, &paID) == nil {
-				snapView.Identities[paID.ID] = paID
-			}
-		}
-
-		// Ensure every loaded domain also has its active certification record available for delivery/protocol checks.
-		for _, dom := range snapView.Domains {
-			if dom.Certification == "" {
-				continue
-			}
-			if _, exists := snapView.Certifications[dom.Certification]; !exists {
-				if cRaw, cErr := loadOptionalAt(ctx, rawTx, sp.deploymentID, registry.Key("certification", dom.Certification), historicalBlock); cErr == nil && len(cRaw) > 0 {
-					var cert registry.Certification
-					if json.Unmarshal(cRaw, &cert) == nil && cert.ID != "" {
-						snapView.Certifications[cert.ID] = cert
-					}
-				}
-			}
-		}
-
-		// Load synced certification JWS documents in the same REPEATABLE READ tx.
-		for domID, dom := range snapView.Domains {
-			if dom.Certification == "" {
-				continue
-			}
-			var jws string
-			err := tx.QueryRow(ctx, `SELECT cert_jws FROM certification_receipts
-				WHERE deployment_id=$1 AND domain_id=$2 AND certification_id=$3 LIMIT 1`,
-				sp.deploymentID, domID, dom.Certification).Scan(&jws)
-			if errors.Is(err, pgx.ErrNoRows) {
-				err = tx.QueryRow(ctx, `SELECT cert_jws FROM certification_outbox
-					WHERE deployment_id=$1 AND domain_id=$2 AND certification_id=$3 LIMIT 1`,
-					sp.deploymentID, domID, dom.Certification).Scan(&jws)
-			}
-			if err == nil && jws != "" {
-				certJWSByID[dom.Certification] = jws
-				certJWSByDom[domID] = jws
-			}
-		}
-
+		snapView = closure.Snapshot
 		return nil
 	})
 	if err != nil {
 		if !inTx {
-			return nil, protocol.WrapError(protocol.ErrCodeStateUnavailable, "begin repeatable read transaction", err)
+			return nil, registry.WrapError(protocol.ErrCodeStateUnavailable, "begin repeatable read transaction", err)
 		}
 		return nil, err
 	}
@@ -1203,31 +1054,13 @@ func (sp *StateProvider) assembleAtHeight(ctx context.Context, leafGrantID strin
 	return &ConsistentProtocolView{
 		DeploymentID: sp.deploymentID,
 		Checkpoint: Checkpoint{
-			Height:          int64(snapPoint.Number),
-			Hash:            snapPoint.Hash,
-			RevocationEpoch: 0,
+			Height: int64(snapPoint.Number),
+			Hash:   snapPoint.Hash,
 		},
-		Probe:        probeEv,
-		Bootstrap:    boot,
-		Snapshot:     snapView,
-		CertJWSByID:  certJWSByID,
-		CertJWSByDom: certJWSByDom,
+		Probe:     probeEv,
+		Bootstrap: boot,
+		Snapshot:  snapView,
 	}, nil
-}
-
-func loadOptionalAt(ctx context.Context, tx pgx.Tx, depID, key string, historicalBlock *uint64) ([]byte, error) {
-	var raw []byte
-	var err error
-	if historicalBlock != nil {
-		err = tx.QueryRow(ctx, `SELECT value FROM fabric_version WHERE deployment=$1 AND key=$2 AND block_no <= $3
-			ORDER BY block_no DESC, tx_index DESC LIMIT 1`, depID, key, *historicalBlock).Scan(&raw)
-	} else {
-		err = tx.QueryRow(ctx, "SELECT value FROM fabric_current WHERE deployment=$1 AND key=$2", depID, key).Scan(&raw)
-	}
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, nil
-	}
-	return raw, err
 }
 
 type versionStatusRow struct {
@@ -1240,7 +1073,7 @@ type versionStatusRow struct {
 // where (kind, id) entered SUSPENDED, REVOKED, or CANCELLED.
 func (sp *StateProvider) FindInactiveBlock(ctx context.Context, kind, id string, afterBlock int64) (int64, string, bool, error) {
 	if sp == nil || sp.db == nil {
-		return 0, "", false, protocol.NewError(protocol.ErrCodeStateUnavailable, "state provider database is nil")
+		return 0, "", false, registry.WrapError(protocol.ErrCodeStateUnavailable, "state provider database is nil", ledger.ErrUnavailable)
 	}
 	if afterBlock < 1 {
 		afterBlock = 1
@@ -1265,21 +1098,4 @@ func (sp *StateProvider) FindInactiveBlock(ctx context.Context, kind, id string,
 		}
 	}
 	return 0, "", false, nil
-}
-
-func mapViewErr(err error) error {
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, ErrStale) || strings.Contains(err.Error(), registry.ErrCodeStateStale) {
-		return protocol.NewError(protocol.ErrCodeStateStale, err.Error())
-	}
-	if errors.Is(err, ErrUnavailable) || strings.Contains(err.Error(), registry.ErrCodeMissingDependency) ||
-		strings.Contains(err.Error(), "DEPLOYMENT_MISMATCH") || strings.Contains(err.Error(), "HISTORY_UNAVAILABLE") {
-		return protocol.NewError(protocol.ErrCodeStateUnavailable, err.Error())
-	}
-	if strings.Contains(err.Error(), registry.ErrCodeInvalidState) {
-		return protocol.NewError(protocol.ErrCodeGrantChainInvalid, err.Error())
-	}
-	return err
 }

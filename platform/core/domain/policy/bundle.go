@@ -159,7 +159,7 @@ func BuildCustomBundle(
 	resources ResourcesConfig,
 ) (map[string][]byte, string, error) {
 	if depID == "" || serviceDID == "" || policyVersion == "" {
-		return nil, "", protocol.NewError(protocol.ErrCodeInvalidSchema, "deploymentId, serviceDid, and policyVersion required")
+		return nil, "", api.NewError(protocol.ErrCodeInvalidSchema, "deploymentId, serviceDid, and policyVersion required")
 	}
 	roles = normalizeRolesConfig(roles)
 	normalizedResources, err := normalizeAndValidateResources(resources)
@@ -235,25 +235,25 @@ func VerifyAndLoadBundle(
 ) (*VerifiedBundle, error) {
 	rawManifest, ok := files[fileManifest]
 	if !ok || len(rawManifest) == 0 {
-		return nil, protocol.NewError(protocol.ErrCodeInvalidSchema, "policy bundle missing manifest.json")
+		return nil, api.NewError(protocol.ErrCodeInvalidSchema, "policy bundle missing manifest.json")
 	}
 	var manifest Manifest
 	if err := protocol.DecodeStrictJSON(rawManifest, &manifest); err != nil {
-		return nil, protocol.WrapError(protocol.ErrCodeInvalidSchema, "invalid policy manifest.json", err)
+		return nil, api.WrapError(protocol.ErrCodeInvalidSchema, "invalid policy manifest.json", err)
 	}
 	if manifest.DeploymentID == "" || manifest.ServiceDID == "" || manifest.PolicyID == "" || manifest.PolicyVersion == "" {
-		return nil, protocol.NewError(protocol.ErrCodeInvalidSchema, "policy manifest missing required identity or version metadata")
+		return nil, api.NewError(protocol.ErrCodeInvalidSchema, "policy manifest missing required identity or version metadata")
 	}
 	if expectedDepID != "" && manifest.DeploymentID != expectedDepID {
-		return nil, protocol.NewError(protocol.ErrCodeBindingMismatch, fmt.Sprintf("policy deploymentId %q != %q", manifest.DeploymentID, expectedDepID))
+		return nil, api.NewError(protocol.ErrCodeBindingMismatch, fmt.Sprintf("policy deploymentId %q != %q", manifest.DeploymentID, expectedDepID))
 	}
 	if expectedServiceDID != "" && manifest.ServiceDID != expectedServiceDID {
-		return nil, protocol.NewError(protocol.ErrCodeBindingMismatch, fmt.Sprintf("policy serviceDid %q != %q", manifest.ServiceDID, expectedServiceDID))
+		return nil, api.NewError(protocol.ErrCodeBindingMismatch, fmt.Sprintf("policy serviceDid %q != %q", manifest.ServiceDID, expectedServiceDID))
 	}
 
 	// Verify fixed T trust root cannot be replaced by any bundle update.
 	if len(manifest.TrustRoots) != 1 {
-		return nil, protocol.NewError(protocol.ErrCodeRootAuthorityInvalid, "policy manifest trustRoots must contain exactly one pinned T root")
+		return nil, api.NewError(protocol.ErrCodeRootAuthorityInvalid, "policy manifest trustRoots must contain exactly one pinned T root")
 	}
 	tr := manifest.TrustRoots[0]
 	if tr.DeploymentID != manifest.DeploymentID ||
@@ -262,29 +262,29 @@ func VerifyAndLoadBundle(
 		tr.KeyVersion != onChainRoot.KeyVersion ||
 		tr.PublicKey != onChainRoot.PublicKey ||
 		tr.DocumentDigest != onChainRoot.DocumentDigest {
-		return nil, protocol.NewError(protocol.ErrCodeRootAuthorityInvalid, "policy bundle trustRoots mismatches pinned on-chain RootRecord")
+		return nil, api.NewError(protocol.ErrCodeRootAuthorityInvalid, "policy bundle trustRoots mismatches pinned on-chain RootRecord")
 	}
 
 	// Verify sorted file SHA-256 digests and exact file set membership.
 	requiredSet := []string{fileInputSchema, fileRego, fileResources, fileRoles}
 	if len(manifest.Files) != len(requiredSet) {
-		return nil, protocol.NewError(protocol.ErrCodeInvalidSchema, fmt.Sprintf("policy manifest files count %d != %d", len(manifest.Files), len(requiredSet)))
+		return nil, api.NewError(protocol.ErrCodeInvalidSchema, fmt.Sprintf("policy manifest files count %d != %d", len(manifest.Files), len(requiredSet)))
 	}
 	manifestFileMap := make(map[string]string, len(manifest.Files))
 	for i, fd := range manifest.Files {
 		if i > 0 && manifest.Files[i-1].Path >= fd.Path {
-			return nil, protocol.NewError(protocol.ErrCodeInvalidSchema, "policy manifest.files must be sorted strictly ascending by path")
+			return nil, api.NewError(protocol.ErrCodeInvalidSchema, "policy manifest.files must be sorted strictly ascending by path")
 		}
 		if !slices.Contains(requiredSet, fd.Path) {
-			return nil, protocol.NewError(protocol.ErrCodeInvalidSchema, fmt.Sprintf("unexpected file %q in policy manifest", fd.Path))
+			return nil, api.NewError(protocol.ErrCodeInvalidSchema, fmt.Sprintf("unexpected file %q in policy manifest", fd.Path))
 		}
 		content, exists := files[fd.Path]
 		if !exists {
-			return nil, protocol.NewError(protocol.ErrCodeInvalidSchema, fmt.Sprintf("policy bundle missing file %q", fd.Path))
+			return nil, api.NewError(protocol.ErrCodeInvalidSchema, fmt.Sprintf("policy bundle missing file %q", fd.Path))
 		}
 		actual := protocol.DigestBytes(content)
 		if actual != fd.SHA256 {
-			return nil, protocol.NewError(protocol.ErrCodeBindingMismatch, fmt.Sprintf("policy file %q sha256 mismatch: got %s, manifest %s", fd.Path, actual, fd.SHA256))
+			return nil, api.NewError(protocol.ErrCodeBindingMismatch, fmt.Sprintf("policy file %q sha256 mismatch: got %s, manifest %s", fd.Path, actual, fd.SHA256))
 		}
 		manifestFileMap[fd.Path] = actual
 	}
@@ -293,7 +293,7 @@ func VerifyAndLoadBundle(
 			continue
 		}
 		if _, ok := manifestFileMap[path]; !ok {
-			return nil, protocol.NewError(protocol.ErrCodeInvalidSchema, fmt.Sprintf("unlisted file %q in policy bundle", path))
+			return nil, api.NewError(protocol.ErrCodeInvalidSchema, fmt.Sprintf("unlisted file %q in policy bundle", path))
 		}
 	}
 
@@ -303,23 +303,23 @@ func VerifyAndLoadBundle(
 	}
 	policyDigest := protocol.DigestBytes(manifestCanon)
 	if expectedDigest != "" && policyDigest != expectedDigest {
-		return nil, protocol.NewError(protocol.ErrCodeBindingMismatch, fmt.Sprintf("policyDigest mismatch: computed %s != expected %s", policyDigest, expectedDigest))
+		return nil, api.NewError(protocol.ErrCodeBindingMismatch, fmt.Sprintf("policyDigest mismatch: computed %s != expected %s", policyDigest, expectedDigest))
 	}
 
 	var roles RolesConfig
 	if err := protocol.DecodeStrictJSON(files[fileRoles], &roles); err != nil {
-		return nil, protocol.WrapError(protocol.ErrCodeInvalidSchema, "decode roles.json", err)
+		return nil, api.WrapError(protocol.ErrCodeInvalidSchema, "decode roles.json", err)
 	}
 	var resources ResourcesConfig
 	if err := protocol.DecodeStrictJSON(files[fileResources], &resources); err != nil {
-		return nil, protocol.WrapError(protocol.ErrCodeInvalidSchema, "decode resources.json", err)
+		return nil, api.WrapError(protocol.ErrCodeInvalidSchema, "decode resources.json", err)
 	}
 	if err := validateResourcesConfig(resources); err != nil {
 		return nil, err
 	}
 	var schema InputSchema
 	if err := protocol.DecodeStrictJSON(files[fileInputSchema], &schema); err != nil {
-		return nil, protocol.WrapError(protocol.ErrCodeInvalidSchema, "decode input.schema.json", err)
+		return nil, api.WrapError(protocol.ErrCodeInvalidSchema, "decode input.schema.json", err)
 	}
 
 	regoSrc := string(files[fileRego])
@@ -334,7 +334,7 @@ func VerifyAndLoadBundle(
 		rego.StrictBuiltinErrors(true),
 	).PrepareForEval(context.Background())
 	if err != nil {
-		return nil, protocol.WrapError(protocol.ErrCodePolicyDenied, "compile Rego v1 policy failed", err)
+		return nil, api.WrapError(protocol.ErrCodePolicyDenied, "compile Rego v1 policy failed", err)
 	}
 
 	return &VerifiedBundle{
@@ -391,7 +391,7 @@ func normalizeAndValidateResources(resources ResourcesConfig) (ResourcesConfig, 
 
 func validateResourcesConfig(resources ResourcesConfig) error {
 	if resources.MaxQuantity < 0 {
-		return protocol.NewError(protocol.ErrCodeInvalidSchema, "resources.json maxQuantity must be non-negative")
+		return api.NewError(protocol.ErrCodeInvalidSchema, "resources.json maxQuantity must be non-negative")
 	}
 	for _, act := range resources.AllowedActions {
 		if _, err := defaultResourceForAction(act); err != nil {
@@ -400,7 +400,7 @@ func validateResourcesConfig(resources ResourcesConfig) error {
 	}
 	for _, res := range resources.AllowedResources {
 		if !protocol.IsCanonicalResource(res) {
-			return protocol.NewError(protocol.ErrCodeInvalidSchema, fmt.Sprintf("non-canonical resource URI %q in resources.json", res))
+			return api.NewError(protocol.ErrCodeInvalidSchema, fmt.Sprintf("non-canonical resource URI %q in resources.json", res))
 		}
 	}
 	return nil
@@ -413,7 +413,7 @@ func defaultResourceForAction(action string) (string, error) {
 	case protocol.ActionOrderCreate:
 		return protocol.ResourceOrders, nil
 	default:
-		return "", protocol.NewError(protocol.ErrCodeInvalidSchema, fmt.Sprintf("unsupported canonical action %q", action))
+		return "", api.NewError(protocol.ErrCodeInvalidSchema, fmt.Sprintf("unsupported canonical action %q", action))
 	}
 }
 
@@ -430,16 +430,16 @@ var forbiddenBuiltins = map[string]struct{}{
 func inspectRegoAST(src string) error {
 	mod, err := ast.ParseModuleWithOpts(fileRego, src, ast.ParserOptions{RegoVersion: ast.RegoV1})
 	if err != nil {
-		return protocol.WrapError(protocol.ErrCodePolicyDenied, "parse Rego v1 policy", err)
+		return api.WrapError(protocol.ErrCodePolicyDenied, "parse Rego v1 policy", err)
 	}
 	if mod.Package == nil || mod.Package.Path.String() != "data.procurement" {
-		return protocol.NewError(protocol.ErrCodeInvalidSchema, "policy module must belong to package procurement")
+		return api.NewError(protocol.ErrCodeInvalidSchema, "policy module must belong to package procurement")
 	}
 	var forbiddenErr error
 	ast.WalkRefs(mod, func(r ast.Ref) bool {
 		name := r.String()
 		if _, bad := forbiddenBuiltins[name]; bad {
-			forbiddenErr = protocol.NewError(protocol.ErrCodeInvalidSchema, fmt.Sprintf("forbidden non-deterministic or network builtin %q in policy", name))
+			forbiddenErr = api.NewError(protocol.ErrCodeInvalidSchema, fmt.Sprintf("forbidden non-deterministic or network builtin %q in policy", name))
 			return true
 		}
 		return false

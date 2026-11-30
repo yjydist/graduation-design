@@ -18,6 +18,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"grad/protocol/registry"
 )
 
 const vectorTaskSpecJSON = `{
@@ -130,28 +132,28 @@ func TestTaskSpecAndRequestVectors(t *testing.T) {
 	// bad quoteId on quote.read, all-zero deploymentId at runtime.
 	unsortedSpec := strings.Replace(vectorTaskSpecJSON, `["order.create", "quote.read"]`, `["quote.read", "order.create"]`, 1)
 	_, _, err = ParseTaskSpec([]byte(unsortedSpec))
-	assert.True(t, HasCode(err, ErrCodeInvalidSchema), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodeInvalidSchema), "got %v", err)
 
 	legacySpec := strings.Replace(vectorTaskSpecJSON, ResourceQuotes, "urn:grad:resource:quotes", 1)
 	_, _, err = ParseTaskSpec([]byte(legacySpec))
-	assert.True(t, HasCode(err, ErrCodeInvalidSchema), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodeInvalidSchema), "got %v", err)
 
 	for _, alias := range []string{"quotes", "urn:grad:resource:quotes", ResourceOrders} {
 		badAlias := reqQuote
 		badAlias.Resource = alias
-		assert.True(t, HasCode(badAlias.Validate(true), ErrCodeInvalidSchema), "quote.read alias=%q", alias)
+		assert.True(t, registry.HasCode(badAlias.Validate(true), ErrCodeInvalidSchema), "quote.read alias=%q", alias)
 	}
 	for _, alias := range []string{"orders", "urn:grad:resource:orders", ResourceQuotes} {
 		badAlias := *req800
 		badAlias.Resource = alias
-		assert.True(t, HasCode(badAlias.Validate(true), ErrCodeInvalidSchema), "order.create alias=%q", alias)
+		assert.True(t, registry.HasCode(badAlias.Validate(true), ErrCodeInvalidSchema), "order.create alias=%q", alias)
 	}
 
 	badQuote := reqQuote
 	q := "urn:grad:quote:Q800"
 	badQuote.QuoteID = &q
-	assert.True(t, HasCode(badQuote.Validate(true), ErrCodeInvalidSchema))
-	assert.True(t, HasCode(req800.Validate(false), ErrCodeInvalidSchema))
+	assert.True(t, registry.HasCode(badQuote.Validate(true), ErrCodeInvalidSchema))
+	assert.True(t, registry.HasCode(req800.Validate(false), ErrCodeInvalidSchema))
 }
 
 func TestManagementDualProofVectorAndTampering(t *testing.T) {
@@ -175,12 +177,12 @@ func TestManagementDualProofVectorAndTampering(t *testing.T) {
 	tamperedBytes, err := MarshalJCS(tamperedNonce.Challenge)
 	require.NoError(t, err)
 	tamperedNonce.ChallengeSha256 = DigestBytes(tamperedBytes)
-	assert.True(t, HasCode(tamperedNonce.Verify(), ErrCodeSignatureInvalid))
+	assert.True(t, registry.HasCode(tamperedNonce.Verify(), ErrCodeSignatureInvalid))
 
 	// Negative 2: mutate deploymentId.
 	tamperedDep := bundle
 	tamperedDep.Challenge.DeploymentID = strings.Repeat("a", 64)
-	assert.True(t, HasCode(tamperedDep.Verify(), ErrCodeBindingMismatch))
+	assert.True(t, registry.HasCode(tamperedDep.Verify(), ErrCodeBindingMismatch))
 
 	// Negative 3: mutate management signature.
 	tamperedMgmt := bundle
@@ -190,7 +192,16 @@ func TestManagementDualProofVectorAndTampering(t *testing.T) {
 	// Negative 4: mutate app signature.
 	tamperedApp := bundle
 	tamperedApp.AppJWSSignature = "A" + tamperedApp.AppJWSSignature[1:]
-	assert.True(t, HasCode(tamperedApp.Verify(), ErrCodeSignatureInvalid))
+	assert.True(t, registry.HasCode(tamperedApp.Verify(), ErrCodeSignatureInvalid))
+
+	// Negative 5: Registration dual proof enforces the same (0, 300]s TTL cap as recovery dual proof.
+	badTTLZero := bundle
+	badTTLZero.Challenge.ExpiresAt = badTTLZero.Challenge.IssuedAt
+	assert.True(t, registry.HasCode(badTTLZero.Verify(), ErrCodeInvalidSchema))
+
+	badTTLOver := bundle
+	badTTLOver.Challenge.ExpiresAt = badTTLOver.Challenge.IssuedAt + MaxDualProofChallengeTTLSeconds + 1
+	assert.True(t, registry.HasCode(badTTLOver.Verify(), ErrCodeInvalidSchema))
 }
 
 func TestRecoveryDualProofAndDIDCanonicalVectors(t *testing.T) {
@@ -270,22 +281,22 @@ func TestRecoveryDualProofAndDIDCanonicalVectors(t *testing.T) {
 	require.NoError(t, err)
 	signature[0] ^= 1
 	badApp.NewAppJWSSignature = base64.RawURLEncoding.EncodeToString(signature)
-	assert.True(t, HasCode(badApp.Verify(), ErrCodeRecoveryProofInvalid))
+	assert.True(t, registry.HasCode(badApp.Verify(), ErrCodeRecoveryProofInvalid))
 
 	// Negative 2: mutate subjectId -> RECOVERY_PROOF_INVALID; mutate challengeId -> CHALLENGE_MISMATCH.
 	badSub := *bundle
 	badSub.Challenge.SubjectID = "did:web:a.local:other"
-	assert.True(t, HasCode(badSub.Verify(), ErrCodeRecoveryProofInvalid))
+	assert.True(t, registry.HasCode(badSub.Verify(), ErrCodeRecoveryProofInvalid))
 
 	badChalID := *bundle
 	badChalID.Challenge.ChallengeID = "rec-chal-tampered"
-	assert.True(t, HasCode(badChalID.Verify(), ErrCodeChallengeMismatch))
+	assert.True(t, registry.HasCode(badChalID.Verify(), ErrCodeChallengeMismatch))
 
 	// Negative 3: TTL > 300s rejected.
 	badTTL := chal
 	badTTL.ExpiresAt = badTTL.IssuedAt + 301
 	_, err = SignRecoveryDualProofBundle(dep, badTTL, mgmtDER, mgmtPriv, newAppPriv)
-	assert.True(t, HasCode(err, ErrCodeRecoveryProofInvalid))
+	assert.True(t, registry.HasCode(err, ErrCodeRecoveryProofInvalid))
 }
 
 func TestIdentityLinkProofBundleSignVerifyAndTamper(t *testing.T) {
@@ -315,10 +326,10 @@ func TestIdentityLinkProofBundleSignVerifyAndTamper(t *testing.T) {
 	require.NoError(t, bundle.Verify(&srcPriv.PublicKey, &dstPriv.PublicKey))
 
 	// Wrong public key rejected.
-	assert.True(t, HasCode(bundle.Verify(&dstPriv.PublicKey, &dstPriv.PublicKey), ErrCodeLinkProofInvalid))
+	assert.True(t, registry.HasCode(bundle.Verify(&dstPriv.PublicKey, &dstPriv.PublicKey), ErrCodeLinkProofInvalid))
 
 	// Tampered proposalDigest rejected.
 	badDig := *bundle
 	badDig.ProposalDigest = strings.Repeat("9", 64)
-	assert.True(t, HasCode(badDig.Verify(&srcPriv.PublicKey, &dstPriv.PublicKey), ErrCodeLinkProposalMismatch))
+	assert.True(t, registry.HasCode(badDig.Verify(&srcPriv.PublicKey, &dstPriv.PublicKey), ErrCodeLinkProposalMismatch))
 }

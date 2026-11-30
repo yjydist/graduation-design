@@ -19,87 +19,15 @@ import (
 	"grad/protocol/registry"
 )
 
-// OrderOutcomeCaseRequest models registration of an ambiguous order-outcome reconciliation case.
-type OrderOutcomeCaseRequest struct {
-	CaseID       string                 `json:"caseId"`
-	SendRevision int64                  `json:"sendRevision"`
-	DeploymentID string                 `json:"deploymentId"`
-	Request      protocol.AccessRequest `json:"request"`
-	RequestHash  string                 `json:"requestHash"`
-	ChallengeIDs []string               `json:"challengeIds"`
-}
-
-// OrderOutcomeCaseResponse models the registered order-outcome reconciliation case acknowledgement.
-type OrderOutcomeCaseResponse struct {
-	CaseID         string   `json:"caseId"`
-	SendRevision   int64    `json:"sendRevision"`
-	DeploymentID   string   `json:"deploymentId"`
-	Actor          string   `json:"actor"`
-	TaskID         string   `json:"taskId"`
-	IdempotencyKey string   `json:"idempotencyKey"`
-	RequestHash    string   `json:"requestHash"`
-	ChallengeIDs   []string `json:"challengeIds"`
-	Status         string   `json:"status"`
-}
-
-// AuditOrderOutcomeRequest models an auditor-triggered order-outcome reconciliation query.
-type AuditOrderOutcomeRequest struct {
-	CaseID         string                  `json:"caseId,omitempty"`
-	DeploymentID   string                  `json:"deploymentId,omitempty"`
-	Request        *protocol.AccessRequest `json:"request,omitempty"`
-	Actor          string                  `json:"actor,omitempty"`
-	TaskID         string                  `json:"taskId,omitempty"`
-	IdempotencyKey string                  `json:"idempotencyKey,omitempty"`
-	RequestHash    string                  `json:"requestHash,omitempty"`
-	ChallengeIDs   []string                `json:"challengeIds,omitempty"`
-}
-
-// OrderOutcomeReceipt models the minimal role-bound reconciliation receipt delivered to B.
-type OrderOutcomeReceipt struct {
-	CaseID             string  `json:"caseId"`
-	CheckNo            int64   `json:"checkNo"`
-	SendRevision       int64   `json:"sendRevision"`
-	DeploymentID       string  `json:"deploymentId"`
-	Actor              string  `json:"actor"`
-	TaskID             string  `json:"taskId"`
-	RequestHash        string  `json:"requestHash"`
-	Outcome            string  `json:"outcome"`
-	OrderID            *string `json:"orderId"`
-	CreationDecisionID *string `json:"creationDecisionId,omitempty"`
-	HistoricalStatus   string  `json:"historicalStatus,omitempty"`
-	AuditAt            int64   `json:"auditAt,omitempty"`
-}
-
-// OrderOutcomeReceiptResponse models an acknowledgement returned by B's receipt inbox endpoint.
-type OrderOutcomeReceiptResponse struct {
-	Status             string              `json:"status"`
-	ClientActionStatus string              `json:"clientActionStatus,omitempty"`
-	Receipt            OrderOutcomeReceipt `json:"receipt"`
-}
-
-// AuditOrderOutcomeResponse models the result of AuditOrderOutcome.
-type AuditOrderOutcomeResponse struct {
-	CaseID             string              `json:"caseId"`
-	CheckNo            int64               `json:"checkNo"`
-	SendRevision       int64               `json:"sendRevision"`
-	DeploymentID       string              `json:"deploymentId"`
-	Actor              string              `json:"actor"`
-	TaskID             string              `json:"taskId"`
-	IdempotencyKey     string              `json:"idempotencyKey"`
-	RequestHash        string              `json:"requestHash"`
-	Outcome            string              `json:"outcome"`
-	OrderID            *string             `json:"orderId"`
-	CreationDecisionID *string             `json:"creationDecisionId"`
-	DenialDecisionIDs  []string            `json:"denialDecisionIds,omitempty"`
-	HistoricalStatus   string              `json:"historicalStatus"`
-	HistoricalReason   string              `json:"historicalReason,omitempty"`
-	DecisionBlock      *int64              `json:"decisionBlock,omitempty"`
-	RevocationBlock    *int64              `json:"revocationBlock,omitempty"`
-	LockedChallengeIDs []string            `json:"lockedChallengeIds"`
-	VerifierID         string              `json:"verifierId,omitempty"`
-	AuditAt            int64               `json:"auditAt"`
-	Receipt            OrderOutcomeReceipt `json:"receipt"`
-}
+// Shared audit and reconciliation wire protocol DTOs from grad/protocol.
+type (
+	OrderOutcomeCaseRequest     = protocol.OrderOutcomeCaseRequest
+	OrderOutcomeCaseResponse    = protocol.OrderOutcomeCaseResponse
+	AuditOrderOutcomeRequest    = protocol.AuditOrderOutcomeRequest
+	OrderOutcomeReceipt         = protocol.OrderOutcomeReceipt
+	OrderOutcomeReceiptResponse = protocol.OrderOutcomeReceiptResponse
+	AuditOrderOutcomeResponse   = protocol.AuditOrderOutcomeResponse
+)
 
 // OutboxEntry models a durable row in order_outcome_outbox pending or completed delivery to B.
 type OutboxEntry struct {
@@ -170,13 +98,13 @@ func didWebHost(did string) string {
 
 func (s *Service) authorizeAuditor(caller CallerIdentity) (string, error) {
 	if caller.Role != "C_AUDITOR" && caller.Role != "C-AUDITOR" {
-		return "", protocol.NewError(protocol.ErrCodeAuditForbidden, "caller lacks C_AUDITOR role")
+		return "", registry.NewError(protocol.ErrCodeAuditForbidden, "caller lacks C_AUDITOR role")
 	}
 	if caller.DID == "" || didWebHost(caller.DID) == "" || didWebHost(caller.DID) != didWebHost(s.cfg.ServiceDID) {
-		return "", protocol.NewError(protocol.ErrCodeAuditForbidden, "auditor certificate does not belong to resource domain")
+		return "", registry.NewError(protocol.ErrCodeAuditForbidden, "auditor certificate does not belong to resource domain")
 	}
 	if len(s.cfg.AuditorDIDs) > 0 && !slices.Contains(s.cfg.AuditorDIDs, caller.DID) {
-		return "", protocol.NewError(protocol.ErrCodeAuditForbidden, "caller DID is not in configured C auditor set")
+		return "", registry.NewError(protocol.ErrCodeAuditForbidden, "caller DID is not in configured C auditor set")
 	}
 	if s.cfg.VerifierID != "" {
 		return s.cfg.VerifierID, nil
@@ -186,15 +114,15 @@ func (s *Service) authorizeAuditor(caller CallerIdentity) (string, error) {
 
 func authorizeRecoveryCaller(caller CallerIdentity, actor string) error {
 	if caller.Role != "B_RECOVERY" && caller.Role != "RECOVERY" {
-		return protocol.NewError(protocol.ErrCodeAuditForbidden, "caller lacks B_RECOVERY role")
+		return registry.NewError(protocol.ErrCodeAuditForbidden, "caller lacks B_RECOVERY role")
 	}
 	if caller.DID == "" || actor == "" {
-		return protocol.NewError(protocol.ErrCodeAuditForbidden, "authenticated recovery DID required")
+		return registry.NewError(protocol.ErrCodeAuditForbidden, "authenticated recovery DID required")
 	}
 	callerHost := didWebHost(caller.DID)
 	actorHost := didWebHost(actor)
 	if callerHost == "" || actorHost == "" || callerHost != actorHost {
-		return protocol.NewError(protocol.ErrCodeAuditForbidden, fmt.Sprintf("recovery caller domain %q does not match actor domain %q", callerHost, actorHost))
+		return registry.NewError(protocol.ErrCodeAuditForbidden, fmt.Sprintf("recovery caller domain %q does not match actor domain %q", callerHost, actorHost))
 	}
 	return nil
 }
@@ -207,10 +135,10 @@ func (s *Service) RegisterOrderOutcomeCase(
 	req OrderOutcomeCaseRequest,
 ) (*OrderOutcomeCaseResponse, error) {
 	if strings.TrimSpace(req.CaseID) == "" || req.SendRevision < 1 || strings.TrimSpace(req.DeploymentID) == "" || !hex64Re.MatchString(req.RequestHash) {
-		return nil, protocol.NewError(protocol.ErrCodeInvalidSchema, "caseId, sendRevision >= 1, deploymentId, and requestHash are required")
+		return nil, registry.NewError(protocol.ErrCodeInvalidSchema, "caseId, sendRevision >= 1, deploymentId, and requestHash are required")
 	}
 	if req.DeploymentID != s.cfg.DeploymentID {
-		return nil, protocol.NewError(protocol.ErrCodeBindingMismatch, fmt.Sprintf("deploymentId %q != %q", req.DeploymentID, s.cfg.DeploymentID))
+		return nil, registry.NewError(protocol.ErrCodeBindingMismatch, fmt.Sprintf("deploymentId %q != %q", req.DeploymentID, s.cfg.DeploymentID))
 	}
 	if err := authorizeRecoveryCaller(caller, req.Request.Actor); err != nil {
 		return nil, err
@@ -219,25 +147,25 @@ func (s *Service) RegisterOrderOutcomeCase(
 		return nil, err
 	}
 	if req.Request.Action != protocol.ActionOrderCreate {
-		return nil, protocol.NewError(protocol.ErrCodeInvalidSchema, "order-outcome-cases requires order.create request")
+		return nil, registry.NewError(protocol.ErrCodeInvalidSchema, "order-outcome-cases requires order.create request")
 	}
 	if !idempotencyKeyRe.MatchString(req.Request.IdempotencyKey) {
-		return nil, protocol.NewError(protocol.ErrCodeInvalidSchema, "invalid request.idempotencyKey")
+		return nil, registry.NewError(protocol.ErrCodeInvalidSchema, "invalid request.idempotencyKey")
 	}
 	if req.Request.DeploymentID != s.cfg.DeploymentID {
-		return nil, protocol.NewError(protocol.ErrCodeBindingMismatch, "request.deploymentId mismatch")
+		return nil, registry.NewError(protocol.ErrCodeBindingMismatch, "request.deploymentId mismatch")
 	}
 	computedHash, err := req.Request.Hash(false)
 	if err != nil {
 		return nil, err
 	}
 	if computedHash != req.RequestHash {
-		return nil, protocol.NewError(protocol.ErrCodeBindingMismatch, "requestHash does not match canonical request digest")
+		return nil, registry.NewError(protocol.ErrCodeBindingMismatch, "requestHash does not match canonical request digest")
 	}
 
 	reqJSONBytes, err := json.Marshal(req.Request)
 	if err != nil {
-		return nil, protocol.WrapError(protocol.ErrCodeInvalidSchema, "marshal request", err)
+		return nil, registry.WrapError(protocol.ErrCodeInvalidSchema, "marshal request", err)
 	}
 	normalizedChals := normalizeUniqueSortedStrings(req.ChallengeIDs)
 
@@ -259,7 +187,7 @@ func (s *Service) RegisterOrderOutcomeCase(
 			if exActor != req.Request.Actor || exTaskID != req.Request.TaskID ||
 				exIdemKey != req.Request.IdempotencyKey || exSendRev != req.SendRevision ||
 				exHash != req.RequestHash || !slices.Equal(exNormChals, normalizedChals) {
-				return protocol.NewError(protocol.ErrCodeIdempotencyConflict, "caseId already bound to different request or challenge list")
+				return registry.NewError(protocol.ErrCodeIdempotencyConflict, "caseId already bound to different request or challenge list")
 			}
 			resp = &OrderOutcomeCaseResponse{
 				CaseID:         req.CaseID,
@@ -274,11 +202,11 @@ func (s *Service) RegisterOrderOutcomeCase(
 			}
 			return nil
 		} else if !errors.Is(err, pgx.ErrNoRows) {
-			return protocol.WrapError(protocol.ErrCodeStateUnavailable, "query order_outcome_cases", err)
+			return registry.WrapError(protocol.ErrCodeStateUnavailable, "query order_outcome_cases", err)
 		}
 
 		if req.SendRevision < 2 {
-			return protocol.NewError(protocol.ErrCodeStateChanged, "send stop revision >= 2 is required")
+			return registry.NewError(protocol.ErrCodeStateChanged, "send stop revision >= 2 is required")
 		}
 
 		tag, err := tx.Exec(ctx, `INSERT INTO order_outcome_cases(
@@ -289,10 +217,10 @@ func (s *Service) RegisterOrderOutcomeCase(
 			req.SendRevision, string(reqJSONBytes), req.RequestHash, normalizedChals, s.now().Unix(),
 		)
 		if err != nil {
-			return protocol.WrapError(protocol.ErrCodeStateUnavailable, "insert order_outcome_cases", err)
+			return registry.WrapError(protocol.ErrCodeStateUnavailable, "insert order_outcome_cases", err)
 		}
 		if tag.RowsAffected() == 0 {
-			return protocol.NewError(protocol.ErrCodeStateChanged, "order outcome case already registered under a different caseId")
+			return registry.NewError(protocol.ErrCodeStateChanged, "order outcome case already registered under a different caseId")
 		}
 
 		resp = &OrderOutcomeCaseResponse{
@@ -309,8 +237,8 @@ func (s *Service) RegisterOrderOutcomeCase(
 		return nil
 	})
 	if txErr != nil {
-		if protocol.CodeOf(txErr) == "" {
-			return nil, protocol.WrapError(protocol.ErrCodeStateUnavailable, "register order outcome case transaction", txErr)
+		if registry.CodeOf(txErr) == "" {
+			return nil, registry.WrapError(protocol.ErrCodeStateUnavailable, "register order outcome case transaction", txErr)
 		}
 		return nil, txErr
 	}
@@ -342,7 +270,7 @@ func (s *Service) AuditOrderOutcome(
 	}
 
 	if req.DeploymentID != "" && req.DeploymentID != s.cfg.DeploymentID {
-		return nil, protocol.NewError(protocol.ErrCodeBindingMismatch, "deploymentId mismatch")
+		return nil, registry.NewError(protocol.ErrCodeBindingMismatch, "deploymentId mismatch")
 	}
 
 	actor := strings.TrimSpace(req.Actor)
@@ -354,17 +282,17 @@ func (s *Service) AuditOrderOutcome(
 			return nil, err
 		}
 		if req.Request.Action != protocol.ActionOrderCreate {
-			return nil, protocol.NewError(protocol.ErrCodeInvalidSchema, "audit only supports order.create requests")
+			return nil, registry.NewError(protocol.ErrCodeInvalidSchema, "audit only supports order.create requests")
 		}
 		if req.Request.DeploymentID != s.cfg.DeploymentID {
-			return nil, protocol.NewError(protocol.ErrCodeBindingMismatch, "request.deploymentId mismatch")
+			return nil, registry.NewError(protocol.ErrCodeBindingMismatch, "request.deploymentId mismatch")
 		}
 		computedHash, err := req.Request.Hash(false)
 		if err != nil {
 			return nil, err
 		}
 		if reqHash != "" && reqHash != computedHash {
-			return nil, protocol.NewError(protocol.ErrCodeBindingMismatch, "requestHash mismatches canonical request")
+			return nil, registry.NewError(protocol.ErrCodeBindingMismatch, "requestHash mismatches canonical request")
 		}
 		actor = req.Request.Actor
 		taskID = req.Request.TaskID
@@ -392,11 +320,11 @@ func (s *Service) AuditOrderOutcome(
 				caseFound = true
 				if (actor != "" && actor != cActor) || (taskID != "" && taskID != cTask) ||
 					(idempotencyKey != "" && idempotencyKey != cIdem) || (reqHash != "" && reqHash != cHash) {
-					return protocol.NewError(protocol.ErrCodeIdempotencyConflict, "audit request mismatches registered caseId")
+					return registry.NewError(protocol.ErrCodeIdempotencyConflict, "audit request mismatches registered caseId")
 				}
 				actor, taskID, idempotencyKey, reqHash = cActor, cTask, cIdem, cHash
 			} else if !errors.Is(err, pgx.ErrNoRows) {
-				return protocol.WrapError(protocol.ErrCodeStateUnavailable, "lock order_outcome_cases by caseId", err)
+				return registry.WrapError(protocol.ErrCodeStateUnavailable, "lock order_outcome_cases by caseId", err)
 			}
 		} else if actor != "" && taskID != "" && idempotencyKey != "" {
 			var cHash string
@@ -410,16 +338,16 @@ func (s *Service) AuditOrderOutcome(
 			if err == nil {
 				caseFound = true
 				if reqHash != "" && reqHash != cHash {
-					return protocol.NewError(protocol.ErrCodeIdempotencyConflict, "audit requestHash mismatches registered case")
+					return registry.NewError(protocol.ErrCodeIdempotencyConflict, "audit requestHash mismatches registered case")
 				}
 				reqHash = cHash
 			} else if !errors.Is(err, pgx.ErrNoRows) {
-				return protocol.WrapError(protocol.ErrCodeStateUnavailable, "lock order_outcome_cases by key", err)
+				return registry.WrapError(protocol.ErrCodeStateUnavailable, "lock order_outcome_cases by key", err)
 			}
 		}
 
 		if actor == "" || taskID == "" || !idempotencyKeyRe.MatchString(idempotencyKey) || !hex64Re.MatchString(reqHash) {
-			return protocol.NewError(protocol.ErrCodeInvalidSchema, "registered caseId or (actor, taskId, idempotencyKey, requestHash) required")
+			return registry.NewError(protocol.ErrCodeInvalidSchema, "registered caseId or (actor, taskId, idempotencyKey, requestHash) required")
 		}
 
 		// Step 1: Enumerate all challenges bound to (actor, taskId, requestHash), form sorted union, and lock FOR UPDATE.
@@ -433,11 +361,11 @@ func (s *Service) AuditOrderOutcome(
 			s.cfg.DeploymentID, actor, taskID, reqHash,
 		)
 		if err != nil {
-			return protocol.WrapError(protocol.ErrCodeStateUnavailable, "list bound challenges", err)
+			return registry.WrapError(protocol.ErrCodeStateUnavailable, "list bound challenges", err)
 		}
 		dbChallengeIDs, err := pgx.CollectRows(rows, pgx.RowTo[string])
 		if err != nil {
-			return protocol.WrapError(protocol.ErrCodeStateUnavailable, "collect bound challenges", err)
+			return registry.WrapError(protocol.ErrCodeStateUnavailable, "collect bound challenges", err)
 		}
 		unionInputs = append(unionInputs, dbChallengeIDs...)
 
@@ -453,11 +381,11 @@ func (s *Service) AuditOrderOutcome(
 				s.cfg.DeploymentID, allChallengeIDs,
 			)
 			if err != nil {
-				return protocol.WrapError(protocol.ErrCodeStateUnavailable, "lock bound challenges", err)
+				return registry.WrapError(protocol.ErrCodeStateUnavailable, "lock bound challenges", err)
 			}
 			lockedList, err := pgx.CollectRows(lRows, pgx.RowToStructByName[lockedChallengeState])
 			if err != nil {
-				return protocol.WrapError(protocol.ErrCodeStateUnavailable, "collect locked challenges", err)
+				return registry.WrapError(protocol.ErrCodeStateUnavailable, "collect locked challenges", err)
 			}
 			for _, lc := range lockedList {
 				lockedChals[lc.ChallengeID] = lc
@@ -467,7 +395,7 @@ func (s *Service) AuditOrderOutcome(
 		// Step 2: Trusted post-lock clock_timestamp().
 		dbClockSec, err := tx.ClockEpochSeconds(ctx)
 		if err != nil {
-			return protocol.WrapError(protocol.ErrCodeStateUnavailable, "query clock_timestamp()", err)
+			return registry.WrapError(protocol.ErrCodeStateUnavailable, "query clock_timestamp()", err)
 		}
 		auditNow := dbClockSec
 		if s.cfg.NowFn != nil {
@@ -487,7 +415,7 @@ func (s *Service) AuditOrderOutcome(
 		if err == nil {
 			bkFound = true
 		} else if !errors.Is(err, pgx.ErrNoRows) {
-			return protocol.WrapError(protocol.ErrCodeStateUnavailable, "lock business_keys", err)
+			return registry.WrapError(protocol.ErrCodeStateUnavailable, "lock business_keys", err)
 		}
 
 		var orderFound bool
@@ -508,7 +436,7 @@ func (s *Service) AuditOrderOutcome(
 		if err == nil {
 			orderFound = true
 		} else if !errors.Is(err, pgx.ErrNoRows) {
-			return protocol.WrapError(protocol.ErrCodeStateUnavailable, "lock orders", err)
+			return registry.WrapError(protocol.ErrCodeStateUnavailable, "lock orders", err)
 		}
 
 		// Step 4: Determine CREATED / NOT_CREATED / UNKNOWN and execute historical h < r audit.
@@ -532,7 +460,7 @@ func (s *Service) AuditOrderOutcome(
 				var hErr error
 				creationDecisionID, historicalStatus, historicalReason, decisionBlockPtr, revocationBlockPtr, hErr = s.auditHistoricalCreation(ctx, tx, ord, ordDecisionID, reqHash)
 				if hErr != nil {
-					return protocol.WrapError(protocol.ErrCodeStateUnavailable, "historical order creation audit", hErr)
+					return registry.WrapError(protocol.ErrCodeStateUnavailable, "historical order creation audit", hErr)
 				}
 			} else {
 				outcome = "UNKNOWN"
@@ -547,7 +475,7 @@ func (s *Service) AuditOrderOutcome(
 				s.cfg.DeploymentID, actor, taskID, idempotencyKey,
 			).Scan(&allowCount)
 			if err != nil {
-				return protocol.WrapError(protocol.ErrCodeStateUnavailable, "count allow decisions", err)
+				return registry.WrapError(protocol.ErrCodeStateUnavailable, "count allow decisions", err)
 			}
 
 			stopVerified := caseFound && sendRevision >= 2
@@ -570,7 +498,7 @@ func (s *Service) AuditOrderOutcome(
 						).Scan(&decOutcome)
 						if errors.Is(dErr, pgx.ErrNoRows) || decOutcome != "DENY" {
 							if dErr != nil && !errors.Is(dErr, pgx.ErrNoRows) {
-								return protocol.WrapError(protocol.ErrCodeStateUnavailable, "read challenge decision outcome", dErr)
+								return registry.WrapError(protocol.ErrCodeStateUnavailable, "read challenge decision outcome", dErr)
 							}
 							allTerminated = false
 							break
@@ -616,7 +544,7 @@ func (s *Service) AuditOrderOutcome(
 			FROM order_outcome_audits WHERE deployment_id=$1 AND case_id=$2`,
 			s.cfg.DeploymentID, effectiveCaseID,
 		).Scan(&nextCheckNo); err != nil {
-			return protocol.WrapError(protocol.ErrCodeStateUnavailable, "allocate next audit check_no", err)
+			return registry.WrapError(protocol.ErrCodeStateUnavailable, "allocate next audit check_no", err)
 		}
 
 		if _, err := tx.Exec(ctx, `INSERT INTO order_outcome_audits(
@@ -628,7 +556,7 @@ func (s *Service) AuditOrderOutcome(
 			reqHash, outcome, orderIDPtr, creationDecisionID, historicalStatus, historicalReason,
 			verifierID, auditNow,
 		); err != nil {
-			return protocol.WrapError(protocol.ErrCodeStateUnavailable, "insert order_outcome_audits", err)
+			return registry.WrapError(protocol.ErrCodeStateUnavailable, "insert order_outcome_audits", err)
 		}
 
 		receipt := OrderOutcomeReceipt{
@@ -648,14 +576,14 @@ func (s *Service) AuditOrderOutcome(
 
 		receiptJSON, err := json.Marshal(receipt)
 		if err != nil {
-			return protocol.WrapError(protocol.ErrCodeStateUnavailable, "marshal order outcome receipt", err)
+			return registry.WrapError(protocol.ErrCodeStateUnavailable, "marshal order outcome receipt", err)
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO order_outcome_outbox(
 			deployment_id, case_id, send_revision, check_no, receipt_json
 		) VALUES($1,$2,$3,$4,$5)`,
 			s.cfg.DeploymentID, receipt.CaseID, receipt.SendRevision, receipt.CheckNo, receiptJSON,
 		); err != nil {
-			return protocol.WrapError(protocol.ErrCodeStateUnavailable, "insert order_outcome_outbox", err)
+			return registry.WrapError(protocol.ErrCodeStateUnavailable, "insert order_outcome_outbox", err)
 		}
 
 		resp = &AuditOrderOutcomeResponse{
@@ -683,8 +611,8 @@ func (s *Service) AuditOrderOutcome(
 		return nil
 	})
 	if txErr != nil {
-		if protocol.CodeOf(txErr) == "" {
-			return nil, protocol.WrapError(protocol.ErrCodeStateUnavailable, "audit order outcome transaction", txErr)
+		if registry.CodeOf(txErr) == "" {
+			return nil, registry.WrapError(protocol.ErrCodeStateUnavailable, "audit order outcome transaction", txErr)
 		}
 		return nil, txErr
 	}
@@ -756,7 +684,7 @@ func (s *Service) auditHistoricalCreation(
 	if err != nil {
 		return nil, "", "", nil, nil, err
 	}
-	q, err := pgx.CollectOneRow(qRows, pgx.RowToStructByName[QuotePayload])
+	q, err := pgx.CollectOneRow(qRows, scanQuotePayload)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return creationDecID, "INCOMPLETE", "referenced quote row missing", decBlock, nil, nil
 	}
@@ -830,13 +758,17 @@ func (s *Service) auditHistoricalCreation(
 
 	histSnap, err := hist.AssembleHistoricalSnapshot(ctx, leafGrantID, d1.BlockNumber, decTime)
 	if err != nil {
-		if protocol.HasCode(err, protocol.ErrCodeStateUnavailable) {
+		if registry.HasCode(err, protocol.ErrCodeStateUnavailable) {
 			return creationDecID, "INCOMPLETE", err.Error(), decBlock, revBlock, nil
 		}
 		return creationDecID, "MISMATCH", fmt.Sprintf("historical snapshot at h=%d rejected: %v", d1.BlockNumber, err), decBlock, revBlock, nil
 	}
-	if histSnap.BlockHash != d1.BlockHash {
-		return creationDecID, "MISMATCH", fmt.Sprintf("historical block %d hash %q != decision blockHash %q", d1.BlockNumber, histSnap.BlockHash, d1.BlockHash), decBlock, revBlock, nil
+	if histSnap.Fabric == nil || histSnap.Fabric.BlockHash != d1.BlockHash {
+		gotHash := ""
+		if histSnap.Fabric != nil {
+			gotHash = histSnap.Fabric.BlockHash
+		}
+		return creationDecID, "MISMATCH", fmt.Sprintf("historical block %d hash %q != decision blockHash %q", d1.BlockNumber, gotHash, d1.BlockHash), decBlock, revBlock, nil
 	}
 	snap := histSnap.Snapshot
 	if snap == nil || snap.Root.DID != d1.RootDID || int64(snap.Root.KeyVersion) != d1.RootKeyVersion {
@@ -915,7 +847,7 @@ func (s *Service) auditHistoricalCreation(
 	})
 	if rErr != nil {
 		st := "MISMATCH"
-		if protocol.HasCode(rErr, protocol.ErrCodeMaterialNotSynced) {
+		if registry.HasCode(rErr, protocol.ErrCodeMaterialNotSynced) {
 			st = "INCOMPLETE"
 		}
 		return creationDecID, st, rErr.Error(), decBlock, revBlock, nil
@@ -929,7 +861,7 @@ func (s *Service) auditHistoricalCreation(
 	})
 	if vErr != nil {
 		st := "MISMATCH"
-		if protocol.HasCode(vErr, protocol.ErrCodeMaterialNotSynced) {
+		if registry.HasCode(vErr, protocol.ErrCodeMaterialNotSynced) {
 			st = "INCOMPLETE"
 		}
 		return creationDecID, st, vErr.Error(), decBlock, revBlock, nil

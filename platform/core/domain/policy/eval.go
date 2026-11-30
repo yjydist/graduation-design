@@ -8,6 +8,7 @@ import (
 	"grad/protocol"
 
 	"github.com/open-policy-agent/opa/v1/rego"
+	"grad/protocol/registry"
 )
 
 // SupplierFacts carries verified server-side facts (never client-supplied flags) used to compute supplierAcceptance.
@@ -121,10 +122,10 @@ func (b *VerifiedBundle) BuildInput(f SupplierFacts) (OPAInput, error) {
 		return OPAInput{}, err
 	}
 	if !isValidRiskLevel(f.ContextRiskLevel) {
-		return OPAInput{}, protocol.NewError(protocol.ErrCodeInvalidSchema, fmt.Sprintf("invalid riskLevel %q for policy input", f.ContextRiskLevel))
+		return OPAInput{}, registry.NewError(protocol.ErrCodeInvalidSchema, fmt.Sprintf("invalid riskLevel %q for policy input", f.ContextRiskLevel))
 	}
 	if f.AmountMinor < 0 || f.MaxPathAmountMinor < 0 || f.Quantity <= 0 || f.ProductID == "" {
-		return OPAInput{}, protocol.NewError(protocol.ErrCodeInvalidSchema, "invalid quantity, productId, or amount in policy input")
+		return OPAInput{}, registry.NewError(protocol.ErrCodeInvalidSchema, "invalid quantity, productId, or amount in policy input")
 	}
 
 	beforePolicyDeadline := f.WithinTimeAndBounds
@@ -158,13 +159,13 @@ func ValidateInput(in OPAInput) error {
 		return err
 	}
 	if in.Request.ProductID == "" || in.Request.Quantity <= 0 || in.Request.AmountMinor < 0 {
-		return protocol.NewError(protocol.ErrCodeInvalidSchema, "incomplete or invalid policy request input")
+		return registry.NewError(protocol.ErrCodeInvalidSchema, "incomplete or invalid policy request input")
 	}
 	if in.Path.MaxAmountMinor < 0 {
-		return protocol.NewError(protocol.ErrCodeInvalidSchema, "negative path maxAmountMinor")
+		return registry.NewError(protocol.ErrCodeInvalidSchema, "negative path maxAmountMinor")
 	}
 	if !isValidRiskLevel(in.Context.RiskLevel) {
-		return protocol.NewError(protocol.ErrCodeInvalidSchema, fmt.Sprintf("invalid context riskLevel %q", in.Context.RiskLevel))
+		return registry.NewError(protocol.ErrCodeInvalidSchema, fmt.Sprintf("invalid context riskLevel %q", in.Context.RiskLevel))
 	}
 	return nil
 }
@@ -174,12 +175,12 @@ func ValidateInput(in OPAInput) error {
 func (b *VerifiedBundle) EvaluateFacts(ctx context.Context, f SupplierFacts) (Decision, error) {
 	if b == nil {
 		return Decision{Allow: false, Code: protocol.ErrCodePolicyDenied, Reason: "policy bundle missing"},
-			protocol.NewError(protocol.ErrCodePolicyDenied, "policy bundle missing")
+			registry.NewError(protocol.ErrCodePolicyDenied, "policy bundle missing")
 	}
 	accepted, denyCode := b.ComputeSupplierAcceptance(f)
 	in, err := b.BuildInput(f)
 	if err != nil {
-		code := protocol.CodeOf(err)
+		code := registry.CodeOf(err)
 		if code == "" {
 			code = protocol.ErrCodePolicyDenied
 		}
@@ -197,7 +198,7 @@ func (b *VerifiedBundle) EvaluateFacts(ctx context.Context, f SupplierFacts) (De
 func (b *VerifiedBundle) EvaluateRawInput(ctx context.Context, in OPAInput) (Decision, error) {
 	if b == nil {
 		return Decision{Allow: false, Code: protocol.ErrCodePolicyDenied, Reason: "policy bundle missing", Input: in},
-			protocol.NewError(protocol.ErrCodePolicyDenied, "policy bundle missing")
+			registry.NewError(protocol.ErrCodePolicyDenied, "policy bundle missing")
 	}
 	dec := Decision{Allow: false, Code: protocol.ErrCodePolicyDenied, PolicyDigest: b.PolicyDigest, Input: in}
 	if err := ValidateInput(in); err != nil {
@@ -212,16 +213,16 @@ func (b *VerifiedBundle) EvaluateRawInput(ctx context.Context, in OPAInput) (Dec
 	rs, err := b.query.Eval(ctx, rego.EvalInput(in))
 	if err != nil {
 		dec.Reason = "opa evaluation error: " + err.Error()
-		return dec, protocol.WrapError(dec.Code, dec.Reason, err)
+		return dec, registry.WrapError(dec.Code, dec.Reason, err)
 	}
 	if len(rs) != 1 || len(rs[0].Expressions) != 1 {
 		dec.Reason = "opa evaluation produced undefined or ambiguous result"
-		return dec, protocol.NewError(dec.Code, dec.Reason)
+		return dec, registry.NewError(dec.Code, dec.Reason)
 	}
 	allowed, ok := rs[0].Expressions[0].Value.(bool)
 	if !ok || !allowed {
 		dec.Reason = fmt.Sprintf("policy denied action=%s resource=%s riskLevel=%s", in.Request.Action, in.Request.Resource, in.Context.RiskLevel)
-		return dec, protocol.NewError(dec.Code, dec.Reason)
+		return dec, registry.NewError(dec.Code, dec.Reason)
 	}
 	dec.Allow = true
 	dec.Code = "OK"

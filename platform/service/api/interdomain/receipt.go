@@ -8,6 +8,7 @@ import (
 	"grad/platform/internal/httpx"
 	"grad/platform/internal/mtls"
 	"grad/protocol"
+	"grad/protocol/registry"
 )
 
 const maxReceiptBodyBytes = 256 * 1024
@@ -44,7 +45,7 @@ func handleDeliverOrderOutcomeReceipt(w *wallet.WalletContext, rw http.ResponseW
 		httpx.WriteError(rw, http.StatusServiceUnavailable, reqID, protocol.ErrCodeStateUnavailable, nil, "wallet context unavailable")
 		return
 	}
-	var rec wallet.OrderOutcomeReceipt
+	var rec protocol.OrderOutcomeReceipt
 	if err := httpx.DecodeJSON(r, maxReceiptBodyBytes, &rec); err != nil {
 		writeReceiptDecodeError(rw, reqID, err)
 		return
@@ -69,7 +70,7 @@ func writeReceiptDecodeError(rw http.ResponseWriter, reqID string, err error) {
 }
 
 func writeReceiptDomainError(rw http.ResponseWriter, reqID string, err error) {
-	code := protocol.CodeOf(err)
+	code := registry.CodeOf(err)
 	switch code {
 	case protocol.ErrCodeAuditForbidden:
 		httpx.WriteError(rw, http.StatusForbidden, reqID, code, nil, err.Error())

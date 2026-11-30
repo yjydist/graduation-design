@@ -83,7 +83,7 @@ func TestCanonicalizeJSONRFC8785AndUTF16Sorting(t *testing.T) {
 	// MarshalJCS enforces safe integer bounds too.
 	_, err = protocol.MarshalJCS(map[string]int64{"tooBig": protocol.MaxSafeInt + 1})
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema))
 }
 
 func TestStrictJSONPayloadLimitAndDepth(t *testing.T) {
@@ -102,12 +102,12 @@ func TestStrictJSONPayloadLimitAndDepth(t *testing.T) {
 
 	_, err = protocol.CanonicalizeJSON(oversized)
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodePayloadTooLarge), "got %v", err)
+	assert.True(t, registry.HasCode(err, protocol.ErrCodePayloadTooLarge), "got %v", err)
 
 	var dummy map[string]string
 	err = protocol.DecodeStrictJSON(oversized, &dummy)
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodePayloadTooLarge), "got %v", err)
+	assert.True(t, registry.HasCode(err, protocol.ErrCodePayloadTooLarge), "got %v", err)
 
 	// Exact MaxJSONDepth (64) succeeds.
 	depth64 := strings.Repeat(`{"a":`, protocol.MaxJSONDepth) + `1` + strings.Repeat(`}`, protocol.MaxJSONDepth)
@@ -122,12 +122,12 @@ func TestStrictJSONPayloadLimitAndDepth(t *testing.T) {
 	depth65 := strings.Repeat(`{"a":`, protocol.MaxJSONDepth+1) + `1` + strings.Repeat(`}`, protocol.MaxJSONDepth+1)
 	_, err = protocol.CanonicalizeJSON([]byte(depth65))
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema), "got %v", err)
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema), "got %v", err)
 
 	arrDepth65 := strings.Repeat(`[`, protocol.MaxJSONDepth+1) + `1` + strings.Repeat(`]`, protocol.MaxJSONDepth+1)
 	_, err = protocol.CanonicalizeJSON([]byte(arrDepth65))
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema), "got %v", err)
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema), "got %v", err)
 }
 
 func TestStrictJSONRejectsMalformedDuplicateSurrogateAndUnsafeNumbers(t *testing.T) {
@@ -160,7 +160,7 @@ func TestStrictJSONRejectsMalformedDuplicateSurrogateAndUnsafeNumbers(t *testing
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := protocol.CanonicalizeJSON(tc.raw)
 			require.Error(t, err)
-			assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema), "got %v", err)
+			assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema), "got %v", err)
 		})
 	}
 
@@ -212,19 +212,19 @@ func TestDecodeStrictJSON(t *testing.T) {
 			var s sampleStruct
 			err := protocol.DecodeStrictJSON([]byte(tc.raw), &s)
 			require.Error(t, err)
-			assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema), "got %v", err)
+			assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema), "got %v", err)
 		})
 	}
 
 	// Non-pointer or nil target rejected.
 	err := protocol.DecodeStrictJSON(valid, out)
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema))
 
 	var nilPtr *sampleStruct
 	err = protocol.DecodeStrictJSON(valid, nilPtr)
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema))
 }
 
 func TestStringSetAndHexDigest(t *testing.T) {
@@ -254,7 +254,7 @@ func TestStringSetAndHexDigest(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			err := protocol.ValidateStringSet(tc.values, tc.max)
 			require.Error(t, err)
-			assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema))
+			assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema))
 		})
 	}
 
@@ -293,16 +293,81 @@ func TestCanonicalResourceAndErrorSingleSourceOfTruth(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			err := protocol.ValidateCanonicalResource(tc.action, tc.resource)
 			require.Error(t, err)
-			assert.True(t, protocol.HasCode(err, protocol.ErrCodeInvalidSchema), "got %v", err)
+			assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema), "got %v", err)
 		})
 	}
 
 	// Verify protocol.Error and registry.Error are identical types (alias) sharing error codes.
 	cause := errors.New("boom")
-	perr := protocol.WrapError(protocol.ErrCodeStateChanged, "stale", cause)
+	perr := registry.WrapError(protocol.ErrCodeStateChanged, "stale", cause)
 	var rerr *registry.Error
 	require.True(t, errors.As(perr, &rerr))
-	assert.Equal(t, registry.ErrCodeStateChanged, protocol.CodeOf(perr))
+	assert.Equal(t, registry.ErrCodeStateChanged, registry.CodeOf(perr))
 	assert.True(t, registry.HasCode(perr, protocol.ErrCodeStateChanged))
 	assert.True(t, errors.Is(perr, cause))
+}
+
+func TestSharedWireDTOsStrictJSONRoundTrip(t *testing.T) {
+	depID := strings.Repeat("a", 64)
+	reqHash := strings.Repeat("b", 64)
+	quoteID := "urn:grad:quote:q1"
+	orderID := "urn:grad:order:o1"
+	decID := "urn:grad:dec:d1"
+
+	chalReq := protocol.ChallengeRequest{Actor: "did:web:b.local:b1", TaskID: "t1", RequestHash: reqHash}
+	raw, err := protocol.MarshalJCS(chalReq)
+	require.NoError(t, err)
+	var decodedChalReq protocol.ChallengeRequest
+	require.NoError(t, protocol.DecodeStrictJSON(raw, &decodedChalReq))
+	assert.Equal(t, chalReq, decodedChalReq)
+
+	execResp := protocol.ExecuteResponse{
+		DecisionID: decID,
+		Code:       "ALLOW",
+		Quote: &protocol.QuotePayload{
+			QuoteID: quoteID, TaskID: "t1", Actor: "did:web:b.local:b1",
+			SupplierID: "urn:grad:supplier:C", ProductID: "urn:grad:product:P1",
+			Quantity: 1, Currency: "CNY", UnitPriceMinor: 80000, TotalAmountMinor: 80000,
+			IssuedAt: 1000, ValidUntil: 2000,
+		},
+		Order: &protocol.OrderPayload{
+			OrderID: orderID, QuoteID: quoteID, TaskID: "t1", Actor: "did:web:b.local:b1",
+			SupplierID: "urn:grad:supplier:C", ProductID: "urn:grad:product:P1",
+			Quantity: 1, Currency: "CNY", TotalAmountMinor: 80000,
+			IdempotencyKey: "k1", Status: "CREATED", CreatedAt: 1005,
+		},
+	}
+	raw, err = protocol.MarshalJCS(execResp)
+	require.NoError(t, err)
+	var decodedExec protocol.ExecuteResponse
+	require.NoError(t, protocol.DecodeStrictJSON(raw, &decodedExec))
+	assert.Equal(t, execResp, decodedExec)
+
+	receipt := protocol.OrderOutcomeReceipt{
+		CaseID: "case-1", CheckNo: 1, SendRevision: 2, DeploymentID: depID,
+		Actor: "did:web:b.local:b1", TaskID: "t1", RequestHash: reqHash,
+		Outcome: "CREATED", OrderID: &orderID, CreationDecisionID: &decID,
+		HistoricalStatus: "VALID", AuditAt: 1010,
+	}
+	receiptResp := protocol.OrderOutcomeReceiptResponse{
+		Status: "RECORDED", ClientActionStatus: "RECONCILED", Receipt: receipt,
+	}
+	raw, err = protocol.MarshalJCS(receiptResp)
+	require.NoError(t, err)
+	var decodedReceiptResp protocol.OrderOutcomeReceiptResponse
+	require.NoError(t, protocol.DecodeStrictJSON(raw, &decodedReceiptResp))
+	assert.Equal(t, receiptResp, decodedReceiptResp)
+
+	auditResp := protocol.AuditOrderOutcomeResponse{
+		CaseID: "case-1", CheckNo: 1, SendRevision: 2, DeploymentID: depID,
+		Actor: "did:web:b.local:b1", TaskID: "t1", IdempotencyKey: "k1", RequestHash: reqHash,
+		Outcome: "CREATED", OrderID: &orderID, CreationDecisionID: &decID,
+		HistoricalStatus: "VALID", LockedChallengeIDs: []string{"c1"}, AuditAt: 1010,
+		Receipt: receipt,
+	}
+	raw, err = protocol.MarshalJCS(auditResp)
+	require.NoError(t, err)
+	var decodedAudit protocol.AuditOrderOutcomeResponse
+	require.NoError(t, protocol.DecodeStrictJSON(raw, &decodedAudit))
+	assert.Equal(t, auditResp, decodedAudit)
 }

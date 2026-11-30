@@ -14,6 +14,7 @@ import (
 
 	domgw "grad/platform/core/domain/gateway"
 	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
 	"grad/protocol/registry"
 )
 
@@ -149,7 +150,7 @@ func TestWriteRevocationsAndRequestsCSVSchema(t *testing.T) {
 	baseTime := time.Date(2026, 11, 22, 10, 0, 0, 0, time.UTC)
 
 	tApply := baseTime.Add(50 * time.Millisecond).UnixNano()
-	rev := &ledger.RevocationEvent{
+	rev := &revocationEvent{
 		GrantID:         strings.Repeat("1", 64),
 		TxID:            "rev-tx-1",
 		BlockNumber:     20,
@@ -162,7 +163,7 @@ func TestWriteRevocationsAndRequestsCSVSchema(t *testing.T) {
 	}
 
 	tr1 := &instanceTracker{id: "gw-1", probeRole: "probe1", timings: map[string]domgw.DecisionTiming{}}
-	tr1.recordAdopt(ledger.AdoptEvent{BlockNumber: 20, AdoptedAt: baseTime.Add(90 * time.Millisecond)}, 20)
+	tr1.recordAdopt(fabric.AdoptEvent{BlockNumber: 20, AdoptedAt: baseTime.Add(90 * time.Millisecond)}, 20)
 	tr2 := &instanceTracker{id: "gw-2", probeRole: "probe2", timings: map[string]domgw.DecisionTiming{}}
 
 	cfg := e6Config{

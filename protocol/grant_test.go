@@ -9,6 +9,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"grad/protocol/registry"
 )
 
 func TestGrantSignVerifyAndDelegationChain(t *testing.T) {
@@ -92,7 +94,7 @@ func TestGrantSignVerifyAndDelegationChain(t *testing.T) {
 
 	// Negative 1: wrong signer key.
 	_, err = ParseAndVerifyGrant(g0JWS, &privU.PublicKey, "did:web:c.local:supplier#key-1")
-	assert.True(t, HasCode(err, ErrCodeSignatureInvalid), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodeSignatureInvalid), "got %v", err)
 
 	// Negative 2: child widens maxAmountMinor above parent.
 	badAmount := g1Claims
@@ -102,7 +104,7 @@ func TestGrantSignVerifyAndDelegationChain(t *testing.T) {
 	pgBadAmount, err := ParseAndVerifyGrant(badAmountJWS, &privU.PublicKey, "")
 	require.NoError(t, err)
 	err = VerifyGrantChain([]*ParsedGrant{pg0, pgBadAmount})
-	assert.True(t, HasCode(err, ErrCodeDelegationExpansion) && HasCode(err, ErrCodeGrantChainInvalid), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodeDelegationExpansion) && registry.HasCode(err, ErrCodeGrantChainInvalid), "got %v", err)
 
 	// Negative 3: child widens actions outside parent.
 	badAct := g1Claims
@@ -112,7 +114,7 @@ func TestGrantSignVerifyAndDelegationChain(t *testing.T) {
 	pgBadAct, err := ParseAndVerifyGrant(badActJWS, &privU.PublicKey, "")
 	require.NoError(t, err)
 	err = VerifyGrantChain([]*ParsedGrant{pg0, pgBadAct})
-	assert.True(t, HasCode(err, ErrCodeDelegationExpansion) && HasCode(err, ErrCodeGrantChainInvalid), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodeDelegationExpansion) && registry.HasCode(err, ErrCodeGrantChainInvalid), "got %v", err)
 
 	// Negative 4: remainingDepth fails to decrement.
 	badDepth := g1Claims
@@ -122,7 +124,7 @@ func TestGrantSignVerifyAndDelegationChain(t *testing.T) {
 	pgBadDepth, err := ParseAndVerifyGrant(badDepthJWS, &privU.PublicKey, "")
 	require.NoError(t, err)
 	err = VerifyGrantChain([]*ParsedGrant{pg0, pgBadDepth})
-	assert.True(t, HasCode(err, ErrCodeDelegationExpansion) && HasCode(err, ErrCodeGrantChainInvalid), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodeDelegationExpansion) && registry.HasCode(err, ErrCodeGrantChainInvalid), "got %v", err)
 
 	// Negative 5: child window exceeds parent EXP.
 	badExp := g1Claims
@@ -132,7 +134,7 @@ func TestGrantSignVerifyAndDelegationChain(t *testing.T) {
 	pgBadExp, err := ParseAndVerifyGrant(badExpJWS, &privU.PublicKey, "")
 	require.NoError(t, err)
 	err = VerifyGrantChain([]*ParsedGrant{pg0, pgBadExp})
-	assert.True(t, HasCode(err, ErrCodeDelegationExpansion) && HasCode(err, ErrCodeGrantChainInvalid), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodeDelegationExpansion) && registry.HasCode(err, ErrCodeGrantChainInvalid), "got %v", err)
 
 	// Negative 6: parentDigest mismatch.
 	badParentDigest := g1Claims
@@ -143,18 +145,18 @@ func TestGrantSignVerifyAndDelegationChain(t *testing.T) {
 	pgBadDig, err := ParseAndVerifyGrant(badDigJWS, &privU.PublicKey, "")
 	require.NoError(t, err)
 	err = VerifyGrantChain([]*ParsedGrant{pg0, pgBadDig})
-	assert.True(t, HasCode(err, ErrCodePathInvalid) && HasCode(err, ErrCodeGrantChainInvalid), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodePathInvalid) && registry.HasCode(err, ErrCodeGrantChainInvalid), "got %v", err)
 
 	// Negative 7: wildcard action rejected in schema.
 	wildcard := g0Claims
 	wildcard.Actions = []string{"*"}
-	assert.True(t, HasCode(wildcard.ValidateStructure(), ErrCodeInvalidSchema))
+	assert.True(t, registry.HasCode(wildcard.ValidateStructure(), ErrCodeInvalidSchema))
 
 	// Negative 8: legacy non-canonical resource aliases rejected in grant.resources.
 	for _, legacyRes := range []string{"quotes", "orders", "urn:grad:resource:quotes", "urn:grad:resource:orders"} {
 		badRes := g0Claims
 		badRes.Resources = []string{legacyRes}
-		assert.True(t, HasCode(badRes.ValidateStructure(), ErrCodeInvalidSchema), "legacyRes=%q", legacyRes)
+		assert.True(t, registry.HasCode(badRes.ValidateStructure(), ErrCodeInvalidSchema), "legacyRes=%q", legacyRes)
 	}
 }
 
@@ -217,7 +219,7 @@ func TestTwoHopGrantChainErrorCodes(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, VerifyGrantChain([]*ParsedGrant{pg0, pg1, pg2}))
 
-	// Expansion -> DELEGATION_EXPANSION + GRANT_CHAIN_INVALID.
+	// Expansion -> DELEGATION_EXPANSION + GRANT_CHAIN_INVALID without duplicated error text.
 	expG2 := g2Claims
 	expG2.MaxAmountMinor = 600000
 	expG2JWS, _, err := SignGrant(privA1, "did:web:a.local:a1#key-1", &expG2)
@@ -225,7 +227,17 @@ func TestTwoHopGrantChainErrorCodes(t *testing.T) {
 	pgExpG2, err := ParseAndVerifyGrant(expG2JWS, &privA1.PublicKey, "")
 	require.NoError(t, err)
 	err = VerifyGrantChain([]*ParsedGrant{pg0, pg1, pgExpG2})
-	assert.True(t, HasCode(err, ErrCodeDelegationExpansion) && HasCode(err, ErrCodeGrantChainInvalid), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodeDelegationExpansion) && registry.HasCode(err, ErrCodeGrantChainInvalid), "got %v", err)
+	assert.Equal(t, ErrCodeDelegationExpansion, registry.CodeOf(err))
+	assert.NotContains(t, err.Error(), ErrCodeGrantChainInvalid)
+
+	// RemainingDepth uses uint8: negative JSON value or > MaxGrantDepth rejected.
+	var negDepth GrantClaims
+	err = DecodeStrictJSON([]byte(`{"remainingDepth":-1}`), &negDepth)
+	assert.True(t, registry.HasCode(err, ErrCodeInvalidSchema))
+	overDepth := g0Claims
+	overDepth.RemainingDepth = MaxGrantDepth + 1
+	assert.True(t, registry.HasCode(overDepth.ValidateStructure(), ErrCodeInvalidSchema))
 
 	// Mode mismatch -> AUTHORIZATION_MODE_MISMATCH + GRANT_CHAIN_INVALID.
 	modeG2 := g2Claims
@@ -235,9 +247,9 @@ func TestTwoHopGrantChainErrorCodes(t *testing.T) {
 	pgModeG2, err := ParseAndVerifyGrant(modeG2JWS, &privA1.PublicKey, "")
 	require.NoError(t, err)
 	err = VerifyGrantChain([]*ParsedGrant{pg0, pg1, pgModeG2})
-	assert.True(t, HasCode(err, ErrCodeAuthorizationModeMismatch) && HasCode(err, ErrCodeGrantChainInvalid), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodeAuthorizationModeMismatch) && registry.HasCode(err, ErrCodeGrantChainInvalid), "got %v", err)
 
 	// Skipping G1 (G0 -> G2) -> PATH_INVALID + GRANT_CHAIN_INVALID.
 	err = VerifyGrantChain([]*ParsedGrant{pg0, pg2})
-	assert.True(t, HasCode(err, ErrCodePathInvalid) && HasCode(err, ErrCodeGrantChainInvalid), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodePathInvalid) && registry.HasCode(err, ErrCodeGrantChainInvalid), "got %v", err)
 }

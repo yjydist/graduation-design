@@ -26,7 +26,7 @@ import (
 	domgw "grad/platform/core/domain/gateway"
 	"grad/platform/core/domain/procurement"
 	domreg "grad/platform/core/domain/registry"
-	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
 	"grad/platform/internal/testutil"
 	preg "grad/protocol/registry"
 )
@@ -207,7 +207,7 @@ func TestProcurementTextLimitsMatchOpenAPI(t *testing.T) {
 	require.NoError(t, sess.SeedAccounts(ctx, []procurement.AccountSeed{buyer}))
 	procSvc, err := procurement.NewService(procurement.ServiceConfig{
 		DB:          db,
-		Deployment:  &ledger.Deployment{DeploymentID: deploy},
+		Deployment:  &fabric.Deployment{DeploymentID: deploy},
 		DomainID:    domain,
 		DelegateDID: delegate,
 		Advisor: stubAdvisor{draft: procurement.Draft{
@@ -299,7 +299,7 @@ func TestProcurementAndEvidenceEndpoints(t *testing.T) {
 
 	procSvc, err := procurement.NewService(procurement.ServiceConfig{
 		DB:          db,
-		Deployment:  &ledger.Deployment{DeploymentID: deploy},
+		Deployment:  &fabric.Deployment{DeploymentID: deploy},
 		DomainID:    domain,
 		DelegateDID: delegate,
 		Advisor:     stubAdvisor{draft: initDraft},
@@ -669,8 +669,8 @@ func (b *testManagementBackend) SubmitAsync(
 		_ = update("ENDORSE", "FAILED", txID, nil, nil, false)
 		return
 	}
-	_ = update("COMMIT", "CONFIRMED", txID, &ledger.Outcome{
-		Point:        ledger.Point{Number: 17, Hash: preg.Digest([]byte(txID))},
+	_ = update("COMMIT", "CONFIRMED", txID, &fabric.Outcome{
+		Point:        fabric.Point{Number: 17, Hash: preg.Digest([]byte(txID))},
 		Code:         "VALID",
 		ObservedPeer: "peer-" + strings.ToLower(body.DomainID),
 	}, nil, false)

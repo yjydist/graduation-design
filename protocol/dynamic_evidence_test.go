@@ -3,12 +3,8 @@ package protocol
 import (
 	"context"
 	"crypto/ecdsa"
-	"crypto/tls"
 	"maps"
-	"net/http"
-	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,40 +15,37 @@ import (
 )
 
 type dynamicProtocolFixture struct {
-	ctx       context.Context
-	now       time.Time
-	nbf, exp  int64
-	vf, vu    string
-	depID     string
-	ca        *TestCA
-	dids      *DIDWebResolver
-	tCalls    *atomic.Int64
-	tServer   *httptest.Server
-	docs      map[string][]byte
-	privT     *ecdsa.PrivateKey
-	pubT      string
-	privIA    *ecdsa.PrivateKey
-	pubIA     string
-	privIB    *ecdsa.PrivateKey
-	pubIB     string
-	privIB2   *ecdsa.PrivateKey
-	pubIB2    string
-	privU     *ecdsa.PrivateKey
-	pubU      string
-	privB1    *ecdsa.PrivateKey
-	pubB1     string
+	ctx      context.Context
+	now      time.Time
+	nbf, exp int64
+	vf, vu   string
+	depID    string
+	dids     *testMemDIDResolver
+	docs     map[string][]byte
+	privT    *ecdsa.PrivateKey
+	pubT     string
+	privIA   *ecdsa.PrivateKey
+	pubIA    string
+	privIB   *ecdsa.PrivateKey
+	pubIB    string
+	privIB2  *ecdsa.PrivateKey
+	pubIB2   string
+	privU    *ecdsa.PrivateKey
+	pubU     string
+	privB1   *ecdsa.PrivateKey
+	pubB1    string
 	privB1Rot *ecdsa.PrivateKey
-	pubB1Rot  string
-	privIC    *ecdsa.PrivateKey
-	pubIC     string
-	privC     *ecdsa.PrivateKey
-	pubC      string
-	snap      *SnapshotView
-	pkg       AccessEvidencePackage
-	sdB1Dept  *SignedSDJWTCredential
-	certBJWS  string
-	certBDig  string
-	grantID   string
+	pubB1Rot string
+	privIC   *ecdsa.PrivateKey
+	pubIC    string
+	privC    *ecdsa.PrivateKey
+	pubC     string
+	snap     *SnapshotView
+	pkg      AccessEvidencePackage
+	sdB1Dept *SignedSDJWTCredential
+	certBJWS string
+	certBDig string
+	grantID  string
 }
 
 func strPtr(s string) *string { return &s }
@@ -65,17 +58,6 @@ func newDynamicProtocolFixture(t *testing.T, withDepartmentClaim bool) *dynamicP
 	exp := now.Add(time.Hour).Unix()
 	vf := time.Unix(nbf, 0).UTC().Format(time.RFC3339)
 	vu := time.Unix(exp, 0).UTC().Format(time.RFC3339)
-
-	ca, err := GenerateTestCA(now)
-	require.NoError(t, err)
-	caPool, err := ParseTestCAPublic(ca.CertPEM)
-	require.NoError(t, err)
-	certs := make(map[string]*HostTLSCert, len(ControlledTestDomains))
-	for _, host := range ControlledTestDomains {
-		hc, err := ca.IssueHostCert(host, now)
-		require.NoError(t, err)
-		certs[host] = hc
-	}
 
 	privT, pubT := mustGenKeyPair(t)
 	privIA, pubIA := mustGenKeyPair(t)
@@ -114,43 +96,7 @@ func newDynamicProtocolFixture(t *testing.T, withDepartmentClaim bool) *dynamicP
 	digIC := makeDoc(didIC, didIC+"#key-1", &privIC.PublicKey, KeyPurposeAssertionMethod)
 	digC := makeDoc(didC, didC+"#key-1", &privC.PublicKey, KeyPurposeAssertionMethod, KeyPurposeAuthentication)
 
-	var tCalls atomic.Int64
-	tSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		tCalls.Add(1)
-		w.Header().Set("Content-Type", "application/did+json")
-		_, _ = w.Write(docs[didT])
-	}))
-	tSrv.TLS = &tls.Config{Certificates: []tls.Certificate{certs["t.local"].TLSCert}, MinVersion: tls.VersionTLS13}
-	tSrv.StartTLS()
-	t.Cleanup(tSrv.Close)
-
-	startDIDServer := func(host string, pathMap map[string]string) *httptest.Server {
-		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			did, ok := pathMap[r.URL.Path]
-			if !ok {
-				http.NotFound(w, r)
-				return
-			}
-			w.Header().Set("Content-Type", "application/did+json")
-			_, _ = w.Write(docs[did])
-		}))
-		srv.TLS = &tls.Config{Certificates: []tls.Certificate{certs[host].TLSCert}, MinVersion: tls.VersionTLS13}
-		srv.StartTLS()
-		t.Cleanup(srv.Close)
-		return srv
-	}
-	aSrv := startDIDServer("a.local", map[string]string{"/ia/did.json": didIA, "/u/did.json": didU})
-	bSrv := startDIDServer("b.local", map[string]string{"/ib/did.json": didIB, "/b1/did.json": didB1})
-	cSrv := startDIDServer("c.local", map[string]string{"/ic/did.json": didIC, "/supplier/did.json": didC})
-
-	dids, err := NewDIDWebResolver(caPool, map[string]string{
-		"t.local:443": strings.TrimPrefix(tSrv.URL, "https://"),
-		"a.local:443": strings.TrimPrefix(aSrv.URL, "https://"),
-		"b.local:443": strings.TrimPrefix(bSrv.URL, "https://"),
-		"c.local:443": strings.TrimPrefix(cSrv.URL, "https://"),
-	})
-	require.NoError(t, err)
-	_, err = dids.RegisterPreseed(RootPreseed{
+	dids, err := newTestMemDIDResolver(docs, RootPreseed{
 		DID: didT, KeyID: didT + "#key-1", KeyVersion: 1, PublicKeyHex: pubT,
 		DIDDocumentDigest: digT, RawDocument: docs[didT],
 	})
@@ -308,8 +254,7 @@ func newDynamicProtocolFixture(t *testing.T, withDepartmentClaim bool) *dynamicP
 	}
 
 	return &dynamicProtocolFixture{
-		ctx: ctx, now: now, nbf: nbf, exp: exp, vf: vf, vu: vu, depID: depID, ca: ca, dids: dids,
-		tCalls: &tCalls, tServer: tSrv, docs: docs,
+		ctx: ctx, now: now, nbf: nbf, exp: exp, vf: vf, vu: vu, depID: depID, dids: dids, docs: docs,
 		privT: privT, pubT: pubT, privIA: privIA, pubIA: pubIA, privIB: privIB, pubIB: pubIB, privIB2: privIB2, pubIB2: pubIB2,
 		privU: privU, pubU: pubU, privB1: privB1, pubB1: pubB1, privB1Rot: privB1Rot, pubB1Rot: pubB1Rot, privIC: privIC, pubIC: pubIC, privC: privC, pubC: pubC,
 		snap: snap, pkg: pkg, sdB1Dept: sdB1, certBJWS: certBJWS, certBDig: certBDig, grantID: g1Rec.ID,
@@ -361,7 +306,7 @@ func TestSignatureCacheAndStaleKeyVersion(t *testing.T) {
 
 	pkg3, chal3 := env.signPackage(t, "chal-rot", env.sdB1Dept.PresentationPrefix)
 	_, err = VerifyAccessEvidencePackageWithCache(env.ctx, &pkg3, &rotSnap, env.dids, chal3, cache)
-	assert.True(t, HasCode(err, ErrCodeKeyVersionStale), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodeKeyVersionStale), "got %v", err)
 	assert.Greater(t, cache.Hits(), int64(0))
 
 	// 4. Domain B suspended -> DOMAIN_INACTIVE despite cached cert and ACTIVE VC/G1.
@@ -372,7 +317,7 @@ func TestSignatureCacheAndStaleKeyVersion(t *testing.T) {
 	suspSnap.Domains["B"] = domB
 	pkg4, chal4 := env.signPackage(t, "chal-dom-susp", env.sdB1Dept.PresentationPrefix)
 	_, err = VerifyAccessEvidencePackageWithCache(env.ctx, &pkg4, &suspSnap, env.dids, chal4, cache)
-	assert.True(t, HasCode(err, ErrCodeDomainInactive), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodeDomainInactive), "got %v", err)
 
 	// 5. Atomic domain certification replacement (v1 -> v2, preserving IB key/scope). Old cert rejected; new cert allowed.
 	scopesV2 := []IssuerScope{{ID: "did:web:b.local:ib", AppKeyVersion: 1, CredentialTypes: []string{CredentialTypeEnterpriseIdentity}, ClaimNames: []string{"domain", "role"}}}
@@ -401,7 +346,7 @@ func TestSignatureCacheAndStaleKeyVersion(t *testing.T) {
 
 	pkgOldCert, chalOldCert := env.signPackage(t, "chal-oldcert", env.sdB1Dept.PresentationPrefix)
 	_, err = VerifyAccessEvidencePackageWithCache(env.ctx, &pkgOldCert, &v2Snap, env.dids, chalOldCert, cache)
-	assert.True(t, HasCode(err, ErrCodeDomainCertificationInvalid), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodeDomainCertificationInvalid), "got %v", err)
 
 	env.pkg.TrustPaths[1].DomainCertification = certB2JWS
 	pkgNewCert, chalNewCert := env.signPackage(t, "chal-newcert", env.sdB1Dept.PresentationPrefix)
@@ -413,8 +358,10 @@ func TestSignatureCacheAndStaleKeyVersion(t *testing.T) {
 	require.NoError(t, err)
 	newIBDig, err := newIBDoc.Digest()
 	require.NoError(t, err)
-	env.docs["did:web:b.local:ib"], err = MarshalJCS(newIBDoc)
+	rawIB2, err := MarshalJCS(newIBDoc)
 	require.NoError(t, err)
+	env.docs["did:web:b.local:ib"] = rawIB2
+	env.dids.SetDocument("did:web:b.local:ib", rawIB2)
 
 	sdB1IB2, err := IssueEnterpriseIdentityCredential(env.privIB2, "did:web:b.local:ib#key-2", EnterpriseIdentityCredential{
 		Type: []string{CredentialTypeVC, CredentialTypeEnterpriseIdentity}, ID: "urn:cred:b1-ib2", DeploymentID: env.depID,
@@ -459,7 +406,7 @@ func TestSignatureCacheAndStaleKeyVersion(t *testing.T) {
 	env.pkg.Grants[1] = g1NewJWS
 	pkgStaleIBCert, chalStaleIBCert := env.signPackage(t, "chal-ib2-stale", sdB1IB2.PresentationPrefix)
 	_, err = VerifyAccessEvidencePackageWithCache(env.ctx, &pkgStaleIBCert, &ib2Snap, env.dids, chalStaleIBCert, cache)
-	assert.True(t, HasCode(err, ErrCodeIssuerScopeInvalid), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodeIssuerScopeInvalid), "got %v", err)
 
 	scopesV3 := []IssuerScope{{ID: "did:web:b.local:ib", AppKeyVersion: 2, CredentialTypes: []string{CredentialTypeEnterpriseIdentity}, ClaimNames: []string{"domain", "role"}}}
 	certB3JWS, certB3Dig, err := SignDomainAuthorityCredential(env.privT, "did:web:t.local#key-1", &DomainAuthorityCredential{
@@ -525,24 +472,107 @@ func TestDepartmentScopeShrink(t *testing.T) {
 	// 4. Disclosing removed "department" claim -> ISSUER_SCOPE_INVALID.
 	pkgDisclosed, chalDisclosed := env.signPackage(t, "chal-shrink-disclosed", env.sdB1Dept.PresentationPrefix)
 	_, err = VerifyAccessEvidencePackageWithCache(env.ctx, &pkgDisclosed, env.snap, env.dids, chalDisclosed, cache)
-	assert.True(t, HasCode(err, ErrCodeIssuerScopeInvalid), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodeIssuerScopeInvalid), "got %v", err)
 
 	// 5. Omitting mandatory "role" claim -> INVALID_DISCLOSURE.
 	noRolePrefix := env.sdB1Dept.IssuerSignedJWT + "~" + env.sdB1Dept.DisclosureByClaim["domain"] + "~"
 	pkgNoRole, chalNoRole := env.signPackage(t, "chal-shrink-norole", noRolePrefix)
 	_, err = VerifyAccessEvidencePackageWithCache(env.ctx, &pkgNoRole, env.snap, env.dids, chalNoRole, cache)
-	assert.True(t, HasCode(err, ErrCodeInvalidDisclosure), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodeInvalidDisclosure), "got %v", err)
 }
 
 func TestRootTOfflineAndUnsyncedMaterial(t *testing.T) {
 	env := newDynamicProtocolFixture(t, false)
 	cache := NewSignatureCache()
-	// Stop T's online HTTP DID server completely before verification.
-	env.tServer.Close()
-	before := env.tCalls.Load()
+	// Take T's online DID resolution endpoint offline completely before verification.
+	env.dids.SetOffline("did:web:t.local", true)
+	before := env.dids.ResolveHits("did:web:t.local")
 
 	pkg, chal := env.signPackage(t, "chal-offline-root", env.sdB1Dept.PresentationPrefix)
 	_, err := VerifyAccessEvidencePackageWithCache(env.ctx, &pkg, env.snap, env.dids, chal, cache)
 	require.NoError(t, err)
-	assert.Equal(t, before, env.tCalls.Load())
+	assert.Equal(t, before, env.dids.ResolveHits("did:web:t.local"))
+}
+
+func TestSignatureCacheBoundedLRUEviction(t *testing.T) {
+	cache := NewSignatureCacheWithCapacity(2)
+	assert.Equal(t, 2, cache.Capacity())
+
+	priv, pubHex := mustGenKeyPair(t)
+	signAndParse := func(tag string) (SignatureCacheKey, *ParsedJWS) {
+		jws, err := SignCompactJWS(priv, TypeGrantJWS, "did:web:a.local:u#key-1", []byte(`{"tag":"`+tag+`"}`))
+		require.NoError(t, err)
+		parsed, err := ParseCompactJWS(jws, TypeGrantJWS)
+		require.NoError(t, err)
+		key := SignatureCacheKey{
+			MaterialDigest: parsed.Digest,
+			Alg:            parsed.Header.Alg,
+			KeyID:          parsed.Header.Kid,
+			KeyVersion:     1,
+		}
+		return key, parsed
+	}
+
+	k1, p1 := signAndParse("one")
+	k2, p2 := signAndParse("two")
+	k3, p3 := signAndParse("three")
+
+	require.NoError(t, cache.verifyJWS(k1, p1, &priv.PublicKey, p1.Header.Kid, pubHex, true))
+	require.NoError(t, cache.verifyJWS(k2, p2, &priv.PublicKey, p2.Header.Kid, pubHex, true))
+	assert.Equal(t, 2, cache.Len())
+	assert.Equal(t, int64(2), cache.Misses())
+
+	// Access k1 so k2 becomes the least-recently-used entry.
+	gotPub, ok := cache.lookup(k1)
+	assert.True(t, ok)
+	assert.Equal(t, pubHex, gotPub)
+	assert.Equal(t, int64(1), cache.Hits())
+
+	// Inserting k3 must evict k2 and keep Len() == 2.
+	require.NoError(t, cache.verifyJWS(k3, p3, &priv.PublicKey, p3.Header.Kid, pubHex, true))
+	assert.Equal(t, 2, cache.Len())
+	assert.Equal(t, int64(3), cache.Misses())
+
+	_, ok1 := cache.lookup(k1)
+	assert.True(t, ok1, "recently used k1 should remain cached")
+	_, ok2 := cache.lookup(k2)
+	assert.False(t, ok2, "LRU entry k2 should have been evicted")
+	_, ok3 := cache.lookup(k3)
+	assert.True(t, ok3, "newly inserted k3 should be cached")
+
+	// Re-verifying evicted k2 records a real miss and re-populates without exceeding capacity.
+	require.NoError(t, cache.verifyJWS(k2, p2, &priv.PublicKey, p2.Header.Kid, pubHex, true))
+	assert.Equal(t, 2, cache.Len())
+	assert.Equal(t, int64(4), cache.Misses())
+}
+
+func TestAssembleAccessEvidencePackageFailureIsImmutable(t *testing.T) {
+	nonce, err := GenerateNonce()
+	require.NoError(t, err)
+	origAnc := []AncestorCredential{
+		{CredentialID: "urn:cred:z", Presentation: "a.b.c~"},
+		{CredentialID: "urn:cred:a", Presentation: "d.e.f~"},
+	}
+	origTP := []TrustPathEntry{
+		{Issuer: "did:web:z.local:iz", DomainCertification: "jws-z"},
+		{Issuer: "did:web:a.local:ia", DomainCertification: "jws-a"},
+	}
+	pkg := AccessEvidencePackage{
+		ChallengeID:         "original-chal",
+		LeafPresentation:    "original-leaf",
+		AncestorCredentials: append([]AncestorCredential(nil), origAnc...),
+		TrustPaths:          append([]TrustPathEntry(nil), origTP...),
+		Grants:              []string{"grant-jws"},
+	}
+	// Failing because Request is empty/invalid -> pkg must stay untouched and never contain "pending-kb".
+	_, _, err = AssembleAccessEvidencePackage(&pkg, "a.b.c~d~", "did:web:a.local:u#key-1", nil, ChallengeContext{
+		ChallengeID: "new-chal",
+		Nonce:       nonce,
+	}, time.Now().Unix(), false)
+	require.Error(t, err)
+	assert.Equal(t, "original-chal", pkg.ChallengeID)
+	assert.Equal(t, "original-leaf", pkg.LeafPresentation)
+	assert.NotContains(t, pkg.LeafPresentation, "pending-kb")
+	assert.Equal(t, origAnc, pkg.AncestorCredentials)
+	assert.Equal(t, origTP, pkg.TrustPaths)
 }

@@ -27,6 +27,7 @@ import (
 	"grad/platform/core/domain/wallet"
 	"grad/platform/internal/httpx"
 	"grad/protocol"
+	"grad/protocol/registry"
 )
 
 const (
@@ -64,14 +65,14 @@ type stubGateway struct {
 	maxOrderAmount   int64
 	now              func() time.Time
 	seq              atomic.Int64
-	challenges       map[string]wallet.ChallengeResponse
-	quotes           map[string]wallet.QuotePayload
-	ordersByKey      map[string]wallet.OrderPayload
+	challenges       map[string]protocol.ChallengeResponse
+	quotes           map[string]protocol.QuotePayload
+	ordersByKey      map[string]protocol.OrderPayload
 	decisionsByKey   map[string]string
-	cases            map[string]wallet.OrderOutcomeCaseRequest
+	cases            map[string]protocol.OrderOutcomeCaseRequest
 	auditCheckNo     map[string]int64
-	auditOutcomeHook func(caseReq wallet.OrderOutcomeCaseRequest, checkNo int64) (outcome, histStatus string, orderID, decisionID *string)
-	onChallenge      func(req wallet.ChallengeRequest)
+	auditOutcomeHook func(caseReq protocol.OrderOutcomeCaseRequest, checkNo int64) (outcome, histStatus string, orderID, decisionID *string)
+	onChallenge      func(req protocol.ChallengeRequest)
 	failExecuteOnce  map[string]bool
 	revokedGrants    map[string]bool
 	verifiedRequests []protocol.AccessRequest
@@ -85,11 +86,11 @@ func newStubGateway(depID, audience, supplierID string, now func() time.Time) *s
 		unitPriceMinor:  80000,
 		maxOrderAmount:  100000,
 		now:             now,
-		challenges:      make(map[string]wallet.ChallengeResponse),
-		quotes:          make(map[string]wallet.QuotePayload),
-		ordersByKey:     make(map[string]wallet.OrderPayload),
+		challenges:      make(map[string]protocol.ChallengeResponse),
+		quotes:          make(map[string]protocol.QuotePayload),
+		ordersByKey:     make(map[string]protocol.OrderPayload),
 		decisionsByKey:  make(map[string]string),
-		cases:           make(map[string]wallet.OrderOutcomeCaseRequest),
+		cases:           make(map[string]protocol.OrderOutcomeCaseRequest),
 		auditCheckNo:    make(map[string]int64),
 		failExecuteOnce: make(map[string]bool),
 		revokedGrants:   make(map[string]bool),
@@ -107,7 +108,7 @@ func (g *stubGateway) handler() http.Handler {
 
 func (g *stubGateway) handleChallenge(w http.ResponseWriter, r *http.Request) {
 	reqID := httpx.RequestID(r)
-	var req wallet.ChallengeRequest
+	var req protocol.ChallengeRequest
 	if err := httpx.DecodeJSON(r, 64*1024, &req); err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, reqID, protocol.ErrCodeInvalidSchema, nil, err.Error())
 		return
@@ -118,7 +119,7 @@ func (g *stubGateway) handleChallenge(w http.ResponseWriter, r *http.Request) {
 	n := g.seq.Add(1)
 	nowSec := g.now().UTC().Unix()
 	nonceSum := sha256.Sum256([]byte(fmt.Sprintf("stub-nonce-%s-%d", g.depID, n)))
-	resp := wallet.ChallengeResponse{
+	resp := protocol.ChallengeResponse{
 		ChallengeID: fmt.Sprintf("urn:grad:chal:%04d", n),
 		Nonce:       base64.RawURLEncoding.EncodeToString(nonceSum[:]),
 		Audience:    g.audience,
@@ -140,12 +141,12 @@ func (g *stubGateway) handleExecute(w http.ResponseWriter, r *http.Request) {
 	}
 	pkg, err := protocol.ParseAccessEvidencePackage(raw)
 	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, reqID, protocol.CodeOf(err), nil, err.Error())
+		httpx.WriteError(w, http.StatusBadRequest, reqID, registry.CodeOf(err), nil, err.Error())
 		return
 	}
 	bindings, err := pkg.ComputeBindings(false)
 	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, reqID, protocol.CodeOf(err), nil, err.Error())
+		httpx.WriteError(w, http.StatusBadRequest, reqID, registry.CodeOf(err), nil, err.Error())
 		return
 	}
 
@@ -219,7 +220,7 @@ func (g *stubGateway) handleExecute(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteError(w, http.StatusBadRequest, reqID, protocol.ErrCodeInvalidSchema, &decID, "non-canonical quote resource")
 			return
 		}
-		q := wallet.QuotePayload{
+		q := protocol.QuotePayload{
 			QuoteID:          fmt.Sprintf("urn:grad:quote:%04d", g.seq.Add(1)),
 			TaskID:           pkg.Request.TaskID,
 			Actor:            pkg.Request.Actor,
@@ -235,7 +236,7 @@ func (g *stubGateway) handleExecute(w http.ResponseWriter, r *http.Request) {
 		g.mu.Lock()
 		g.quotes[q.QuoteID] = q
 		g.mu.Unlock()
-		httpx.WriteJSON(w, http.StatusOK, wallet.ExecuteResponse{
+		httpx.WriteJSON(w, http.StatusOK, protocol.ExecuteResponse{
 			DecisionID: decID,
 			Code:       "ALLOW",
 			Quote:      &q,
@@ -261,7 +262,7 @@ func (g *stubGateway) handleExecute(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteError(w, http.StatusForbidden, reqID, protocol.ErrCodeAmountLimitExceeded, &decID, "amountMinor exceeds grant maxAmountMinor")
 			return
 		}
-		ord := wallet.OrderPayload{
+		ord := protocol.OrderPayload{
 			OrderID:          fmt.Sprintf("urn:grad:order:%04d", g.seq.Add(1)),
 			QuoteID:          *pkg.Request.QuoteID,
 			TaskID:           pkg.Request.TaskID,
@@ -284,7 +285,7 @@ func (g *stubGateway) handleExecute(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteError(w, http.StatusInternalServerError, reqID, "INTERNAL_ERROR", nil, "simulated post-commit gateway error")
 			return
 		}
-		httpx.WriteJSON(w, http.StatusOK, wallet.ExecuteResponse{
+		httpx.WriteJSON(w, http.StatusOK, protocol.ExecuteResponse{
 			DecisionID: decID,
 			Code:       "ALLOW",
 			Order:      &ord,
@@ -300,7 +301,7 @@ func (g *stubGateway) handleRegisterCase(w http.ResponseWriter, r *http.Request)
 		httpx.WriteError(w, http.StatusForbidden, reqID, protocol.ErrCodeAuditForbidden, nil, "B_RECOVERY identity required")
 		return
 	}
-	var req wallet.OrderOutcomeCaseRequest
+	var req protocol.OrderOutcomeCaseRequest
 	if err := httpx.DecodeJSON(r, 256*1024, &req); err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, reqID, protocol.ErrCodeInvalidSchema, nil, err.Error())
 		return
@@ -308,7 +309,7 @@ func (g *stubGateway) handleRegisterCase(w http.ResponseWriter, r *http.Request)
 	g.mu.Lock()
 	g.cases[req.CaseID] = req
 	g.mu.Unlock()
-	httpx.WriteJSON(w, http.StatusAccepted, wallet.OrderOutcomeCaseResponse{
+	httpx.WriteJSON(w, http.StatusAccepted, protocol.OrderOutcomeCaseResponse{
 		CaseID:         req.CaseID,
 		SendRevision:   req.SendRevision,
 		DeploymentID:   req.DeploymentID,
@@ -329,7 +330,7 @@ func (g *stubGateway) handleAuditOutcome(w http.ResponseWriter, r *http.Request)
 		httpx.WriteError(w, http.StatusForbidden, reqID, protocol.ErrCodeAuditForbidden, nil, "C_AUDITOR identity required")
 		return
 	}
-	var req wallet.AuditOrderOutcomeRequest
+	var req protocol.AuditOrderOutcomeRequest
 	if err := httpx.DecodeJSON(r, 256*1024, &req); err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, reqID, protocol.ErrCodeInvalidSchema, nil, err.Error())
 		return
@@ -362,7 +363,7 @@ func (g *stubGateway) handleAuditOutcome(w http.ResponseWriter, r *http.Request)
 		outcome, histStatus, orderPtr, decPtr = hook(caseReq, checkNo)
 	}
 	nowSec := g.now().UTC().Unix()
-	receipt := wallet.OrderOutcomeReceipt{
+	receipt := protocol.OrderOutcomeReceipt{
 		CaseID:             caseReq.CaseID,
 		CheckNo:            checkNo,
 		SendRevision:       caseReq.SendRevision,
@@ -376,7 +377,7 @@ func (g *stubGateway) handleAuditOutcome(w http.ResponseWriter, r *http.Request)
 		HistoricalStatus:   histStatus,
 		AuditAt:            nowSec,
 	}
-	httpx.WriteJSON(w, http.StatusOK, wallet.AuditOrderOutcomeResponse{
+	httpx.WriteJSON(w, http.StatusOK, protocol.AuditOrderOutcomeResponse{
 		CaseID:             caseReq.CaseID,
 		CheckNo:            checkNo,
 		SendRevision:       caseReq.SendRevision,
@@ -404,14 +405,14 @@ func newTestReceiptHandler(w *wallet.WalletContext) http.Handler {
 			httpx.WriteError(rw, http.StatusForbidden, reqID, protocol.ErrCodeAuditForbidden, nil, err.Error())
 			return
 		}
-		var rec wallet.OrderOutcomeReceipt
+		var rec protocol.OrderOutcomeReceipt
 		if err := httpx.DecodeJSON(r, 256*1024, &rec); err != nil {
 			httpx.WriteError(rw, http.StatusBadRequest, reqID, protocol.ErrCodeInvalidSchema, nil, err.Error())
 			return
 		}
 		resp, err := w.ApplyOrderOutcomeReceipt(r.Context(), rec)
 		if err != nil {
-			code := protocol.CodeOf(err)
+			code := registry.CodeOf(err)
 			status := http.StatusInternalServerError
 			switch code {
 			case protocol.ErrCodeInvalidSchema:
@@ -731,7 +732,7 @@ func TestAuthorizeReceiptSender(t *testing.T) {
 				assert.NoError(t, err)
 			} else {
 				require.Error(t, err)
-				assert.True(t, protocol.HasCode(err, protocol.ErrCodeAuditForbidden))
+				assert.True(t, registry.HasCode(err, protocol.ErrCodeAuditForbidden))
 			}
 		})
 	}
@@ -982,4 +983,48 @@ func TestGatewayClientNetworkEOFResponseLoss(t *testing.T) {
 	assert.Equal(t, wallet.ActionStatusReconciled, rec.ActionStatus)
 	assert.Equal(t, int64(2), rec.SendRevision)
 	assert.NotEmpty(t, rec.OrderID)
+}
+
+func TestInMemoryBoundQuotePersistenceParity(t *testing.T) {
+	ctx := t.Context()
+	fx := newUnitFixture(t, nil)
+
+	g2ID := protocol.DigestBytes([]byte("mem-bound-g2"))
+	_, err := fx.wallet.DelegateGrant(ctx, wallet.DelegateGrantInput{
+		IssuerActor: "A1", SubjectActor: "B1", ParentGrantID: fx.g1ID, GrantID: g2ID,
+		TaskID: fx.taskID, AuthorizationMode: protocol.ModeBuyerMandate,
+		MaxAmountMinor: 100000, RemainingDepth: 0,
+	})
+	require.NoError(t, err)
+
+	scope := wallet.ExecutionBinding{
+		DeploymentID: fx.depID, DomainID: "A", Actor: "B1", DID: fx.didB1, TaskID: fx.taskID,
+		Mode: protocol.ModeBuyerMandate, GrantID: g2ID, Stage: wallet.StageExecute, RunID: "mem-run-1",
+		ProductID: "urn:grad:product:P1", Quantity: 1,
+	}
+	ops, err := wallet.NewBoundOperations(fx.wallet, scope)
+	require.NoError(t, err)
+
+	q, err := ops.RequestQuote(ctx, wallet.RequestQuoteInput{})
+	require.NoError(t, err)
+	require.Equal(t, "ALLOW", q.Decision)
+
+	// In-memory ActionRepository must persist bound quote identically to PostgreSQL
+	// and reject a mismatched quote ID.
+	_, err = ops.CreateOrder(ctx, wallet.CreateOrderInput{
+		Actor: "B1", TaskID: fx.taskID, QuoteID: "urn:grad:quote:other",
+		AuthorizationMode: protocol.ModeBuyerMandate, AmountMinor: q.TotalAmountMinor,
+		IdempotencyKey: ops.OrderKey(),
+	})
+	require.Error(t, err)
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeBindingMismatch))
+
+	ord, err := ops.CreateOrder(ctx, wallet.CreateOrderInput{
+		Actor: "B1", TaskID: fx.taskID, QuoteID: q.QuoteID,
+		AuthorizationMode: protocol.ModeBuyerMandate, AmountMinor: q.TotalAmountMinor,
+		IdempotencyKey: ops.OrderKey(),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "ALLOW", ord.Decision)
+	assert.Equal(t, q.TotalAmountMinor, ord.TotalAmountMinor)
 }

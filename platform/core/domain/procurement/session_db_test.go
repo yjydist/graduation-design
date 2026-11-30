@@ -18,9 +18,8 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	domreg "grad/platform/core/domain/registry"
-	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
 	"grad/platform/internal/testutil"
-	"grad/protocol"
 	preg "grad/protocol/registry"
 )
 
@@ -116,8 +115,8 @@ func (b *testManagementBackend) SubmitAsync(
 		_ = update("ENDORSE", "FAILED", txID, nil, nil, false)
 		return
 	}
-	_ = update("COMMIT", "CONFIRMED", txID, &ledger.Outcome{
-		Point:        ledger.Point{Number: 17, Hash: preg.Digest([]byte(txID))},
+	_ = update("COMMIT", "CONFIRMED", txID, &fabric.Outcome{
+		Point:        fabric.Point{Number: 17, Hash: preg.Digest([]byte(txID))},
 		Code:         "VALID",
 		ObservedPeer: "peer-" + strings.ToLower(body.DomainID),
 	}, nil, false)
@@ -190,10 +189,10 @@ func TestSessionServiceAndAuthorityManagement(t *testing.T) {
 
 		// Invalid revision / foreign PA / stale revision checks
 		_, err = ds.mgmt.SetPurchasingAuthority(ctx, principal, "bad-rev", 0, nil)
-		require.Equal(t, preg.ErrCodeInvalidSchema, protocol.CodeOf(err))
+		require.Equal(t, preg.ErrCodeInvalidSchema, preg.CodeOf(err))
 
 		_, err = ds.mgmt.SetPurchasingAuthority(ctx, principal, "stale", 1, nil)
-		require.Equal(t, preg.ErrCodeStateChanged, protocol.CodeOf(err))
+		require.Equal(t, preg.ErrCodeStateChanged, preg.CodeOf(err))
 
 		foreign := "did:web:foreign.local:pa"
 		_, err = ds.mgmt.SetPurchasingAuthority(ctx, principal, "foreign", 2, &foreign)
@@ -212,7 +211,7 @@ func TestSessionServiceAndAuthorityManagement(t *testing.T) {
 
 		// Idempotency conflict with different payload
 		_, err = ds.mgmt.SetPurchasingAuthority(ctx, principal, "update", 2, nil)
-		require.Equal(t, preg.ErrCodeIdempotencyConflict, protocol.CodeOf(err))
+		require.Equal(t, preg.ErrCodeIdempotencyConflict, preg.CodeOf(err))
 
 		require.EventuallyWithT(t, func(ct *assert.CollectT) {
 			res, err := ds.mgmt.GetOperation(ctx, principal, op.OperationID)
@@ -232,9 +231,9 @@ func TestSessionServiceAndAuthorityManagement(t *testing.T) {
 	_, err = mgmtA.SetPurchasingAuthority(ctx, buyerPrincipal, "forged", 2, nil)
 	require.Equal(t, preg.ErrCodeIdentityManagementForbidden, preg.CodeOf(err))
 	_, err = mgmtA.GetOperation(ctx, buyerPrincipal, operations[0])
-	require.Equal(t, preg.ErrCodeOperationUnknown, protocol.CodeOf(err))
+	require.Equal(t, preg.ErrCodeOperationUnknown, preg.CodeOf(err))
 	_, err = mgmtA.GetOperation(ctx, aPrincipal, operations[1])
-	require.Equal(t, preg.ErrCodeOperationUnknown, protocol.CodeOf(err))
+	require.Equal(t, preg.ErrCodeOperationUnknown, preg.CodeOf(err))
 
 	// Endorsement rejection propagates to FAILED.
 	paA := testServiceDID("A")

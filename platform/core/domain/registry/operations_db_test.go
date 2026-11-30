@@ -13,14 +13,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
 	"grad/platform/internal/testutil"
-	"grad/protocol"
 	preg "grad/protocol/registry"
 )
 
-func testCommit(number uint64, hash, code string) *ledger.Outcome {
-	return &ledger.Outcome{Point: ledger.Point{Number: number, Hash: hash}, Index: 0, Code: code, ObservedPeer: "peer-c"}
+func testCommit(number uint64, hash, code string) *fabric.Outcome {
+	return &fabric.Outcome{Point: fabric.Point{Number: number, Hash: hash}, Index: 0, Code: code, ObservedPeer: "peer-c"}
 }
 
 func TestMain(m *testing.M) {
@@ -84,13 +83,6 @@ func (b *observedManagementBackend) SubmitAsync(
 	}
 }
 
-func TestEnsureSchema(t *testing.T) {
-	pool := testutil.OpenTestPool(t)
-	require.NoError(t, EnsureSchema(t.Context(), pool))
-	// Idempotent second invocation.
-	require.NoError(t, EnsureSchema(t.Context(), pool))
-}
-
 func TestOperationsAsyncStateMachineAndTypedErrors(t *testing.T) {
 	pool := testutil.OpenMigratedPool(t)
 	ctx := t.Context()
@@ -103,14 +95,14 @@ func TestOperationsAsyncStateMachineAndTypedErrors(t *testing.T) {
 
 	// 0. Missing opKey or method -> INVALID_SCHEMA; malformed JSON -> INVALID_SCHEMA.
 	_, err := svc.Accept(ctx, "", caller, "RotateIdentity", json.RawMessage(`{}`), false)
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeInvalidSchema))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeInvalidSchema))
 	_, err = svc.Accept(ctx, "op-bad-json", caller, "RotateIdentity", json.RawMessage(`{"broken":`), false)
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeInvalidSchema))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeInvalidSchema))
 
 	// 1. Pre-acceptance stale expectedRevision -> STATE_CHANGED with ZERO rows in operations.
 	staleInput := json.RawMessage(`{"id":"did:web:a.local:u","expectedRevision":1}`)
 	_, err = svc.Accept(ctx, "op-stale-1", caller, "RotateIdentity", staleInput, true)
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeStateChanged))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeStateChanged))
 	assert.Equal(t, 0, backend.submitCalls)
 
 	var opCount int
@@ -120,7 +112,7 @@ func TestOperationsAsyncStateMachineAndTypedErrors(t *testing.T) {
 	// 2. Non-root caller on trust management method -> TRUST_MANAGEMENT_FORBIDDEN.
 	_, err = svc.Accept(ctx, "op-trust-forbid", caller, "SetDomainStatus",
 		json.RawMessage(`{"domainId":"A","expectedRevision":2,"status":"SUSPENDED"}`), true)
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeTrustManagementForbidden))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeTrustManagementForbidden))
 
 	// 3. Distinct operationKeys passing expectedRevision=2 -> all accepted.
 	inA := json.RawMessage(`{"id":"did:web:a.local:u","expectedRevision":2,"keyId":"k2","publicKey":"04` + strings.Repeat("1", 128) + `"}`)
@@ -141,7 +133,7 @@ func TestOperationsAsyncStateMachineAndTypedErrors(t *testing.T) {
 	assert.Equal(t, v1.OperationID, v1Retry.OperationID)
 
 	_, err = svc.Accept(ctx, "run1/op-conc-1", caller, "RotateIdentity", inB, false)
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeIdempotencyConflict))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeIdempotencyConflict))
 
 	// 5. Visibility suppression -> Operation/GetOperation returns PENDING/null until restored.
 	svc.SetVisibilitySuppressed(v1.OperationID, true)
@@ -207,7 +199,7 @@ func TestOperationsAsyncStateMachineAndTypedErrors(t *testing.T) {
 
 	// 7. Unknown operationId -> OPERATION_UNKNOWN.
 	_, err = svc.Operation(ctx, caller, depID+":does-not-exist")
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeOperationUnknown))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeOperationUnknown))
 }
 
 func TestManagementOperationScopeCanonicalRetryAndReplacement(t *testing.T) {
@@ -284,7 +276,7 @@ func TestOperationsCallerAndAuditorScoping(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := svc.Operation(t.Context(), tc.caller, view.OperationID)
 			if tc.forbidden {
-				assert.True(t, protocol.HasCode(err, preg.ErrCodeIdentityManagementForbidden))
+				assert.True(t, preg.HasCode(err, preg.ErrCodeIdentityManagementForbidden))
 				assert.Nil(t, got)
 			} else {
 				require.NoError(t, err)
@@ -314,7 +306,7 @@ func TestOperationsAsyncDispatchCrashResumeAndNonBlocking(t *testing.T) {
 
 	// Invalid caller rejected on Submit.
 	_, err := svc.Submit(ctx, preg.Management{}, "RotateIdentity", "bad-caller", json.RawMessage(raw))
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeIdentityManagementForbidden))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeIdentityManagementForbidden))
 
 	// Accepted request with triggerBackend=true dispatches asynchronously.
 	submitted, err := svc.Accept(ctx, "async-submit", caller, "RotateIdentity", raw, true)

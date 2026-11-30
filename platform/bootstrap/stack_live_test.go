@@ -25,6 +25,7 @@ import (
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/domain/wallet"
 	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
@@ -38,11 +39,11 @@ func TestFabricLiveFullStackAcceptance(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Minute)
 	defer cancel()
 
-	inst, err := ledger.OpenInstance(dir)
+	inst, err := OpenInstance(dir)
 	require.NoError(t, err)
 
 	// 1. Deploy, seed, verify outbox deliveries, and scan registry for zero private key leakage.
-	dep, err := inst.Deploy(ctx, false)
+	dep, err := DeployInstance(ctx, inst, false)
 	require.NoError(t, err)
 	db, err := inst.Database(ctx)
 	require.NoError(t, err)
@@ -162,7 +163,7 @@ func TestFabricLiveFullStackAcceptance(t *testing.T) {
 	require.True(t, delOut.Anchored)
 
 	// Wait until C's Fabric view has applied the new child grant.
-	require.NoError(t, ledger.Poll(ctx, 15*time.Second, func() (bool, error) {
+	require.NoError(t, fabric.Poll(ctx, 15*time.Second, func() (bool, error) {
 		_, sErr := stack.FabricSP.AssembleSnapshot(ctx, childID, time.Now().UTC())
 		return sErr == nil, nil
 	}))
@@ -193,7 +194,7 @@ func TestFabricLiveFullStackAcceptance(t *testing.T) {
 	require.Equal(t, "ALLOW", b2Order.Decision, "code=%s msg=%s", b2Order.ErrorCode, b2Order.ErrorMessage)
 
 	// Revoke childID on Fabric and await view replay past block r.
-	_, a1Mgmt, _, err := inst.Role("A1")
+	a1Mgmt, _, err := inst.Role("A1")
 	require.NoError(t, err)
 	mgmtClient := NewLocalMTLSClientWithFingerprint(stack.ManagementAPI.Handler(), f.Identities["A1"].ID, "MANAGEMENT", a1Mgmt.MSPID, a1Mgmt.CertificateSHA256)
 	child, err := stack.FabricSP.AssembleSnapshot(ctx, childID, time.Now().UTC())
@@ -216,7 +217,7 @@ func TestFabricLiveFullStackAcceptance(t *testing.T) {
 	require.NoError(t, json.NewDecoder(accepted.Body).Decode(&queued))
 
 	var committed domreg.OperationView
-	require.NoError(t, ledger.Poll(ctx, 15*time.Second, func() (bool, error) {
+	require.NoError(t, fabric.Poll(ctx, 15*time.Second, func() (bool, error) {
 		response, err := mgmtClient.Get("https://a.local/v1/operations/" + queued.OperationID)
 		if err != nil {
 			return false, err
@@ -229,8 +230,8 @@ func TestFabricLiveFullStackAcceptance(t *testing.T) {
 	}))
 	require.Equal(t, "CONFIRMED", committed.Status)
 	require.Nil(t, committed.FailureCode)
-	journal := ledger.NewJournal(inst, db, dep.DeploymentID)
-	original, err := journal.Load(ctx, queued.OperationID, db)
+	journal := fabric.NewJournal(inst, db, dep.DeploymentID)
+	original, err := journal.Load(ctx, queued.OperationID)
 	require.NoError(t, err)
 	require.NotNil(t, original)
 	require.NotNil(t, original.Commit)
@@ -238,8 +239,8 @@ func TestFabricLiveFullStackAcceptance(t *testing.T) {
 	require.Equal(t, &original.Commit.Index, committed.TransactionIndex)
 	require.Equal(t, "peer-c", original.Commit.ObservedPeer)
 	require.Equal(t, &original.Commit.ObservedPeer, committed.ObservedPeer)
-	v := ledger.View{DB: db, Deployment: dep}
-	require.NoError(t, ledger.Poll(ctx, 15*time.Second, func() (bool, error) {
+	v := fabric.View{DB: db, Deployment: dep}
+	require.NoError(t, fabric.Poll(ctx, 15*time.Second, func() (bool, error) {
 		head, hErr := v.Head(ctx, db, false)
 		return head != nil && head.Number >= original.Commit.Number, hErr
 	}))
@@ -297,7 +298,7 @@ func TestFabricLiveFullStackAcceptance(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, oldChildOut.Anchored)
 
-	require.NoError(t, ledger.Poll(ctx, 15*time.Second, func() (bool, error) {
+	require.NoError(t, fabric.Poll(ctx, 15*time.Second, func() (bool, error) {
 		_, sErr := stack.FabricSP.AssembleSnapshot(ctx, replaceOldID, time.Now().UTC())
 		return sErr == nil, nil
 	}))
@@ -318,7 +319,7 @@ func TestFabricLiveFullStackAcceptance(t *testing.T) {
 	assert.Equal(t, replaceNewID, repOut.ReplacementGrant.GrantID)
 	assert.Equal(t, f.Identities["B2"].ID, repOut.ReplacementGrant.GranteeDID)
 
-	require.NoError(t, ledger.Poll(ctx, 15*time.Second, func() (bool, error) {
+	require.NoError(t, fabric.Poll(ctx, 15*time.Second, func() (bool, error) {
 		_, sErr := stack.FabricSP.AssembleSnapshot(ctx, replaceNewID, time.Now().UTC())
 		return sErr == nil, nil
 	}))

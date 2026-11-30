@@ -10,20 +10,21 @@ import (
 
 	"grad/platform/core/dao"
 	"grad/protocol"
+	"grad/protocol/registry"
 )
 
 // HasOrderOutcomeCase reports whether a registered order_outcome_cases row matches
 // the exact (deployment_id, case_id, actor, task_id, request_hash) binding.
 func (s *Service) HasOrderOutcomeCase(ctx context.Context, caseID, actor, taskID, requestHash string) (bool, error) {
 	if s == nil || s.cfg.DB == nil {
-		return false, protocol.NewError(protocol.ErrCodeStateUnavailable, "gateway database unavailable")
+		return false, registry.NewError(protocol.ErrCodeStateUnavailable, "gateway database unavailable")
 	}
 	var exists bool
 	err := s.cfg.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM order_outcome_cases
 		WHERE deployment_id=$1 AND case_id=$2 AND actor=$3 AND task_id=$4 AND request_hash=$5)`,
 		s.cfg.DeploymentID, caseID, actor, taskID, requestHash).Scan(&exists)
 	if err != nil {
-		return false, protocol.WrapError(protocol.ErrCodeStateUnavailable, "query order_outcome_cases", err)
+		return false, registry.WrapError(protocol.ErrCodeStateUnavailable, "query order_outcome_cases", err)
 	}
 	return exists, nil
 }

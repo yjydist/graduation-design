@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"grad/protocol/registry"
@@ -54,29 +55,50 @@ type ContextManifestEntry struct {
 	ByteLength int    `json:"byteLength"`
 }
 
-// LocalVCv2Context returns the bundled W3C VC v2 base context bytes after verifying its pinned SHA-256 digest
-// and strict I-JSON validity completely offline.
+var (
+	localVCv2Once     sync.Once
+	localVCv2Raw      []byte
+	localVCv2Manifest ContextManifestEntry
+	localVCv2Err      error
+
+	defaultCtxOnce sync.Once
+	defaultCtxRaw  []byte
+	defaultCtxErr  error
+)
+
+func ensureLocalVCv2Context() error {
+	localVCv2Once.Do(func() {
+		localVCv2Raw, localVCv2Manifest, localVCv2Err = verifyBundledContext(bundledVCv2ContextRaw, PinnedVCv2ContextSHA256)
+	})
+	return localVCv2Err
+}
+
+// LocalVCv2Context returns a copy of the bundled W3C VC v2 base context bytes after verifying its
+// pinned SHA-256 digest and strict I-JSON validity once via sync.Once completely offline.
 func LocalVCv2Context() ([]byte, ContextManifestEntry, error) {
-	return verifyBundledContext(bundledVCv2ContextRaw, PinnedVCv2ContextSHA256)
+	if err := ensureLocalVCv2Context(); err != nil {
+		return nil, ContextManifestEntry{}, err
+	}
+	return bytes.Clone(localVCv2Raw), localVCv2Manifest, nil
 }
 
 func verifyBundledContext(raw []byte, expectedSHA string) ([]byte, ContextManifestEntry, error) {
 	rawDigest := DigestBytes(raw)
 	if rawDigest != expectedSHA {
-		return nil, ContextManifestEntry{}, NewError(ErrCodeInvalidSchema, fmt.Sprintf("bundled VC v2 context SHA-256 mismatch: got %s, want %s", rawDigest, expectedSHA))
+		return nil, ContextManifestEntry{}, registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("bundled VC v2 context SHA-256 mismatch: got %s, want %s", rawDigest, expectedSHA))
 	}
 	jcsDigest, err := DigestJCS(raw)
 	if err != nil {
-		return nil, ContextManifestEntry{}, WrapError(ErrCodeInvalidSchema, "bundled VC v2 context failed strict JSON parse", err)
+		return nil, ContextManifestEntry{}, registry.WrapError(ErrCodeInvalidSchema, "bundled VC v2 context failed strict JSON parse", err)
 	}
 	var doc struct {
 		Context map[string]any `json:"@context"`
 	}
 	if err := DecodeStrictJSON(raw, &doc); err != nil {
-		return nil, ContextManifestEntry{}, WrapError(ErrCodeInvalidSchema, "bundled VC v2 context missing @context object", err)
+		return nil, ContextManifestEntry{}, registry.WrapError(ErrCodeInvalidSchema, "bundled VC v2 context missing @context object", err)
 	}
 	if _, ok := doc.Context["VerifiableCredential"]; !ok {
-		return nil, ContextManifestEntry{}, NewError(ErrCodeInvalidSchema, "bundled VC v2 context missing VerifiableCredential term")
+		return nil, ContextManifestEntry{}, registry.NewError(ErrCodeInvalidSchema, "bundled VC v2 context missing VerifiableCredential term")
 	}
 	entry := ContextManifestEntry{
 		URI:        VCv2ContextURL,
@@ -101,28 +123,28 @@ func DefaultCredentialContext() []any {
 // ["https://www.w3.org/ns/credentials/v2", {"@vocab": "https://grad-auth.example.test/vocab#"}]
 // and verifies the local pinned VC v2 base context without any network IO.
 func ValidateCredentialContextRaw(raw []byte) error {
-	if _, _, err := LocalVCv2Context(); err != nil {
+	if err := ensureLocalVCv2Context(); err != nil {
 		return err
 	}
 	var arr []json.RawMessage
 	if err := DecodeStrictJSON(raw, &arr); err != nil {
-		return WrapError(ErrCodeInvalidSchema, "credential @context must be a 2-element array", err)
+		return registry.WrapError(ErrCodeInvalidSchema, "credential @context must be a 2-element array", err)
 	}
 	if len(arr) != 2 {
-		return NewError(ErrCodeInvalidSchema, "credential @context must be a 2-element array")
+		return registry.NewError(ErrCodeInvalidSchema, "credential @context must be a 2-element array")
 	}
 	var first string
 	if err := DecodeStrictJSON(arr[0], &first); err != nil || first != VCv2ContextURL {
-		return NewError(ErrCodeInvalidSchema, fmt.Sprintf("credential @context[0] must equal %q", VCv2ContextURL))
+		return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("credential @context[0] must equal %q", VCv2ContextURL))
 	}
 	var second struct {
 		Vocab string `json:"@vocab"`
 	}
 	if err := DecodeStrictJSON(arr[1], &second); err != nil {
-		return WrapError(ErrCodeInvalidSchema, "credential @context[1] must be a single-key object containing only @vocab", err)
+		return registry.WrapError(ErrCodeInvalidSchema, "credential @context[1] must be a single-key object containing only @vocab", err)
 	}
 	if second.Vocab != GradAuthVocabURI {
-		return NewError(ErrCodeInvalidSchema, fmt.Sprintf("credential @context[1].@vocab must equal %q", GradAuthVocabURI))
+		return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("credential @context[1].@vocab must equal %q", GradAuthVocabURI))
 	}
 	return nil
 }
@@ -137,11 +159,13 @@ func ValidateCredentialContext(ctx any) error {
 }
 
 func defaultCredentialContextRaw() (json.RawMessage, error) {
-	raw, err := MarshalJCS(DefaultCredentialContext())
-	if err != nil {
-		return nil, err
+	defaultCtxOnce.Do(func() {
+		defaultCtxRaw, defaultCtxErr = MarshalJCS(DefaultCredentialContext())
+	})
+	if defaultCtxErr != nil {
+		return nil, defaultCtxErr
 	}
-	return json.RawMessage(raw), nil
+	return json.RawMessage(bytes.Clone(defaultCtxRaw)), nil
 }
 
 // IssuerScope aliases registry.IssuerScope to share one canonical struct between credentials and ledger records.
@@ -182,7 +206,7 @@ type DomainAuthorityCredential struct {
 // returning the raw compact JWS ASCII string and its SHA256(ASCII(compactJws)) hex digest.
 func SignDomainAuthorityCredential(priv *ecdsa.PrivateKey, rootKeyID string, cred *DomainAuthorityCredential) (string, string, error) {
 	if cred == nil {
-		return "", "", NewError(ErrCodeInvalidSchema, "nil DomainAuthorityCredential")
+		return "", "", registry.NewError(ErrCodeInvalidSchema, "nil DomainAuthorityCredential")
 	}
 	ctxRaw, err := defaultCredentialContextRaw()
 	if err != nil {
@@ -225,7 +249,7 @@ func decodeAndValidateDomainAuthorityParsed(parsed *ParsedJWS) (*DomainAuthority
 		return nil, "", err
 	}
 	if cred.Issuer != "" && !strings.HasPrefix(parsed.Header.Kid, cred.Issuer+"#") {
-		return nil, "", NewError(ErrCodeDIDDocumentMismatch, fmt.Sprintf("JWS kid %q does not belong to issuer %q", parsed.Header.Kid, cred.Issuer))
+		return nil, "", registry.NewError(ErrCodeDIDDocumentMismatch, fmt.Sprintf("JWS kid %q does not belong to issuer %q", parsed.Header.Kid, cred.Issuer))
 	}
 	return &cred, parsed.Digest, nil
 }
@@ -233,53 +257,53 @@ func decodeAndValidateDomainAuthorityParsed(parsed *ParsedJWS) (*DomainAuthority
 // ValidateStructure verifies @context, type, timestamps, and lexicographically ordered identityIssuers.
 func (c *DomainAuthorityCredential) ValidateStructure() error {
 	if c == nil {
-		return NewError(ErrCodeInvalidSchema, "nil DomainAuthorityCredential")
+		return registry.NewError(ErrCodeInvalidSchema, "nil DomainAuthorityCredential")
 	}
 	if err := ValidateCredentialContextRaw(c.Context); err != nil {
 		return err
 	}
 	if len(c.Type) != 2 || c.Type[0] != CredentialTypeVC || c.Type[1] != CredentialTypeDomainAuthority {
-		return NewError(ErrCodeInvalidSchema, "DomainAuthorityCredential type must equal [VerifiableCredential, DomainAuthorityCredential]")
+		return registry.NewError(ErrCodeInvalidSchema, "DomainAuthorityCredential type must equal [VerifiableCredential, DomainAuthorityCredential]")
 	}
 	if c.ID == "" || !IsHexDigest(c.DeploymentID, false) {
-		return NewError(ErrCodeInvalidSchema, "DomainAuthorityCredential id and deploymentId required")
+		return registry.NewError(ErrCodeInvalidSchema, "DomainAuthorityCredential id and deploymentId required")
 	}
 	if !strings.HasPrefix(c.Issuer, "did:") || c.Iss != c.Issuer {
-		return NewError(ErrCodeInvalidSchema, "DomainAuthorityCredential issuer and iss must match DID")
+		return registry.NewError(ErrCodeInvalidSchema, "DomainAuthorityCredential issuer and iss must match DID")
 	}
 	if !strings.HasPrefix(c.Sub, "did:") || c.CredentialSubject.ID != c.Sub {
-		return NewError(ErrCodeInvalidSchema, "DomainAuthorityCredential sub must match credentialSubject.id")
+		return registry.NewError(ErrCodeInvalidSchema, "DomainAuthorityCredential sub must match credentialSubject.id")
 	}
 	if c.IssuerKeyVersion == 0 {
-		return NewError(ErrCodeInvalidSchema, "DomainAuthorityCredential issuerKeyVersion must be >= 1")
+		return registry.NewError(ErrCodeInvalidSchema, "DomainAuthorityCredential issuerKeyVersion must be >= 1")
 	}
 	if c.CredentialStatus.ID != c.ID || c.CredentialStatus.Type != StatusTypeDomainCertification {
-		return NewError(ErrCodeInvalidSchema, "DomainAuthorityCredential credentialStatus invalid")
+		return registry.NewError(ErrCodeInvalidSchema, "DomainAuthorityCredential credentialStatus invalid")
 	}
 	if err := validateTimestampPair(c.ValidFrom, c.ValidUntil, c.NBF, c.EXP); err != nil {
 		return err
 	}
 	if c.CredentialSubject.DomainID == "" {
-		return NewError(ErrCodeInvalidSchema, "DomainAuthorityCredential credentialSubject.domainId required")
+		return registry.NewError(ErrCodeInvalidSchema, "DomainAuthorityCredential credentialSubject.domainId required")
 	}
 	issuers := c.CredentialSubject.IdentityIssuers
 	if len(issuers) == 0 || len(issuers) > MaxIdentityIssuers {
-		return NewError(ErrCodeInvalidSchema, fmt.Sprintf("identityIssuers count %d must be in [1, %d]", len(issuers), MaxIdentityIssuers))
+		return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("identityIssuers count %d must be in [1, %d]", len(issuers), MaxIdentityIssuers))
 	}
 	seenIssuer := make(map[string]struct{}, len(issuers))
 	for i, sc := range issuers {
 		if !strings.HasPrefix(sc.ID, "did:") {
-			return NewError(ErrCodeIssuerScopeInvalid, fmt.Sprintf("identityIssuers[%d].id %q must be a DID", i, sc.ID))
+			return registry.NewError(ErrCodeIssuerScopeInvalid, fmt.Sprintf("identityIssuers[%d].id %q must be a DID", i, sc.ID))
 		}
 		if _, dup := seenIssuer[sc.ID]; dup {
-			return NewError(ErrCodeInvalidSchema, fmt.Sprintf("duplicate identityIssuer %q", sc.ID))
+			return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("duplicate identityIssuer %q", sc.ID))
 		}
 		seenIssuer[sc.ID] = struct{}{}
 		if i > 0 && CompareUTF16(issuers[i-1].ID, sc.ID) >= 0 {
-			return NewError(ErrCodeInvalidSchema, fmt.Sprintf("identityIssuers must be sorted ascending by id (%q >= %q)", issuers[i-1].ID, sc.ID))
+			return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("identityIssuers must be sorted ascending by id (%q >= %q)", issuers[i-1].ID, sc.ID))
 		}
 		if sc.AppKeyVersion == 0 {
-			return NewError(ErrCodeIssuerScopeInvalid, fmt.Sprintf("identityIssuers[%d].appKeyVersion must be >= 1", i))
+			return registry.NewError(ErrCodeIssuerScopeInvalid, fmt.Sprintf("identityIssuers[%d].appKeyVersion must be >= 1", i))
 		}
 		if err := ValidateStringSet(sc.CredentialTypes, MaxIssuerTypesOrClaims); err != nil {
 			return err
@@ -368,7 +392,7 @@ func IssueEnterpriseIdentityCredential(
 	extraClaims map[string]string,
 ) (*SignedSDJWTCredential, error) {
 	if domainVal == "" || roleVal == "" {
-		return nil, NewError(ErrCodeInvalidSchema, "domain and role claim values must be non-empty")
+		return nil, registry.NewError(ErrCodeInvalidSchema, "domain and role claim values must be non-empty")
 	}
 	ctxRaw, err := defaultCredentialContextRaw()
 	if err != nil {
@@ -380,7 +404,7 @@ func IssueEnterpriseIdentityCredential(
 	rawClaims := make(map[string]string, 2+len(extraClaims))
 	for k, v := range extraClaims {
 		if k == "" || k == "id" || k == "_sd" || v == "" {
-			return nil, NewError(ErrCodeInvalidSchema, fmt.Sprintf("invalid extra claim %q", k))
+			return nil, registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("invalid extra claim %q", k))
 		}
 		rawClaims[k] = v
 	}
@@ -455,28 +479,28 @@ func IssueEnterpriseIdentityCredential(
 // ValidateStructure verifies EnterpriseIdentityCredential payload schema, cnf.jwk, and sorted _sd digests.
 func (c *EnterpriseIdentityCredential) ValidateStructure() error {
 	if c == nil {
-		return NewError(ErrCodeInvalidSchema, "nil EnterpriseIdentityCredential")
+		return registry.NewError(ErrCodeInvalidSchema, "nil EnterpriseIdentityCredential")
 	}
 	if err := ValidateCredentialContextRaw(c.Context); err != nil {
 		return err
 	}
 	if len(c.Type) != 2 || c.Type[0] != CredentialTypeVC || c.Type[1] != CredentialTypeEnterpriseIdentity {
-		return NewError(ErrCodeInvalidSchema, "EnterpriseIdentityCredential type must equal [VerifiableCredential, EnterpriseIdentityCredential]")
+		return registry.NewError(ErrCodeInvalidSchema, "EnterpriseIdentityCredential type must equal [VerifiableCredential, EnterpriseIdentityCredential]")
 	}
 	if c.ID == "" || !IsHexDigest(c.DeploymentID, false) {
-		return NewError(ErrCodeInvalidSchema, "EnterpriseIdentityCredential id and deploymentId required")
+		return registry.NewError(ErrCodeInvalidSchema, "EnterpriseIdentityCredential id and deploymentId required")
 	}
 	if !strings.HasPrefix(c.Issuer, "did:") || c.Iss != c.Issuer {
-		return NewError(ErrCodeInvalidSchema, "EnterpriseIdentityCredential issuer and iss must match DID")
+		return registry.NewError(ErrCodeInvalidSchema, "EnterpriseIdentityCredential issuer and iss must match DID")
 	}
 	if !strings.HasPrefix(c.Sub, "did:") || c.CredentialSubject.ID != c.Sub {
-		return NewError(ErrCodeInvalidSchema, "EnterpriseIdentityCredential sub must match credentialSubject.id")
+		return registry.NewError(ErrCodeInvalidSchema, "EnterpriseIdentityCredential sub must match credentialSubject.id")
 	}
 	if c.IssuerKeyVersion == 0 || c.AppKeyVersion == 0 {
-		return NewError(ErrCodeInvalidSchema, "issuerKeyVersion and appKeyVersion must be >= 1")
+		return registry.NewError(ErrCodeInvalidSchema, "issuerKeyVersion and appKeyVersion must be >= 1")
 	}
 	if c.CredentialStatus.ID != c.ID || c.CredentialStatus.Type != StatusTypeCredential {
-		return NewError(ErrCodeInvalidSchema, "EnterpriseIdentityCredential credentialStatus invalid")
+		return registry.NewError(ErrCodeInvalidSchema, "EnterpriseIdentityCredential credentialStatus invalid")
 	}
 	if err := validateTimestampPair(c.ValidFrom, c.ValidUntil, c.NBF, c.EXP); err != nil {
 		return err
@@ -485,23 +509,23 @@ func (c *EnterpriseIdentityCredential) ValidateStructure() error {
 		return err
 	}
 	if c.SDAlg != "sha-256" {
-		return NewError(ErrCodeInvalidSchema, fmt.Sprintf("_sd_alg must be sha-256, got %q", c.SDAlg))
+		return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("_sd_alg must be sha-256, got %q", c.SDAlg))
 	}
 	sd := c.CredentialSubject.SD
 	if len(sd) < 2 {
-		return NewError(ErrCodeInvalidDisclosure, "credentialSubject._sd must contain at least domain and role digests")
+		return registry.NewError(ErrCodeInvalidDisclosure, "credentialSubject._sd must contain at least domain and role digests")
 	}
 	seen := make(map[string]struct{}, len(sd))
 	for i, d := range sd {
 		if _, err := DecodeStrictBase64URLFixed(d, 32); err != nil {
-			return WrapError(ErrCodeInvalidDisclosure, fmt.Sprintf("invalid _sd digest at index %d", i), err)
+			return registry.WrapError(ErrCodeInvalidDisclosure, fmt.Sprintf("invalid _sd digest at index %d", i), err)
 		}
 		if _, dup := seen[d]; dup {
-			return NewError(ErrCodeInvalidDisclosure, fmt.Sprintf("duplicate _sd digest %q", d))
+			return registry.NewError(ErrCodeInvalidDisclosure, fmt.Sprintf("duplicate _sd digest %q", d))
 		}
 		seen[d] = struct{}{}
 		if i > 0 && strings.Compare(sd[i-1], d) >= 0 {
-			return NewError(ErrCodeInvalidDisclosure, fmt.Sprintf("_sd digests not sorted lexicographically at index %d", i))
+			return registry.NewError(ErrCodeInvalidDisclosure, fmt.Sprintf("_sd digests not sorted lexicographically at index %d", i))
 		}
 	}
 	return nil
@@ -534,29 +558,29 @@ func VerifySDJWTCredential(
 
 func splitAndCheckSDJWT(sdJWT string, requireKBJWT bool) (string, []string, string, error) {
 	if sdJWT == "" || len(sdJWT) > MaxJSONBytes {
-		return "", nil, "", NewError(ErrCodeInvalidSchema, "SD-JWT empty or exceeds max length")
+		return "", nil, "", registry.NewError(ErrCodeInvalidSchema, "SD-JWT empty or exceeds max length")
 	}
 	for i := 0; i < len(sdJWT); i++ {
 		if sdJWT[i] > 0x7F {
-			return "", nil, "", NewError(ErrCodeInvalidSchema, "SD-JWT contains non-ASCII character")
+			return "", nil, "", registry.NewError(ErrCodeInvalidSchema, "SD-JWT contains non-ASCII character")
 		}
 	}
 	if !strings.ContainsRune(sdJWT, '~') {
-		return "", nil, "", NewError(ErrCodeInvalidDisclosure, "SD-JWT presentation must contain '~' separator and disclosures")
+		return "", nil, "", registry.NewError(ErrCodeInvalidDisclosure, "SD-JWT presentation must contain '~' separator and disclosures")
 	}
 	parts := strings.Split(sdJWT, "~")
 	if len(parts) < 3 {
-		return "", nil, "", NewError(ErrCodeInvalidDisclosure, "SD-JWT presentation must contain issuer JWT, disclosures, and final KB slot")
+		return "", nil, "", registry.NewError(ErrCodeInvalidDisclosure, "SD-JWT presentation must contain issuer JWT, disclosures, and final KB slot")
 	}
 	issuerJWT := parts[0]
 	kbJWT := parts[len(parts)-1]
 	disclosures := parts[1 : len(parts)-1]
 
 	if requireKBJWT && kbJWT == "" {
-		return "", nil, "", NewError(ErrCodeInvalidSchema, "leaf SD-JWT presentation must include KB-JWT")
+		return "", nil, "", registry.NewError(ErrCodeInvalidSchema, "leaf SD-JWT presentation must include KB-JWT")
 	}
 	if !requireKBJWT && kbJWT != "" {
-		return "", nil, "", NewError(ErrCodeInvalidSchema, "ancestor credential presentation must end with '~' without KB-JWT")
+		return "", nil, "", registry.NewError(ErrCodeInvalidSchema, "ancestor credential presentation must end with '~' without KB-JWT")
 	}
 	return issuerJWT, disclosures, kbJWT, nil
 }
@@ -572,11 +596,22 @@ func verifySDJWTPayloadAndDisclosures(
 	if err := DecodeStrictJSON(parsed.PayloadBytes, &claims); err != nil {
 		return nil, err
 	}
+	return verifyDecodedSDJWTPayloadAndDisclosures(sdJWT, parsed, claims, disclosures, kbJWT, expectedHolderPubHex)
+}
+
+func verifyDecodedSDJWTPayloadAndDisclosures(
+	sdJWT string,
+	parsed *ParsedJWS,
+	claims EnterpriseIdentityCredential,
+	disclosures []string,
+	kbJWT string,
+	expectedHolderPubHex string,
+) (*VerifiedIdentityCredential, error) {
 	if err := claims.ValidateStructure(); err != nil {
 		return nil, err
 	}
 	if !strings.HasPrefix(parsed.Header.Kid, claims.Issuer+"#") {
-		return nil, NewError(ErrCodeDIDDocumentMismatch, fmt.Sprintf("JWS kid %q does not belong to issuer %q", parsed.Header.Kid, claims.Issuer))
+		return nil, registry.NewError(ErrCodeDIDDocumentMismatch, fmt.Sprintf("JWS kid %q does not belong to issuer %q", parsed.Header.Kid, claims.Issuer))
 	}
 
 	cnfPub, err := PublicKeyFromJWK(claims.Cnf.JWK)
@@ -592,7 +627,7 @@ func verifySDJWTPayloadAndDisclosures(
 		return nil, err
 	}
 	if expectedHolderPubHex != "" && cnfPubHex != expectedHolderPubHex {
-		return nil, NewError(ErrCodeHolderMismatch, "SD-JWT cnf.jwk mismatches registered holder appPublicKey")
+		return nil, registry.NewError(ErrCodeHolderMismatch, "SD-JWT cnf.jwk mismatches registered holder appPublicKey")
 	}
 
 	sdSet := make(map[string]struct{}, len(claims.CredentialSubject.SD))
@@ -605,40 +640,40 @@ func verifySDJWTPayloadAndDisclosures(
 
 	for i, disc := range disclosures {
 		if disc == "" {
-			return nil, NewError(ErrCodeInvalidDisclosure, fmt.Sprintf("empty disclosure at index %d", i))
+			return nil, registry.NewError(ErrCodeInvalidDisclosure, fmt.Sprintf("empty disclosure at index %d", i))
 		}
 		if _, dupRaw := seenDisclosures[disc]; dupRaw {
-			return nil, NewError(ErrCodeInvalidDisclosure, fmt.Sprintf("duplicate disclosure string at index %d", i))
+			return nil, registry.NewError(ErrCodeInvalidDisclosure, fmt.Sprintf("duplicate disclosure string at index %d", i))
 		}
 		seenDisclosures[disc] = struct{}{}
 
 		digest := DisclosureDigest(disc)
 		if _, inSD := sdSet[digest]; !inSD {
-			return nil, NewError(ErrCodeInvalidDisclosure, fmt.Sprintf("unreferenced disclosure digest %q not in credentialSubject._sd", digest))
+			return nil, registry.NewError(ErrCodeInvalidDisclosure, fmt.Sprintf("unreferenced disclosure digest %q not in credentialSubject._sd", digest))
 		}
 		if _, dupDigest := usedDigests[digest]; dupDigest {
-			return nil, NewError(ErrCodeInvalidDisclosure, fmt.Sprintf("duplicate disclosure targeting digest %q", digest))
+			return nil, registry.NewError(ErrCodeInvalidDisclosure, fmt.Sprintf("duplicate disclosure targeting digest %q", digest))
 		}
 		usedDigests[digest] = struct{}{}
 
 		rawJSON, err := DecodeStrictBase64URL(disc)
 		if err != nil {
-			return nil, WrapError(ErrCodeInvalidDisclosure, fmt.Sprintf("decode disclosure[%d]", i), err)
+			return nil, registry.WrapError(ErrCodeInvalidDisclosure, fmt.Sprintf("decode disclosure[%d]", i), err)
 		}
 		var triple []string
 		if err := DecodeStrictJSON(rawJSON, &triple); err != nil {
-			return nil, WrapError(ErrCodeInvalidDisclosure, fmt.Sprintf("parse disclosure[%d] JSON", i), err)
+			return nil, registry.WrapError(ErrCodeInvalidDisclosure, fmt.Sprintf("parse disclosure[%d] JSON", i), err)
 		}
 		if len(triple) != 3 || triple[0] == "" || triple[1] == "" || triple[2] == "" {
-			return nil, NewError(ErrCodeInvalidDisclosure, fmt.Sprintf("disclosure[%d] must be 3 non-empty strings [salt, claimName, claimValue]", i))
+			return nil, registry.NewError(ErrCodeInvalidDisclosure, fmt.Sprintf("disclosure[%d] must be 3 non-empty strings [salt, claimName, claimValue]", i))
 		}
 		claimName := triple[1]
 		claimVal := triple[2]
 		if claimName == "id" || claimName == "_sd" {
-			return nil, NewError(ErrCodeInvalidDisclosure, fmt.Sprintf("illegal selective disclosure claim name %q", claimName))
+			return nil, registry.NewError(ErrCodeInvalidDisclosure, fmt.Sprintf("illegal selective disclosure claim name %q", claimName))
 		}
 		if _, dupClaim := disclosed[claimName]; dupClaim {
-			return nil, NewError(ErrCodeInvalidDisclosure, fmt.Sprintf("duplicate disclosed claim name %q", claimName))
+			return nil, registry.NewError(ErrCodeInvalidDisclosure, fmt.Sprintf("duplicate disclosed claim name %q", claimName))
 		}
 		disclosed[claimName] = claimVal
 	}
@@ -646,7 +681,7 @@ func verifySDJWTPayloadAndDisclosures(
 	domain, okDomain := disclosed["domain"]
 	role, okRole := disclosed["role"]
 	if !okDomain || domain == "" || !okRole || role == "" {
-		return nil, NewError(ErrCodeInvalidDisclosure, "missing mandatory disclosed claims domain and/or role")
+		return nil, registry.NewError(ErrCodeInvalidDisclosure, "missing mandatory disclosed claims domain and/or role")
 	}
 
 	lastTilde := strings.LastIndexByte(sdJWT, '~')
@@ -684,17 +719,17 @@ func randomSaltBase64URL(nBytes int) (string, error) {
 func validateTimestampPair(validFrom, validUntil string, nbf, exp int64) error {
 	vf, err := time.Parse(time.RFC3339, validFrom)
 	if err != nil || vf.UTC().Format(time.RFC3339) != validFrom {
-		return NewError(ErrCodeInvalidSchema, fmt.Sprintf("validFrom %q must be RFC3339 UTC whole seconds", validFrom))
+		return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("validFrom %q must be RFC3339 UTC whole seconds", validFrom))
 	}
 	vu, err := time.Parse(time.RFC3339, validUntil)
 	if err != nil || vu.UTC().Format(time.RFC3339) != validUntil {
-		return NewError(ErrCodeInvalidSchema, fmt.Sprintf("validUntil %q must be RFC3339 UTC whole seconds", validUntil))
+		return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("validUntil %q must be RFC3339 UTC whole seconds", validUntil))
 	}
 	if nbf <= 0 || exp <= nbf || exp > registry.MaxUnixTimestamp {
-		return NewError(ErrCodeInvalidSchema, fmt.Sprintf("invalid time window nbf=%d exp=%d", nbf, exp))
+		return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("invalid time window nbf=%d exp=%d", nbf, exp))
 	}
 	if vf.Unix() != nbf || vu.Unix() != exp {
-		return NewError(ErrCodeInvalidSchema, "validFrom/validUntil must match Unix seconds nbf/exp")
+		return registry.NewError(ErrCodeInvalidSchema, "validFrom/validUntil must match Unix seconds nbf/exp")
 	}
 	return nil
 }
@@ -719,25 +754,25 @@ func (c *DomainAuthorityCredential) VerifyAgainstChain(digest string, state Doma
 		return err
 	}
 	if digest == "" || digest != state.CertificationDig {
-		return NewError(ErrCodeDomainCertificationInvalid, "domain certification digest mismatches on-chain Certification.digest")
+		return registry.NewError(ErrCodeDomainCertificationInvalid, "domain certification digest mismatches on-chain Certification.digest")
 	}
 	if c.DeploymentID == "" {
-		return NewError(ErrCodeInvalidSchema, "missing deploymentId")
+		return registry.NewError(ErrCodeInvalidSchema, "missing deploymentId")
 	}
 	if c.ID != state.CertificationID {
-		return NewError(ErrCodeDomainCertificationInvalid, fmt.Sprintf("certificationId %q != %q", c.ID, state.CertificationID))
+		return registry.NewError(ErrCodeDomainCertificationInvalid, fmt.Sprintf("certificationId %q != %q", c.ID, state.CertificationID))
 	}
 	if c.Issuer != state.RootDID || c.IssuerKeyVersion != state.RootKeyVersion {
-		return NewError(ErrCodeDomainCertificationInvalid, "domain certification issuer or issuerKeyVersion mismatches RootRecord")
+		return registry.NewError(ErrCodeDomainCertificationInvalid, "domain certification issuer or issuerKeyVersion mismatches RootRecord")
 	}
 	if c.CredentialSubject.DomainID != state.DomainID || c.CredentialSubject.ID != state.DomainDID {
-		return NewError(ErrCodeDomainCertificationInvalid, "domain certification subject mismatches DomainRecord")
+		return registry.NewError(ErrCodeDomainCertificationInvalid, "domain certification subject mismatches DomainRecord")
 	}
 	if c.NBF != state.CertificationNBF || c.EXP != state.CertificationEXP {
-		return NewError(ErrCodeDomainCertificationInvalid, "domain certification nbf/exp mismatches on-chain Certification interval")
+		return registry.NewError(ErrCodeDomainCertificationInvalid, "domain certification nbf/exp mismatches on-chain Certification interval")
 	}
 	if !issuerScopesEqual(c.CredentialSubject.IdentityIssuers, state.CertificationScope) {
-		return NewError(ErrCodeIssuerScopeInvalid, "domain certification identityIssuers mismatch on-chain Certification scopes")
+		return registry.NewError(ErrCodeIssuerScopeInvalid, "domain certification identityIssuers mismatch on-chain Certification scopes")
 	}
 	if len(state.DomainIssuers) > 0 {
 		domainSet := make(map[string]struct{}, len(state.DomainIssuers))
@@ -746,7 +781,7 @@ func (c *DomainAuthorityCredential) VerifyAgainstChain(digest string, state Doma
 		}
 		for _, sc := range c.CredentialSubject.IdentityIssuers {
 			if _, ok := domainSet[sc.ID]; !ok {
-				return NewError(ErrCodeIssuerScopeInvalid, fmt.Sprintf("certified issuer %q not registered on DomainRecord.identityIssuers", sc.ID))
+				return registry.NewError(ErrCodeIssuerScopeInvalid, fmt.Sprintf("certified issuer %q not registered on DomainRecord.identityIssuers", sc.ID))
 			}
 		}
 	}
@@ -762,19 +797,19 @@ func (c *DomainAuthorityCredential) FindIssuerScope(issuerDID string, issuerKeyV
 			continue
 		}
 		if sc.AppKeyVersion != issuerKeyVersion {
-			return nil, NewError(ErrCodeIssuerScopeInvalid, fmt.Sprintf("issuer %q keyVersion %d mismatches certified %d", issuerDID, issuerKeyVersion, sc.AppKeyVersion))
+			return nil, registry.NewError(ErrCodeIssuerScopeInvalid, fmt.Sprintf("issuer %q keyVersion %d mismatches certified %d", issuerDID, issuerKeyVersion, sc.AppKeyVersion))
 		}
 		if !slices.Contains(sc.CredentialTypes, credType) {
-			return nil, NewError(ErrCodeIssuerScopeInvalid, fmt.Sprintf("issuer %q not authorized for credential type %q", issuerDID, credType))
+			return nil, registry.NewError(ErrCodeIssuerScopeInvalid, fmt.Sprintf("issuer %q not authorized for credential type %q", issuerDID, credType))
 		}
 		for _, name := range claimNames {
 			if !slices.Contains(sc.ClaimNames, name) {
-				return nil, NewError(ErrCodeIssuerScopeInvalid, fmt.Sprintf("issuer %q not authorized to issue claim %q", issuerDID, name))
+				return nil, registry.NewError(ErrCodeIssuerScopeInvalid, fmt.Sprintf("issuer %q not authorized to issue claim %q", issuerDID, name))
 			}
 		}
 		return sc, nil
 	}
-	return nil, NewError(ErrCodeIssuerScopeInvalid, fmt.Sprintf("issuer %q not in domain certification identityIssuers", issuerDID))
+	return nil, registry.NewError(ErrCodeIssuerScopeInvalid, fmt.Sprintf("issuer %q not in domain certification identityIssuers", issuerDID))
 }
 
 func issuerScopesEqual(a, b []IssuerScope) bool {
@@ -793,7 +828,7 @@ func issuerScopesEqual(a, b []IssuerScope) bool {
 
 func verifyJWSWithKid(parsed *ParsedJWS, pub *ecdsa.PublicKey, wantKid string) error {
 	if wantKid != "" && parsed.Header.Kid != wantKid {
-		return NewError(ErrCodeDIDDocumentMismatch, fmt.Sprintf("JWS kid %q mismatches expected %q", parsed.Header.Kid, wantKid))
+		return registry.NewError(ErrCodeDIDDocumentMismatch, fmt.Sprintf("JWS kid %q mismatches expected %q", parsed.Header.Kid, wantKid))
 	}
 	return parsed.Verify(pub)
 }

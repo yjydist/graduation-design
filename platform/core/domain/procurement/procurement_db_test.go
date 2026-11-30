@@ -14,9 +14,8 @@ import (
 
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/domain/wallet"
-	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
 	"grad/platform/internal/testutil"
-	"grad/protocol"
 	preg "grad/protocol/registry"
 )
 
@@ -61,7 +60,7 @@ func TestProcurementTextLimits(t *testing.T) {
 	buyer := testAccount(domain, "buyer", RoleBuyer, "a")
 	svc, err := NewService(ServiceConfig{
 		DB:          db,
-		Deployment:  &ledger.Deployment{DeploymentID: deploy},
+		Deployment:  &fabric.Deployment{DeploymentID: deploy},
 		DomainID:    domain,
 		DelegateDID: delegate,
 		Advisor: stubAdvisor{draft: Draft{
@@ -81,7 +80,7 @@ func TestProcurementTextLimits(t *testing.T) {
 			_, draft, err := svc.ChatDraft(ctx, buyer.Principal, strings.Repeat(tc.char, MaxChatMessageLength), "")
 			require.NoError(t, err)
 			_, _, err = svc.ChatDraft(ctx, buyer.Principal, strings.Repeat(tc.char, MaxChatMessageLength+1), "")
-			require.Equal(t, preg.ErrCodeInvalidSchema, protocol.CodeOf(err))
+			require.Equal(t, preg.ErrCodeInvalidSchema, preg.CodeOf(err))
 
 			draft.Description = strings.Repeat(tc.char, MaxDraftDescriptionLength)
 			updated, err := svc.UpdateDraft(ctx, buyer.SubjectID, draft)
@@ -91,7 +90,7 @@ func TestProcurementTextLimits(t *testing.T) {
 
 			updated.Description += tc.char
 			_, err = svc.UpdateDraft(ctx, buyer.SubjectID, updated)
-			require.Equal(t, preg.ErrCodeInvalidSchema, protocol.CodeOf(err))
+			require.Equal(t, preg.ErrCodeInvalidSchema, preg.CodeOf(err))
 		})
 	}
 }
@@ -129,7 +128,7 @@ func TestProcurementConfirmAndRestartPreserveRunAndOriginalOperation(t *testing.
 	newSvc := func(regSvc *domreg.Service) *Service {
 		svc, err := NewService(ServiceConfig{
 			DB:          db,
-			Deployment:  &ledger.Deployment{DeploymentID: deploy},
+			Deployment:  &fabric.Deployment{DeploymentID: deploy},
 			DomainID:    domain,
 			DelegateDID: delegate,
 			Management:  regSvc,
@@ -251,8 +250,8 @@ func TestProcurementConfirmAndRestartPreserveRunAndOriginalOperation(t *testing.
 	require.NotEmpty(t, original.OperationID)
 
 	txID := preg.Digest([]byte("original procurement registration"))
-	require.NoError(t, regSvc.RecordOutcome(ctx, original.OperationID, "COMMIT", "CONFIRMED", txID, &ledger.Outcome{
-		Point:        ledger.Point{Number: 14, Hash: preg.Digest([]byte("confirmed block"))},
+	require.NoError(t, regSvc.RecordOutcome(ctx, original.OperationID, "COMMIT", "CONFIRMED", txID, &fabric.Outcome{
+		Point:        fabric.Point{Number: 14, Hash: preg.Digest([]byte("confirmed block"))},
 		Code:         "VALID",
 		ObservedPeer: "peer0.a.local",
 	}, nil, false))
@@ -334,7 +333,7 @@ func TestProcurementGrantControlsSuspendAndResume(t *testing.T) {
 	buyer := testAccount(domain, "buyer", RoleBuyer, "a")
 
 	regSvc := domreg.NewService(db, deploy, preg.Management{}, nil)
-	dep := &ledger.Deployment{
+	dep := &fabric.Deployment{
 		DeploymentID: deploy,
 		Bootstrap: preg.Bootstrap{
 			TaskCreator: preg.TaskAuthority{Domain: domain, Subject: buyer.SubjectID, Management: buyer.Management},
@@ -373,12 +372,12 @@ func TestProcurementGrantControlsSuspendAndResume(t *testing.T) {
 	require.NoError(t, err)
 
 	g1 := preg.Grant{
-		Bound:    preg.Bound{DeploymentID: deploy},
-		ID:       run.GrantID("G1"),
-		Task:     taskID,
-		Issuer:   buyer.SubjectID,
-		Digest:   preg.Digest([]byte("g1-jws")),
-		Version:  preg.Version{Status: preg.Active, Revision: 1},
+		Bound:   preg.Bound{DeploymentID: deploy},
+		ID:      run.GrantID("G1"),
+		Task:    taskID,
+		Issuer:  buyer.SubjectID,
+		Digest:  preg.Digest([]byte("g1-jws")),
+		Version: preg.Version{Status: preg.Active, Revision: 1},
 	}
 	svc.readGrantOverride = func(_ context.Context, grantID string) (preg.Grant, error) {
 		if grantID != g1.ID {
@@ -401,8 +400,8 @@ func TestProcurementGrantControlsSuspendAndResume(t *testing.T) {
 
 	// Confirm the management operation and poll via ProcessPending.
 	txID := preg.Digest([]byte("suspend-tx"))
-	require.NoError(t, regSvc.RecordOutcome(ctx, opID, "COMMIT", "CONFIRMED", txID, &ledger.Outcome{
-		Point:        ledger.Point{Number: 20, Hash: preg.Digest([]byte("suspend-blk"))},
+	require.NoError(t, regSvc.RecordOutcome(ctx, opID, "COMMIT", "CONFIRMED", txID, &fabric.Outcome{
+		Point:        fabric.Point{Number: 20, Hash: preg.Digest([]byte("suspend-blk"))},
 		Code:         "VALID",
 		ObservedPeer: "peer0.a.local",
 	}, nil, false))
@@ -420,8 +419,8 @@ func TestProcurementGrantControlsSuspendAndResume(t *testing.T) {
 	resumed, err := svc.ResumeRun(ctx, buyer.SubjectID, runID, "resume-1")
 	require.NoError(t, err)
 	resumeOpID := resumed.Steps[len(resumed.Steps)-1].OperationID
-	require.NoError(t, regSvc.RecordOutcome(ctx, resumeOpID, "COMMIT", "CONFIRMED", preg.Digest([]byte("resume-tx")), &ledger.Outcome{
-		Point:        ledger.Point{Number: 21, Hash: preg.Digest([]byte("resume-blk"))},
+	require.NoError(t, regSvc.RecordOutcome(ctx, resumeOpID, "COMMIT", "CONFIRMED", preg.Digest([]byte("resume-tx")), &fabric.Outcome{
+		Point:        fabric.Point{Number: 21, Hash: preg.Digest([]byte("resume-blk"))},
 		Code:         "VALID",
 		ObservedPeer: "peer0.a.local",
 	}, nil, false))
@@ -455,7 +454,7 @@ func TestProcurementPendingRunsRotateAcrossRestart(t *testing.T) {
 	newSvc := func() *Service {
 		svc, err := NewService(ServiceConfig{
 			DB:         db,
-			Deployment: &ledger.Deployment{DeploymentID: deployment},
+			Deployment: &fabric.Deployment{DeploymentID: deployment},
 			DomainID:   domain,
 		})
 		require.NoError(t, err)
@@ -488,7 +487,7 @@ func TestDomainCEnsureSupplierContextAndReadWorkbenchTask(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	const deploy = "ctx-test"
 	buyerDID := "did:web:a.local:u"
-	dep := &ledger.Deployment{
+	dep := &fabric.Deployment{
 		DeploymentID: deploy,
 		Bootstrap: preg.Bootstrap{
 			TaskCreator: preg.TaskAuthority{Domain: "A", Subject: buyerDID},
@@ -523,7 +522,7 @@ func TestDomainCEnsureSupplierContextAndReadWorkbenchTask(t *testing.T) {
 	require.Equal(t, task, got)
 
 	_, err = svc.ReadWorkbenchTask(ctx, "not-a-digest")
-	require.Equal(t, preg.ErrCodeInvalidSchema, protocol.CodeOf(err))
+	require.Equal(t, preg.ErrCodeInvalidSchema, preg.CodeOf(err))
 
 	var called bool
 	err = svc.EnsureSupplierContext(ctx, taskID, func(_ context.Context, id string, expectedVersion int64, risk string, deadline int64) error {

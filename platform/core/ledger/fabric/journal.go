@@ -1,8 +1,7 @@
-package ledger
+package fabric
 
 import (
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +18,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"grad/platform/core/dao"
 	"grad/protocol/registry"
 )
 
@@ -55,23 +55,9 @@ type Operation struct {
 	ObservedAt   *time.Time          `json:"firstObservedAt,omitempty"`
 }
 
-// RevocationEvent captures original-tx revocation submission and trusted-peer VALID observation timings.
-type RevocationEvent struct {
-	OperationKey    string    `json:"operationKey"`
-	TxID            string    `json:"txId"`
-	Role            string    `json:"role"`
-	GrantID         string    `json:"grantId"`
-	BlockNumber     uint64    `json:"blockNumber"`
-	BlockHash       string    `json:"blockHash"`
-	TxIndex         int       `json:"transactionIndex"`
-	ValidationCode  string    `json:"validationCode"`
-	Status          string    `json:"status"`
-	SubmittedAt     time.Time `json:"submittedAt"`
-	ValidObservedAt time.Time `json:"validObservedAt"`
-}
-
 // Journal persists and recovers idempotent Fabric operations strictly in the fabric_operation table,
 // preserving the original signed proposal and transaction bytes across retries and DUPLICATE_TXID replays.
+// Underlying Fabric SDK types and raw PostgreSQL pool connections are kept unexported.
 type Journal struct {
 	Instance     *Instance
 	DeploymentID string
@@ -110,36 +96,45 @@ func (op *Operation) confirmAt(commit *Outcome, observedAt time.Time) {
 	}
 }
 
-// Lock acquires a PostgreSQL session advisory lock for (DeploymentID, key) on a dedicated connection.
-func (j Journal) Lock(ctx context.Context, key string) (*pgxpool.Conn, func(), error) {
+func validateOperationKey(key string) error {
 	if key == "" || len(key) > 180 || strings.ContainsRune(key, 0) {
-		return nil, nil, fmt.Errorf("invalid operation key")
+		return fmt.Errorf("invalid operation key")
 	}
-	conn, err := j.DB.Acquire(ctx)
-	if err != nil {
-		return nil, nil, err
+	return nil
+}
+
+// WithLock executes fn while holding a PostgreSQL session advisory lock for (DeploymentID, key),
+// reusing dao.WithSessionAdvisoryLock without exposing *pgxpool.Conn to callers.
+func (j Journal) WithLock(ctx context.Context, key string, fn func(context.Context) error) error {
+	if err := validateOperationKey(key); err != nil {
+		return err
 	}
-	lockID := int64(binary.BigEndian.Uint64(digestBytes([]byte(j.DeploymentID + "/" + key))))
-	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock($1)", lockID); err != nil {
-		// A lost response may have acquired the session lock; discard the connection.
-		conn.Hijack().Close(context.Background())
-		return nil, nil, err
+	return dao.WithSessionAdvisoryLock(ctx, j.DB, j.lockKey(key), func(lockCtx context.Context, _ *pgxpool.Conn) error {
+		return fn(lockCtx)
+	})
+}
+
+func (j Journal) lockKey(key string) string {
+	return "fabric-op:" + j.DeploymentID + "/" + key
+}
+
+func (j Journal) withLockedConn(ctx context.Context, key string, fn func(context.Context, dao.Querier) error) error {
+	if err := validateOperationKey(key); err != nil {
+		return err
 	}
-	return conn, func() {
-		c, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		if _, err := conn.Exec(c, "SELECT pg_advisory_unlock($1)", lockID); err != nil {
-			conn.Hijack().Close(c)
-		} else {
-			conn.Release()
-		}
-	}, nil
+	return dao.WithSessionAdvisoryLock(ctx, j.DB, j.lockKey(key), func(lockCtx context.Context, conn *pgxpool.Conn) error {
+		return fn(lockCtx, conn)
+	})
 }
 
 // Load retrieves a journaled Operation from fabric_operation, returning (nil, nil) if absent.
-func (j Journal) Load(ctx context.Context, key string, conn RowReader) (*Operation, error) {
+func (j Journal) Load(ctx context.Context, key string) (*Operation, error) {
+	return j.load(ctx, key, j.DB)
+}
+
+func (j Journal) load(ctx context.Context, key string, q RowReader) (*Operation, error) {
 	var raw []byte
-	err := conn.QueryRow(ctx, "SELECT data FROM fabric_operation WHERE deployment=$1 AND operation_key=$2",
+	err := q.QueryRow(ctx, "SELECT data FROM fabric_operation WHERE deployment=$1 AND operation_key=$2",
 		j.DeploymentID, key).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -157,20 +152,19 @@ func (j Journal) Load(ctx context.Context, key string, conn RowReader) (*Operati
 	return &op, nil
 }
 
-// Save upserts op into fabric_operation. Higher-level HTTP operation projection belongs to registrysvc.
-func (j Journal) Save(ctx context.Context, conn *pgxpool.Conn, op *Operation) error {
+func (j Journal) save(ctx context.Context, q dao.Querier, op *Operation) error {
 	raw, err := json.Marshal(op)
 	if err != nil {
 		return err
 	}
-	_, err = conn.Exec(ctx, `INSERT INTO fabric_operation(deployment, operation_key, data) VALUES($1,$2,$3)
+	_, err = q.Exec(ctx, `INSERT INTO fabric_operation(deployment, operation_key, data) VALUES($1,$2,$3)
 		ON CONFLICT(deployment, operation_key) DO UPDATE SET data=EXCLUDED.data`, j.DeploymentID, op.Key, raw)
 	return err
 }
 
 // MatchInput verifies that role, method, and input match stored's persisted input digest.
 func (j Journal) MatchInput(stored *Operation, role, method string, input []byte) (registry.Management, string, error) {
-	_, caller, _, err := j.Instance.Role(role)
+	caller, _, err := j.Instance.Role(role)
 	if err != nil {
 		return registry.Management{}, "", err
 	}
@@ -187,63 +181,65 @@ func (j Journal) MatchInput(stored *Operation, role, method string, input []byte
 
 // Prepare durably persists an original signed proposal (if new) and collects endorsements without broadcasting.
 func (j Journal) Prepare(ctx context.Context, key, role, method string, input []byte, orgs ...string) (*Operation, error) {
-	conn, unlock, err := j.Lock(ctx, key)
-	if err != nil {
-		return nil, err
-	}
-	defer unlock()
-	op, err := j.Load(ctx, key, conn)
-	if err != nil {
-		return nil, err
-	}
-	caller, hash, err := j.MatchInput(op, role, method, input)
-	if err != nil {
-		return nil, err
-	}
-	if op != nil && (op.Status != "PENDING" || len(op.Signed) > 0 || op.BroadcastAt != nil) {
-		return op, nil
-	}
-	p, err := j.Instance.Peer(j.Instance.clientOrg, role)
-	if err != nil {
-		return op, err
-	}
-	defer p.Close()
-	var proposal *client.Proposal
-	if op == nil {
-		p0, raw, err := p.Proposal(method, input, orgs)
+	var out *Operation
+	err := j.withLockedConn(ctx, key, func(lockCtx context.Context, q dao.Querier) error {
+		op, err := j.load(lockCtx, key, q)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		proposal = p0
-		op = &Operation{
-			DeploymentID: j.DeploymentID,
-			Key:          key,
-			InputDigest:  hash,
-			Role:         role,
-			Caller:       caller,
-			Channel:      registry.Channel,
-			Chaincode:    registry.Registry,
-			Method:       method,
-			TxID:         proposal.TransactionID(),
-			Proposal:     raw,
-			Status:       "PENDING",
-			Stage:        "ENDORSE",
-			AcceptedAt:   time.Now().UTC(),
-		}
-		if err := j.Save(ctx, conn, op); err != nil {
-			return nil, err
-		}
-	} else {
-		proposal, err = p.gateway.NewProposal(op.Proposal)
+		caller, hash, err := j.MatchInput(op, role, method, input)
 		if err != nil {
-			return op, err
+			return err
 		}
-	}
-	return j.Endorse(ctx, conn, p, proposal, op)
+		if op != nil && (op.Status != "PENDING" || len(op.Signed) > 0 || op.BroadcastAt != nil) {
+			out = op
+			return nil
+		}
+		p, err := j.Instance.Peer(j.Instance.clientOrg, role)
+		if err != nil {
+			out = op
+			return err
+		}
+		defer p.Close()
+		var proposal *client.Proposal
+		if op == nil {
+			p0, raw, err := p.proposal(method, input, orgs)
+			if err != nil {
+				return err
+			}
+			proposal = p0
+			op = &Operation{
+				DeploymentID: j.DeploymentID,
+				Key:          key,
+				InputDigest:  hash,
+				Role:         role,
+				Caller:       caller,
+				Channel:      registry.Channel,
+				Chaincode:    registry.Registry,
+				Method:       method,
+				TxID:         proposal.TransactionID(),
+				Proposal:     raw,
+				Status:       "PENDING",
+				Stage:        "ENDORSE",
+				AcceptedAt:   time.Now().UTC(),
+			}
+			if err := j.save(lockCtx, q, op); err != nil {
+				return err
+			}
+		} else {
+			proposal, err = p.gateway.NewProposal(op.Proposal)
+			if err != nil {
+				out = op
+				return err
+			}
+		}
+		out, err = j.endorse(lockCtx, q, p, proposal, op)
+		return err
+	})
+	return out, err
 }
 
-// Endorse collects Fabric endorsements for proposal, signs the endorsed transaction, and persists op.
-func (j Journal) Endorse(ctx context.Context, conn *pgxpool.Conn, p *PeerClient, proposal *client.Proposal, op *Operation) (*Operation, error) {
+func (j Journal) endorse(ctx context.Context, q dao.Querier, p *PeerClient, proposal *client.Proposal, op *Operation) (*Operation, error) {
 	endorseCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	tx, err := proposal.EndorseWithContext(endorseCtx)
 	cancel()
@@ -252,18 +248,18 @@ func (j Journal) Endorse(ctx context.Context, conn *pgxpool.Conn, p *PeerClient,
 		if code := ParseEndorsementFailure(err); code != "" {
 			op.Status, op.FailureCode = "FAILED", &code
 		}
-		return op, j.Save(ctx, conn, op)
+		return op, j.save(ctx, q, op)
 	}
 	if tx.TransactionID() != op.TxID {
 		return op, fmt.Errorf("endorsed transaction ID mismatch")
 	}
-	_, op.Signed, err = p.SignTransaction(tx)
+	_, op.Signed, err = p.signTransaction(tx)
 	if err != nil {
 		return op, err
 	}
 	now := time.Now().UTC()
 	op.SignedAt, op.Stage, op.Observation = &now, "SUBMIT", ""
-	return op, j.Save(ctx, conn, op)
+	return op, j.save(ctx, q, op)
 }
 
 type endorseErrorDetails interface {
@@ -334,14 +330,14 @@ func (j Journal) Write(ctx context.Context, key, role, method string, input []by
 	if err != nil || op.Status != "PENDING" || len(op.Signed) == 0 {
 		return op, err
 	}
-	return j.Recover(ctx, key, nil)
+	return j.Recover(ctx, key)
 }
 
 // SubmitOrResume verifies any existing journal record for key against (role, method, input),
-// returns already-settled operations immediately, validates the pinned Fabric peer against dep,
+// returns already-settled operations immediately, validates the configured ReadPeer against dep,
 // and submits or resumes the durable original-txID operation.
 func (j Journal) SubmitOrResume(ctx context.Context, dep *Deployment, key, role, method string, input []byte) (*Operation, error) {
-	stored, err := j.Load(ctx, key, j.DB)
+	stored, err := j.Load(ctx, key)
 	if err != nil {
 		return nil, err
 	}
@@ -353,7 +349,7 @@ func (j Journal) SubmitOrResume(ctx context.Context, dep *Deployment, key, role,
 			return stored, nil
 		}
 	}
-	p, err := j.Instance.Peer("c", "read")
+	p, err := j.Instance.ReadPeer()
 	if err != nil {
 		return nil, err
 	}
@@ -368,9 +364,9 @@ func (j Journal) SubmitOrResume(ctx context.Context, dep *Deployment, key, role,
 }
 
 // QueryOrRecover loads an existing durable operation by key, returns settled operations immediately,
-// and attempts original-txID recovery for PENDING operations when the pinned Fabric peer validates against dep.
+// and attempts original-txID recovery for PENDING operations when the configured ReadPeer validates against dep.
 func (j Journal) QueryOrRecover(ctx context.Context, dep *Deployment, key string) (*Operation, error) {
-	stored, err := j.Load(ctx, key, j.DB)
+	stored, err := j.Load(ctx, key)
 	if err != nil {
 		return nil, err
 	}
@@ -380,7 +376,7 @@ func (j Journal) QueryOrRecover(ctx context.Context, dep *Deployment, key string
 	if stored.Status != "PENDING" {
 		return stored, nil
 	}
-	p, err := j.Instance.Peer("c", "read")
+	p, err := j.Instance.ReadPeer()
 	if err != nil {
 		return nil, err
 	}
@@ -388,101 +384,131 @@ func (j Journal) QueryOrRecover(ctx context.Context, dep *Deployment, key string
 	if err := dep.ValidatePeer(ctx, p); err != nil {
 		return stored, nil
 	}
-	return j.Recover(ctx, key, nil)
+	return j.Recover(ctx, key)
 }
 
 // Recover resumes a PENDING journaled operation strictly using its original proposal/signed transaction bytes.
-// submitOverride is an optional test hook used to inject lost submit responses after broadcast.
-func (j Journal) Recover(ctx context.Context, key string, submitOverride func(context.Context, *client.Transaction) error) (*Operation, error) {
-	conn, unlock, err := j.Lock(ctx, key)
-	if err != nil {
-		return nil, err
-	}
-	defer unlock()
-	op, err := j.Load(ctx, key, conn)
-	if err != nil {
-		return op, err
-	}
-	if op == nil {
-		return nil, fmt.Errorf("unknown operation %q", key)
-	}
-	if op.Status != "PENDING" {
-		return op, nil
-	}
-	p, err := j.Instance.Peer(j.Instance.clientOrg, op.Role)
-	if err != nil {
-		return op, err
-	}
-	defer p.Close()
-	if p.role != op.Caller {
-		return op, fmt.Errorf("operation signer binding changed")
-	}
-	if len(op.Signed) == 0 {
-		proposal, err := p.gateway.NewProposal(op.Proposal)
+func (j Journal) Recover(ctx context.Context, key string) (*Operation, error) {
+	return j.recoverWithSubmit(ctx, key, nil)
+}
+
+func (j Journal) recoverWithSubmit(ctx context.Context, key string, submitOverride func(context.Context, *client.Transaction) error) (*Operation, error) {
+	var out *Operation
+	err := j.withLockedConn(ctx, key, func(lockCtx context.Context, q dao.Querier) error {
+		op, err := j.load(lockCtx, key, q)
 		if err != nil {
-			return op, err
+			out = op
+			return err
 		}
-		op, err = j.Endorse(ctx, conn, p, proposal, op)
-		if err != nil || op.Status != "PENDING" || len(op.Signed) == 0 {
-			return op, err
+		if op == nil {
+			return fmt.Errorf("unknown operation %q", key)
 		}
+		if op.Status != "PENDING" {
+			out = op
+			return nil
+		}
+		p, err := j.Instance.Peer(j.Instance.clientOrg, op.Role)
+		if err != nil {
+			out = op
+			return err
+		}
+		defer p.Close()
+		if p.role != op.Caller {
+			out = op
+			return fmt.Errorf("operation signer binding changed")
+		}
+		if len(op.Signed) == 0 {
+			proposal, err := p.gateway.NewProposal(op.Proposal)
+			if err != nil {
+				out = op
+				return err
+			}
+			op, err = j.endorse(lockCtx, q, p, proposal, op)
+			if err != nil || op.Status != "PENDING" || len(op.Signed) == 0 {
+				out = op
+				return err
+			}
+		}
+		prepared, err := decodeProto(op.Signed, &gw.PreparedTransaction{})
+		if err != nil {
+			out = op
+			return err
+		}
+		if err := validateOriginal(prepared, op); err != nil {
+			out = op
+			return err
+		}
+		if op.BroadcastAt != nil {
+			commit, observedAt, err := p.originalObserved(lockCtx, op, prepared)
+			if err == nil {
+				op.confirmAt(commit, observedAt)
+				out = op
+				return j.save(lockCtx, q, op)
+			}
+		} else {
+			now := time.Now().UTC()
+			op.BroadcastAt = &now
+			op.Stage = "COMMIT"
+			if err := j.save(lockCtx, q, op); err != nil {
+				out = op
+				return err
+			}
+		}
+		tx, err := p.gateway.NewTransaction(op.Signed)
+		if err != nil {
+			out = op
+			return err
+		}
+		submitCtx, cancel := context.WithTimeout(lockCtx, 4*time.Second)
+		if submitOverride != nil {
+			err = submitOverride(submitCtx, tx)
+		} else {
+			_, err = tx.SubmitWithContext(submitCtx)
+		}
+		cancel()
+		if err != nil {
+			op.Observation = err.Error()
+			out = op
+			// A rejected or lost submission response is not a commit result.
+			return j.save(lockCtx, q, op)
+		}
+		op.Observation = "broadcast acknowledged"
+		commit, observedAt, err := p.originalObserved(lockCtx, op, prepared)
+		if err != nil {
+			op.Observation += "; " + err.Error()
+		} else {
+			op.confirmAt(commit, observedAt)
+		}
+		out = op
+		return j.save(lockCtx, q, op)
+	})
+	return out, err
+}
+
+// VerifyOriginalCommit validates op's signed transaction bytes and resolves its original
+// committed Outcome from peer without exposing Fabric protobuf types.
+func (j Journal) VerifyOriginalCommit(ctx context.Context, peer *PeerClient, op *Operation) (*Outcome, error) {
+	if op == nil {
+		return nil, fmt.Errorf("operation is nil")
 	}
 	prepared, err := decodeProto(op.Signed, &gw.PreparedTransaction{})
 	if err != nil {
-		return op, err
+		return nil, err
 	}
-	if err := ValidateOriginal(prepared, op); err != nil {
-		return op, err
+	if err := validateOriginal(prepared, op); err != nil {
+		return nil, err
 	}
-	if op.BroadcastAt != nil {
-		commit, observedAt, err := p.OriginalObserved(ctx, op, prepared)
-		if err == nil {
-			op.confirmAt(commit, observedAt)
-			return op, j.Save(ctx, conn, op)
-		}
-	} else {
-		now := time.Now().UTC()
-		op.BroadcastAt = &now
-		op.Stage = "COMMIT"
-		if err := j.Save(ctx, conn, op); err != nil {
-			return op, err
-		}
-	}
-	tx, err := p.gateway.NewTransaction(op.Signed)
-	if err != nil {
-		return op, err
-	}
-	submitCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-	if submitOverride != nil {
-		err = submitOverride(submitCtx, tx)
-	} else {
-		_, err = tx.SubmitWithContext(submitCtx)
-	}
-	cancel()
-	if err != nil {
-		op.Observation = err.Error()
-		// A rejected or lost submission response is not a commit result.
-		return op, j.Save(ctx, conn, op)
-	}
-	op.Observation = "broadcast acknowledged"
-	commit, observedAt, err := p.OriginalObserved(ctx, op, prepared)
-	if err != nil {
-		op.Observation += "; " + err.Error()
-	} else {
-		op.confirmAt(commit, observedAt)
-	}
-	return op, j.Save(ctx, conn, op)
+	commit, _, err := peer.originalObserved(ctx, op, prepared)
+	return commit, err
 }
 
-// ValidateOriginal verifies that prepared carries the exact channel, txID, chaincode, creator,
-// and non-empty signature recorded in op.
-func ValidateOriginal(prepared *gw.PreparedTransaction, op *Operation) error {
-	pl, ch, err := EnvelopeHeader(prepared.Envelope)
+func validateOriginal(prepared *gw.PreparedTransaction, op *Operation) error {
+	pl, ch, err := envelopeHeader(prepared.Envelope)
 	if err != nil || ch.ChannelId != op.Channel || ch.TxId != op.TxID || prepared.TransactionId != op.TxID ||
 		len(prepared.GetEnvelope().GetSignature()) == 0 {
 		return fmt.Errorf("signed transaction header mismatch")
 	}
-	creator, cc, err := TransactionIdentity(pl, ch)
+	creator, cc, err := transactionIdentity(pl, ch)
 	if err != nil || cc != op.Chaincode || creator != op.Caller {
 		return fmt.Errorf("signed transaction creator or chaincode mismatch")
 	}
@@ -517,13 +543,12 @@ func ExpectOperation(op *Operation, expected string) error {
 		op.Key, expected, op.Status, op.Stage, failure, op.Commit, op.Observation)
 }
 
-// Proposal creates and signs a new Fabric chaincode proposal for method on the registry chaincode.
-func (p *PeerClient) Proposal(method string, input []byte, orgs []string) (*client.Proposal, []byte, error) {
+func (p *PeerClient) proposal(method string, input []byte, orgs []string) (*client.Proposal, []byte, error) {
 	options := []client.ProposalOption{client.WithBytesArguments(input)}
 	if len(orgs) > 0 {
 		options = append(options, client.WithEndorsingOrganizations(orgs...))
 	}
-	proposal, err := p.Contract(registry.Registry).NewProposal(method, options...)
+	proposal, err := p.contract(registry.Registry).NewProposal(method, options...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -543,8 +568,7 @@ func (p *PeerClient) Proposal(method string, input []byte, orgs []string) (*clie
 	return proposal, raw, err
 }
 
-// SignTransaction signs an endorsed Fabric transaction and returns its serialized bytes.
-func (p *PeerClient) SignTransaction(tx *client.Transaction) (*client.Transaction, []byte, error) {
+func (p *PeerClient) signTransaction(tx *client.Transaction) (*client.Transaction, []byte, error) {
 	b, err := tx.Bytes()
 	if err != nil {
 		return nil, nil, err
@@ -561,8 +585,7 @@ func (p *PeerClient) SignTransaction(tx *client.Transaction) (*client.Transactio
 	return tx, signed, err
 }
 
-// CommitStatus queries the Fabric Gateway CommitStatus RPC on the pinned peer for txID.
-func (p *PeerClient) CommitStatus(ctx context.Context, txID string) (*gw.CommitStatusResponse, error) {
+func (p *PeerClient) commitStatus(ctx context.Context, txID string) (*gw.CommitStatusResponse, error) {
 	id := p.gateway.Identity()
 	creator, err := proto.Marshal(&msp.SerializedIdentity{Mspid: id.MspID(), IdBytes: id.Credentials()})
 	if err != nil {
@@ -581,15 +604,8 @@ func (p *PeerClient) CommitStatus(ctx context.Context, txID string) (*gw.CommitS
 	return gw.NewGatewayClient(p.conn).CommitStatus(c, &gw.SignedCommitStatusRequest{Request: raw, Signature: sig})
 }
 
-// Original resolves the original (non-DUPLICATE_TXID) committed Outcome matching prepared.Envelope.
-func (p *PeerClient) Original(ctx context.Context, op *Operation, prepared *gw.PreparedTransaction) (*Outcome, error) {
-	c, _, err := p.OriginalObserved(ctx, op, prepared)
-	return c, err
-}
-
-// OriginalObserved resolves the original committed Outcome and observation time while ignoring DUPLICATE_TXID replays.
-func (p *PeerClient) OriginalObserved(ctx context.Context, op *Operation, prepared *gw.PreparedTransaction) (*Outcome, time.Time, error) {
-	seen, seenErr := p.CommitStatus(ctx, op.TxID)
+func (p *PeerClient) originalObserved(ctx context.Context, op *Operation, prepared *gw.PreparedTransaction) (*Outcome, time.Time, error) {
+	seen, seenErr := p.commitStatus(ctx, op.TxID)
 	observedAt := time.Now().UTC()
 	b, err := p.QueryBlock(ctx, "GetBlockByTxID", op.TxID)
 	if err != nil {
@@ -597,8 +613,8 @@ func (p *PeerClient) OriginalObserved(ctx context.Context, op *Operation, prepar
 	}
 	match := func(b *Block) *Outcome {
 		for _, t := range b.Transactions {
-			if t.ID == op.TxID && t.Code != pb.TxValidationCode_DUPLICATE_TXID && proto.Equal(t.Envelope, prepared.Envelope) {
-				return &Outcome{ObservedPeer: p.name, Point: b.Point, Index: t.Index, Code: t.Code.String()}
+			if t.ID == op.TxID && t.code != pb.TxValidationCode_DUPLICATE_TXID && proto.Equal(t.envelope, prepared.Envelope) {
+				return &Outcome{ObservedPeer: p.name, Point: b.Point, Index: t.Index, Code: t.code.String()}
 			}
 		}
 		return nil
@@ -619,59 +635,4 @@ func (p *PeerClient) OriginalObserved(ctx context.Context, op *Operation, prepar
 		}
 	}
 	return nil, time.Time{}, fmt.Errorf("could not bind original signed transaction to the Peer validation result")
-}
-
-// RevokeGrant submits an original-txID RevokeGrant management operation and returns its submit and VALID timings.
-func (i *Instance) RevokeGrant(ctx context.Context, db *pgxpool.Pool, d *Deployment, opKey, role, grantID, reason string) (*RevocationEvent, error) {
-	var rawGrant []byte
-	if err := db.QueryRow(ctx, `SELECT value FROM fabric_current WHERE deployment=$1 AND key=$2`, d.DeploymentID, registry.Key("grant", grantID)).Scan(&rawGrant); err != nil {
-		return nil, fmt.Errorf("load current grant %s before revocation: %w", grantID, err)
-	}
-	var current registry.Grant
-	if err := json.Unmarshal(rawGrant, &current); err != nil {
-		return nil, fmt.Errorf("decode current grant %s: %w", grantID, err)
-	}
-	mut := registry.Mutation{
-		Bound:            registry.Bound{DeploymentID: d.DeploymentID},
-		ID:               current.ID,
-		ExpectedRevision: current.Revision,
-		ExpectedDigest:   current.Digest,
-		Reason:           reason,
-	}
-	payload, err := json.Marshal(mut)
-	if err != nil {
-		return nil, err
-	}
-	j := NewJournal(i, db, d.DeploymentID)
-	op, err := j.Write(ctx, opKey, role, "RevokeGrant", payload)
-	if err != nil {
-		return nil, err
-	}
-	if op == nil || op.Status != "CONFIRMED" || op.Commit == nil || op.Commit.Code != "VALID" {
-		statusStr := ""
-		obs := ""
-		if op != nil {
-			statusStr = op.Status
-			obs = op.Observation
-		}
-		return nil, fmt.Errorf("RevokeGrant did not confirm VALID: status=%s observation=%s", statusStr, obs)
-	}
-	ev := &RevocationEvent{
-		OperationKey:   op.Key,
-		TxID:           op.TxID,
-		Role:           role,
-		GrantID:        grantID,
-		BlockNumber:    op.Commit.Number,
-		BlockHash:      op.Commit.Hash,
-		TxIndex:        op.Commit.Index,
-		ValidationCode: op.Commit.Code,
-		Status:         op.Status,
-	}
-	if op.BroadcastAt != nil {
-		ev.SubmittedAt = op.BroadcastAt.UTC()
-	}
-	if op.ObservedAt != nil {
-		ev.ValidObservedAt = op.ObservedAt.UTC()
-	}
-	return ev, nil
 }

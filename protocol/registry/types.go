@@ -25,6 +25,27 @@ const (
 	Revoked   = "REVOKED"
 	Cancelled = "CANCELLED"
 
+	// Canonical identity entity kinds recorded on Identity.Kind.
+	EntityDomain  = "DOMAIN"
+	EntityIssuer  = "ISSUER"
+	EntityUser    = "USER"
+	EntityAgent   = "AGENT"
+	EntityService = "SERVICE"
+
+	// Canonical management binding roles. Identity entity kinds also serve as their own binding roles.
+	RoleRegistrar = "REGISTRAR"
+
+	// Canonical ledger state key prefixes (excluding BootstrapKey).
+	KeyKindDomain        = "domain"
+	KeyKindCertification = "certification"
+	KeyKindIdentity      = "identity"
+	KeyKindCredential    = "credential"
+	KeyKindTask          = "task"
+	KeyKindGrant         = "grant"
+	KeyKindLink          = "link"
+	KeyKindProbe         = "probe"
+	KeyKindBinding       = "binding"
+
 	BootstrapKey   = "bootstrap"
 	PeerTimeWindow = 2 * time.Second
 	ClockError     = time.Second
@@ -34,6 +55,13 @@ const (
 	MaxIdentityIssuers     = 8
 	MaxIssuerTypesOrClaims = 64
 	MaxUnixTimestamp       = 253402300799
+	MaxGrantDepth          = 32
+
+	// Strict JSON encoding bounds shared across protocol and chaincode.
+	MaxJSONBytes       = 256 * 1024
+	MaxJSONDepth       = 64
+	MaxSafeInt   int64 = (1 << 53) - 1
+	MinSafeInt   int64 = -((1 << 53) - 1)
 )
 
 // Key separates ledger object kinds and permits an arbitrary UTF-8 protocol identifier.

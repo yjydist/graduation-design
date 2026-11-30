@@ -27,6 +27,7 @@ import (
 	"grad/platform/internal/mtls"
 	svcmcp "grad/platform/service/mcp"
 	"grad/protocol"
+	"grad/protocol/registry"
 )
 
 type stubGateway struct {
@@ -37,11 +38,11 @@ type stubGateway struct {
 	unitPriceMinor   int64
 	now              func() time.Time
 	seq              atomic.Int64
-	challenges       map[string]wallet.ChallengeResponse
-	quotes           map[string]wallet.QuotePayload
-	ordersByKey      map[string]wallet.OrderPayload
+	challenges       map[string]protocol.ChallengeResponse
+	quotes           map[string]protocol.QuotePayload
+	ordersByKey      map[string]protocol.OrderPayload
 	decisionsByKey   map[string]string
-	cases            map[string]wallet.OrderOutcomeCaseRequest
+	cases            map[string]protocol.OrderOutcomeCaseRequest
 	auditCheckNo     map[string]int64
 	failExecuteOnce  map[string]bool
 	revokedGrants    map[string]bool
@@ -55,11 +56,11 @@ func newStubGateway(depID, audience, supplierID string, now func() time.Time) *s
 		supplierID:      supplierID,
 		unitPriceMinor:  80000,
 		now:             now,
-		challenges:      make(map[string]wallet.ChallengeResponse),
-		quotes:          make(map[string]wallet.QuotePayload),
-		ordersByKey:     make(map[string]wallet.OrderPayload),
+		challenges:      make(map[string]protocol.ChallengeResponse),
+		quotes:          make(map[string]protocol.QuotePayload),
+		ordersByKey:     make(map[string]protocol.OrderPayload),
 		decisionsByKey:  make(map[string]string),
-		cases:           make(map[string]wallet.OrderOutcomeCaseRequest),
+		cases:           make(map[string]protocol.OrderOutcomeCaseRequest),
 		auditCheckNo:    make(map[string]int64),
 		failExecuteOnce: make(map[string]bool),
 		revokedGrants:   make(map[string]bool),
@@ -77,7 +78,7 @@ func (g *stubGateway) handler() http.Handler {
 
 func (g *stubGateway) handleChallenge(w http.ResponseWriter, r *http.Request) {
 	reqID := httpx.RequestID(r)
-	var req wallet.ChallengeRequest
+	var req protocol.ChallengeRequest
 	if err := httpx.DecodeJSON(r, 64*1024, &req); err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, reqID, protocol.ErrCodeInvalidSchema, nil, err.Error())
 		return
@@ -85,7 +86,7 @@ func (g *stubGateway) handleChallenge(w http.ResponseWriter, r *http.Request) {
 	n := g.seq.Add(1)
 	nowSec := g.now().UTC().Unix()
 	nonceSum := sha256.Sum256([]byte(fmt.Sprintf("mcp-stub-nonce-%s-%d", g.depID, n)))
-	resp := wallet.ChallengeResponse{
+	resp := protocol.ChallengeResponse{
 		ChallengeID: fmt.Sprintf("urn:grad:chal:%04d", n),
 		Nonce:       base64.RawURLEncoding.EncodeToString(nonceSum[:]),
 		Audience:    g.audience,
@@ -107,12 +108,12 @@ func (g *stubGateway) handleExecute(w http.ResponseWriter, r *http.Request) {
 	}
 	pkg, err := protocol.ParseAccessEvidencePackage(raw)
 	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, reqID, protocol.CodeOf(err), nil, err.Error())
+		httpx.WriteError(w, http.StatusBadRequest, reqID, registry.CodeOf(err), nil, err.Error())
 		return
 	}
 	bindings, err := pkg.ComputeBindings(false)
 	if err != nil {
-		httpx.WriteError(w, http.StatusBadRequest, reqID, protocol.CodeOf(err), nil, err.Error())
+		httpx.WriteError(w, http.StatusBadRequest, reqID, registry.CodeOf(err), nil, err.Error())
 		return
 	}
 
@@ -184,7 +185,7 @@ func (g *stubGateway) handleExecute(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteError(w, http.StatusBadRequest, reqID, protocol.ErrCodeInvalidSchema, &decID, "non-canonical quote resource")
 			return
 		}
-		q := wallet.QuotePayload{
+		q := protocol.QuotePayload{
 			QuoteID:          fmt.Sprintf("urn:grad:quote:%04d", g.seq.Add(1)),
 			TaskID:           pkg.Request.TaskID,
 			Actor:            pkg.Request.Actor,
@@ -200,7 +201,7 @@ func (g *stubGateway) handleExecute(w http.ResponseWriter, r *http.Request) {
 		g.mu.Lock()
 		g.quotes[q.QuoteID] = q
 		g.mu.Unlock()
-		httpx.WriteJSON(w, http.StatusOK, wallet.ExecuteResponse{
+		httpx.WriteJSON(w, http.StatusOK, protocol.ExecuteResponse{
 			DecisionID: decID,
 			Code:       "ALLOW",
 			Quote:      &q,
@@ -226,7 +227,7 @@ func (g *stubGateway) handleExecute(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteError(w, http.StatusForbidden, reqID, protocol.ErrCodeAmountLimitExceeded, &decID, "amountMinor exceeds grant maxAmountMinor")
 			return
 		}
-		ord := wallet.OrderPayload{
+		ord := protocol.OrderPayload{
 			OrderID:          fmt.Sprintf("urn:grad:order:%04d", g.seq.Add(1)),
 			QuoteID:          *pkg.Request.QuoteID,
 			TaskID:           pkg.Request.TaskID,
@@ -248,7 +249,7 @@ func (g *stubGateway) handleExecute(w http.ResponseWriter, r *http.Request) {
 			httpx.WriteError(w, http.StatusInternalServerError, reqID, "INTERNAL_ERROR", nil, "simulated post-commit gateway error")
 			return
 		}
-		httpx.WriteJSON(w, http.StatusOK, wallet.ExecuteResponse{
+		httpx.WriteJSON(w, http.StatusOK, protocol.ExecuteResponse{
 			DecisionID: decID,
 			Code:       "ALLOW",
 			Order:      &ord,
@@ -266,7 +267,7 @@ func (g *stubGateway) handleRegisterCase(w http.ResponseWriter, r *http.Request)
 		httpx.WriteError(w, http.StatusForbidden, reqID, protocol.ErrCodeAuditForbidden, nil, "B_RECOVERY identity required")
 		return
 	}
-	var req wallet.OrderOutcomeCaseRequest
+	var req protocol.OrderOutcomeCaseRequest
 	if err := httpx.DecodeJSON(r, 256*1024, &req); err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, reqID, protocol.ErrCodeInvalidSchema, nil, err.Error())
 		return
@@ -274,7 +275,7 @@ func (g *stubGateway) handleRegisterCase(w http.ResponseWriter, r *http.Request)
 	g.mu.Lock()
 	g.cases[req.CaseID] = req
 	g.mu.Unlock()
-	httpx.WriteJSON(w, http.StatusAccepted, wallet.OrderOutcomeCaseResponse{
+	httpx.WriteJSON(w, http.StatusAccepted, protocol.OrderOutcomeCaseResponse{
 		CaseID:         req.CaseID,
 		SendRevision:   req.SendRevision,
 		DeploymentID:   req.DeploymentID,
@@ -294,7 +295,7 @@ func (g *stubGateway) handleAuditOutcome(w http.ResponseWriter, r *http.Request)
 		httpx.WriteError(w, http.StatusForbidden, reqID, protocol.ErrCodeAuditForbidden, nil, "C_AUDITOR identity required")
 		return
 	}
-	var req wallet.AuditOrderOutcomeRequest
+	var req protocol.AuditOrderOutcomeRequest
 	if err := httpx.DecodeJSON(r, 256*1024, &req); err != nil {
 		httpx.WriteError(w, http.StatusBadRequest, reqID, protocol.ErrCodeInvalidSchema, nil, err.Error())
 		return
@@ -323,7 +324,7 @@ func (g *stubGateway) handleAuditOutcome(w http.ResponseWriter, r *http.Request)
 		decPtr = &did
 	}
 	nowSec := g.now().UTC().Unix()
-	receipt := wallet.OrderOutcomeReceipt{
+	receipt := protocol.OrderOutcomeReceipt{
 		CaseID:             caseReq.CaseID,
 		CheckNo:            checkNo,
 		SendRevision:       caseReq.SendRevision,
@@ -337,7 +338,7 @@ func (g *stubGateway) handleAuditOutcome(w http.ResponseWriter, r *http.Request)
 		HistoricalStatus:   histStatus,
 		AuditAt:            nowSec,
 	}
-	httpx.WriteJSON(w, http.StatusOK, wallet.AuditOrderOutcomeResponse{
+	httpx.WriteJSON(w, http.StatusOK, protocol.AuditOrderOutcomeResponse{
 		CaseID:             caseReq.CaseID,
 		CheckNo:            checkNo,
 		SendRevision:       caseReq.SendRevision,
@@ -494,7 +495,7 @@ func newTestFixture(t *testing.T) *testFixture {
 		HTTPHandler:     gwHandler,
 		RecoveryClient:  mtls.NewLocalClient(gwHandler, mtls.Identity{Role: "B_RECOVERY", DID: "did:web:a.local:services:recovery"}),
 		AuditClient:     mtls.NewLocalClient(gwHandler, mtls.Identity{Role: "C_AUDITOR", DID: "did:web:c.local:auditors:c1"}),
-		ReceiptDelivery: func(ctx context.Context, receipt wallet.OrderOutcomeReceipt) (*wallet.OrderOutcomeReceiptResponse, error) {
+		ReceiptDelivery: func(ctx context.Context, receipt protocol.OrderOutcomeReceipt) (*protocol.OrderOutcomeReceiptResponse, error) {
 			return w.ApplyOrderOutcomeReceipt(ctx, receipt)
 		},
 		Now: func() time.Time { return now },

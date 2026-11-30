@@ -24,28 +24,29 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"grad/platform/core/domain/wallet"
-	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
+	"grad/platform/core/ledger/provision"
 	"grad/platform/service/api/interdomain"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
 
-func newOfflineInstanceAndDeployment(t *testing.T) (*ledger.Instance, *ledger.Deployment) {
+func newOfflineInstanceAndDeployment(t *testing.T) (*fabric.Instance, *fabric.Deployment) {
 	t.Helper()
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "network.env"), []byte("FABRIC_DB=5432\n"), 0644))
 
-	inst, err := ledger.OpenInstance(dir)
+	inst, err := OpenInstance(dir)
 	require.NoError(t, err)
 	writeTestRoleCerts(t, inst)
 
 	now := time.Now().UTC().Truncate(time.Second)
-	mat, err := inst.EnsureBootstrapMaterials(now)
+	mat, err := provision.EnsureBootstrapMaterials(inst, now)
 	require.NoError(t, err)
 
 	bindings := map[string]registry.Management{}
 	for _, role := range []string{"init", "T", "U", "C"} {
-		_, m, _, err := inst.Role(role)
+		m, _, err := inst.Role(role)
 		require.NoError(t, err)
 		bindings[role] = m
 	}
@@ -68,16 +69,16 @@ func newOfflineInstanceAndDeployment(t *testing.T) (*ledger.Instance, *ledger.De
 			PublicKey:      mat.RootPubHex,
 		},
 		Initializer:        bindings["init"],
-		TaskCreator:        registry.TaskAuthority{Domain: "A", Subject: ledger.SubjectU, Management: bindings["U"]},
-		ResourceID:         registry.Digest([]byte("resource:" + ledger.SubjectC)),
-		ResourceOwner:      ledger.SubjectC,
+		TaskCreator:        registry.TaskAuthority{Domain: "A", Subject: SubjectU, Management: bindings["U"]},
+		ResourceID:         registry.Digest([]byte("resource:" + SubjectC)),
+		ResourceOwner:      SubjectC,
 		ResourceManagement: bindings["C"],
 	}
 	bootRaw, err := json.Marshal(boot)
 	require.NoError(t, err)
-	require.NoError(t, ledger.WritePublicFile(inst.RegistryPath("bootstrap.json"), bootRaw))
+	require.NoError(t, provision.WritePublicFile(inst.RegistryPath("bootstrap.json"), bootRaw))
 
-	dep := &ledger.Deployment{
+	dep := &fabric.Deployment{
 		DeploymentFields: fields,
 		DeploymentID:     fields.DeploymentID(),
 		ConfigDigest:     registry.Digest([]byte("config/" + t.Name())),
@@ -90,16 +91,16 @@ func newOfflineInstanceAndDeployment(t *testing.T) (*ledger.Instance, *ledger.De
 			"c": "authregistry_c:" + registry.Digest([]byte("pkg-c")),
 		},
 		DefinitionDigest: registry.Digest([]byte("def/" + t.Name())),
-		DefinitionBlock:  ledger.Point{Number: 1, Hash: registry.Digest([]byte("blk1"))},
+		DefinitionBlock:  fabric.Point{Number: 1, Hash: registry.Digest([]byte("blk1"))},
 		DefinitionTxID:   registry.Digest([]byte("deftx")),
-		InitBlock:        ledger.Point{Number: 2, Hash: registry.Digest([]byte("blk2"))},
+		InitBlock:        fabric.Point{Number: 2, Hash: registry.Digest([]byte("blk2"))},
 		Bootstrap:        boot,
 	}
-	require.NoError(t, ledger.WriteJSON(inst.RegistryPath("deployment.json"), dep))
+	require.NoError(t, provision.WriteJSON(inst.RegistryPath("deployment.json"), dep))
 	return inst, dep
 }
 
-func writeTestRoleCerts(t *testing.T, inst *ledger.Instance) {
+func writeTestRoleCerts(t *testing.T, inst *fabric.Instance) {
 	t.Helper()
 	type loc struct{ org, user string }
 	locs := map[string]loc{
@@ -230,7 +231,7 @@ func TestPrepareFixturesSchemaAndVerification(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, mode, p.Claims.AuthorizationMode)
 			assert.Equal(t, []int64{500000, 500000, 100000}[hop], p.Claims.MaxAmountMinor)
-			assert.Equal(t, int64(2-hop), p.Claims.RemainingDepth)
+			assert.Equal(t, uint8(2-hop), p.Claims.RemainingDepth)
 			assert.Equal(t, anchored.Digest, registry.Digest(jwsBytes))
 			parsed = append(parsed, p)
 		}
@@ -238,7 +239,7 @@ func TestPrepareFixturesSchemaAndVerification(t *testing.T) {
 	}
 
 	// Verify sample AccessEvidencePackage against controlled did:web server.
-	didSrv, resolver, err := inst.StartRegistryDIDResolver(dep)
+	didSrv, resolver, err := StartRegistryDIDResolver(inst, dep)
 	require.NoError(t, err)
 	defer didSrv.Close()
 

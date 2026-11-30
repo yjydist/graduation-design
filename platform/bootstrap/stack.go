@@ -12,12 +12,14 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"grad/platform/core/dao/central"
+	"grad/platform/core/dao"
 	domgw "grad/platform/core/domain/gateway"
 	"grad/platform/core/domain/policy"
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/domain/wallet"
 	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/central"
+	"grad/platform/core/ledger/fabric"
 	"grad/platform/internal/mtls"
 	apigw "grad/platform/service/api/gateway"
 	"grad/platform/service/api/interdomain"
@@ -67,8 +69,8 @@ func NewMTLSClient(certPath, keyPath, caPath string) (*http.Client, error) {
 // (or stdin/stdout when both in and out are nil).
 func RunMCP(
 	ctx context.Context,
-	inst *ledger.Instance,
-	dep *ledger.Deployment,
+	inst *fabric.Instance,
+	dep *fabric.Deployment,
 	db *pgxpool.Pool,
 	gatewayURL string,
 	in io.Reader,
@@ -92,7 +94,7 @@ func RunMCP(
 }
 
 // RunMCPStdio serves the instance's isolated wallet MCP server on os.Stdin/os.Stdout.
-func RunMCPStdio(ctx context.Context, inst *ledger.Instance, dep *ledger.Deployment, db *pgxpool.Pool, gatewayURL string) error {
+func RunMCPStdio(ctx context.Context, inst *fabric.Instance, dep *fabric.Deployment, db *pgxpool.Pool, gatewayURL string) error {
 	return RunMCP(ctx, inst, dep, db, gatewayURL, nil, nil)
 }
 
@@ -106,7 +108,7 @@ func RunMCPServer(ctx context.Context, srv *mcp.Server, in io.Reader, out io.Wri
 // offline is false, and serves the isolated wallet MCP server over in/out.
 func RunInstanceMCP(
 	ctx context.Context,
-	inst *ledger.Instance,
+	inst *fabric.Instance,
 	offline bool,
 	gatewayURL string,
 	in io.Reader,
@@ -133,7 +135,7 @@ func RunInstanceMCP(
 // SeedInstance loads the deployment for inst, opens PostgreSQL, validates the
 // Domain C read peer, and runs Seed to generate fixtures, anchor on Fabric,
 // and sync delivery outboxes.
-func SeedInstance(ctx context.Context, inst *ledger.Instance) (*SeedReport, error) {
+func SeedInstance(ctx context.Context, inst *fabric.Instance) (*SeedReport, error) {
 	if inst == nil {
 		return nil, fmt.Errorf("fabric instance is required")
 	}
@@ -146,7 +148,7 @@ func SeedInstance(ctx context.Context, inst *ledger.Instance) (*SeedReport, erro
 		return nil, err
 	}
 	defer db.Close()
-	p, err := inst.Peer("c", "read")
+	p, err := inst.ReadPeer()
 	if err != nil {
 		return nil, err
 	}
@@ -161,10 +163,10 @@ func SeedInstance(ctx context.Context, inst *ledger.Instance) (*SeedReport, erro
 // Fabric registry operation from raw JSON input against inst.
 func InvokeOperation(
 	ctx context.Context,
-	inst *ledger.Instance,
+	inst *fabric.Instance,
 	key, role, method string,
 	raw []byte,
-) (*ledger.Operation, error) {
+) (*fabric.Operation, error) {
 	if inst == nil {
 		return nil, fmt.Errorf("fabric instance is required")
 	}
@@ -177,15 +179,15 @@ func InvokeOperation(
 		return nil, err
 	}
 	defer db.Close()
-	if err := ledger.EnsureSchema(ctx, db); err != nil {
+	if err := dao.Up(ctx, db); err != nil {
 		return nil, err
 	}
-	return ledger.NewJournal(inst, db, dep.DeploymentID).SubmitOrResume(ctx, dep, key, role, method, raw)
+	return fabric.NewJournal(inst, db, dep.DeploymentID).SubmitOrResume(ctx, dep, key, role, method, raw)
 }
 
 // InspectOperation queries or recovers an existing durable original-txID
 // Fabric registry operation by key against inst.
-func InspectOperation(ctx context.Context, inst *ledger.Instance, key string) (*ledger.Operation, error) {
+func InspectOperation(ctx context.Context, inst *fabric.Instance, key string) (*fabric.Operation, error) {
 	if inst == nil {
 		return nil, fmt.Errorf("fabric instance is required")
 	}
@@ -198,25 +200,25 @@ func InspectOperation(ctx context.Context, inst *ledger.Instance, key string) (*
 		return nil, err
 	}
 	defer db.Close()
-	if err := ledger.EnsureSchema(ctx, db); err != nil {
+	if err := dao.Up(ctx, db); err != nil {
 		return nil, err
 	}
-	return ledger.NewJournal(inst, db, dep.DeploymentID).QueryOrRecover(ctx, dep, key)
+	return fabric.NewJournal(inst, db, dep.DeploymentID).QueryOrRecover(ctx, dep, key)
 }
 
 // Stack holds a fully wired procurement runtime combining state source, DID resolver,
 // OPA policy bundle, delivery service, optional management service + HTTP API, supplier gateway,
 // and isolated wallet context.
 type Stack struct {
-	Instance      *ledger.Instance
-	Deployment    *ledger.Deployment
+	Instance      *fabric.Instance
+	Deployment    *fabric.Deployment
 	Fixtures      *Fixtures
 	DB            *pgxpool.Pool
 	State         ledger.StateSource
-	FabricSP      *ledger.StateProvider
+	FabricSP      *fabric.StateProvider
 	Central       *central.Source
-	DIDServer     *protocol.DIDWebServer
-	DIDs          *protocol.DIDWebResolver
+	DIDServer     *RegistryDIDServer
+	DIDs          *RegistryDIDResolver
 	Policy        *policy.VerifiedBundle
 	Delivery      *domreg.DeliveryService
 	Management    *domreg.Service
@@ -303,9 +305,9 @@ func WithAuditorDIDs(dids ...string) StackOption {
 // core/domain/registry + core/domain/gateway + service/api/{gateway,registry} + core/domain/wallet).
 func StartFabricGatewayStack(
 	ctx context.Context,
-	inst *ledger.Instance,
+	inst *fabric.Instance,
 	db *pgxpool.Pool,
-	d *ledger.Deployment,
+	d *fabric.Deployment,
 	f *Fixtures,
 	opts ...StackOption,
 ) (*Stack, error) {
@@ -361,9 +363,9 @@ func StartFabricGatewayStack(
 // service/api/gateway + core/domain/wallet).
 func StartCentralGatewayStack(
 	ctx context.Context,
-	inst *ledger.Instance,
+	inst *fabric.Instance,
 	db *pgxpool.Pool,
-	d *ledger.Deployment,
+	d *fabric.Deployment,
 	f *Fixtures,
 	opts ...StackOption,
 ) (*Stack, error) {
@@ -400,18 +402,18 @@ func StartCentralGatewayStack(
 
 func assembleGatewayStack(
 	ctx context.Context,
-	inst *ledger.Instance,
+	inst *fabric.Instance,
 	db *pgxpool.Pool,
-	d *ledger.Deployment,
+	d *fabric.Deployment,
 	f *Fixtures,
 	src ledger.StateSource,
-	fabricSP *ledger.StateProvider,
+	fabricSP *fabric.StateProvider,
 	centralSrc *central.Source,
 	mgmtSvc *domreg.Service,
 	cfg stackOptions,
 	stopState func(),
 ) (*Stack, error) {
-	didSrv, resolver, err := inst.StartRegistryDIDResolver(d)
+	didSrv, resolver, err := StartRegistryDIDResolver(inst, d)
 	if err != nil {
 		return nil, err
 	}

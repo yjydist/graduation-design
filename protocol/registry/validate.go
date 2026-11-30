@@ -5,6 +5,7 @@ import (
 	"crypto/elliptic"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -17,8 +18,8 @@ func Digest(data []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// IsDigest reports whether s is a non-zero 64-character lowercase hex SHA-256 digest.
-func IsDigest(s string) bool {
+// IsHexDigest reports whether s is 64 lowercase hex characters (optionally allowing all zeros).
+func IsHexDigest(s string, allowZero bool) bool {
 	if len(s) != 64 {
 		return false
 	}
@@ -33,7 +34,42 @@ func IsDigest(s string) bool {
 			return false
 		}
 	}
-	return nonZero
+	return allowZero || nonZero
+}
+
+// IsDigest reports whether s is a non-zero 64-character lowercase hex SHA-256 digest.
+func IsDigest(s string) bool {
+	return IsHexDigest(s, false)
+}
+
+// IsOrdinaryEntityKind reports whether kind is one of USER, AGENT, or SERVICE.
+func IsOrdinaryEntityKind(kind string) bool {
+	return kind == EntityUser || kind == EntityAgent || kind == EntityService
+}
+
+// IsAuthorityEntityKind reports whether kind is DOMAIN or ISSUER.
+func IsAuthorityEntityKind(kind string) bool {
+	return kind == EntityDomain || kind == EntityIssuer
+}
+
+// IsPublicReadKey reports whether key is the bootstrap key or a public "<kind>/<64-hex-digest>"
+// ledger state key permitted for chaincode Read queries. Internal keys such as "binding/..." are rejected.
+func IsPublicReadKey(key string) bool {
+	if key == BootstrapKey {
+		return true
+	}
+	kind, digest, ok := strings.Cut(key, "/")
+	if !ok || !IsDigest(digest) {
+		return false
+	}
+	switch kind {
+	case KeyKindDomain, KeyKindCertification, KeyKindIdentity,
+		KeyKindCredential, KeyKindTask, KeyKindGrant,
+		KeyKindLink, KeyKindProbe:
+		return true
+	default:
+		return false
+	}
 }
 
 // ParseAppPublicKey decodes and validates a 130-character lowercase hex SEC 1 uncompressed P-256 point.
@@ -99,21 +135,38 @@ func CompareUTF16(a, b string) int {
 	return 0
 }
 
+// ValidateStringSet checks non-emptiness, optional maxLen cardinality, valid UTF-8, non-empty
+// wildcard-free elements, uniqueness, and optional strict ascending UTF-16 code-unit order.
+func ValidateStringSet(values []string, maxLen int, requireSorted bool) error {
+	if len(values) == 0 {
+		return NewError(ErrCodeInvalidSchema, "string set must not be empty")
+	}
+	if maxLen > 0 && len(values) > maxLen {
+		return NewError(ErrCodeInvalidSchema, fmt.Sprintf("string set size %d exceeds maximum %d", len(values), maxLen))
+	}
+	seen := make(map[string]struct{}, len(values))
+	for i, v := range values {
+		if v == "" || !utf8.ValidString(v) {
+			return NewError(ErrCodeInvalidSchema, fmt.Sprintf("string set contains empty or invalid UTF-8 item at index %d", i))
+		}
+		if strings.ContainsRune(v, '*') {
+			return NewError(ErrCodeInvalidSchema, fmt.Sprintf("string set contains forbidden wildcard %q", v))
+		}
+		if _, dup := seen[v]; dup {
+			return NewError(ErrCodeInvalidSchema, fmt.Sprintf("string set contains duplicate value %q", v))
+		}
+		seen[v] = struct{}{}
+		if requireSorted && i > 0 && CompareUTF16(values[i-1], v) >= 0 {
+			return NewError(ErrCodeInvalidSchema, fmt.Sprintf("string set is not sorted ascending at index %d (%q >= %q)", i, values[i-1], v))
+		}
+	}
+	return nil
+}
+
 // ValidStringSet reports whether s is a non-empty, wildcard-free set of at most MaxIssuerTypesOrClaims
 // valid UTF-8 strings strictly sorted in ascending UTF-16 code unit order.
 func ValidStringSet(s []string) bool {
-	if len(s) == 0 || len(s) > MaxIssuerTypesOrClaims {
-		return false
-	}
-	for i, v := range s {
-		if v == "" || !utf8.ValidString(v) || strings.ContainsRune(v, '*') {
-			return false
-		}
-		if i > 0 && CompareUTF16(s[i-1], v) >= 0 {
-			return false
-		}
-	}
-	return true
+	return ValidateStringSet(s, MaxIssuerTypesOrClaims, true) == nil
 }
 
 // Valid reports whether m has a non-empty MSPID and valid non-zero SHA-256 DER certificate digest.

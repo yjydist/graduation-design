@@ -10,7 +10,6 @@ import (
 	"grad/platform/core/domain/evidence"
 	domgw "grad/platform/core/domain/gateway"
 	"grad/platform/core/domain/procurement"
-	"grad/protocol"
 	preg "grad/protocol/registry"
 )
 
@@ -112,7 +111,7 @@ func TestProjectRunFiveEvidenceCategoriesAndRootAmountBinding(t *testing.T) {
 	})
 	_, err = tampered.ProjectRun(ctx, run)
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeBindingMismatch))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeBindingMismatch))
 }
 
 func TestReadDecisionWithoutGatewayReturnsNotFound(t *testing.T) {

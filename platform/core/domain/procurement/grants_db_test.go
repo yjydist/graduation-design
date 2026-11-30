@@ -16,14 +16,14 @@ import (
 
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/domain/wallet"
-	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
 	"grad/platform/internal/testutil"
 	"grad/protocol"
 	preg "grad/protocol/registry"
 )
 
 type grantTestFixture struct {
-	dep    *ledger.Deployment
+	dep    *fabric.Deployment
 	now    time.Time
 	task   preg.Task
 	spec   protocol.TaskSpec
@@ -290,14 +290,14 @@ func newGrantTestFixture(t *testing.T, now time.Time) *grantTestFixture {
 	require.NoError(t, err)
 	base[preg.BootstrapKey] = boot
 
-	dep := &ledger.Deployment{
+	dep := &fabric.Deployment{
 		DeploymentID:    depID,
 		GenesisHash:     genesisHash,
 		ConfigDigest:    preg.Digest([]byte("cfg")),
 		Bootstrap:       boot,
 		BootstrapDigest: preg.Digest(bootRaw),
-		DefinitionBlock: ledger.Point{Number: 1, Hash: preg.Digest([]byte("def-blk"))},
-		InitBlock:       ledger.Point{Number: 2, Hash: preg.Digest([]byte("init-blk"))},
+		DefinitionBlock: fabric.Point{Number: 1, Hash: preg.Digest([]byte("def-blk"))},
+		InitBlock:       fabric.Point{Number: 2, Hash: preg.Digest([]byte("init-blk"))},
 	}
 
 	run := Run{
@@ -369,7 +369,7 @@ func TestGrantOperationsIssueDeliverChildAnchorAndDispatchTransitions(t *testing
 	fx := newGrantTestFixture(t, now)
 	seedBaseBlocks(t, ctx, fx, dbA, dbB, dbC)
 
-	// Verify SyncCertifications uses ledger.View.FirstVersionCommit cleanly.
+	// Verify SyncCertifications uses fabric.View.FirstVersionCommit cleanly.
 	syncedA, err := SyncCertifications(ctx, dbA, fx.dep, "A", fx.certs, now)
 	require.NoError(t, err)
 	require.Len(t, syncedA, 3)
@@ -415,14 +415,14 @@ func TestGrantOperationsIssueDeliverChildAnchorAndDispatchTransitions(t *testing
 	}
 	const key = "actual-g0"
 	_, _, err = gA.IssueRoot(ctx, "PA", key, req)
-	require.True(t, protocol.HasCode(err, preg.ErrCodeRootAuthorityInvalid), "%v", err)
+	require.True(t, preg.HasCode(err, preg.ErrCodeRootAuthorityInvalid), "%v", err)
 
 	op, delivery, err := gC.IssueRoot(ctx, "C", key, req)
 	require.NoError(t, err)
 	require.Equal(t, "PENDING", op.Status)
 	require.Nil(t, delivery)
 	_, err = gA.Load(ctx, fx.recs["U"], req.GrantID)
-	require.True(t, protocol.HasCode(err, preg.ErrCodeMaterialNotSynced), "%v", err)
+	require.True(t, preg.HasCode(err, preg.ErrCodeMaterialNotSynced), "%v", err)
 
 	// Record confirmed commit on C, verify IssueRoot waits until applied block exists, then succeeds.
 	var storedJWS string
@@ -430,12 +430,12 @@ func TestGrantOperationsIssueDeliverChildAnchorAndDispatchTransitions(t *testing
 	parsed, err := protocol.ParseAndVerifyGrant(storedJWS, &fx.actors["C"].Signer.PrivateKey.PublicKey, fx.actors["C"].Signer.KeyID)
 	require.NoError(t, err)
 	txID := preg.Digest([]byte("original valid root transaction"))
-	point := ledger.Point{Number: 3, Hash: preg.Digest([]byte("original root block"))}
-	commit := &ledger.Outcome{Point: point, Code: "VALID", ObservedPeer: "peer0.c.local", Index: 0}
+	point := fabric.Point{Number: 3, Hash: preg.Digest([]byte("original root block"))}
+	commit := &fabric.Outcome{Point: point, Code: "VALID", ObservedPeer: "peer0.c.local", Index: 0}
 	require.NoError(t, mgmtC.RecordOutcome(ctx, op.OperationID, "COMMIT", "CONFIRMED", txID, commit, nil, false))
 
 	_, delivery, err = gC.IssueRoot(ctx, "C", key, req)
-	require.True(t, protocol.HasCode(err, preg.ErrCodeMaterialNotSynced), "%v", err)
+	require.True(t, preg.HasCode(err, preg.ErrCodeMaterialNotSynced), "%v", err)
 	require.Nil(t, delivery)
 
 	g0Anchor := LedgerGrant(parsed)
@@ -455,14 +455,14 @@ func TestGrantOperationsIssueDeliverChildAnchorAndDispatchTransitions(t *testing
 	badAnchor := g0Anchor
 	badAnchor.Digest = preg.Digest([]byte("tampered"))
 	_, err = gC.AnchoredAmount(ctx, badAnchor)
-	require.True(t, protocol.HasCode(err, preg.ErrCodeBindingMismatch), "%v", err)
+	require.True(t, preg.HasCode(err, preg.ErrCodeBindingMismatch), "%v", err)
 
 	// Domain A cannot receive before applying block 3; wrong recipient rejected; U succeeds.
 	_, _, err = gA.Receive(ctx, fx.recs["U"], *delivery)
-	require.True(t, protocol.HasCode(err, preg.ErrCodeMaterialNotSynced), "%v", err)
+	require.True(t, preg.HasCode(err, preg.ErrCodeMaterialNotSynced), "%v", err)
 	applyTestBlock(t, ctx, dbA, fx.dep.DeploymentID, point.Number, point.Hash, fx.dep.InitBlock.Hash, txID, map[string]any{preg.Key("grant", g0Anchor.ID): g0Anchor})
 	_, _, err = gA.Receive(ctx, fx.recs["A1"], *delivery)
-	require.True(t, protocol.HasCode(err, preg.ErrCodeBindingMismatch), "%v", err)
+	require.True(t, preg.HasCode(err, preg.ErrCodeBindingMismatch), "%v", err)
 
 	// Domain A AnchoredAmount returns 0 before receipt, then 100000 after receipt.
 	amtBefore, err := gA.AnchoredAmount(ctx, g0Anchor)
@@ -525,9 +525,9 @@ func TestGrantOperationsIssueDeliverChildAnchorAndDispatchTransitions(t *testing
 	g1Anchor := LedgerGrant(g1Parsed)
 	g1Anchor.Version = preg.Version{Status: preg.Active, Revision: 1}
 	g1Tx := preg.Digest([]byte("g1-tx"))
-	g1Point := ledger.Point{Number: 4, Hash: preg.Digest([]byte("g1-blk"))}
+	g1Point := fabric.Point{Number: 4, Hash: preg.Digest([]byte("g1-blk"))}
 	require.NoError(t, mgmtA.RecordOutcome(ctx, g1Op.OperationID, "COMMIT", "CONFIRMED", g1Tx,
-		&ledger.Outcome{Point: g1Point, Code: "VALID", ObservedPeer: "peer0.a.local", Index: 0}, nil, false))
+		&fabric.Outcome{Point: g1Point, Code: "VALID", ObservedPeer: "peer0.a.local", Index: 0}, nil, false))
 	applyTestBlock(t, ctx, dbA, fx.dep.DeploymentID, g1Point.Number, g1Point.Hash, point.Hash, g1Tx, map[string]any{preg.Key("grant", g1ID): g1Anchor})
 	applyTestBlock(t, ctx, dbB, fx.dep.DeploymentID, g1Point.Number, g1Point.Hash, point.Hash, g1Tx, map[string]any{preg.Key("grant", g1ID): g1Anchor})
 
@@ -548,9 +548,9 @@ func TestGrantOperationsIssueDeliverChildAnchorAndDispatchTransitions(t *testing
 	g2Anchor := LedgerGrant(g2Parsed)
 	g2Anchor.Version = preg.Version{Status: preg.Active, Revision: 1}
 	g2Tx := preg.Digest([]byte("g2-tx"))
-	g2Point := ledger.Point{Number: 5, Hash: preg.Digest([]byte("g2-blk"))}
+	g2Point := fabric.Point{Number: 5, Hash: preg.Digest([]byte("g2-blk"))}
 	require.NoError(t, mgmtA.RecordOutcome(ctx, g2Op.OperationID, "COMMIT", "CONFIRMED", g2Tx,
-		&ledger.Outcome{Point: g2Point, Code: "VALID", ObservedPeer: "peer0.a.local", Index: 0}, nil, false))
+		&fabric.Outcome{Point: g2Point, Code: "VALID", ObservedPeer: "peer0.a.local", Index: 0}, nil, false))
 	applyTestBlock(t, ctx, dbA, fx.dep.DeploymentID, g2Point.Number, g2Point.Hash, g1Point.Hash, g2Tx, map[string]any{preg.Key("grant", g2ID): g2Anchor})
 	applyTestBlock(t, ctx, dbB, fx.dep.DeploymentID, g2Point.Number, g2Point.Hash, g1Point.Hash, g2Tx, map[string]any{preg.Key("grant", g2ID): g2Anchor})
 
@@ -614,16 +614,16 @@ func TestGrantOperationsIssueDeliverChildAnchorAndDispatchTransitions(t *testing
 	badReq := dispatchReq
 	badReq.Run.Task.Quantity = 9
 	_, _, err = dispatchSvc.AcceptDispatch(ctx, badReq)
-	require.Equal(t, preg.ErrCodeBindingMismatch, protocol.CodeOf(err))
+	require.Equal(t, preg.ErrCodeBindingMismatch, preg.CodeOf(err))
 
 	// Suspending G1 causes Load to fail with ANCESTOR_INACTIVE while LoadRetained still succeeds.
 	g1Anchor.Version = preg.Version{Status: preg.Suspended, Revision: 2}
-	pausedPoint := ledger.Point{Number: 6, Hash: preg.Digest([]byte("paused-g1-blk"))}
+	pausedPoint := fabric.Point{Number: 6, Hash: preg.Digest([]byte("paused-g1-blk"))}
 	applyTestBlock(t, ctx, dbA, fx.dep.DeploymentID, pausedPoint.Number, pausedPoint.Hash, g2Point.Hash, preg.Digest([]byte("pause-tx")), map[string]any{preg.Key("grant", g1ID): g1Anchor})
 	applyTestBlock(t, ctx, dbB, fx.dep.DeploymentID, pausedPoint.Number, pausedPoint.Hash, g2Point.Hash, preg.Digest([]byte("pause-tx")), map[string]any{preg.Key("grant", g1ID): g1Anchor})
 
 	_, err = gA.Load(ctx, fx.recs["A1"], g1ID)
-	require.True(t, protocol.HasCode(err, preg.ErrCodeAncestorInactive), "%v", err)
+	require.True(t, preg.HasCode(err, preg.ErrCodeAncestorInactive), "%v", err)
 	retained, err := gA.LoadRetained(ctx, fx.recs["A1"], g1ID)
 	require.NoError(t, err)
 	require.Equal(t, g1Bundle.RawGrantJWS, retained.RawGrantJWS)
@@ -652,7 +652,7 @@ func TestDispatchPendingRunsRotateAcrossRestart(t *testing.T) {
 	newWorker := func() *DispatchService {
 		svc, err := NewDispatchService(DispatchConfig{
 			DB:         db,
-			Deployment: &ledger.Deployment{DeploymentID: deployment},
+			Deployment: &fabric.Deployment{DeploymentID: deployment},
 			DomainID:   "B",
 		})
 		require.NoError(t, err)

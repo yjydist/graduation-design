@@ -21,6 +21,8 @@ import (
 	"grad/platform/core/domain/gateway"
 	"grad/platform/core/domain/policy"
 	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
+	"grad/platform/internal/didweb"
 	"grad/platform/internal/testutil"
 	"grad/protocol"
 	"grad/protocol/registry"
@@ -86,9 +88,9 @@ type gatewayFixture struct {
 	bm             chainFixture
 	boot           registry.Bootstrap
 	rootRec        registry.RootRecord
-	state          *ledger.StateProvider
+	state          *fabric.StateProvider
 	certs          *staticCertChecker
-	dids           *protocol.DIDWebResolver
+	dids           *didweb.Resolver
 	bundle         *policy.VerifiedBundle
 	policyDeadline int64
 	fixedNow       time.Time
@@ -100,13 +102,13 @@ func newGatewayFixture(t *testing.T) *gatewayFixture {
 	pool := testutil.OpenMigratedPool(t)
 
 	now := time.Now().UTC().Truncate(time.Second)
-	ca, err := protocol.GenerateTestCA(now)
+	ca, err := didweb.GenerateTestCA(now)
 	require.NoError(t, err)
-	caPool, err := protocol.ParseTestCAPublic(ca.CertPEM)
+	caPool, err := didweb.ParseTestCAPublic(ca.CertPEM)
 	require.NoError(t, err)
 
-	hostCerts := make(map[string]*protocol.HostTLSCert, len(protocol.ControlledTestDomains))
-	for _, host := range protocol.ControlledTestDomains {
+	hostCerts := make(map[string]*didweb.HostTLSCert, len(didweb.ControlledTestDomains))
+	for _, host := range didweb.ControlledTestDomains {
 		hc, err := ca.IssueHostCert(host, now)
 		require.NoError(t, err)
 		hostCerts[host] = hc
@@ -160,11 +162,11 @@ func newGatewayFixture(t *testing.T) *gatewayFixture {
 	digPA, digU, digA1 := makeDoc(didPA, pubPA), makeDoc(didU, pubU), makeDoc(didA1, pubA1)
 	digB1, digUinB, digCSvc := makeDoc(didB1, pubB1), makeDoc(didUinB, pubUinB), makeDoc(didCSvc, pubC)
 
-	didSrv, err := protocol.NewDIDWebServer(hostCerts, docs)
+	didSrv, err := didweb.NewDIDWebServer(hostCerts, docs)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = didSrv.Close() })
 
-	dids, err := protocol.NewDIDWebResolver(caPool, didSrv.Routes())
+	dids, err := didweb.NewResolver(caPool, didSrv.Routes())
 	require.NoError(t, err)
 	_, err = dids.RegisterPreseed(protocol.RootPreseed{
 		DID:               didT,
@@ -511,7 +513,7 @@ func newGatewayFixture(t *testing.T) *gatewayFixture {
 		putKV(registry.Key("grant", g.ID), g)
 	}
 
-	sp := ledger.NewStateProviderFromBootstrap(pool, depID, boot, nil)
+	sp := fabric.NewStateProviderFromBootstrap(pool, depID, boot, nil)
 	sp.SetMonoClock(func() time.Time { return now })
 	sp.SetStaticProbe(&ledger.ProbeLease{
 		TxID:           "probe-init-" + tag,
@@ -713,7 +715,7 @@ func TestDirectQuoteIdempotencyConflictWrongKeyAndLegacyResourceRejection(t *tes
 	// Oversized payload is rejected with PAYLOAD_TOO_LARGE before parsing.
 	_, err = svc.ExecuteAccess(ctx, "urn:grad:req:big", make([]byte, gateway.MaxExecuteBodyBytes+1))
 	require.Error(t, err)
-	assert.Equal(t, protocol.ErrCodePayloadTooLarge, protocol.CodeOf(err))
+	assert.Equal(t, protocol.ErrCodePayloadTooLarge, registry.CodeOf(err))
 
 	// 2. Idempotent retry with same key + same requestHash + fresh challenge -> same quoteId, distinct decisionId.
 	chal2 := f.requestChallenge(t, svc, f.didU, f.directU.taskID, reqHash)
@@ -732,7 +734,7 @@ func TestDirectQuoteIdempotencyConflictWrongKeyAndLegacyResourceRejection(t *tes
 	pkgConflict := f.assemblePackage(t, reqConflict, f.directU, chalConflict, f.uPresPrefix, f.uKeyID, f.privU, f.fixedNow.Unix())
 	_, err = f.executePkg(t, svc, pkgConflict)
 	require.Error(t, err)
-	assert.Equal(t, protocol.ErrCodeIdempotencyConflict, protocol.CodeOf(err))
+	assert.Equal(t, protocol.ErrCodeIdempotencyConflict, registry.CodeOf(err))
 	assert.Nil(t, gateway.DecisionIDOf(err))
 	f.assertChallengeUnconsumed(t, chalConflict.ChallengeID)
 
@@ -744,7 +746,7 @@ func TestDirectQuoteIdempotencyConflictWrongKeyAndLegacyResourceRejection(t *tes
 	pkgWrong := f.assemblePackage(t, reqWrong, f.directU, chalWrong, f.uPresPrefix, f.uKeyID, f.privWrong, f.fixedNow.Unix())
 	_, err = f.executePkg(t, svc, pkgWrong)
 	require.Error(t, err)
-	assert.Equal(t, protocol.ErrCodeSignatureInvalid, protocol.CodeOf(err))
+	assert.Equal(t, protocol.ErrCodeSignatureInvalid, registry.CodeOf(err))
 	assert.Nil(t, gateway.DecisionIDOf(err))
 	f.assertChallengeUnconsumed(t, chalWrong.ChallengeID)
 
@@ -782,7 +784,7 @@ func TestDirectQuoteIdempotencyConflictWrongKeyAndLegacyResourceRejection(t *tes
 			}
 			_, err := f.executePkg(t, svc, pkgLegacy)
 			require.Error(t, err)
-			assert.Equal(t, protocol.ErrCodeInvalidSchema, protocol.CodeOf(err))
+			assert.Equal(t, protocol.ErrCodeInvalidSchema, registry.CodeOf(err))
 			assert.Nil(t, gateway.DecisionIDOf(err))
 			f.assertChallengeUnconsumed(t, chalLegacy.ChallengeID)
 			var cnt int
@@ -852,21 +854,21 @@ func TestProcurementRPAndBMOrderLifecycleAndRejections(t *testing.T) {
 	o1200Req := f.buildRequest(f.didB1, f.rp, protocol.ActionOrderCreate, protocol.ResourceOrders, gateway.DefaultProductID, 1, &q1200Resp.Quote.QuoteID, 120000, "rp-o-1200")
 	_, err = exec(o1200Req, f.rp)
 	require.Error(t, err)
-	assert.Equal(t, protocol.ErrCodeAmountLimitExceeded, protocol.CodeOf(err))
+	assert.Equal(t, protocol.ErrCodeAmountLimitExceeded, registry.CodeOf(err))
 	assert.NotNil(t, gateway.DecisionIDOf(err))
 
 	// 4. Tampered amount (79999 vs immutable Q800=80000) -> AMOUNT_MISMATCH.
 	oTamperReq := f.buildRequest(f.didB1, f.rp, protocol.ActionOrderCreate, protocol.ResourceOrders, gateway.DefaultProductID, 1, &qRPResp.Quote.QuoteID, 79999, "rp-o-tamper")
 	_, err = exec(oTamperReq, f.rp)
 	require.Error(t, err)
-	assert.Equal(t, protocol.ErrCodeAmountMismatch, protocol.CodeOf(err))
+	assert.Equal(t, protocol.ErrCodeAmountMismatch, registry.CodeOf(err))
 	assert.NotNil(t, gateway.DecisionIDOf(err))
 
 	// 5. Cross-task quote reuse and cross-actor quote reuse -> QUOTE_SCOPE_MISMATCH.
 	oCrossTaskReq := f.buildRequest(f.didB1, f.bm, protocol.ActionOrderCreate, protocol.ResourceOrders, gateway.DefaultProductID, 1, &qRPResp.Quote.QuoteID, 80000, "bm-o-cross-task")
 	_, err = exec(oCrossTaskReq, f.bm)
 	require.Error(t, err)
-	assert.Equal(t, protocol.ErrCodeQuoteScopeMismatch, protocol.CodeOf(err))
+	assert.Equal(t, protocol.ErrCodeQuoteScopeMismatch, registry.CodeOf(err))
 	assert.NotNil(t, gateway.DecisionIDOf(err))
 
 	f.updateContext(t, svc, f.directU.taskID, 0, policy.RiskNormal, f.fixedNow.Unix()+3600)
@@ -877,7 +879,7 @@ func TestProcurementRPAndBMOrderLifecycleAndRejections(t *testing.T) {
 	oCrossActorPkg := f.assemblePackage(t, oCrossActorReq, f.directU, oCrossActorChal, f.uPresPrefix, f.uKeyID, f.privU, currentSec.Load())
 	_, err = f.executePkg(t, svc, oCrossActorPkg)
 	require.Error(t, err)
-	assert.Equal(t, protocol.ErrCodeQuoteScopeMismatch, protocol.CodeOf(err))
+	assert.Equal(t, protocol.ErrCodeQuoteScopeMismatch, registry.CodeOf(err))
 	assert.NotNil(t, gateway.DecisionIDOf(err))
 
 	// 6. Expired quote (advance clock past validUntil = issuedAt + 300) -> QUOTE_EXPIRED.
@@ -885,7 +887,7 @@ func TestProcurementRPAndBMOrderLifecycleAndRejections(t *testing.T) {
 	oExpReq := f.buildRequest(f.didB1, f.rp, protocol.ActionOrderCreate, protocol.ResourceOrders, gateway.DefaultProductID, 1, &qRPResp.Quote.QuoteID, 80000, "rp-o-expired-q")
 	_, err = exec(oExpReq, f.rp)
 	require.Error(t, err)
-	assert.Equal(t, protocol.ErrCodeQuoteExpired, protocol.CodeOf(err))
+	assert.Equal(t, protocol.ErrCodeQuoteExpired, registry.CodeOf(err))
 	assert.NotNil(t, gateway.DecisionIDOf(err))
 }
 
@@ -919,7 +921,7 @@ func TestPostLockRiskEscalationAndRevocationAdoption(t *testing.T) {
 	oPkg := f.assemblePackage(t, oReq, f.rp, oChal, f.b1PresPrefix, f.b1KeyID, f.privB1, f.fixedNow.Unix())
 	_, err = f.executePkg(t, svc, oPkg)
 	require.Error(t, err)
-	assert.Equal(t, protocol.ErrCodePolicyDenied, protocol.CodeOf(err))
+	assert.Equal(t, protocol.ErrCodePolicyDenied, registry.CodeOf(err))
 	decID := gateway.DecisionIDOf(err)
 	require.NotNil(t, decID)
 
@@ -943,7 +945,7 @@ func TestPostLockRiskEscalationAndRevocationAdoption(t *testing.T) {
 	qBPkg := f.assemblePackage(t, qBlockedReq, f.rp, qBChal, f.b1PresPrefix, f.b1KeyID, f.privB1, f.fixedNow.Unix())
 	_, err = f.executePkg(t, svc, qBPkg)
 	require.Error(t, err)
-	assert.Equal(t, protocol.ErrCodePolicyDenied, protocol.CodeOf(err))
+	assert.Equal(t, protocol.ErrCodePolicyDenied, registry.CodeOf(err))
 
 	// Restore NORMAL context for revocation adoption test.
 	svc.SetTestHooks(nil, nil, nil)
@@ -980,7 +982,7 @@ func TestPostLockRiskEscalationAndRevocationAdoption(t *testing.T) {
 	oRevPkg := f.assemblePackage(t, oRevReq, f.rp, oRevChal, f.b1PresPrefix, f.b1KeyID, f.privB1, f.fixedNow.Unix())
 	_, err = f.executePkg(t, svc, oRevPkg)
 	require.Error(t, err)
-	assert.Equal(t, protocol.ErrCodeAncestorInactive, protocol.CodeOf(err))
+	assert.Equal(t, protocol.ErrCodeAncestorInactive, registry.CodeOf(err))
 
 	var orderCount int
 	require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT COUNT(*) FROM orders WHERE deployment_id=$1 AND idempotency_key='rev-o-1'`, f.depID).Scan(&orderCount))
@@ -1069,7 +1071,7 @@ func TestDualGatewayConcurrentUniqueOrderAndChallengeExpiryBarrier(t *testing.T)
 	diffPkg := f.assemblePackage(t, diffReq, f.rp, diffChal, f.b1PresPrefix, f.b1KeyID, f.privB1, currentSec.Load())
 	_, err = f.executePkg(t, gw2, diffPkg)
 	require.Error(t, err)
-	assert.Equal(t, protocol.ErrCodeIdempotencyConflict, protocol.CodeOf(err))
+	assert.Equal(t, protocol.ErrCodeIdempotencyConflict, registry.CodeOf(err))
 
 	// 2. Concurrent two-challenge barrier test:
 	// Earlier challenge c1 expires while waiting for business_keys lock held by later valid challenge c2.
@@ -1131,7 +1133,7 @@ func TestDualGatewayConcurrentUniqueOrderAndChallengeExpiryBarrier(t *testing.T)
 	require.NotNil(t, barOut2.Order)
 
 	require.Error(t, barErr1)
-	assert.Equal(t, protocol.ErrCodeChallengeExpired, protocol.CodeOf(barErr1))
+	assert.Equal(t, protocol.ErrCodeChallengeExpired, registry.CodeOf(barErr1))
 	assert.Nil(t, gateway.DecisionIDOf(barErr1))
 	f.assertChallengeUnconsumed(t, c1.ChallengeID)
 	f.assertChallengeConsumed(t, c2.ChallengeID)
@@ -1218,7 +1220,7 @@ func TestOrderOutcomeReconciliationHistoricalAuditAndOutboxDelivery(t *testing.T
 	}
 	_, err = svc.RegisterOrderOutcomeCase(ctx, bRecoveryID, casePre)
 	require.Error(t, err)
-	assert.Equal(t, protocol.ErrCodeStateChanged, protocol.CodeOf(err))
+	assert.Equal(t, protocol.ErrCodeStateChanged, registry.CodeOf(err))
 
 	caseReq := casePre
 	caseReq.SendRevision = 2
@@ -1239,7 +1241,7 @@ func TestOrderOutcomeReconciliationHistoricalAuditAndOutboxDelivery(t *testing.T
 	} {
 		_, err := svc.AuditOrderOutcome(ctx, badID, gateway.AuditOrderOutcomeRequest{CaseID: caseReq.CaseID})
 		require.Error(t, err)
-		assert.Equal(t, protocol.ErrCodeAuditForbidden, protocol.CodeOf(err))
+		assert.Equal(t, protocol.ErrCodeAuditForbidden, registry.CodeOf(err))
 		assert.NotContains(t, err.Error(), oResp.Order.OrderID)
 	}
 
@@ -1453,7 +1455,7 @@ func TestOnDecisionCommittedSubSecondTimingHook(t *testing.T) {
 	_, denyErr := f.executePkg(t, svc, denyPkg)
 	denyRespondedAt := time.Now().UTC()
 	require.Error(t, denyErr)
-	assert.Equal(t, protocol.ErrCodePolicyDenied, protocol.CodeOf(denyErr))
+	assert.Equal(t, protocol.ErrCodePolicyDenied, registry.CodeOf(denyErr))
 	denyDecID := gateway.DecisionIDOf(denyErr)
 	require.NotNil(t, denyDecID)
 
@@ -1497,7 +1499,7 @@ func TestOnDecisionCommittedSubSecondTimingHook(t *testing.T) {
 	curTime = time.Unix(deadline, 100_000_000).UTC()
 	_, err = f.executePkg(t, boundSvc, bPkg2)
 	require.Error(t, err)
-	assert.Equal(t, protocol.ErrCodeContextStale, protocol.CodeOf(err))
+	assert.Equal(t, protocol.ErrCodeContextStale, registry.CodeOf(err))
 	assert.Nil(t, gateway.DecisionIDOf(err))
 	f.assertChallengeUnconsumed(t, bChal2.ChallengeID)
 }

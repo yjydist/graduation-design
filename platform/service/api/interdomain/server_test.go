@@ -26,6 +26,7 @@ import (
 	"grad/platform/core/domain/procurement"
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/domain/wallet"
+	"grad/platform/internal/didweb"
 	"grad/platform/internal/httpx"
 	"grad/platform/internal/mtls"
 	apigw "grad/platform/service/api/gateway"
@@ -201,7 +202,7 @@ func TestWalletReceiptHandler(t *testing.T) {
 	}
 
 	handler := NewWalletReceiptHandler(wctx)
-	validReceipt := wallet.OrderOutcomeReceipt{
+	validReceipt := protocol.OrderOutcomeReceipt{
 		CaseID:             "case-1",
 		CheckNo:            1,
 		SendRevision:       stopped.SendRevision,
@@ -279,7 +280,7 @@ func TestWalletReceiptHandler(t *testing.T) {
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status=%d want=200 body=%s", rec.Code, rec.Body.String())
 		}
-		var out wallet.OrderOutcomeReceiptResponse
+		var out protocol.OrderOutcomeReceiptResponse
 		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 			t.Fatalf("decode receipt response: %v", err)
 		}
@@ -441,7 +442,7 @@ func TestPeerClientRoundTrips(t *testing.T) {
 		t.Fatalf("RequestDispatchProbe=(%+v, %v)", probeResp, err)
 	}
 	// Error envelope code propagation on 404.
-	if _, err := procClient.GetDispatch(t.Context(), testDigest("missing-run")); !protocol.HasCode(err, "NOT_FOUND") {
+	if _, err := procClient.GetDispatch(t.Context(), testDigest("missing-run")); !registry.HasCode(err, "NOT_FOUND") {
 		t.Fatalf("expected NOT_FOUND error code, got %v", err)
 	}
 
@@ -622,7 +623,7 @@ func TestReconcileFromB(t *testing.T) {
 func TestBuildSecureTransport(t *testing.T) {
 	t.Parallel()
 
-	ca, err := protocol.GenerateTestCA(time.Now())
+	ca, err := didweb.GenerateTestCA(time.Now())
 	if err != nil {
 		t.Fatalf("GenerateTestCA: %v", err)
 	}

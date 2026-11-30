@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"grad/platform/bootstrap"
-	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
@@ -46,7 +46,7 @@ type baselineRegistration struct {
 }
 
 // prepareRegistration prepares the C0 preload snapshot from the exact fixtures submitted to Fabric.
-func prepareRegistration(dir string, d *ledger.Deployment, report *bootstrap.SeedReport, setup bootstrap.ProcurementSetup) (*baselineRegistration, error) {
+func prepareRegistration(dir string, d *fabric.Deployment, report *bootstrap.SeedReport, setup bootstrap.ProcurementSetup) (*baselineRegistration, error) {
 	f := report.Fixtures()
 	if f.RPTask.ID != setup.RP.Task || f.BMTask.ID != setup.BM.Task {
 		return nil, fmt.Errorf("baseline requires fixtures prepared for this seed in a clean instance")

@@ -16,7 +16,8 @@ import (
 	domgw "grad/platform/core/domain/gateway"
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/domain/wallet"
-	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
+	"grad/platform/core/ledger/provision"
 	apigw "grad/platform/service/api/gateway"
 	"grad/platform/service/api/interdomain"
 	"grad/protocol"
@@ -77,8 +78,8 @@ func WithReceiptClient(c *http.Client) WalletOption {
 // and outbox receipt delivery bridged to interdomain.NewWalletReceiptHandler.
 func BuildWallet(
 	ctx context.Context,
-	inst *ledger.Instance,
-	d *ledger.Deployment,
+	inst *fabric.Instance,
+	d *fabric.Deployment,
 	f *Fixtures,
 	db *pgxpool.Pool,
 	handler http.Handler,
@@ -162,7 +163,7 @@ func BuildWallet(
 	}
 
 	var w *wallet.WalletContext
-	var receiptDelivery func(context.Context, wallet.OrderOutcomeReceipt) (*wallet.OrderOutcomeReceiptResponse, error)
+	var receiptDelivery func(context.Context, protocol.OrderOutcomeReceipt) (*protocol.OrderOutcomeReceiptResponse, error)
 	if db != nil && handler != nil && receiptClient == nil {
 		receiptDelivery = buildLocalReceiptDelivery(db, d.DeploymentID, func() *wallet.WalletContext { return w })
 	}
@@ -223,7 +224,7 @@ func (m *walletMaterials) trustPathsForMode(mode string) []protocol.TrustPathEnt
 	return m.tpAB
 }
 
-func loadWalletMaterials(inst *ledger.Instance, f *Fixtures) (*walletMaterials, error) {
+func loadWalletMaterials(inst *fabric.Instance, f *Fixtures) (*walletMaterials, error) {
 	read := func(parts ...string) (string, error) {
 		raw, err := os.ReadFile(inst.RegistryPath(parts...))
 		if err != nil {
@@ -285,8 +286,8 @@ func loadWalletMaterials(inst *ledger.Instance, f *Fixtures) (*walletMaterials, 
 }
 
 func newWalletGrantAnchorer(
-	inst *ledger.Instance,
-	dep *ledger.Deployment,
+	inst *fabric.Instance,
+	dep *fabric.Deployment,
 	fx *Fixtures,
 	mat *walletMaterials,
 	db *pgxpool.Pool,
@@ -373,16 +374,16 @@ func buildLocalReceiptDelivery(
 	db *pgxpool.Pool,
 	deploymentID string,
 	walletRef func() *wallet.WalletContext,
-) func(context.Context, wallet.OrderOutcomeReceipt) (*wallet.OrderOutcomeReceiptResponse, error) {
-	return func(ctx context.Context, r wallet.OrderOutcomeReceipt) (*wallet.OrderOutcomeReceiptResponse, error) {
+) func(context.Context, protocol.OrderOutcomeReceipt) (*protocol.OrderOutcomeReceiptResponse, error) {
+	return func(ctx context.Context, r protocol.OrderOutcomeReceipt) (*protocol.OrderOutcomeReceiptResponse, error) {
 		localClient := NewLocalMTLSClient(interdomain.NewWalletReceiptHandler(walletRef()), defaultAuditSvcDID, "C_AUDIT_SERVICE", "CMsp")
-		var ack *wallet.OrderOutcomeReceiptResponse
-		sender := func(sendCtx context.Context, persisted domgw.OrderOutcomeReceipt) error {
+		var ack *protocol.OrderOutcomeReceiptResponse
+		sender := func(sendCtx context.Context, persisted protocol.OrderOutcomeReceipt) error {
 			decoded, err := apigw.SendHTTPReceipt(sendCtx, localClient, receiptEndpointPath, persisted)
 			if err != nil {
 				return err
 			}
-			ack = toWalletReceiptResponse(decoded)
+			ack = decoded
 			return nil
 		}
 		if err := domgw.DeliverReceiptWithDB(ctx, db, deploymentID, r.CaseID, r.SendRevision, r.CheckNo, sender); err != nil {
@@ -392,13 +393,13 @@ func buildLocalReceiptDelivery(
 	}
 }
 
-func registerFixtureActors(w *wallet.WalletContext, inst *ledger.Instance, f *Fixtures) error {
+func registerFixtureActors(w *wallet.WalletContext, inst *fabric.Instance, f *Fixtures) error {
 	for _, role := range []string{"U", "A1", "B1", "B2", "U-in-B", "PA"} {
 		id, ok := f.Identities[role]
 		if !ok {
 			continue
 		}
-		priv, err := ledger.LoadECPrivateKeyPEM(inst.PrivatePath("app", role+".key.pem"))
+		priv, err := provision.LoadECPrivateKeyPEM(inst.PrivatePath("app", role+".key.pem"))
 		if err != nil {
 			return fmt.Errorf("load %s private key: %w", role, err)
 		}
@@ -428,7 +429,7 @@ func registerFixtureActors(w *wallet.WalletContext, inst *ledger.Instance, f *Fi
 	return nil
 }
 
-func loadFixtureGrantChains(w *wallet.WalletContext, inst *ledger.Instance, f *Fixtures, mat *walletMaterials) error {
+func loadFixtureGrantChains(w *wallet.WalletContext, inst *fabric.Instance, f *Fixtures, mat *walletMaterials) error {
 	uCredID := f.Credentials["U"].ID
 	a1CredID := f.Credentials["A1"].ID
 
@@ -529,28 +530,4 @@ func decodeGrantPayload(compact string) (protocol.GrantClaims, error) {
 		return protocol.GrantClaims{}, err
 	}
 	return claims, nil
-}
-
-func toWalletReceiptResponse(in *domgw.OrderOutcomeReceiptResponse) *wallet.OrderOutcomeReceiptResponse {
-	if in == nil {
-		return nil
-	}
-	return &wallet.OrderOutcomeReceiptResponse{
-		Status:             in.Status,
-		ClientActionStatus: in.ClientActionStatus,
-		Receipt: wallet.OrderOutcomeReceipt{
-			CaseID:             in.Receipt.CaseID,
-			CheckNo:            in.Receipt.CheckNo,
-			SendRevision:       in.Receipt.SendRevision,
-			DeploymentID:       in.Receipt.DeploymentID,
-			Actor:              in.Receipt.Actor,
-			TaskID:             in.Receipt.TaskID,
-			RequestHash:        in.Receipt.RequestHash,
-			Outcome:            in.Receipt.Outcome,
-			OrderID:            in.Receipt.OrderID,
-			CreationDecisionID: in.Receipt.CreationDecisionID,
-			HistoricalStatus:   in.Receipt.HistoricalStatus,
-			AuditAt:            in.Receipt.AuditAt,
-		},
-	}
 }

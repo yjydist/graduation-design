@@ -15,16 +15,6 @@ import (
 
 func TestAccessEvidencePackageFullVerifyAndSingleFieldTampers(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
-	ca, err := GenerateTestCA(now)
-	require.NoError(t, err)
-	caPool, err := ParseTestCAPublic(ca.CertPEM)
-	require.NoError(t, err)
-	certs := make(map[string]*HostTLSCert, len(ControlledTestDomains))
-	for _, host := range ControlledTestDomains {
-		hc, err := ca.IssueHostCert(host, now)
-		require.NoError(t, err)
-		certs[host] = hc
-	}
 
 	privT, pubT := mustGenKeyPair(t)
 	privIA, pubIA := mustGenKeyPair(t)
@@ -62,13 +52,7 @@ func TestAccessEvidencePackageFullVerifyAndSingleFieldTampers(t *testing.T) {
 	digIC := makeDoc(didIC, didIC+"#key-1", &privIC.PublicKey, KeyPurposeAssertionMethod)
 	digC := makeDoc(didC, didC+"#key-1", &privC.PublicKey, KeyPurposeAuthentication, KeyPurposeAssertionMethod)
 
-	srv, err := NewDIDWebServer(certs, docs)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = srv.Close() })
-
-	dids, err := NewDIDWebResolver(caPool, srv.Routes())
-	require.NoError(t, err)
-	_, err = dids.RegisterPreseed(RootPreseed{
+	dids, err := newTestMemDIDResolver(docs, RootPreseed{
 		DID:               didT,
 		KeyID:             didT + "#key-1",
 		KeyVersion:        1,
@@ -502,17 +486,6 @@ func TestTwoHopEvidenceVerificationRPAndBM(t *testing.T) {
 	depID := strings.Repeat("cc", 32)
 	resID := ResourceOrders
 
-	ca, err := GenerateTestCA(now)
-	require.NoError(t, err)
-	caPool, err := ParseTestCAPublic(ca.CertPEM)
-	require.NoError(t, err)
-	certs := make(map[string]*HostTLSCert, len(ControlledTestDomains))
-	for _, host := range ControlledTestDomains {
-		hc, err := ca.IssueHostCert(host, now)
-		require.NoError(t, err)
-		certs[host] = hc
-	}
-
 	privT, pubT := mustGenKeyPair(t)
 	privIA, pubIA := mustGenKeyPair(t)
 	privIB, pubIB := mustGenKeyPair(t)
@@ -545,13 +518,7 @@ func TestTwoHopEvidenceVerificationRPAndBM(t *testing.T) {
 	digIB, digB1, digUinB := makeDoc(didIB, &privIB.PublicKey), makeDoc(didB1, &privB1.PublicKey), makeDoc(didUinB, &privUinB.PublicKey)
 	digIC, digC := makeDoc(didIC, &privIC.PublicKey), makeDoc(didC, &privC.PublicKey)
 
-	srv, err := NewDIDWebServer(certs, docs)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = srv.Close() })
-
-	dids, err := NewDIDWebResolver(caPool, srv.Routes())
-	require.NoError(t, err)
-	_, err = dids.RegisterPreseed(RootPreseed{
+	dids, err := newTestMemDIDResolver(docs, RootPreseed{
 		DID: didT, KeyID: didT + "#key-1", KeyVersion: 1, PublicKeyHex: pubT, DIDDocumentDigest: digT, RawDocument: docs[didT],
 	})
 	require.NoError(t, err)
@@ -744,15 +711,16 @@ func TestTwoHopEvidenceVerificationRPAndBM(t *testing.T) {
 	assert.Equal(t, int64(100000), bmRes.MinMaxAmountMinor)
 	assert.Equal(t, "procurement-authority", bmRes.RootAuthorityRole)
 
-	// 3. Clearing Domain A PurchasingAuthority rejects BM with PURCHASING_AUTHORITY_INVALID.
+	// 3. Clearing Domain A PurchasingAuthority rejects BM with PURCHASING_AUTHORITY_INVALID (and single-layer message).
 	noPASnap := *snap
 	domANoPA := domA
 	domANoPA.PurchasingAuthority = ""
 	noPASnap.Domains = map[string]registry.Domain{"A": domANoPA, "B": domB, "C": domC}
 	_, err = VerifyAccessEvidencePackage(ctx, &bmPkg, &noPASnap, dids, chal)
-	assert.True(t, HasCode(err, ErrCodePurchasingAuthorityInvalid), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodePurchasingAuthorityInvalid) && registry.HasCode(err, ErrCodeRootAuthorityInvalid), "got %v", err)
+	assert.NotContains(t, err.Error(), ErrCodeRootAuthorityInvalid)
 
-	// 4. Suspended ancestor grant G1 rejects with ANCESTOR_INACTIVE.
+	// 4. Suspended ancestor grant G1 rejects with ANCESTOR_INACTIVE (and single-layer message).
 	suspSnap := *snap
 	suspGrants := map[string]registry.Grant{}
 	for k, v := range allGrants {
@@ -763,7 +731,8 @@ func TestTwoHopEvidenceVerificationRPAndBM(t *testing.T) {
 	suspGrants[bmG1] = g1Susp
 	suspSnap.Grants = suspGrants
 	_, err = VerifyAccessEvidencePackage(ctx, &bmPkg, &suspSnap, dids, chal)
-	assert.True(t, HasCode(err, ErrCodeAncestorInactive), "got %v", err)
+	assert.True(t, registry.HasCode(err, ErrCodeAncestorInactive) && registry.HasCode(err, ErrCodeGrantChainInvalid), "got %v", err)
+	assert.NotContains(t, err.Error(), ErrCodeGrantChainInvalid)
 
 	// 5. order.create at 120000 (> G2 100000) defers amount check from VerifyAccessEvidencePackage to gateway executeInTx.
 	overPkg := bmPkg
@@ -771,5 +740,48 @@ func TestTwoHopEvidenceVerificationRPAndBM(t *testing.T) {
 	_, _, err = AssembleAccessEvidencePackage(&overPkg, sdB1.PresentationPrefix, didB1+"#key-1", privB1, chal, now.Unix(), false)
 	require.NoError(t, err)
 	_, err = VerifyAccessEvidencePackage(ctx, &overPkg, snap, dids, chal)
+	require.NoError(t, err)
+
+	// 6. SnapshotView.ResourceOwner mismatch rejects RP mode with ROOT_AUTHORITY_INVALID without hardcoding domain "C".
+	wrongOwnerSnap := *snap
+	wrongOwnerSnap.ResourceOwner = "did:web:other.local:supplier"
+	_, err = VerifyAccessEvidencePackage(ctx, &rpPkg, &wrongOwnerSnap, dids, chal)
+	assert.True(t, registry.HasCode(err, ErrCodeRootAuthorityInvalid), "got %v", err)
+
+	// Matching ResourceOwner succeeds; non-"C" supplier domain "S" also passes without domain hardcoding.
+	rightOwnerSnap := *snap
+	rightOwnerSnap.ResourceOwner = didC
+	_, err = VerifyAccessEvidencePackage(ctx, &rpPkg, &rightOwnerSnap, dids, chal)
+	require.NoError(t, err)
+
+	certSJWS, domS, certS := issueCert("urn:cert:S", "S", "did:web:c.local", didIC)
+	sdCS, credCS := issueCred("urn:grad:credential:C-v1", didIC, didC, "S", "supplier-service", &privC.PublicKey, privIC)
+	sSnap := *snap
+	sSnap.Domains = map[string]registry.Domain{"A": domA, "B": domB, "S": domS}
+	sSnap.Certifications = map[string]registry.Certification{certA.ID: certA, certB.ID: certB, certS.ID: certS}
+	sSnap.Identities = map[string]registry.Identity{}
+	for k, v := range snap.Identities {
+		if v.Domain == "C" {
+			v.Domain = "S"
+		}
+		sSnap.Identities[k] = v
+	}
+	sSnap.Credentials = map[string]registry.Credential{
+		credU.ID: credU, credPA.ID: credPA, credA1.ID: credA1, credB1.ID: credB1, credCS.ID: credCS,
+	}
+	sPkg := rpPkg
+	sPkg.AncestorCredentials = []AncestorCredential{
+		{CredentialID: credA1.ID, Presentation: sdA1.PresentationPrefix},
+		{CredentialID: credCS.ID, Presentation: sdCS.PresentationPrefix},
+		{CredentialID: credU.ID, Presentation: sdU.PresentationPrefix},
+	}
+	sPkg.TrustPaths = []TrustPathEntry{
+		{Issuer: didIA, DomainCertification: certAJWS},
+		{Issuer: didIB, DomainCertification: certBJWS},
+		{Issuer: didIC, DomainCertification: certSJWS},
+	}
+	_, _, err = AssembleAccessEvidencePackage(&sPkg, sdB1.PresentationPrefix, didB1+"#key-1", privB1, chal, now.Unix(), false)
+	require.NoError(t, err)
+	_, err = VerifyAccessEvidencePackage(ctx, &sPkg, &sSnap, dids, chal)
 	require.NoError(t, err)
 }

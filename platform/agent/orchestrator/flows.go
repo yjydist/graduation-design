@@ -9,6 +9,7 @@ import (
 
 	"grad/platform/agent/llm"
 	"grad/protocol"
+	"grad/protocol/registry"
 )
 
 const (
@@ -73,7 +74,7 @@ func SuggestDraft(
 	currency string,
 ) (DraftSuggestion, error) {
 	if strings.TrimSpace(message) == "" {
-		return DraftSuggestion{}, protocol.NewError(protocol.ErrCodeInvalidSchema, "buyer message is required")
+		return DraftSuggestion{}, registry.NewError(protocol.ErrCodeInvalidSchema, "buyer message is required")
 	}
 
 	systemPrompt, userPrompt := BuildDraftPrompt(message, previousDraftJSON, supplierID, productID, currency)
@@ -89,14 +90,14 @@ func SuggestDraft(
 	cleaned := stripJSONFence(raw)
 	var out DraftSuggestion
 	if err := protocol.DecodeStrictJSON([]byte(cleaned), &out); err != nil {
-		return DraftSuggestion{}, protocol.NewError(protocol.ErrCodeInvalidSchema, "invalid draft proposal")
+		return DraftSuggestion{}, registry.NewError(protocol.ErrCodeInvalidSchema, "invalid draft proposal")
 	}
 	if strings.TrimSpace(out.ProductID) == "" ||
 		out.Quantity < 1 ||
 		out.MaxAmountMinor < 1 ||
 		out.DurationMinutes < 1 || out.DurationMinutes > 600 ||
 		strings.TrimSpace(out.Reply) == "" || len(out.Reply) > 1200 {
-		return DraftSuggestion{}, protocol.NewError(protocol.ErrCodeInvalidSchema, "invalid draft proposal")
+		return DraftSuggestion{}, registry.NewError(protocol.ErrCodeInvalidSchema, "invalid draft proposal")
 	}
 
 	switch strings.ToUpper(strings.TrimSpace(out.Mode)) {
@@ -105,7 +106,7 @@ func SuggestDraft(
 	case "BM", protocol.ModeBuyerMandate:
 		out.Mode = protocol.ModeBuyerMandate
 	default:
-		return DraftSuggestion{}, protocol.NewError(protocol.ErrCodeInvalidSchema, "invalid draft proposal")
+		return DraftSuggestion{}, registry.NewError(protocol.ErrCodeInvalidSchema, "invalid draft proposal")
 	}
 	return out, nil
 }
@@ -125,25 +126,25 @@ type DelegateTaskParams struct {
 // BuildDelegatePrompt validates DelegateTaskParams and builds the system and user prompts for A1.
 func BuildDelegatePrompt(params DelegateTaskParams) (string, string, error) {
 	if strings.TrimSpace(params.TaskID) == "" {
-		return "", "", protocol.NewError(protocol.ErrCodeInvalidSchema, "taskId is required")
+		return "", "", registry.NewError(protocol.ErrCodeInvalidSchema, "taskId is required")
 	}
 	if strings.TrimSpace(params.AuthorizationMode) == "" {
-		return "", "", protocol.NewError(protocol.ErrCodeInvalidSchema, "authorizationMode is required")
+		return "", "", registry.NewError(protocol.ErrCodeInvalidSchema, "authorizationMode is required")
 	}
 	if strings.TrimSpace(params.ParentGrantID) == "" {
-		return "", "", protocol.NewError(protocol.ErrCodeInvalidSchema, "parentGrantId is required")
+		return "", "", registry.NewError(protocol.ErrCodeInvalidSchema, "parentGrantId is required")
 	}
 	if strings.TrimSpace(params.ChildGrantID) == "" {
-		return "", "", protocol.NewError(protocol.ErrCodeInvalidSchema, "childGrantId is required")
+		return "", "", registry.NewError(protocol.ErrCodeInvalidSchema, "childGrantId is required")
 	}
 	if strings.TrimSpace(params.SubjectDID) == "" {
-		return "", "", protocol.NewError(protocol.ErrCodeInvalidSchema, "subjectDid is required")
+		return "", "", registry.NewError(protocol.ErrCodeInvalidSchema, "subjectDid is required")
 	}
 	if params.MaxAmountMinor <= 0 {
-		return "", "", protocol.NewError(protocol.ErrCodeInvalidSchema, "maxAmountMinor must be positive")
+		return "", "", registry.NewError(protocol.ErrCodeInvalidSchema, "maxAmountMinor must be positive")
 	}
 	if params.RemainingDepth < 0 {
-		return "", "", protocol.NewError(protocol.ErrCodeInvalidSchema, "remainingDepth must be non-negative")
+		return "", "", registry.NewError(protocol.ErrCodeInvalidSchema, "remainingDepth must be non-negative")
 	}
 
 	subjectActor := strings.TrimSpace(params.SubjectActor)
@@ -198,25 +199,25 @@ type ExecuteTaskParams struct {
 // BuildExecutePrompt validates ExecuteTaskParams and builds the system and user prompts for B1.
 func BuildExecutePrompt(params ExecuteTaskParams) (string, string, error) {
 	if strings.TrimSpace(params.TaskID) == "" {
-		return "", "", protocol.NewError(protocol.ErrCodeInvalidSchema, "taskId is required")
+		return "", "", registry.NewError(protocol.ErrCodeInvalidSchema, "taskId is required")
 	}
 	if strings.TrimSpace(params.AuthorizationMode) == "" {
-		return "", "", protocol.NewError(protocol.ErrCodeInvalidSchema, "authorizationMode is required")
+		return "", "", registry.NewError(protocol.ErrCodeInvalidSchema, "authorizationMode is required")
 	}
 	if strings.TrimSpace(params.GrantID) == "" {
-		return "", "", protocol.NewError(protocol.ErrCodeInvalidSchema, "grantId is required")
+		return "", "", registry.NewError(protocol.ErrCodeInvalidSchema, "grantId is required")
 	}
 	if strings.TrimSpace(params.ProductID) == "" {
-		return "", "", protocol.NewError(protocol.ErrCodeInvalidSchema, "productId is required")
+		return "", "", registry.NewError(protocol.ErrCodeInvalidSchema, "productId is required")
 	}
 	if params.Quantity <= 0 {
-		return "", "", protocol.NewError(protocol.ErrCodeInvalidSchema, "quantity must be positive")
+		return "", "", registry.NewError(protocol.ErrCodeInvalidSchema, "quantity must be positive")
 	}
 	if params.MaxAmountMinor <= 0 {
-		return "", "", protocol.NewError(protocol.ErrCodeInvalidSchema, "maxAmountMinor must be positive")
+		return "", "", registry.NewError(protocol.ErrCodeInvalidSchema, "maxAmountMinor must be positive")
 	}
 	if strings.TrimSpace(params.IdempotencyKey) == "" {
-		return "", "", protocol.NewError(protocol.ErrCodeInvalidSchema, "idempotencyKey is required")
+		return "", "", registry.NewError(protocol.ErrCodeInvalidSchema, "idempotencyKey is required")
 	}
 
 	actor := strings.TrimSpace(params.Actor)

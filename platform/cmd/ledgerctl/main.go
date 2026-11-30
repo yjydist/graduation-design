@@ -14,7 +14,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"grad/platform/bootstrap"
-	"grad/platform/core/ledger"
 	"grad/protocol/registry"
 )
 
@@ -99,11 +98,11 @@ func newDeployCmd(opts *cliOptions) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, cancel := commandContext(cmd, opts.timeout)
 			defer cancel()
-			inst, err := ledger.OpenInstance(opts.dir)
+			inst, err := bootstrap.OpenInstance(opts.dir)
 			if err != nil {
 				return err
 			}
-			dep, err := inst.Deploy(ctx, retryInit)
+			dep, err := bootstrap.DeployInstance(ctx, inst, retryInit)
 			if err != nil {
 				return err
 			}
@@ -122,7 +121,7 @@ func newSeedCmd(opts *cliOptions) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, cancel := commandContext(cmd, opts.timeout)
 			defer cancel()
-			inst, err := ledger.OpenInstance(opts.dir)
+			inst, err := bootstrap.OpenInstance(opts.dir)
 			if err != nil {
 				return err
 			}
@@ -149,7 +148,7 @@ func newCheckCmd(opts *cliOptions) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ctx, cancel := commandContext(cmd, opts.timeout)
 			defer cancel()
-			inst, err := ledger.OpenInstance(opts.dir)
+			inst, err := bootstrap.OpenInstance(opts.dir)
 			if err != nil {
 				return err
 			}
@@ -182,7 +181,7 @@ func newInspectCmd(opts *cliOptions) *cobra.Command {
 			}
 			ctx, cancel := commandContext(cmd, opts.timeout)
 			defer cancel()
-			inst, err := ledger.OpenInstance(opts.dir)
+			inst, err := bootstrap.OpenInstance(opts.dir)
 			if err != nil {
 				return err
 			}
@@ -210,7 +209,7 @@ func newInvokeCmd(opts *cliOptions) *cobra.Command {
 			}
 			ctx, cancel := commandContext(cmd, opts.timeout)
 			defer cancel()
-			inst, err := ledger.OpenInstance(opts.dir)
+			inst, err := bootstrap.OpenInstance(opts.dir)
 			if err != nil {
 				return err
 			}
@@ -244,7 +243,7 @@ func newOperationCmd(opts *cliOptions) *cobra.Command {
 			}
 			ctx, cancel := commandContext(cmd, opts.timeout)
 			defer cancel()
-			inst, err := ledger.OpenInstance(opts.dir)
+			inst, err := bootstrap.OpenInstance(opts.dir)
 			if err != nil {
 				return err
 			}
@@ -278,7 +277,7 @@ func newMCPCmd(opts *cliOptions) *cobra.Command {
 				ctx, cancel = context.WithTimeout(ctx, opts.timeout)
 				defer cancel()
 			}
-			inst, err := ledger.OpenInstance(opts.dir)
+			inst, err := bootstrap.OpenInstance(opts.dir)
 			if err != nil {
 				return err
 			}

@@ -17,7 +17,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	domreg "grad/platform/core/domain/registry"
-	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
 	"grad/platform/internal/httpx"
 	"grad/platform/internal/mtls"
 	"grad/platform/internal/testutil"
@@ -49,8 +49,8 @@ func (b *stubDBBackend) SubmitAsync(
 ) {
 	b.submitCalls++
 	if b.calls != nil {
-		commit := &ledger.Outcome{
-			Point:        ledger.Point{Number: 1, Hash: strings.Repeat("f", 64)},
+		commit := &fabric.Outcome{
+			Point:        fabric.Point{Number: 1, Hash: strings.Repeat("f", 64)},
 			Index:        0,
 			Code:         "VALID",
 			ObservedPeer: "peer-c",

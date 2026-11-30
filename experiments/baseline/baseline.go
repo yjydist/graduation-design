@@ -22,11 +22,12 @@ import (
 
 	"grad/experiments/harness"
 	"grad/platform/bootstrap"
-	"grad/platform/core/dao/central"
+	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/central"
+	"grad/platform/core/ledger/fabric"
 	domgw "grad/platform/core/domain/gateway"
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/domain/wallet"
-	"grad/platform/core/ledger"
 	apigw "grad/platform/service/api/gateway"
 	"grad/protocol"
 	"grad/protocol/registry"
@@ -66,13 +67,13 @@ type baselineRun struct {
 	evidence *Evidence
 	runID    string
 	stage    string
-	i        *ledger.Instance
+	i        *fabric.Instance
 	dir      string
-	d        *ledger.Deployment
+	d        *fabric.Deployment
 	f        *bootstrap.Fixtures
 	db, c0db *pgxpool.Pool
 	c0       *central.Source
-	resolver *protocol.DIDWebResolver
+	resolver protocol.DIDResolver
 	passed   bool
 }
 
@@ -158,7 +159,7 @@ func Run(ctx context.Context, opts Options) (res *RunResult, err error) {
 	defer r.db.Close()
 	defer r.c0db.Close()
 
-	didServer, resolver, err := r.i.StartRegistryDIDResolver(r.d)
+	didServer, resolver, err := bootstrap.StartRegistryDIDResolver(r.i, r.d)
 	if err != nil {
 		return nil, err
 	}
@@ -275,7 +276,7 @@ func (r *baselineRun) prepare(ctx context.Context) error {
 		return err
 	}
 
-	d, err := i.Deploy(ctx, false)
+	d, err := bootstrap.DeployInstance(ctx, i, false)
 	if err != nil {
 		return err
 	}
@@ -285,8 +286,8 @@ func (r *baselineRun) prepare(ctx context.Context) error {
 	e.Manifest["genesis_hash"] = d.GenesisHash
 	e.Manifest["chaincode"] = map[string]any{
 		"name":          d.RegistryName,
-		"version":       ledger.RegistryVersion,
-		"sequence":      ledger.RegistrySequence,
+		"version":       fabric.RegistryVersion,
+		"sequence":      fabric.RegistrySequence,
 		"source_digest": d.SourceDigest,
 		"build_digest":  d.BuildDigest,
 	}
@@ -386,7 +387,7 @@ func (r *baselineRun) claimInstance() error {
 	if err != nil {
 		return err
 	}
-	inst, err := ledger.OpenInstance(dir)
+	inst, err := bootstrap.OpenInstance(dir)
 	if err != nil {
 		return err
 	}
@@ -645,7 +646,7 @@ func (r *baselineRun) action(ctx context.Context, row *RequestRow, cache *protoc
 		if row.Code.Valid {
 			code = row.Code.Value
 		}
-		r.failureRow(row, stage, protocol.NewError(code, "gateway request failed"))
+		r.failureRow(row, stage, registry.NewError(code, "gateway request failed"))
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"testing"
 	"time"
@@ -25,23 +26,29 @@ import (
 
 type memStub struct {
 	shim.ChaincodeStubInterface
-	channel string
-	txID    string
-	txAt    time.Time
-	creator []byte
-	fn      string
-	args    []string
-	state   map[string][]byte
+	channel     string
+	txID        string
+	txAt        time.Time
+	creator     []byte
+	fn          string
+	args        []string
+	state       map[string][]byte
+	getStateErr func(key string) error
 }
 
-func (m *memStub) GetChannelID() string                  { return m.channel }
-func (m *memStub) GetTxID() string                       { return m.txID }
+func (m *memStub) GetChannelID() string                         { return m.channel }
+func (m *memStub) GetTxID() string                              { return m.txID }
 func (m *memStub) GetFunctionAndParameters() (string, []string) { return m.fn, m.args }
 func (m *memStub) GetTxTimestamp() (*timestamppb.Timestamp, error) {
 	return timestamppb.New(m.txAt), nil
 }
 func (m *memStub) GetCreator() ([]byte, error) { return m.creator, nil }
 func (m *memStub) GetState(key string) ([]byte, error) {
+	if m.getStateErr != nil {
+		if err := m.getStateErr(key); err != nil {
+			return nil, err
+		}
+	}
 	v, ok := m.state[key]
 	if !ok {
 		return nil, nil
@@ -449,15 +456,28 @@ func TestInitializeProbeReadAndInvokeEnvelope(t *testing.T) {
 	assert.Equal(t, int32(shim.ERROR), resp.Status)
 	assert.Equal(t, api.ErrCodeIDAlreadyUsed, resp.Message)
 
-	// Read returns stored bootstrap record and returns MISSING_DEPENDENCY for absent key.
+	// Read returns stored bootstrap record for authenticated callers, rejects unauthenticated
+	// callers, rejects non-public / binding/ keys, and returns MISSING_DEPENDENCY for absent public keys.
 	stub.fn = "Read"
 	stub.args = []string{api.BootstrapKey}
 	resp = cc.Invoke(stub)
 	require.Equal(t, int32(shim.OK), resp.Status)
 	assert.NotEmpty(t, resp.Payload)
 
-	_, err = invoke(stub, "Read", []byte("nonexistent-key"))
+	_, err = invoke(stub, "Read", []byte(api.Key(api.KeyKindDomain, "missing-domain")))
 	requireCode(t, err, api.ErrCodeMissingDependency)
+
+	_, err = invoke(stub, "Read", []byte("nonexistent-key"))
+	requireCode(t, err, api.ErrCodeInvalidStructure)
+
+	_, err = invoke(stub, "Read", []byte(api.Key(api.KeyKindBinding, "AMsp/"+api.Digest([]byte("x")))))
+	requireCode(t, err, api.ErrCodeInvalidStructure)
+
+	savedCreator := stub.creator
+	stub.creator = nil
+	_, err = invoke(stub, "Read", []byte(api.BootstrapKey))
+	requireCode(t, err, api.ErrCodeUnauthorized)
+	stub.creator = savedCreator
 
 	// Probe access control & payload validation.
 	stub.creator = otherCaller
@@ -1345,4 +1365,176 @@ func TestCredentialTaskAndGrantLifecycle(t *testing.T) {
 		ExpectedRevision: 2,
 	}))
 	requireCode(t, err, api.ErrCodeAlreadyRevoked)
+}
+
+func TestStrictJSONDispatchAndReadBoundary(t *testing.T) {
+	h := newRegistryHarness(t)
+
+	// Authenticated caller can Read public keys, but NEVER internal binding/ keys.
+	h.stub.creator = h.aU
+	rawDom, err := invoke(h.stub, "Read", []byte(api.Key(api.KeyKindDomain, "A")))
+	require.NoError(t, err)
+	assert.NotEmpty(t, rawDom)
+
+	_, err = invoke(h.stub, "Read", []byte(api.Key(api.KeyKindBinding, h.aRegMgmt.String())))
+	requireCode(t, err, api.ErrCodeInvalidStructure)
+
+	h.stub.creator = nil
+	_, err = invoke(h.stub, "Read", []byte(api.Key(api.KeyKindDomain, "A")))
+	requireCode(t, err, api.ErrCodeUnauthorized)
+
+	// Strict JSON rejection on write methods: duplicate keys, case-folded keys, unknown keys, unsafe int, float int.
+	h.stub.creator = h.tCreator
+	badJSONs := []struct {
+		name string
+		raw  string
+	}{
+		{"duplicate key", `{"deploymentId":"` + h.depID + `","domainId":"A","domainId":"B","expectedRevision":2,"status":"SUSPENDED"}`},
+		{"case-folded field", `{"deploymentId":"` + h.depID + `","DomainId":"A","expectedRevision":2,"status":"SUSPENDED"}`},
+		{"unknown field", `{"deploymentId":"` + h.depID + `","domainId":"A","expectedRevision":2,"status":"SUSPENDED","extra":1}`},
+		{"unsafe integer > 2^53-1", `{"deploymentId":"` + h.depID + `","domainId":"A","expectedRevision":9007199254740992,"status":"SUSPENDED"}`},
+		{"float literal for uint", `{"deploymentId":"` + h.depID + `","domainId":"A","expectedRevision":2.0,"status":"SUSPENDED"}`},
+		{"trailing value", `{"deploymentId":"` + h.depID + `","domainId":"A","expectedRevision":2,"status":"SUSPENDED"}{}`},
+	}
+	for _, tc := range badJSONs {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := invoke(h.stub, "SetDomainStatus", []byte(tc.raw))
+			requireCode(t, err, api.ErrCodeInvalidStructure)
+		})
+	}
+
+	// Oversized argument > api.MaxJSONBytes returns PAYLOAD_TOO_LARGE.
+	oversized := make([]byte, api.MaxJSONBytes+1)
+	for i := range oversized {
+		oversized[i] = ' '
+	}
+	_, err = invoke(h.stub, "SetDomainStatus", oversized)
+	requireCode(t, err, api.ErrCodePayloadTooLarge)
+}
+
+func TestUnifiedTrustManagementForbiddenSuspendedGrantRevokeAndStorageErrors(t *testing.T) {
+	h := newRegistryHarness(t)
+	nbf := h.now.Add(-time.Hour).Unix()
+	exp := h.now.Add(24 * time.Hour).Unix()
+
+	// 1. All 5 T-only trust management methods reject non-T callers with TRUST_MANAGEMENT_FORBIDDEN.
+	h.stub.creator = h.aAdmin
+	_, err := invoke(h.stub, "BootstrapDomain", mustJSON(t, api.DomainBootstrap{}))
+	requireCode(t, err, api.ErrCodeTrustManagementForbidden)
+	_, err = invoke(h.stub, "CertifyDomain", mustJSON(t, api.Certify{}))
+	requireCode(t, err, api.ErrCodeTrustManagementForbidden)
+	_, err = invoke(h.stub, "RevokeCertification", mustJSON(t, api.Mutation{
+		Bound: api.Bound{DeploymentID: h.depID}, ID: "urn:grad:cert:A", ExpectedRevision: 1,
+	}))
+	requireCode(t, err, api.ErrCodeTrustManagementForbidden)
+	_, err = invoke(h.stub, "SetDomainStatus", mustJSON(t, api.DomainStatus{
+		Bound: api.Bound{DeploymentID: h.depID}, ID: "A", ExpectedRevision: 2, Status: api.Suspended,
+	}))
+	requireCode(t, err, api.ErrCodeTrustManagementForbidden)
+	_, err = invoke(h.stub, "UpdateAuthorityIdentity", mustJSON(t, api.AuthorityIdentityUpdateInput{
+		Bound: api.Bound{DeploymentID: h.depID}, ID: "did:web:a.local:ia",
+	}))
+	requireCode(t, err, api.ErrCodeTrustManagementForbidden)
+
+	// 2. Register RP task + grant, suspend it, verify SUSPENDED grant can be revoked with optional empty ExpectedDigest,
+	//    wrong ExpectedDigest returns STATE_CHANGED, and repeat revoke returns ALREADY_REVOKED.
+	task := api.Task{
+		Bound:             api.Bound{DeploymentID: h.depID},
+		ID:                api.Digest([]byte("susp-revoke-task")),
+		Creator:           "did:web:a.local:u",
+		CreatorCredential: "cred-U",
+		CreatorKeyVersion: 1,
+		Domain:            "A",
+		Mode:              api.RP,
+		Resource:          api.Digest([]byte("resource:c")),
+		Digest:            api.Digest([]byte("susp-revoke-task-spec")),
+		Interval:          api.Interval{NBF: nbf, EXP: exp},
+	}
+	h.stub.creator = h.aU
+	_, err = invoke(h.stub, "RegisterTask", mustJSON(t, task))
+	require.NoError(t, err)
+
+	g0 := api.Grant{
+		Bound:             api.Bound{DeploymentID: h.depID},
+		ID:                api.Digest([]byte("susp-revoke-g0")),
+		Schema:            api.Schema,
+		Root:              api.Digest([]byte("susp-revoke-g0")),
+		Task:              task.ID,
+		Mode:              api.RP,
+		Domain:            "A",
+		Resource:          api.Digest([]byte("resource:c")),
+		Issuer:            "did:web:c.local:supplier",
+		Grantee:           "did:web:a.local:u",
+		IssuerKeyVersion:  1,
+		GranteeKeyVersion: 1,
+		IssuerCredential:  "cred-C",
+		GranteeCredential: "cred-U",
+		Depth:             1,
+		Digest:            api.Digest([]byte("susp-revoke-g0-jws")),
+		Interval:          api.Interval{NBF: nbf, EXP: exp},
+	}
+	h.stub.creator = h.cSvc
+	_, err = invoke(h.stub, "RegisterGrant", mustJSON(t, g0))
+	require.NoError(t, err)
+
+	_, err = invoke(h.stub, "SuspendGrant", mustJSON(t, api.Mutation{
+		Bound: api.Bound{DeploymentID: h.depID}, ID: g0.ID, ExpectedRevision: 1,
+	}))
+	require.NoError(t, err)
+
+	// Mismatched ExpectedDigest rejects with STATE_CHANGED.
+	h.stub.creator = h.aU
+	_, err = invoke(h.stub, "RevokeGrant", mustJSON(t, api.Mutation{
+		Bound:            api.Bound{DeploymentID: h.depID},
+		ID:               g0.ID,
+		ExpectedRevision: 2,
+		ExpectedDigest:   api.Digest([]byte("wrong-digest")),
+	}))
+	requireCode(t, err, api.ErrCodeStateChanged)
+
+	// Revoking SUSPENDED grant with optional empty ExpectedDigest succeeds and increments revision.
+	_, err = invoke(h.stub, "RevokeGrant", mustJSON(t, api.Mutation{
+		Bound:            api.Bound{DeploymentID: h.depID},
+		ID:               g0.ID,
+		ExpectedRevision: 2,
+	}))
+	require.NoError(t, err)
+	revoked, err := get[api.Grant](h.stub, api.Key(api.KeyKindGrant, g0.ID))
+	require.NoError(t, err)
+	assert.Equal(t, api.Revoked, revoked.Status)
+	assert.Equal(t, uint64(3), revoked.Revision)
+
+	// Repeat revoke deterministically returns ALREADY_REVOKED (even with stale revision).
+	_, err = invoke(h.stub, "RevokeGrant", mustJSON(t, api.Mutation{
+		Bound:            api.Bound{DeploymentID: h.depID},
+		ID:               g0.ID,
+		ExpectedRevision: 2,
+	}))
+	requireCode(t, err, api.ErrCodeAlreadyRevoked)
+
+	// 3. Storage GetState failure on binding/ must return STATE_UNAVAILABLE instead of UNAUTHORIZED/FORBIDDEN.
+	bindingPrefix := api.KeyKindBinding + "/"
+	h.stub.getStateErr = func(key string) error {
+		if len(key) >= len(bindingPrefix) && key[:len(bindingPrefix)] == bindingPrefix {
+			return errors.New("leveldb I/O failure")
+		}
+		return nil
+	}
+	defer func() { h.stub.getStateErr = nil }()
+
+	h.stub.creator = h.aU
+	_, err = invoke(h.stub, "SetIdentityStatus", mustJSON(t, api.IdentityStatusInput{
+		Bound: api.Bound{DeploymentID: h.depID}, ID: "did:web:a.local:u", ExpectedRevision: 1, Status: api.Suspended,
+	}))
+	requireCode(t, err, api.ErrCodeStateUnavailable)
+
+	_, err = invoke(h.stub, "CancelTask", mustJSON(t, api.Mutation{
+		Bound: api.Bound{DeploymentID: h.depID}, ID: task.ID, ExpectedRevision: 1,
+	}))
+	requireCode(t, err, api.ErrCodeStateUnavailable)
+
+	_, err = invoke(h.stub, "RevokeGrant", mustJSON(t, api.Mutation{
+		Bound: api.Bound{DeploymentID: h.depID}, ID: g0.ID, ExpectedRevision: 3,
+	}))
+	requireCode(t, err, api.ErrCodeStateUnavailable)
 }

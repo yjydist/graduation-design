@@ -8,6 +8,7 @@ import (
 
 	"grad/platform/core/domain/wallet"
 	"grad/protocol"
+	"grad/protocol/registry"
 )
 
 func TestBoundOperationsEnforceScopeAndOrderEffects(t *testing.T) {
@@ -41,7 +42,7 @@ func TestBoundOperationsEnforceScopeAndOrderEffects(t *testing.T) {
 			bad := good
 			mutate(&bad)
 			_, err := delegate.DelegateGrant(ctx, bad)
-			require.True(t, protocol.HasCode(err, protocol.ErrCodeBindingMismatch), "%v", err)
+			require.True(t, registry.HasCode(err, protocol.ErrCodeBindingMismatch), "%v", err)
 		})
 	}
 
@@ -49,7 +50,7 @@ func TestBoundOperationsEnforceScopeAndOrderEffects(t *testing.T) {
 		DeploymentID: fx.depID, DomainID: "A", Actor: "B1", DID: fx.didB1, TaskID: fx.taskID,
 		Mode: mode, GrantID: g2ID, Stage: wallet.StageExecute, RunID: "run", ProductID: productID, Quantity: 1,
 	})
-	require.True(t, protocol.HasCode(err, protocol.ErrCodeBindingMismatch), "invalid delegated calls must not add a grant")
+	require.True(t, registry.HasCode(err, protocol.ErrCodeBindingMismatch), "invalid delegated calls must not add a grant")
 
 	issued, err := delegate.DelegateGrant(ctx, good)
 	require.NoError(t, err)
@@ -72,7 +73,7 @@ func TestBoundOperationsEnforceScopeAndOrderEffects(t *testing.T) {
 		Actor: "B1", TaskID: fx.taskID, QuoteID: quote.QuoteID, AuthorizationMode: mode,
 		AmountMinor: quote.TotalAmountMinor + 1, IdempotencyKey: ops.OrderKey(),
 	})
-	require.True(t, protocol.HasCode(err, protocol.ErrCodeBindingMismatch))
+	require.True(t, registry.HasCode(err, protocol.ErrCodeBindingMismatch))
 
 	in := wallet.CreateOrderInput{
 		Actor: "B1", TaskID: fx.taskID, QuoteID: quote.QuoteID, AuthorizationMode: mode,

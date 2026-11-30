@@ -20,6 +20,7 @@ import (
 
 	"grad/platform/core/dao"
 	"grad/protocol"
+	"grad/protocol/registry"
 )
 
 const (
@@ -37,18 +38,45 @@ const (
 	ActionStatusFailed = dao.ActionStatusFailed
 )
 
-// Re-exported DAO types for external callers (L3 services, bootstrap, and experiments).
-type (
-	ClientAction                = dao.ClientAction
-	ClientActionView            = dao.ClientActionView
-	ActionStore                 = dao.ActionStore
-	OrderOutcomeReceipt         = dao.OrderOutcomeReceipt
-	OrderOutcomeReceiptResponse = dao.OrderOutcomeReceiptResponse
-)
+// ClientAction is the persisted local intent lock record owned by the wallet repository.
+type ClientAction = dao.ClientAction
 
-// NewActionStore constructs an ActionStore bound to deploymentID. When db is nil, an in-memory store is used.
-func NewActionStore(db *pgxpool.Pool, deploymentID string, now func() time.Time) *ActionStore {
-	return dao.NewActionStore(db, deploymentID, now)
+// ClientActionView summarizes an order execution intent lock for inspection without sensitive secrets.
+type ClientActionView struct {
+	ActionID       string   `json:"actionId"`
+	Actor          string   `json:"actor"`
+	TaskID         string   `json:"taskId"`
+	Action         string   `json:"action"`
+	IdempotencyKey string   `json:"idempotencyKey"`
+	Status         string   `json:"status"`
+	SendRevision   int64    `json:"sendRevision"`
+	ChallengeID    string   `json:"challengeId,omitempty"`
+	ChallengeIDs   []string `json:"challengeIds,omitempty"`
+	QuoteID        string   `json:"quoteId,omitempty"`
+	OrderID        string   `json:"orderId,omitempty"`
+	DecisionID     string   `json:"decisionId,omitempty"`
+	CaseID         string   `json:"caseId,omitempty"`
+	Outcome        string   `json:"outcome,omitempty"`
+}
+
+// NewClientActionView projects a persisted ClientAction into a sanitized ClientActionView.
+func NewClientActionView(a ClientAction) ClientActionView {
+	return ClientActionView{
+		ActionID:       a.ActionID,
+		Actor:          a.Actor,
+		TaskID:         a.TaskID,
+		Action:         a.Action,
+		IdempotencyKey: a.IdempotencyKey,
+		Status:         a.Status,
+		SendRevision:   a.SendRevision,
+		ChallengeID:    a.ChallengeID,
+		ChallengeIDs:   slices.Clone(a.ChallengeIDs),
+		QuoteID:        a.QuoteID,
+		OrderID:        a.OrderID,
+		DecisionID:     a.DecisionID,
+		CaseID:         a.CaseID,
+		Outcome:        a.Outcome,
+	}
 }
 
 var (
@@ -203,27 +231,34 @@ type WalletConfig struct {
 	AuditorDID            string
 	RecoveryDID           string
 	DB                    *pgxpool.Pool
-	ActionStore           *ActionStore
+	ActionRepo            dao.ActionRepository
 	GatewayClient         *GatewayClient
 	HTTPClient            *http.Client
 	HTTPHandler           http.Handler
 	RecoveryClient        *http.Client
 	AuditClient           *http.Client
 	ReceiptClient         *http.Client
-	ReceiptDelivery       func(context.Context, OrderOutcomeReceipt) (*OrderOutcomeReceiptResponse, error)
+	ReceiptDelivery       func(context.Context, protocol.OrderOutcomeReceipt) (*protocol.OrderOutcomeReceiptResponse, error)
 	Now                   func() time.Time
 	AnchorChildFunc       func(ctx context.Context, req AnchorChildGrantRequest) (*AnchorChildGrantResult, error)
 	ResolveGrantRecipient func(context.Context, string) (GrantRecipient, error)
 	ReplaceGrantFunc      func(ctx context.Context, req ReplaceGrantRequest) (*ReplaceGrantResult, error)
 }
 
+type actionLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // WalletContext isolates actor private keys and SD-JWT credentials behind a domain boundary,
-// while owning local client_actions and order_outcome_receipts persistence via ActionStore.
+// while owning local client_actions, bound quotes, and reconciliation state transitions via ActionRepository.
 type WalletContext struct {
 	mu             sync.Mutex
+	dispatchMu     sync.Mutex
+	dispatchLocks  map[string]*actionLockEntry
 	cfg            WalletConfig
 	client         *GatewayClient
-	store          *ActionStore
+	repo           dao.ActionRepository
 	signers        map[string]*Signer
 	grants         []*GrantBundle
 	quotes         map[string]QuoteRecord
@@ -261,14 +296,15 @@ func NewWalletContext(cfg WalletConfig) (*WalletContext, error) {
 			ReceiptClient:  cfg.ReceiptClient,
 		})
 	}
-	store := cfg.ActionStore
-	if store == nil {
-		store = dao.NewActionStore(cfg.DB, cfg.DeploymentID, cfg.Now)
+	repo := cfg.ActionRepo
+	if repo == nil {
+		repo = dao.NewActionRepository(cfg.DB, cfg.DeploymentID, cfg.Now)
 	}
 	return &WalletContext{
 		cfg:            cfg,
 		client:         gwClient,
-		store:          store,
+		repo:           repo,
+		dispatchLocks:  make(map[string]*actionLockEntry),
 		signers:        make(map[string]*Signer),
 		quotes:         make(map[string]QuoteRecord),
 		orders:         make(map[string]OrderRecord),
@@ -276,9 +312,9 @@ func NewWalletContext(cfg WalletConfig) (*WalletContext, error) {
 	}, nil
 }
 
-// ActionStore returns the underlying ActionStore owning client_actions and order_outcome_receipts.
-func (w *WalletContext) ActionStore() *ActionStore {
-	return w.store
+// ActionRepo returns the underlying ActionRepository owning client_actions, bound quotes, and receipts.
+func (w *WalletContext) ActionRepo() dao.ActionRepository {
+	return w.repo
 }
 
 // GatewayClient returns the HTTP gateway client configured for this wallet.
@@ -286,79 +322,196 @@ func (w *WalletContext) GatewayClient() *GatewayClient {
 	return w.client
 }
 
-// BeginClientAction delegates to ActionStore.BeginClientAction.
+// BeginClientAction delegates to ActionRepository.BeginClientAction.
 func (w *WalletContext) BeginClientAction(
 	ctx context.Context,
 	actor, taskID, action, idempotencyKey, requestHash, requestJSON string,
 ) (*ClientAction, error) {
-	return w.store.BeginClientAction(ctx, actor, taskID, action, idempotencyKey, requestHash, requestJSON)
+	return w.repo.BeginClientAction(ctx, actor, taskID, action, idempotencyKey, requestHash, requestJSON)
 }
 
-// GetClientActionByKey delegates to ActionStore.GetClientActionByKey.
+// GetClientActionByKey delegates to ActionRepository.GetClientActionByKey.
 func (w *WalletContext) GetClientActionByKey(
 	ctx context.Context,
 	actor, taskID, action, idempotencyKey string,
 ) (*ClientAction, error) {
-	return w.store.GetClientActionByKey(ctx, actor, taskID, action, idempotencyKey)
+	return w.repo.GetClientActionByKey(ctx, actor, taskID, action, idempotencyKey)
 }
 
-// ListClientActions delegates to ActionStore.ListClientActions.
+// ListClientActions delegates to ActionRepository.ListClientActions.
 func (w *WalletContext) ListClientActions(ctx context.Context, actor, taskID string) ([]ClientAction, error) {
-	return w.store.ListClientActions(ctx, actor, taskID)
+	return w.repo.ListClientActions(ctx, actor, taskID)
 }
 
-// RecordClientActionChallenge delegates to ActionStore.RecordClientActionChallenge.
+// RecordClientActionChallenge delegates to ActionRepository.RecordClientActionChallenge.
 func (w *WalletContext) RecordClientActionChallenge(
 	ctx context.Context,
 	actionID string,
 	expectedSendRevision int64,
 	challengeID, requestJSON string,
 ) (*ClientAction, error) {
-	return w.store.RecordClientActionChallenge(ctx, actionID, expectedSendRevision, challengeID, requestJSON)
+	return w.repo.RecordClientActionChallenge(ctx, actionID, expectedSendRevision, challengeID, requestJSON)
 }
 
-// DispatchClientAction delegates to ActionStore.DispatchClientAction.
+func (w *WalletContext) lockActionDispatch(actionID string) func() {
+	w.dispatchMu.Lock()
+	entry := w.dispatchLocks[actionID]
+	if entry == nil {
+		entry = &actionLockEntry{}
+		w.dispatchLocks[actionID] = entry
+	}
+	entry.refs++
+	w.dispatchMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		w.dispatchMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(w.dispatchLocks, actionID)
+		}
+		w.dispatchMu.Unlock()
+	}
+}
+
+// DispatchClientAction verifies in a short repository transaction that actionID still
+// matches expectedSendRevision and has not been stopped or finalized, releases the DB
+// connection immediately, and then executes send under a per-action in-process mutex so
+// no PostgreSQL row lock is held across remote network I/O.
 func (w *WalletContext) DispatchClientAction(
 	ctx context.Context,
 	actionID string,
 	expectedSendRevision int64,
 	send func() error,
 ) error {
-	return w.store.DispatchClientAction(ctx, actionID, expectedSendRevision, send)
+	if send == nil {
+		return registry.NewError(protocol.ErrCodeInvalidSchema, "send callback is required")
+	}
+	unlock := w.lockActionDispatch(actionID)
+	defer unlock()
+
+	if err := w.repo.VerifyDispatchAllowed(ctx, actionID, expectedSendRevision); err != nil {
+		if errors.Is(err, dao.ErrNotFound) {
+			return registry.NewError(protocol.ErrCodeInvalidSchema, "client action not found")
+		}
+		return err
+	}
+	return send()
 }
 
-// StopClientActionSend delegates to ActionStore.StopClientActionSend.
+// StopClientActionSend delegates to ActionRepository.StopClientActionSend.
 func (w *WalletContext) StopClientActionSend(
 	ctx context.Context,
 	actor, taskID, action, idempotencyKey, caseID, requestJSON string,
 ) (*ClientAction, error) {
-	return w.store.StopClientActionSend(ctx, actor, taskID, action, idempotencyKey, caseID, requestJSON)
+	rec, err := w.repo.StopClientActionSend(ctx, actor, taskID, action, idempotencyKey, caseID, requestJSON)
+	if errors.Is(err, dao.ErrNotFound) {
+		return nil, registry.NewError(protocol.ErrCodeInvalidSchema, "client action not found")
+	}
+	return rec, err
 }
 
-// UpdateClientAction delegates to ActionStore.UpdateClientAction.
+// UpdateClientAction delegates to ActionRepository.UpdateClientAction.
 func (w *WalletContext) UpdateClientAction(
 	ctx context.Context,
 	actionID, status, challengeID, quoteID, orderID, decisionID string,
 ) error {
-	return w.store.UpdateClientAction(ctx, actionID, status, challengeID, quoteID, orderID, decisionID)
+	return w.repo.UpdateClientAction(ctx, actionID, status, challengeID, quoteID, orderID, decisionID)
 }
 
-// ApplyOrderOutcomeReceipt validates and applies a reconciliation receipt to order_outcome_receipts and client_actions.
-func (w *WalletContext) ApplyOrderOutcomeReceipt(ctx context.Context, receipt OrderOutcomeReceipt) (*OrderOutcomeReceiptResponse, error) {
-	return w.store.ApplyOrderOutcomeReceipt(ctx, receipt)
+// ApplyOrderOutcomeReceipt validates rec against domain rules and atomically applies
+// its state transition to order_outcome_receipts and client_actions.
+func (w *WalletContext) ApplyOrderOutcomeReceipt(ctx context.Context, receipt protocol.OrderOutcomeReceipt) (*protocol.OrderOutcomeReceiptResponse, error) {
+	if err := validateOrderOutcomeReceipt(w.cfg.DeploymentID, &receipt); err != nil {
+		return nil, err
+	}
+	applied, err := w.repo.ApplyOrderOutcomeReceipt(ctx, receipt, func(matched *dao.ClientAction) (dao.ReceiptMutation, error) {
+		return decideOrderOutcomeReceipt(receipt, matched)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &protocol.OrderOutcomeReceiptResponse{
+		Status:             applied.Status,
+		ClientActionStatus: applied.ClientActionStatus,
+		Receipt:            receipt,
+	}, nil
+}
+
+func validateOrderOutcomeReceipt(deploymentID string, rec *protocol.OrderOutcomeReceipt) error {
+	if strings.TrimSpace(rec.CaseID) == "" || rec.CheckNo < 1 || rec.SendRevision < 1 ||
+		rec.DeploymentID != deploymentID || strings.TrimSpace(rec.Actor) == "" ||
+		strings.TrimSpace(rec.TaskID) == "" || !protocol.IsHexDigest(rec.RequestHash, false) {
+		return registry.NewError(protocol.ErrCodeInvalidSchema, "invalid order outcome receipt fields")
+	}
+	switch rec.Outcome {
+	case "CREATED":
+		if rec.OrderID == nil || strings.TrimSpace(*rec.OrderID) == "" {
+			return registry.NewError(protocol.ErrCodeInvalidSchema, "CREATED receipt requires orderId")
+		}
+	case "NOT_CREATED", "UNKNOWN":
+		if rec.OrderID != nil && *rec.OrderID != "" {
+			return registry.NewError(protocol.ErrCodeInvalidSchema, "non-CREATED receipt cannot specify orderId")
+		}
+	default:
+		return registry.NewError(protocol.ErrCodeInvalidSchema, fmt.Sprintf("unsupported receipt outcome %q", rec.Outcome))
+	}
+	if rec.HistoricalStatus == "" {
+		rec.HistoricalStatus = "NO_DECISION"
+	}
+	switch rec.HistoricalStatus {
+	case "MATCHED", "INCOMPLETE", "MISMATCH", "NO_DECISION":
+	default:
+		return registry.NewError(protocol.ErrCodeInvalidSchema, fmt.Sprintf("unsupported historicalStatus %q", rec.HistoricalStatus))
+	}
+	return nil
+}
+
+func decideOrderOutcomeReceipt(rec protocol.OrderOutcomeReceipt, matched *dao.ClientAction) (dao.ReceiptMutation, error) {
+	if matched == nil {
+		return dao.ReceiptMutation{ResponseStatus: rec.Outcome}, nil
+	}
+	if matched.Actor != rec.Actor || matched.TaskID != rec.TaskID || matched.RequestHash != rec.RequestHash {
+		return dao.ReceiptMutation{}, registry.NewError(protocol.ErrCodeBindingMismatch, "receipt bindings do not match client action")
+	}
+	switch {
+	case matched.Status == ActionStatusReconciled || matched.Status == ActionStatusCompleted:
+		return dao.ReceiptMutation{ResponseStatus: "ALREADY_FINALIZED"}, nil
+	case rec.SendRevision != matched.SendRevision:
+		return dao.ReceiptMutation{ResponseStatus: "STALE_SEND_REVISION"}, nil
+	case rec.Outcome == "CREATED" || rec.Outcome == "NOT_CREATED":
+		return dao.ReceiptMutation{
+			ResponseStatus: "RECONCILED",
+			UpdateAction:   true,
+			NewStatus:      ActionStatusReconciled,
+			NewOutcome:     rec.Outcome,
+			OrderID:        derefString(rec.OrderID),
+			DecisionID:     derefString(rec.CreationDecisionID),
+			CaseID:         rec.CaseID,
+		}, nil
+	default:
+		return dao.ReceiptMutation{
+			ResponseStatus: "UNKNOWN",
+			UpdateAction:   true,
+			NewStatus:      matched.Status,
+			NewOutcome:     "UNKNOWN",
+			CaseID:         rec.CaseID,
+		}, nil
+	}
 }
 
 // AuthorizeReceiptSender validates that an inbound receipt sender identity belongs to domain C
 // and holds one of the authorized C audit service roles.
 func AuthorizeReceiptSender(role, did string) error {
 	if did == "" || didWebHost(did) != "c.local" {
-		return protocol.NewError(protocol.ErrCodeAuditForbidden, "authenticated C receipt service required")
+		return registry.NewError(protocol.ErrCodeAuditForbidden, "authenticated C receipt service required")
 	}
 	switch role {
 	case "C_AUDIT_SERVICE", "C_AUDITOR", "C-AUDITOR":
 		return nil
 	default:
-		return protocol.NewError(protocol.ErrCodeAuditForbidden, "caller lacks C audit service role")
+		return registry.NewError(protocol.ErrCodeAuditForbidden, "caller lacks C audit service role")
 	}
 }
 
@@ -506,7 +659,7 @@ func (b *GrantBundle) view() SanitizedGrantView {
 		GranteeDID:        b.Claims.Grantee,
 		MaxAmountMinor:    b.Claims.MaxAmountMinor,
 		Currency:          b.Claims.Currency,
-		RemainingDepth:    b.Claims.RemainingDepth,
+		RemainingDepth:    int64(b.Claims.RemainingDepth),
 		Resources:         slices.Clone(b.Claims.Resources),
 		Actions:           slices.Clone(b.Claims.Actions),
 		Suppliers:         slices.Clone(b.Claims.Suppliers),
@@ -582,6 +735,8 @@ func didWebHost(did string) string {
 
 func randomHex(nBytes int) string {
 	b := make([]byte, nBytes)
-	_, _ = rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		panic(fmt.Sprintf("wallet: crypto/rand.Read failed: %v", err))
+	}
 	return hex.EncodeToString(b)
 }

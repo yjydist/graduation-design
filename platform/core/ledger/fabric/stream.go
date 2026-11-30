@@ -1,4 +1,4 @@
-package ledger
+package fabric
 
 import (
 	"context"
@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
+	"os"
 	"strconv"
 
 	"github.com/hyperledger/fabric-gateway/pkg/identity"
@@ -32,26 +33,32 @@ type Point struct {
 	Hash   string `json:"blockHash"`
 }
 
-// Block represents a parsed and integrity-checked Fabric block.
+// Block represents a parsed and integrity-checked Fabric block without exposing protobuf types.
 type Block struct {
 	Point
 	Parent       string
 	ConfigDigest string
 	Transactions []BlockTx
-	Raw          *cb.Block
+
+	raw *cb.Block
 }
 
-// BlockTx represents one transaction inside a Fabric block along with its validation code and KV writes.
+// BlockTx represents one transaction inside a Fabric block along with its validation code and write count.
 type BlockTx struct {
 	Index            int                 `json:"transactionIndex"`
 	ID               string              `json:"txId"`
-	Code             pb.TxValidationCode `json:"-"`
+	ValidationCode   string              `json:"validationCode"`
 	Chaincode        string              `json:"chaincode"`
 	Creator          registry.Management `json:"creator"`
-	Envelope         *cb.Envelope        `json:"-"`
-	Writes           []*kvrwset.KVWrite  `json:"-"`
 	DefinitionChange bool                `json:"-"`
+
+	code     pb.TxValidationCode
+	envelope *cb.Envelope
+	writes   []*kvrwset.KVWrite
 }
+
+// WriteCount returns the number of registry KV writes recorded in this transaction.
+func (t BlockTx) WriteCount() int { return len(t.writes) }
 
 func digestBytes(b []byte) []byte {
 	d := sha256.Sum256(b)
@@ -63,8 +70,7 @@ func decodeProto[T proto.Message](b []byte, dst T) (T, error) {
 	return dst, err
 }
 
-// HeaderHash computes the canonical Fabric ASN.1 DER SHA-256 hash of a block header.
-func HeaderHash(h *cb.BlockHeader) string {
+func headerHash(h *cb.BlockHeader) string {
 	der, _ := asn1.Marshal(struct {
 		Number       *big.Int
 		PreviousHash []byte
@@ -73,8 +79,7 @@ func HeaderHash(h *cb.BlockHeader) string {
 	return registry.Digest(der)
 }
 
-// EnvelopeHeader decodes the Payload and ChannelHeader from a Fabric Envelope.
-func EnvelopeHeader(envelope *cb.Envelope) (*cb.Payload, *cb.ChannelHeader, error) {
+func envelopeHeader(envelope *cb.Envelope) (*cb.Payload, *cb.ChannelHeader, error) {
 	payload, err := decodeProto(envelope.GetPayload(), &cb.Payload{})
 	if err != nil || payload.GetHeader() == nil {
 		return nil, nil, fmt.Errorf("invalid transaction payload or header: %v", err)
@@ -83,18 +88,25 @@ func EnvelopeHeader(envelope *cb.Envelope) (*cb.Payload, *cb.ChannelHeader, erro
 	return payload, ch, err
 }
 
-// DecodeBlock unmarshals a serialized common.Block and verifies its integrity via ParseBlock.
+// ReadBlockFile reads a serialized Fabric block file (such as genesis.pb) and verifies its integrity.
+func ReadBlockFile(path string) (*Block, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return DecodeBlock(b)
+}
+
+// DecodeBlock unmarshals a serialized common.Block and verifies its integrity.
 func DecodeBlock(data []byte) (*Block, error) {
 	raw, err := decodeProto(data, &cb.Block{})
 	if err != nil {
 		return nil, err
 	}
-	return ParseBlock(raw)
+	return parseBlock(raw)
 }
 
-// ParseBlock verifies block header linkage, data hash, transaction validation filter,
-// channel binding, transaction identities, and registry/lifecycle write sets.
-func ParseBlock(raw *cb.Block) (*Block, error) {
+func parseBlock(raw *cb.Block) (*Block, error) {
 	h := raw.GetHeader()
 	if h == nil || raw.GetData() == nil || len(raw.Data.Data) == 0 ||
 		(h.Number == 0 && len(h.PreviousHash) != 0) || (h.Number > 0 && len(h.PreviousHash) != 32) {
@@ -108,9 +120,9 @@ func ParseBlock(raw *cb.Block) (*Block, error) {
 		return nil, fmt.Errorf("block %d data hash mismatch", h.Number)
 	}
 	b := &Block{
-		Point:  Point{Number: h.Number, Hash: HeaderHash(h)},
+		Point:  Point{Number: h.Number, Hash: headerHash(h)},
 		Parent: hex.EncodeToString(h.PreviousHash),
-		Raw:    raw,
+		raw:    raw,
 	}
 	index := int(cb.BlockMetadataIndex_TRANSACTIONS_FILTER)
 	var filter []byte
@@ -124,23 +136,26 @@ func ParseBlock(raw *cb.Block) (*Block, error) {
 	for n, data := range raw.Data.Data {
 		t := BlockTx{Index: n}
 		if len(filter) > 0 {
-			t.Code = pb.TxValidationCode(filter[n])
-			if _, ok := pb.TxValidationCode_name[int32(t.Code)]; !ok || t.Code == pb.TxValidationCode_NOT_VALIDATED {
-				return nil, fmt.Errorf("block %d transaction %d has unknown validation code %d", h.Number, n, t.Code)
+			t.code = pb.TxValidationCode(filter[n])
+			if _, ok := pb.TxValidationCode_name[int32(t.code)]; !ok || t.code == pb.TxValidationCode_NOT_VALIDATED {
+				return nil, fmt.Errorf("block %d transaction %d has unknown validation code %d", h.Number, n, t.code)
 			}
+			t.ValidationCode = t.code.String()
+		} else {
+			t.ValidationCode = pb.TxValidationCode_VALID.String()
 		}
 		env, err := decodeProto(data, &cb.Envelope{})
 		if err != nil {
-			if t.Code != pb.TxValidationCode_VALID {
+			if t.code != pb.TxValidationCode_VALID {
 				b.Transactions = append(b.Transactions, t)
 				continue
 			}
 			return nil, err
 		}
-		t.Envelope = env
-		payload, ch, err := EnvelopeHeader(env)
+		t.envelope = env
+		payload, ch, err := envelopeHeader(env)
 		if err != nil {
-			if t.Code != pb.TxValidationCode_VALID {
+			if t.code != pb.TxValidationCode_VALID {
 				b.Transactions = append(b.Transactions, t)
 				continue
 			}
@@ -152,7 +167,7 @@ func ParseBlock(raw *cb.Block) (*Block, error) {
 		t.ID = ch.TxId
 		switch cb.HeaderType(ch.Type) {
 		case cb.HeaderType_CONFIG:
-			if t.Code != pb.TxValidationCode_VALID || len(raw.Data.Data) != 1 {
+			if t.code != pb.TxValidationCode_VALID || len(raw.Data.Data) != 1 {
 				return nil, fmt.Errorf("block %d invalid config transaction", h.Number)
 			}
 			config, err := decodeProto(payload.Data, &cb.ConfigEnvelope{})
@@ -165,17 +180,17 @@ func ParseBlock(raw *cb.Block) (*Block, error) {
 			}
 			b.ConfigDigest = registry.Digest(c)
 		case cb.HeaderType_ENDORSER_TRANSACTION:
-			t.Creator, t.Chaincode, err = TransactionIdentity(payload, ch)
-			if err != nil && t.Code == pb.TxValidationCode_VALID {
+			t.Creator, t.Chaincode, err = transactionIdentity(payload, ch)
+			if err != nil && t.code == pb.TxValidationCode_VALID {
 				return nil, err
 			}
-			if t.Code == pb.TxValidationCode_VALID {
-				if err := ParseWrites(payload.Data, &t); err != nil {
+			if t.code == pb.TxValidationCode_VALID {
+				if err := parseWrites(payload.Data, &t); err != nil {
 					return nil, err
 				}
 			}
 		default:
-			if t.Code == pb.TxValidationCode_VALID {
+			if t.code == pb.TxValidationCode_VALID {
 				return nil, fmt.Errorf("block %d unexpected valid transaction type %d", h.Number, ch.Type)
 			}
 		}
@@ -187,9 +202,7 @@ func ParseBlock(raw *cb.Block) (*Block, error) {
 	return b, nil
 }
 
-// TransactionIdentity extracts and verifies the creator Management identity, txId-nonce binding,
-// and target chaincode name from a transaction payload.
-func TransactionIdentity(payload *cb.Payload, ch *cb.ChannelHeader) (registry.Management, string, error) {
+func transactionIdentity(payload *cb.Payload, ch *cb.ChannelHeader) (registry.Management, string, error) {
 	sh, err := decodeProto(payload.GetHeader().GetSignatureHeader(), &cb.SignatureHeader{})
 	if err != nil {
 		return registry.Management{}, "", err
@@ -215,8 +228,7 @@ func TransactionIdentity(payload *cb.Payload, ch *cb.ChannelHeader) (registry.Ma
 	return registry.Management{MSPID: id.Mspid, CertificateSHA256: registry.Digest(cert.Raw)}, ext.ChaincodeId.Name, nil
 }
 
-// ParseWrites decodes the registry KV write set and _lifecycle definition changes for a VALID transaction.
-func ParseWrites(data []byte, t *BlockTx) error {
+func parseWrites(data []byte, t *BlockTx) error {
 	tx, err := decodeProto(data, &pb.Transaction{})
 	if err != nil || len(tx.Actions) != 1 {
 		return fmt.Errorf("transaction %s invalid actions: %v", t.ID, err)
@@ -246,7 +258,7 @@ func ParseWrites(data []byte, t *BlockTx) error {
 			return err
 		}
 		if ns.Namespace == registry.Registry {
-			t.Writes = append(t.Writes, kv.Writes...)
+			t.writes = append(t.writes, kv.Writes...)
 		} else {
 			for _, w := range kv.Writes {
 				if w.Key == "namespaces/metadata/"+registry.Registry ||
@@ -315,8 +327,7 @@ func (p *PeerClient) signedEnvelope(kind cb.HeaderType, data []byte) (*cb.Envelo
 	return &cb.Envelope{Payload: payload, Signature: sig}, nil
 }
 
-// Deliver opens a full-block Peer Deliver stream from block start through block stop inclusive.
-func (p *PeerClient) Deliver(ctx context.Context, start, stop uint64) (pb.Deliver_DeliverClient, error) {
+func (p *PeerClient) deliver(ctx context.Context, start, stop uint64) (pb.Deliver_DeliverClient, error) {
 	pos := func(n uint64) *ab.SeekPosition {
 		return &ab.SeekPosition{Type: &ab.SeekPosition_Specified{Specified: &ab.SeekSpecified{Number: n}}}
 	}
@@ -341,15 +352,14 @@ func (p *PeerClient) Deliver(ctx context.Context, start, stop uint64) (pb.Delive
 	return stream, nil
 }
 
-// ReceiveBlock reads and validates the next full block from a Peer Deliver stream.
-func ReceiveBlock(stream pb.Deliver_DeliverClient) (*Block, error) {
+func receiveBlock(stream pb.Deliver_DeliverClient) (*Block, error) {
 	result, err := stream.Recv()
 	if err != nil {
 		return nil, err
 	}
 	switch v := result.Type.(type) {
 	case *pb.DeliverResponse_Block:
-		return ParseBlock(v.Block)
+		return parseBlock(v.Block)
 	case *pb.DeliverResponse_Status:
 		return nil, fmt.Errorf("Peer Deliver status %s", v.Status)
 	default:

@@ -1,12 +1,14 @@
 //go:build fabriclive
 
-package ledger
+package fabric_test
 
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/asn1"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,8 +22,6 @@ import (
 	"github.com/hyperledger/fabric-gateway/pkg/client"
 	"github.com/hyperledger/fabric-gateway/pkg/identity"
 	cb "github.com/hyperledger/fabric-protos-go-apiv2/common"
-	gw "github.com/hyperledger/fabric-protos-go-apiv2/gateway"
-	"github.com/hyperledger/fabric-protos-go-apiv2/ledger/rwset/kvrwset"
 	ab "github.com/hyperledger/fabric-protos-go-apiv2/orderer"
 	pb "github.com/hyperledger/fabric-protos-go-apiv2/peer"
 	"github.com/stretchr/testify/require"
@@ -30,12 +30,50 @@ import (
 	"google.golang.org/grpc/credentials"
 	grpcpeer "google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"grad/platform/core/dao"
+	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
+	"grad/platform/core/ledger/provision"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
+
+const (
+	liveSubjectU = "did:web:a.local:u"
+	liveSubjectC = "did:web:c.local:supplier"
+)
+
+func liveRoles() map[string]fabric.RoleSpec {
+	return map[string]fabric.RoleSpec{
+		"init":       {Org: "a", User: "User1"},
+		"T":          {Org: "t", User: "User1"},
+		"domainA":    {Org: "a", User: "User2"},
+		"registrarA": {Org: "a", User: "User3"},
+		"IA":         {Org: "a", User: "User4"},
+		"U":          {Org: "a", User: "User5"},
+		"A1":         {Org: "a", User: "User6"},
+		"alt":        {Org: "a", User: "User7"},
+		"wrongA":     {Org: "a", User: "User8"},
+		"domainC":    {Org: "c", User: "User2"},
+		"registrarC": {Org: "c", User: "User3"},
+		"IC":         {Org: "c", User: "User4"},
+		"C":          {Org: "c", User: "User5"},
+		"probe1":     {Org: "c", User: "User6"},
+		"probe2":     {Org: "c", User: "User7"},
+		"read":       {Org: "c", User: "User8"},
+		"rogue":      {Org: "x", User: "User1"},
+	}
+}
+
+func liveRandomID() string {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(b)
+}
 
 type liveFixtures struct {
 	Domains        map[string]registry.DomainBootstrap
@@ -50,11 +88,11 @@ type liveFixtures struct {
 type liveHarness struct {
 	t   *testing.T
 	ctx context.Context
-	i   *Instance
-	d   *Deployment
-	j   Journal
-	v   View
-	p   *PeerClient
+	i   *fabric.Instance
+	d   *fabric.Deployment
+	j   fabric.Journal
+	v   fabric.View
+	p   *fabric.PeerClient
 	f   *liveFixtures
 	id  string
 }
@@ -68,15 +106,15 @@ func openLiveHarness(t *testing.T) *liveHarness {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Minute)
 	t.Cleanup(cancel)
 
-	inst, err := OpenInstance(dir)
+	inst, err := fabric.OpenInstance(dir, fabric.WithRoles(liveRoles()), fabric.WithReadRole("c", "read"))
 	require.NoError(t, err)
-	dep, err := inst.Deploy(ctx, false)
+	dep, err := provision.Deploy(ctx, inst, provision.DeployOptions{})
 	require.NoError(t, err)
 	db, err := inst.Database(ctx)
 	require.NoError(t, err)
 	t.Cleanup(db.Close)
-	require.NoError(t, EnsureSchema(ctx, db))
-	p, err := inst.Peer("c", "read")
+	require.NoError(t, dao.Up(ctx, db))
+	p, err := inst.ReadPeer()
 	require.NoError(t, err)
 	t.Cleanup(p.Close)
 
@@ -85,10 +123,10 @@ func openLiveHarness(t *testing.T) *liveHarness {
 		ctx: ctx,
 		i:   inst,
 		d:   dep,
-		j:   NewJournal(inst, db, dep.DeploymentID),
-		v:   View{DB: db, Deployment: dep},
+		j:   fabric.NewJournal(inst, db, dep.DeploymentID),
+		v:   fabric.View{DB: db, Deployment: dep},
 		p:   p,
-		id:  "live-" + randomID()[:12],
+		id:  "live-" + liveRandomID()[:12],
 	}
 	h.seedMinimalFixtures()
 	return h
@@ -121,7 +159,7 @@ func (h *liveHarness) seedMinimalFixtures() {
 	bound := registry.Bound{DeploymentID: h.d.DeploymentID}
 
 	roleMgmt := func(role string) registry.Management {
-		_, m, _, err := h.i.Role(role)
+		m, _, err := h.i.Role(role)
 		require.NoError(h.t, err)
 		return m
 	}
@@ -169,8 +207,8 @@ func (h *liveHarness) seedMinimalFixtures() {
 		{"A", "did:web:a.local", "domainA", "registrarA", "IA", "did:web:a.local:ia"},
 		{"C", "did:web:c.local", "domainC", "registrarC", "IC", "did:web:c.local:ic"},
 	} {
-		domID := mkID(dom.did, dom.id, "DOMAIN", dom.admin)
-		issID := mkID(dom.issuerDID, dom.id, "ISSUER", dom.issuer)
+		domID := mkID(dom.did, dom.id, registry.EntityDomain, dom.admin)
+		issID := mkID(dom.issuerDID, dom.id, registry.EntityIssuer, dom.issuer)
 		db := registry.DomainBootstrap{
 			Domain: registry.Domain{
 				Bound:     bound,
@@ -183,10 +221,10 @@ func (h *liveHarness) seedMinimalFixtures() {
 			Issuers:  []registry.Identity{issID},
 		}
 		f.Domains[dom.id] = db
-		curDom, dErr := ReadLedgerRecord[registry.Domain](h.ctx, h.p, "domain", dom.id)
-		if IsMissingRecord(dErr) {
+		curDom, dErr := fabric.ReadLedgerRecord[registry.Domain](h.ctx, h.p, "domain", dom.id)
+		if fabric.IsMissingRecord(dErr) {
 			ensure("domain-"+dom.id, "T", "BootstrapDomain", db)
-			curDom, dErr = ReadLedgerRecord[registry.Domain](h.ctx, h.p, "domain", dom.id)
+			curDom, dErr = fabric.ReadLedgerRecord[registry.Domain](h.ctx, h.p, "domain", dom.id)
 		}
 		require.NoError(h.t, dErr)
 
@@ -210,17 +248,16 @@ func (h *liveHarness) seedMinimalFixtures() {
 		f.Certifications[dom.id] = cert
 		if curDom.Certification == "" {
 			ensure("cert-"+dom.id, "T", "CertifyDomain", cert)
-			curDom, dErr = ReadLedgerRecord[registry.Domain](h.ctx, h.p, "domain", dom.id)
+			curDom, dErr = fabric.ReadLedgerRecord[registry.Domain](h.ctx, h.p, "domain", dom.id)
 			require.NoError(h.t, dErr)
 		}
-		storedCert, cErr := ReadLedgerRecord[registry.Certification](h.ctx, h.p, "certification", curDom.Certification)
+		storedCert, cErr := fabric.ReadLedgerRecord[registry.Certification](h.ctx, h.p, "certification", curDom.Certification)
 		require.NoError(h.t, cErr)
 		require.NotEmpty(h.t, storedCert.Scopes)
 		domIssuerScope[dom.id] = storedCert.Scopes[0]
 		domInterval[dom.id] = storedCert.Interval
 	}
 
-	// Clamp shared task/grant validity strictly within both domains' active certification intervals.
 	sharedIV := iv
 	for _, div := range domInterval {
 		if div.NBF > sharedIV.NBF {
@@ -234,23 +271,23 @@ func (h *liveHarness) seedMinimalFixtures() {
 	for _, entry := range []struct {
 		role, did, dom, kind, reg, issuer string
 	}{
-		{"U", SubjectU, "A", "USER", "registrarA", "IA"},
-		{"A1", "did:web:a.local:a1", "A", "AGENT", "registrarA", "IA"},
-		{"alt", "did:web:a.local:other", "A", "USER", "registrarA", "IA"},
-		{"C", SubjectC, "C", "SERVICE", "registrarC", "IC"},
+		{"U", liveSubjectU, "A", registry.EntityUser, "registrarA", "IA"},
+		{"A1", "did:web:a.local:a1", "A", registry.EntityAgent, "registrarA", "IA"},
+		{"alt", "did:web:a.local:other", "A", registry.EntityUser, "registrarA", "IA"},
+		{"C", liveSubjectC, "C", registry.EntityService, "registrarC", "IC"},
 	} {
-		storedID, idErr := ReadLedgerRecord[registry.Identity](h.ctx, h.p, "identity", entry.did)
-		if IsMissingRecord(idErr) {
+		storedID, idErr := fabric.ReadLedgerRecord[registry.Identity](h.ctx, h.p, "identity", entry.did)
+		if fabric.IsMissingRecord(idErr) {
 			id := mkID(entry.did, entry.dom, entry.kind, entry.role)
 			ensure("id-"+entry.role, entry.reg, "RegisterIdentity", id)
-			storedID, idErr = ReadLedgerRecord[registry.Identity](h.ctx, h.p, "identity", entry.did)
+			storedID, idErr = fabric.ReadLedgerRecord[registry.Identity](h.ctx, h.p, "identity", entry.did)
 		}
 		require.NoError(h.t, idErr)
 		f.Identities[entry.role] = storedID
 
 		credID := "live-cred-" + entry.role
-		storedCred, cErr := ReadLedgerRecord[registry.Credential](h.ctx, h.p, "credential", credID)
-		if IsMissingRecord(cErr) {
+		storedCred, cErr := fabric.ReadLedgerRecord[registry.Credential](h.ctx, h.p, "credential", credID)
+		if fabric.IsMissingRecord(cErr) {
 			scope := domIssuerScope[entry.dom]
 			credType := "EnterpriseIdentityCredential"
 			if len(scope.CredentialTypes) > 0 {
@@ -273,14 +310,14 @@ func (h *liveHarness) seedMinimalFixtures() {
 				Interval:          sharedIV,
 			}
 			ensure("cred-"+entry.role, entry.issuer, "RegisterCredential", cred)
-			storedCred, cErr = ReadLedgerRecord[registry.Credential](h.ctx, h.p, "credential", credID)
+			storedCred, cErr = fabric.ReadLedgerRecord[registry.Credential](h.ctx, h.p, "credential", credID)
 		}
 		require.NoError(h.t, cErr)
 		f.Credentials[entry.role] = storedCred
 	}
 
 	liveTaskID := registry.Digest([]byte("live-task-1"))
-	if storedTask, tErr := ReadLedgerRecord[registry.Task](h.ctx, h.p, "task", liveTaskID); tErr == nil {
+	if storedTask, tErr := fabric.ReadLedgerRecord[registry.Task](h.ctx, h.p, "task", liveTaskID); tErr == nil {
 		f.Task = storedTask
 	} else {
 		f.Task = registry.Task{
@@ -299,7 +336,7 @@ func (h *liveHarness) seedMinimalFixtures() {
 	}
 
 	liveG0ID := registry.Digest([]byte("live-g0"))
-	if storedG0, gErr := ReadLedgerRecord[registry.Grant](h.ctx, h.p, "grant", liveG0ID); gErr == nil {
+	if storedG0, gErr := fabric.ReadLedgerRecord[registry.Grant](h.ctx, h.p, "grant", liveG0ID); gErr == nil {
 		f.G0 = storedG0
 	} else {
 		f.G0 = registry.Grant{
@@ -325,7 +362,7 @@ func (h *liveHarness) seedMinimalFixtures() {
 	}
 
 	liveG1ID := registry.Digest([]byte("live-g1"))
-	if storedG1, gErr := ReadLedgerRecord[registry.Grant](h.ctx, h.p, "grant", liveG1ID); gErr == nil {
+	if storedG1, gErr := fabric.ReadLedgerRecord[registry.Grant](h.ctx, h.p, "grant", liveG1ID); gErr == nil {
 		f.G1 = storedG1
 	} else {
 		f.G1 = registry.Grant{
@@ -354,15 +391,15 @@ func (h *liveHarness) seedMinimalFixtures() {
 	h.f = f
 }
 
-func (h *liveHarness) op(label, role, method string, value any, expected string) (*Operation, error) {
+func (h *liveHarness) op(label, role, method string, value any, expected string) (*fabric.Operation, error) {
 	op, err := h.j.Write(h.ctx, h.id+"/"+label, role, method, mustJSON(value))
 	if err != nil {
 		return op, err
 	}
-	return op, ExpectOperation(op, expected)
+	return op, fabric.ExpectOperation(op, expected)
 }
 
-func (h *liveHarness) prepared(label, role, method string, value any, orgs ...string) (*Operation, error) {
+func (h *liveHarness) prepared(label, role, method string, value any, orgs ...string) (*fabric.Operation, error) {
 	op, err := h.j.Prepare(h.ctx, h.id+"/"+label, role, method, mustJSON(value), orgs...)
 	if err == nil && (op.Status != "PENDING" || len(op.Signed) == 0 || op.BroadcastAt != nil) {
 		err = fmt.Errorf("expected signed unbroadcast transaction: %s (%s)", label, op.Observation)
@@ -370,12 +407,12 @@ func (h *liveHarness) prepared(label, role, method string, value any, orgs ...st
 	return op, err
 }
 
-func (h *liveHarness) finish(op *Operation, expected string) (*Operation, error) {
-	op, err := h.j.Recover(h.ctx, op.Key, nil)
+func (h *liveHarness) finish(op *fabric.Operation, expected string) (*fabric.Operation, error) {
+	op, err := h.j.Recover(h.ctx, op.Key)
 	if err != nil {
 		return op, err
 	}
-	return op, ExpectOperation(op, expected)
+	return op, fabric.ExpectOperation(op, expected)
 }
 
 func (h *liveHarness) cloneGrant(label string) registry.Grant {
@@ -395,14 +432,14 @@ func liveRevokeOf(g registry.Grant) registry.Mutation {
 
 func (h *liveHarness) absent(kind, id string) error {
 	_, err := h.p.Direct(h.ctx, registry.Registry, "Read", registry.Key(kind, id))
-	if !IsMissingRecord(err) {
+	if !fabric.IsMissingRecord(err) {
 		return fmt.Errorf("expected absent %s/%s: %v", kind, id, err)
 	}
 	return nil
 }
 
-func (h *liveHarness) newRuntime() *Online {
-	return &Online{
+func (h *liveHarness) newRuntime() *fabric.Online {
+	return &fabric.Online{
 		View:      h.v,
 		Instance:  h.i,
 		Role:      "probe1",
@@ -412,69 +449,10 @@ func (h *liveHarness) newRuntime() *Online {
 }
 
 func (h *liveHarness) waitApplied(blockNo uint64) error {
-	return Poll(h.ctx, 8*time.Second, func() (bool, error) {
+	return fabric.Poll(h.ctx, 8*time.Second, func() (bool, error) {
 		head, err := h.v.Head(h.ctx, h.v.DB, false)
 		return head != nil && head.Number >= blockNo, err
 	})
-}
-
-func (h *liveHarness) applyThrough(height uint64) error {
-	last, err := h.v.Head(h.ctx, h.v.DB, false)
-	if err != nil {
-		return err
-	}
-	start := uint64(0)
-	if last != nil {
-		start = last.Number + 1
-	}
-	for n := start; n <= height; n++ {
-		b, err := h.p.GetBlock(h.ctx, n)
-		if err != nil {
-			return err
-		}
-		if err := h.v.Apply(h.ctx, b, nil); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func liveTimedProposal(p *PeerClient, method string, arg []byte, timestamp time.Time) (*pb.SignedProposal, error) {
-	_, raw, err := p.Proposal(method, arg, nil)
-	if err != nil {
-		return nil, err
-	}
-	w, err := decodeProto(raw, &gw.ProposedTransaction{})
-	if err != nil {
-		return nil, err
-	}
-	proposal, err := decodeProto(w.Proposal.ProposalBytes, &pb.Proposal{})
-	if err != nil {
-		return nil, err
-	}
-	hdr, err := decodeProto(proposal.Header, &cb.Header{})
-	if err != nil {
-		return nil, err
-	}
-	ch, err := decodeProto(hdr.ChannelHeader, &cb.ChannelHeader{})
-	if err != nil {
-		return nil, err
-	}
-	ch.Timestamp = timestamppb.New(timestamp)
-	hdr.ChannelHeader, err = proto.Marshal(ch)
-	if err != nil {
-		return nil, err
-	}
-	proposal.Header, err = proto.Marshal(hdr)
-	if err != nil {
-		return nil, err
-	}
-	body, err := proto.Marshal(proposal)
-	if err != nil {
-		return nil, err
-	}
-	sig, err := p.signer(digestBytes(body))
-	return &pb.SignedProposal{ProposalBytes: body, Signature: sig}, err
 }
 
 func TestFabricLiveChannelAndBFT(t *testing.T) {
@@ -490,24 +468,23 @@ func TestFabricLiveChannelAndBFT(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, b.Hash, seen.Hash)
 	}
-	pl, _, err := EnvelopeHeader(b.Transactions[0].Envelope)
+	pl, _, err := fabric.LiveEnvelopeHeader(b, 0)
 	require.NoError(t, err)
-	cfg, err := decodeProto(pl.Data, &cb.ConfigEnvelope{})
+	cfg, err := fabric.LiveDecodeProto(pl.Data, &cb.ConfigEnvelope{})
 	require.NoError(t, err)
 	orderer := cfg.GetConfig().GetChannelGroup().GetGroups()["Orderer"]
-	consensus, err := decodeProto(orderer.GetValues()["ConsensusType"].GetValue(), &ab.ConsensusType{})
+	consensus, err := fabric.LiveDecodeProto(orderer.GetValues()["ConsensusType"].GetValue(), &ab.ConsensusType{})
 	require.NoError(t, err)
 	require.Equal(t, "BFT", consensus.Type)
-	mapping, err := decodeProto(orderer.GetValues()["Orderers"].GetValue(), &cb.Orderers{})
+	mapping, err := fabric.LiveDecodeProto(orderer.GetValues()["Orderers"].GetValue(), &cb.Orderers{})
 	require.NoError(t, err)
 	require.Len(t, mapping.ConsenterMapping, 4)
 
-	policy, err := decodeProto(orderer.GetPolicies()["BlockValidation"].GetPolicy().GetValue(), &cb.SignaturePolicyEnvelope{})
+	policy, err := fabric.LiveDecodeProto(orderer.GetPolicies()["BlockValidation"].GetPolicy().GetValue(), &cb.SignaturePolicyEnvelope{})
 	require.NoError(t, err)
 	require.Equal(t, int32(3), policy.GetRule().GetNOutOf().GetN())
 	require.Len(t, policy.GetIdentities(), 4)
 
-	// Unadmitted rogue client write and Deliver read are rejected.
 	rogue, err := h.i.Peer("c", "rogue")
 	require.NoError(t, err)
 	defer rogue.Close()
@@ -517,17 +494,14 @@ func TestFabricLiveChannelAndBFT(t *testing.T) {
 
 	c, cancel := context.WithTimeout(h.ctx, 4*time.Second)
 	defer cancel()
-	stream, err := rogue.Deliver(c, 0, 0)
-	require.NoError(t, err)
-	_, err = ReceiveBlock(stream)
+	_, err = fabric.LiveDeliverAndReceiveOnce(c, rogue, 0, 0)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "FORBIDDEN")
 
-	// Rogue orderer authentication check.
 	addr, err := h.i.Port("FABRIC_ORDERER_A")
 	require.NoError(t, err)
 	dir := filepath.Join(h.i.Dir(), "crypto", "ordererOrganizations")
-	conn, err := DialTLS(addr, "orderer-a", filepath.Join(dir, "oa.local", "orderers", "orderer-a.oa.local", "tls", "ca.crt"))
+	conn, err := fabric.LiveDialTLS(addr, "orderer-a", filepath.Join(dir, "oa.local", "orderers", "orderer-a.oa.local", "tls", "ca.crt"))
 	require.NoError(t, err)
 	defer conn.Close()
 	stepCtx, stepCancel := context.WithTimeout(h.ctx, 4*time.Second)
@@ -541,7 +515,7 @@ func TestFabricLiveChannelAndBFT(t *testing.T) {
 	req := &ab.NodeAuthRequest{Version: 0, FromId: 5, ToId: 1, Timestamp: timestamppb.Now(), Channel: registry.Channel}
 	ts := binary.LittleEndian.AppendUint64(nil, uint64(req.Timestamp.Seconds))
 	fields := bytes.Join([][]byte{[]byte("0"), ts, []byte("5"), []byte("1"), []byte(registry.Channel)}, nil)
-	req.SessionBinding, err = tlsInfo.State.ExportKeyingMaterial("orderer v3 authentication label", digestBytes(fields), 32)
+	req.SessionBinding, err = tlsInfo.State.ExportKeyingMaterial("orderer v3 authentication label", fabric.LiveDigestBytes(fields), 32)
 	require.NoError(t, err)
 	toSign, err := asn1.Marshal(struct {
 		Version           int64
@@ -559,7 +533,7 @@ func TestFabricLiveChannelAndBFT(t *testing.T) {
 	require.NoError(t, err)
 	sign, err := identity.NewPrivateKeySign(key)
 	require.NoError(t, err)
-	req.Signature, err = sign(digestBytes(toSign))
+	req.Signature, err = sign(fabric.LiveDigestBytes(toSign))
 	require.NoError(t, err)
 	require.NoError(t, stepStream.Send(&ab.ClusterNodeServiceStepRequest{Payload: &ab.ClusterNodeServiceStepRequest_NodeAuthrequest{NodeAuthrequest: req}}))
 	_, err = stepStream.Recv()
@@ -571,53 +545,80 @@ func TestFabricLiveDeploymentBindingAndResume(t *testing.T) {
 
 	for _, tc := range []struct {
 		name   string
-		modify func(*Deployment)
+		modify func(*fabric.Deployment)
 	}{
-		{"channel", func(d *Deployment) { d.ChannelID = "wrong-channel" }},
-		{"genesis", func(d *Deployment) {
-			d.GenesisHash = randomID()
+		{"channel", func(d *fabric.Deployment) { d.ChannelID = "wrong-channel" }},
+		{"genesis", func(d *fabric.Deployment) {
+			d.GenesisHash = liveRandomID()
 			d.DeploymentID = d.DeploymentFields.DeploymentID()
 			d.Bootstrap.GenesisHash = d.GenesisHash
 		}},
-		{"instance", func(d *Deployment) {
-			d.InstanceID = randomID()
+		{"instance", func(d *fabric.Deployment) {
+			d.InstanceID = liveRandomID()
 			d.DeploymentID = d.DeploymentFields.DeploymentID()
 			d.Bootstrap.InstanceID = d.InstanceID
 		}},
-		{"root", func(d *Deployment) { d.Bootstrap.Root.DocumentDigest = randomID() }},
-		{"policy", func(d *Deployment) { d.ConfigDigest = randomID() }},
-		{"definition", func(d *Deployment) { d.DefinitionDigest = randomID() }},
+		{"root", func(d *fabric.Deployment) { d.Bootstrap.Root.DocumentDigest = liveRandomID() }},
+		{"policy", func(d *fabric.Deployment) { d.ConfigDigest = liveRandomID() }},
+		{"definition", func(d *fabric.Deployment) { d.DefinitionDigest = liveRandomID() }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			bad := *h.d
 			tc.modify(&bad)
 			err := bad.ValidatePeer(h.ctx, h.p)
-			require.ErrorIs(t, err, ErrDeploymentMismatch)
+			require.ErrorIs(t, err, ledger.ErrDeploymentMismatch)
 		})
+	}
+
+	// Negative Initialize checks (migrated out of production Deploy()):
+	// wrong caller -> UNAUTHORIZED; mutated bootstrap fields -> INVALID_STRUCTURE.
+	raw, err := os.ReadFile(h.i.RegistryPath("bootstrap.json"))
+	require.NoError(t, err)
+	wrongCaller, err := h.j.Write(h.ctx, h.id+"/init-wrong-client", "wrongA", "Initialize", raw)
+	require.NoError(t, err)
+	require.NoError(t, fabric.ExpectOperation(wrongCaller, registry.ErrCodeUnauthorized))
+
+	for _, change := range []struct {
+		name   string
+		mutate func(*registry.Bootstrap)
+	}{
+		{"root", func(b *registry.Bootstrap) {
+			b.Root.DocumentDigest = registry.Digest([]byte("changed-root/" + b.Root.DocumentDigest))
+		}},
+		{"instance", func(b *registry.Bootstrap) {
+			b.InstanceID = registry.Digest([]byte("changed-instance/" + b.InstanceID))
+		}},
+		{"task-authority", func(b *registry.Bootstrap) {
+			b.TaskCreator.Subject = "did:web:a.local:unapproved"
+		}},
+	} {
+		mutated := h.d.Bootstrap
+		change.mutate(&mutated)
+		op, err := h.j.Write(h.ctx, h.id+"/init-changed-"+change.name, "init", "Initialize", mustJSON(mutated))
+		require.NoError(t, err)
+		require.NoError(t, fabric.ExpectOperation(op, registry.ErrCodeInvalidStructure))
 	}
 
 	// Wrong deploymentId grant is rejected.
 	old := h.cloneGrant("old-deployment")
-	old.DeploymentID = randomID()
-	_, err := h.op("old-deployment", "U", "RegisterGrant", old, registry.ErrCodeInvalidStructure)
+	old.DeploymentID = liveRandomID()
+	_, err = h.op("old-deployment", "U", "RegisterGrant", old, registry.ErrCodeInvalidStructure)
 	require.NoError(t, err)
 	require.NoError(t, h.absent("grant", old.ID))
 
 	// Repeat Initialize is rejected with ID_ALREADY_USED.
-	raw, err := os.ReadFile(h.i.RegistryPath("bootstrap.json"))
-	require.NoError(t, err)
 	repeat, err := h.j.Write(h.ctx, h.id+"/repeat-init", "init", "Initialize", raw)
 	require.NoError(t, err)
-	require.NoError(t, ExpectOperation(repeat, registry.ErrCodeIDAlreadyUsed))
+	require.NoError(t, fabric.ExpectOperation(repeat, registry.ErrCodeIDAlreadyUsed))
 }
 
 func TestFabricLiveRolesPathAndMutations(t *testing.T) {
 	h := openLiveHarness(t)
 
-	// Non-T domain bootstrap / certify rejected.
-	_, err := h.op("non-t-bootstrap", "registrarA", "BootstrapDomain", h.f.Domains["A"], registry.ErrCodeUnauthorized)
+	// Non-T trust management operations uniformly return TRUST_MANAGEMENT_FORBIDDEN.
+	_, err := h.op("non-t-bootstrap", "registrarA", "BootstrapDomain", h.f.Domains["A"], registry.ErrCodeTrustManagementForbidden)
 	require.NoError(t, err)
-	_, err = h.op("non-t-certify", "registrarA", "CertifyDomain", h.f.Certifications["A"], registry.ErrCodeUnauthorized)
+	_, err = h.op("non-t-certify", "registrarA", "CertifyDomain", h.f.Certifications["A"], registry.ErrCodeTrustManagementForbidden)
 	require.NoError(t, err)
 
 	// Revocation and atomic 2-write ReplaceGrant.
@@ -629,7 +630,7 @@ func TestFabricLiveRolesPathAndMutations(t *testing.T) {
 	require.NoError(t, err)
 	_, err = h.op("revoke-grantee", "A1", "RevokeGrant", m, "VALID")
 	require.NoError(t, err)
-	gone, err := ReadLedgerRecord[registry.Grant](h.ctx, h.p, "grant", g.ID)
+	gone, err := fabric.ReadLedgerRecord[registry.Grant](h.ctx, h.p, "grant", g.ID)
 	require.NoError(t, err)
 	require.Equal(t, registry.Revoked, gone.Status)
 	require.Equal(t, uint64(2), gone.Revision)
@@ -646,26 +647,22 @@ func TestFabricLiveRolesPathAndMutations(t *testing.T) {
 	require.NoError(t, err)
 	blk, err := h.p.GetBlock(h.ctx, res.Commit.Number)
 	require.NoError(t, err)
-	require.Len(t, blk.Transactions[res.Commit.Index].Writes, 2)
+	require.Equal(t, 2, blk.Transactions[res.Commit.Index].WriteCount())
 }
 
 func TestFabricLiveTimestampsConcurrencyAndReplay(t *testing.T) {
 	h := openLiveHarness(t)
 
-	// Backfilled proposal time rejected by Peer.
 	pU, err := h.i.Peer("c", "U")
 	require.NoError(t, err)
 	defer pU.Close()
 	backfill := time.Now().Add(-12 * time.Second)
-	prop, err := liveTimedProposal(pU, "RegisterGrant", mustJSON(h.cloneGrant("backfill")), backfill)
-	require.NoError(t, err)
-	resp, rpcErr := pb.NewEndorserClient(pU.Conn()).ProcessProposal(h.ctx, prop)
+	resp, rpcErr := fabric.LiveSendTimedProposal(h.ctx, pU, "RegisterGrant", mustJSON(h.cloneGrant("backfill")), backfill)
 	require.True(t, rpcErr != nil || resp.GetResponse().GetStatus() != 200)
 
-	// Concurrent idempotent Prepare returns identical TxID & signed bytes; changed input conflicts.
 	g := h.cloneGrant("concurrent")
 	key := h.id + "/concurrent"
-	var ops [2]*Operation
+	var ops [2]*fabric.Operation
 	var errs [2]error
 	var wg sync.WaitGroup
 	for n := range ops {
@@ -678,7 +675,7 @@ func TestFabricLiveTimestampsConcurrencyAndReplay(t *testing.T) {
 	require.Equal(t, ops[0].Signed, ops[1].Signed)
 
 	bad := g
-	bad.Digest = randomID()
+	bad.Digest = liveRandomID()
 	_, err = h.j.Prepare(h.ctx, key, "U", "RegisterGrant", mustJSON(bad))
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "OPERATION_KEY_CONFLICT")
@@ -686,7 +683,6 @@ func TestFabricLiveTimestampsConcurrencyAndReplay(t *testing.T) {
 	_, err = h.finish(ops[0], "VALID")
 	require.NoError(t, err)
 
-	// MVCC revision race maps to STATE_CHANGED.
 	revoke, err := h.prepared("race-revoke", "A1", "RevokeGrant", liveRevokeOf(g))
 	require.NoError(t, err)
 	replace, err := h.prepared("race-replace", "U", "ReplaceGrant", registry.Replacement{Old: liveRevokeOf(g), New: h.cloneGrant("race-next")})
@@ -698,18 +694,17 @@ func TestFabricLiveTimestampsConcurrencyAndReplay(t *testing.T) {
 	require.NotNil(t, invalid.FailureCode)
 	require.Equal(t, registry.ErrCodeStateChanged, *invalid.FailureCode)
 
-	// Lost submit response followed by recovery preserves original VALID commit.
 	gLost := h.cloneGrant("lost-resp")
 	before, err := h.prepared("lost-resp", "U", "RegisterGrant", gLost)
 	require.NoError(t, err)
-	pending, err := h.j.Recover(h.ctx, before.Key, func(ctx context.Context, tx *client.Transaction) error {
+	pending, err := fabric.LiveRecoverWithSubmit(h.ctx, h.j, before.Key, func(ctx context.Context, tx *client.Transaction) error {
 		if _, err := tx.SubmitWithContext(ctx); err != nil {
 			return err
 		}
 		return status.Error(codes.Unavailable, "injected loss")
 	})
 	require.NoError(t, err)
-	require.NoError(t, ExpectOperation(pending, "PENDING"))
+	require.NoError(t, fabric.ExpectOperation(pending, "PENDING"))
 	final, err := h.finish(pending, "VALID")
 	require.NoError(t, err)
 	require.Equal(t, before.TxID, final.TxID)
@@ -718,10 +713,9 @@ func TestFabricLiveTimestampsConcurrencyAndReplay(t *testing.T) {
 func TestFabricLiveViewFaultsAndProbes(t *testing.T) {
 	h := openLiveHarness(t)
 
-	// Isolated deployment view fault tests.
 	depCopy := *h.d
 	depCopy.DeploymentID = "injected-view-" + h.id
-	v := View{DB: h.v.DB, Deployment: &depCopy}
+	v := fabric.View{DB: h.v.DB, Deployment: &depCopy}
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
@@ -730,7 +724,7 @@ func TestFabricLiveViewFaultsAndProbes(t *testing.T) {
 		}
 	})
 
-	var blocks []*Block
+	var blocks []*fabric.Block
 	for n := uint64(0); n < 4; n++ {
 		b, err := h.p.GetBlock(h.ctx, n)
 		require.NoError(t, err)
@@ -739,34 +733,22 @@ func TestFabricLiveViewFaultsAndProbes(t *testing.T) {
 	require.NoError(t, v.Apply(h.ctx, blocks[0], nil))
 	require.Error(t, v.Apply(h.ctx, blocks[2], nil))
 
-	corrupt := proto.CloneOf(blocks[1].Raw)
-	corrupt.Header.DataHash[0] ^= 1
-	_, err := ParseBlock(corrupt)
-	require.Error(t, err)
+	require.Error(t, fabric.LiveParseCorruptDataHash(blocks[1]))
 
-	// Atomicity rollback on beforeCommit hook failure.
-	injected := *blocks[1]
 	key := "injected-key"
-	write := func(val string) []*kvrwset.KVWrite { return []*kvrwset.KVWrite{{Key: key, Value: []byte(val)}} }
-	injected.Transactions = []BlockTx{
-		{ID: "first", Index: 0, Code: pb.TxValidationCode_VALID, Writes: write("one")},
-		{ID: "invalid", Index: 1, Code: pb.TxValidationCode_MVCC_READ_CONFLICT, Writes: write("wrong")},
-		{ID: "last", Index: 2, Code: pb.TxValidationCode_VALID, Writes: write("two")},
-	}
+	injected := fabric.LiveCloneBlockWithInjectedKV(blocks[1], key)
 	stopErr := errors.New("injected interruption")
-	require.ErrorIs(t, v.Apply(h.ctx, &injected, func() error { return stopErr }), stopErr)
+	require.ErrorIs(t, v.Apply(h.ctx, injected, func() error { return stopErr }), stopErr)
 	head, err := v.Head(h.ctx, v.DB, false)
 	require.NoError(t, err)
 	require.Equal(t, uint64(0), head.Number)
 
-	// Idempotent replay applies only VALID writes in tx_index order.
-	require.NoError(t, v.Apply(h.ctx, &injected, nil))
-	require.NoError(t, v.Apply(h.ctx, &injected, nil))
+	require.NoError(t, v.Apply(h.ctx, injected, nil))
+	require.NoError(t, v.Apply(h.ctx, injected, nil))
 	var curVal []byte
 	require.NoError(t, v.DB.QueryRow(h.ctx, "SELECT value FROM fabric_current WHERE deployment=$1 AND key=$2", depCopy.DeploymentID, key).Scan(&curVal))
 	require.Equal(t, "two", string(curVal))
 
-	// Online runtime interleaved snapshot across revocation + historical audit.
 	rt := h.newRuntime()
 	stop, err := rt.Start(h.ctx)
 	require.NoError(t, err)
@@ -782,7 +764,7 @@ func TestFabricLiveViewFaultsAndProbes(t *testing.T) {
 	require.NoError(t, h.i.AwaitEndorsers(h.ctx, *created.Commit))
 	require.NoError(t, h.waitApplied(created.Commit.Number))
 
-	var revoked *Operation
+	var revoked *fabric.Operation
 	oldSnap, err := h.v.RawSnapshot(h.ctx, g.ID, nil, rt, func() error {
 		op, err := h.op("interleaved-revoke", "A1", "RevokeGrant", liveRevokeOf(g), "VALID")
 		revoked = op
@@ -804,7 +786,6 @@ func TestFabricLiveViewFaultsAndProbes(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, registry.Revoked, histRevoked.Grants[0].Status)
 
-	// Checkpoint query outage error classification.
 	last, err := h.v.Head(h.ctx, h.v.DB, false)
 	require.NoError(t, err)
 	require.NotNil(t, last)
@@ -814,11 +795,11 @@ func TestFabricLiveViewFaultsAndProbes(t *testing.T) {
 	var injectedCode codes.Code
 	intercept := func(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
 		if method == pb.Endorser_ProcessProposal_FullMethodName {
-			p, err := decodeProto(req.(*pb.SignedProposal).GetProposalBytes(), &pb.Proposal{})
+			p, err := fabric.LiveDecodeProto(req.(*pb.SignedProposal).GetProposalBytes(), &pb.Proposal{})
 			if err == nil {
-				pl, err := decodeProto(p.Payload, &pb.ChaincodeProposalPayload{})
+				pl, err := fabric.LiveDecodeProto(p.Payload, &pb.ChaincodeProposalPayload{})
 				if err == nil {
-					spec, err := decodeProto(pl.Input, &pb.ChaincodeInvocationSpec{})
+					spec, err := fabric.LiveDecodeProto(pl.Input, &pb.ChaincodeInvocationSpec{})
 					if err == nil {
 						args := spec.GetChaincodeSpec().GetInput().GetArgs()
 						if spec.GetChaincodeSpec().GetChaincodeId().GetName() == "qscc" && len(args) == 3 &&
@@ -831,22 +812,20 @@ func TestFabricLiveViewFaultsAndProbes(t *testing.T) {
 		}
 		return invoke(ctx, method, req, reply, conn, opts...)
 	}
-	conn, err := DialTLS(addr, "peer-c", h.i.PeerTLS("c"), grpc.WithUnaryInterceptor(intercept))
+	conn, err := fabric.LiveDialTLS(addr, "peer-c", h.i.PeerTLS("c"), grpc.WithUnaryInterceptor(intercept))
 	require.NoError(t, err)
 	defer conn.Close()
-	reader := *h.p
-	reader.conn = conn
 	rtCheck := h.newRuntime()
 	for _, tc := range []struct {
 		code codes.Code
 		want error
 	}{
-		{codes.Unavailable, ErrStale},
-		{codes.NotFound, ErrUnavailable},
+		{codes.Unavailable, ledger.ErrStale},
+		{codes.NotFound, ledger.ErrUnavailable},
 	} {
 		injectedCode = tc.code
 		ctx, cancel := context.WithTimeout(h.ctx, 8*time.Second)
-		fetchErr := rtCheck.followOnce(ctx, &reader)
+		fetchErr := fabric.LiveFollowOnceWithConn(ctx, rtCheck, h.p, conn)
 		cancel()
 		require.Equal(t, tc.code, status.Code(fetchErr))
 		_, err := h.v.RawSnapshot(h.ctx, h.f.G1.ID, nil, rtCheck, nil)

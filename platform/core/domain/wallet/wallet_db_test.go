@@ -3,16 +3,20 @@
 package wallet_test
 
 import (
+	"context"
 	"os"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"grad/platform/core/dao"
 	"grad/platform/core/domain/wallet"
 	"grad/platform/internal/testutil"
 	"grad/protocol"
+	"grad/protocol/registry"
 )
 
 func TestMain(m *testing.M) {
@@ -45,7 +49,7 @@ func TestDBCreateOrderPreSendIntentLockAndResponseLossReconciliation(t *testing.
 	// 1. Verify pre-send OUTCOME_UNKNOWN intent lock is persisted in PostgreSQL BEFORE gateway receives the challenge request.
 	lostKey := "db-pre-send-lost-1"
 	var sawPreSendRow atomic.Bool
-	fx.gw.onChallenge = func(req wallet.ChallengeRequest) {
+	fx.gw.onChallenge = func(req protocol.ChallengeRequest) {
 		if req.TaskID != fx.taskID || req.Actor != fx.didB1 {
 			return
 		}
@@ -76,7 +80,7 @@ func TestDBCreateOrderPreSendIntentLockAndResponseLossReconciliation(t *testing.
 	// Verify BeginClientAction rejects conflicting requestHash for the same idempotencyKey.
 	_, conflictErr := fx.wallet.BeginClientAction(ctx, fx.didB1, fx.taskID, protocol.ActionOrderCreate, lostKey, protocol.DigestBytes([]byte("different-request")), "{}")
 	require.Error(t, conflictErr)
-	assert.True(t, protocol.HasCode(conflictErr, protocol.ErrCodeIdempotencyConflict))
+	assert.True(t, registry.HasCode(conflictErr, protocol.ErrCodeIdempotencyConflict))
 
 	// 2. Reconcile order: stops delayed worker via sendRevision++, registers case, audits C, applies CREATED receipt.
 	recOut, err := fx.wallet.ReconcileOrder(ctx, wallet.ReconcileOrderInput{
@@ -93,7 +97,7 @@ func TestDBCreateOrderPreSendIntentLockAndResponseLossReconciliation(t *testing.
 	// 3. Delayed worker holding stale sendRevision=1 MUST be blocked by both RecordClientActionChallenge and DispatchClientAction.
 	_, staleChalErr := fx.wallet.RecordClientActionChallenge(ctx, ordResp.ActionID, 1, "urn:grad:chal:stale", "{}")
 	require.Error(t, staleChalErr)
-	assert.True(t, protocol.HasCode(staleChalErr, protocol.ErrCodeStateChanged))
+	assert.True(t, registry.HasCode(staleChalErr, protocol.ErrCodeStateChanged))
 
 	dispatched := false
 	staleDispErr := fx.wallet.DispatchClientAction(ctx, ordResp.ActionID, 1, func() error {
@@ -101,7 +105,7 @@ func TestDBCreateOrderPreSendIntentLockAndResponseLossReconciliation(t *testing.
 		return nil
 	})
 	require.Error(t, staleDispErr)
-	assert.True(t, protocol.HasCode(staleDispErr, protocol.ErrCodeStateChanged))
+	assert.True(t, registry.HasCode(staleDispErr, protocol.ErrCodeStateChanged))
 	assert.False(t, dispatched, "stale worker callback must never execute")
 
 	// 4. Verify persisted PostgreSQL row in client_actions & order_outcome_receipts.
@@ -148,7 +152,7 @@ func TestDBReceiptSemanticsIdempotencyConflictStaleRevisionAndNoReopen(t *testin
 
 	// 1. Stale sendRevision (1 != 2) MUST be flagged STALE_SEND_REVISION and MUST NOT mutate client_actions.
 	staleOrderID := "urn:grad:order:stale"
-	staleResp, err := fx.wallet.ApplyOrderOutcomeReceipt(ctx, wallet.OrderOutcomeReceipt{
+	staleResp, err := fx.wallet.ApplyOrderOutcomeReceipt(ctx, protocol.OrderOutcomeReceipt{
 		CaseID: caseID, CheckNo: 1, SendRevision: 1, DeploymentID: fx.depID,
 		Actor: fx.didB1, TaskID: fx.taskID, RequestHash: reqHash,
 		Outcome: "CREATED", OrderID: &staleOrderID, HistoricalStatus: "MATCHED", AuditAt: fx.now.Unix(),
@@ -163,7 +167,7 @@ func TestDBReceiptSemanticsIdempotencyConflictStaleRevisionAndNoReopen(t *testin
 	assert.Empty(t, cur.OrderID)
 
 	// 2. UNKNOWN receipt (check_no=1, send_revision=2) records outcome='UNKNOWN' and keeps status=OUTCOME_UNKNOWN.
-	unkReceipt := wallet.OrderOutcomeReceipt{
+	unkReceipt := protocol.OrderOutcomeReceipt{
 		CaseID: caseID, CheckNo: 1, SendRevision: 2, DeploymentID: fx.depID,
 		Actor: fx.didB1, TaskID: fx.taskID, RequestHash: reqHash,
 		Outcome: "UNKNOWN", HistoricalStatus: "NO_DECISION", AuditAt: fx.now.Unix(),
@@ -181,16 +185,16 @@ func TestDBReceiptSemanticsIdempotencyConflictStaleRevisionAndNoReopen(t *testin
 
 	// 4. Same (case_id, send_revision, check_no) with conflicting content returns IDEMPOTENCY_CONFLICT.
 	conflictOrderID := "urn:grad:order:conflict"
-	_, err = fx.wallet.ApplyOrderOutcomeReceipt(ctx, wallet.OrderOutcomeReceipt{
+	_, err = fx.wallet.ApplyOrderOutcomeReceipt(ctx, protocol.OrderOutcomeReceipt{
 		CaseID: caseID, CheckNo: 1, SendRevision: 2, DeploymentID: fx.depID,
 		Actor: fx.didB1, TaskID: fx.taskID, RequestHash: reqHash,
 		Outcome: "CREATED", OrderID: &conflictOrderID, HistoricalStatus: "MATCHED", AuditAt: fx.now.Unix(),
 	})
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeIdempotencyConflict))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeIdempotencyConflict))
 
 	// 5. NOT_CREATED receipt (check_no=2, send_revision=2) transitions client_actions to RECONCILED.
-	notCreatedResp, err := fx.wallet.ApplyOrderOutcomeReceipt(ctx, wallet.OrderOutcomeReceipt{
+	notCreatedResp, err := fx.wallet.ApplyOrderOutcomeReceipt(ctx, protocol.OrderOutcomeReceipt{
 		CaseID: caseID, CheckNo: 2, SendRevision: 2, DeploymentID: fx.depID,
 		Actor: fx.didB1, TaskID: fx.taskID, RequestHash: reqHash,
 		Outcome: "NOT_CREATED", HistoricalStatus: "NO_DECISION", AuditAt: fx.now.Unix() + 10,
@@ -206,7 +210,7 @@ func TestDBReceiptSemanticsIdempotencyConflictStaleRevisionAndNoReopen(t *testin
 	assert.Empty(t, cur.OrderID)
 
 	// 6. Late UNKNOWN receipt (check_no=3, send_revision=2) MUST NOT reopen already-finalized RECONCILED intent!
-	lateUnkResp, err := fx.wallet.ApplyOrderOutcomeReceipt(ctx, wallet.OrderOutcomeReceipt{
+	lateUnkResp, err := fx.wallet.ApplyOrderOutcomeReceipt(ctx, protocol.OrderOutcomeReceipt{
 		CaseID: caseID, CheckNo: 3, SendRevision: 2, DeploymentID: fx.depID,
 		Actor: fx.didB1, TaskID: fx.taskID, RequestHash: reqHash,
 		Outcome: "UNKNOWN", HistoricalStatus: "NO_DECISION", AuditAt: fx.now.Unix() + 20,
@@ -256,7 +260,7 @@ func TestDBBoundQuotePersistenceViaDAO(t *testing.T) {
 		IdempotencyKey: ops.OrderKey(),
 	})
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeBindingMismatch))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeBindingMismatch))
 
 	// Valid bound quote succeeds and creates order.
 	ord, err := ops.CreateOrder(ctx, wallet.CreateOrderInput{
@@ -267,4 +271,66 @@ func TestDBBoundQuotePersistenceViaDAO(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "ALLOW", ord.Decision)
 	assert.Equal(t, q.TotalAmountMinor, ord.TotalAmountMinor)
+}
+
+func TestDBDispatchClientActionReleasesRowLockBeforeNetworkSend(t *testing.T) {
+	pool := testutil.OpenMigratedPool(t)
+	ctx := t.Context()
+
+	fx := newUnitFixture(t, func(cfg *wallet.WalletConfig) {
+		cfg.DB = pool
+	})
+
+	reqHash := protocol.DigestBytes([]byte("db-dispatch-no-row-lock"))
+	act, err := fx.wallet.BeginClientAction(ctx, fx.didB1, fx.taskID, protocol.ActionOrderCreate, "db-nolock-1", reqHash, `{"idempotencyKey":"db-nolock-1"}`)
+	require.NoError(t, err)
+
+	enteredSend := make(chan struct{})
+	releaseSend := make(chan struct{})
+	dispatchErrCh := make(chan error, 1)
+
+	go func() {
+		dispatchErrCh <- fx.wallet.DispatchClientAction(ctx, act.ActionID, 1, func() error {
+			close(enteredSend)
+			<-releaseSend
+			return nil
+		})
+	}()
+
+	select {
+	case <-enteredSend:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for DispatchClientAction to enter send callback")
+	}
+
+	// While send() is in flight, no PostgreSQL FOR UPDATE row lock may be held on client_actions.
+	// Verify via FOR UPDATE NOWAIT in an independent transaction.
+	require.NoError(t, dao.RunInTx(ctx, pool, func(tx dao.Tx) error {
+		var rev int64
+		return tx.QueryRow(ctx, `SELECT send_revision FROM client_actions WHERE deployment_id=$1 AND action_id=$2 FOR UPDATE NOWAIT`,
+			fx.depID, act.ActionID).Scan(&rev)
+	}), "DispatchClientAction must release its DB transaction and row lock before calling send()")
+
+	// Concurrent StopClientActionSend must succeed immediately without blocking on the in-flight send().
+	stopCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	stopped, err := fx.wallet.StopClientActionSend(stopCtx, fx.didB1, fx.taskID, protocol.ActionOrderCreate, "db-nolock-1", "urn:grad:case:nolock", "")
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), stopped.SendRevision)
+
+	// Any delayed worker carrying stale sendRevision=1 is blocked immediately.
+	_, err = fx.wallet.RecordClientActionChallenge(ctx, act.ActionID, 1, "urn:grad:chal:late", "")
+	require.Error(t, err)
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeStateChanged))
+
+	// Release first send and verify second dispatch with stale sendRevision=1 is rejected.
+	close(releaseSend)
+	require.NoError(t, <-dispatchErrCh)
+
+	err = fx.wallet.DispatchClientAction(ctx, act.ActionID, 1, func() error {
+		t.Fatal("stale retry callback must not run after StopClientActionSend")
+		return nil
+	})
+	require.Error(t, err)
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeStateChanged))
 }

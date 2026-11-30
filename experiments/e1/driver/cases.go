@@ -12,11 +12,13 @@ import (
 	"strings"
 	"time"
 
+	platformrt "grad/platform/bootstrap"
 	domgw "grad/platform/core/domain/gateway"
 	"grad/platform/core/domain/policy"
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/domain/wallet"
-	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
+	"grad/platform/core/ledger/provision"
 	apigw "grad/platform/service/api/gateway"
 	"grad/protocol"
 	"grad/protocol/registry"
@@ -29,7 +31,7 @@ func (e *e1Trial) link() error {
 		return fmt.Errorf("missing dual-domain link transactions")
 	}
 	states := make([]registry.IdentityLink, 2)
-	for n, op := range []*ledger.Operation{propose, approve} {
+	for n, op := range []*fabric.Operation{propose, approve} {
 		raw, err := e.rawAt("link", e.f.IdentityLink.ID, op.Commit.Number)
 		if err != nil {
 			return err
@@ -43,11 +45,11 @@ func (e *e1Trial) link() error {
 		return fmt.Errorf("link did not transition from PENDING to effective ACTIVE")
 	}
 	source, target := e.f.Identities["U"], e.f.Identities["U-in-B"]
-	srcKey, err := ledger.LoadECPrivateKeyPEM(e.inst.PrivatePath("app", "U.key.pem"))
+	srcKey, err := provision.LoadECPrivateKeyPEM(e.inst.PrivatePath("app", "U.key.pem"))
 	if err != nil {
 		return err
 	}
-	dstKey, err := ledger.LoadECPrivateKeyPEM(e.inst.PrivatePath("app", "U-in-B.key.pem"))
+	dstKey, err := provision.LoadECPrivateKeyPEM(e.inst.PrivatePath("app", "U-in-B.key.pem"))
 	if err != nil {
 		return err
 	}
@@ -111,7 +113,7 @@ func (e *e1Trial) freshRequest(m *e1Mode, action, key string) (protocol.AccessRe
 }
 
 func (e *e1Trial) signed(m *e1Mode, handler http.Handler, req protocol.AccessRequest, paths []protocol.TrustPathEntry, now func() time.Time) (protocol.AccessEvidencePackage, domgw.ChallengeResponse, error) {
-	key, err := ledger.LoadECPrivateKeyPEM(e.inst.PrivatePath("app", "B1.key.pem"))
+	key, err := provision.LoadECPrivateKeyPEM(e.inst.PrivatePath("app", "B1.key.pem"))
 	if err != nil {
 		return protocol.AccessEvidencePackage{}, domgw.ChallengeResponse{}, err
 	}
@@ -317,7 +319,7 @@ func (e *e1Trial) didBinding() error {
 			return fmt.Errorf("F06 package unavailable for F12")
 		}
 		b := e.f.Identities["B1"]
-		good, err := os.ReadFile(e.inst.RegistryPath(ledger.DIDRelPath(b.ID)))
+		good, err := os.ReadFile(e.inst.RegistryPath(provision.DIDRelPath(b.ID)))
 		if err != nil {
 			return err
 		}
@@ -385,7 +387,7 @@ func (e *e1Trial) modeBinding(m *e1Mode) error {
 			return err
 		}
 		pa := e.f.Identities["PA"]
-		key, err := ledger.LoadECPrivateKeyPEM(e.inst.PrivatePath("app", "PA.key.pem"))
+		key, err := provision.LoadECPrivateKeyPEM(e.inst.PrivatePath("app", "PA.key.pem"))
 		if err != nil {
 			return err
 		}
@@ -413,19 +415,19 @@ func (e *e1Trial) modeBinding(m *e1Mode) error {
 
 func (e *e1Trial) offlineRoot() error {
 	e.stage = "F14"
-	ca, _, err := e.inst.LoadTestCAAndHostCerts()
+	ca, err := provision.LoadTestCAPool(e.inst)
 	if err != nil {
 		return err
 	}
 	routes := e.did.Routes()
 	delete(routes, "t.local:443")
 	delete(routes, "t.local")
-	resolver, err := protocol.NewDIDWebResolver(ca, routes)
+	resolver, err := platformrt.NewRegistryDIDResolver(ca, routes)
 	if err != nil {
 		return err
 	}
 	root := e.d.Bootstrap.Root
-	raw, err := os.ReadFile(e.inst.RegistryPath(ledger.DIDRelPath(root.DID)))
+	raw, err := os.ReadFile(e.inst.RegistryPath(provision.DIDRelPath(root.DID)))
 	if err != nil {
 		return err
 	}
@@ -471,7 +473,7 @@ func (e *e1Trial) offlineRoot() error {
 	if status != http.StatusOK {
 		return fmt.Errorf("short certification positive control returned %d %s", status, code)
 	}
-	if err := ledger.Poll(e.ctx, 22*time.Second, func() (bool, error) { return time.Now().Unix() >= expiry+1, nil }); err != nil {
+	if err := fabric.Poll(e.ctx, 22*time.Second, func() (bool, error) { return time.Now().Unix() >= expiry+1, nil }); err != nil {
 		return err
 	}
 	return e.forModes(func(m *e1Mode) error {
@@ -507,7 +509,7 @@ func (e *e1Trial) renewB(label string, keyVersion uint64, expiry int64) (string,
 	if err != nil {
 		return "", err
 	}
-	tKey, err := ledger.LoadECPrivateKeyPEM(e.inst.PrivatePath("app", "T.key.pem"))
+	tKey, err := provision.LoadECPrivateKeyPEM(e.inst.PrivatePath("app", "T.key.pem"))
 	if err != nil {
 		return "", err
 	}
@@ -755,7 +757,7 @@ func (e *e1Trial) evidenceBindings() error {
 			return err
 		}
 		// Use the original public documents, including IB v1, for the historical verifier.
-		didServer, resolver, err := e.inst.StartRegistryDIDResolver(e.dep)
+		didServer, resolver, err := platformrt.StartRegistryDIDResolver(e.inst, e.dep)
 		if err != nil {
 			return err
 		}
@@ -828,7 +830,7 @@ func (e *e1Trial) evidenceBindings() error {
 			return err
 		}
 		if result.Bindings.EvidenceHash != evidenceHash || kb.GradBinding.EvidenceHash != evidenceHash || changed.EvidenceHash == kb.GradBinding.EvidenceHash ||
-			byteErr == nil || orderErr == nil || !protocol.HasCode(pendingErr, protocol.ErrCodeCredentialStatusInvalid) {
+			byteErr == nil || orderErr == nil || !registry.HasCode(pendingErr, protocol.ErrCodeCredentialStatusInvalid) {
 			return fmt.Errorf("independent evidence digests or certification tamper checks failed")
 		}
 		return nil

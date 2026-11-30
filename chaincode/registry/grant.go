@@ -6,6 +6,14 @@ import (
 	api "grad/protocol/registry"
 )
 
+// Task and grant delegation state machines:
+//   - Task: ACTIVE (task creator only) -> CANCELLED (task creator or resource owner, terminal; repeat -> TASK_STATE_CONFLICT).
+//   - Grant: ACTIVE <-> SUSPENDED (issuer only; resume requires active issuer, active domain, and valid interval),
+//     ACTIVE/SUSPENDED -> REVOKED (issuer, grantee, path root issuer, or RP resource owner; terminal; repeat -> ALREADY_REVOKED).
+//     T's identity root never holds grant revocation authority.
+//   - ReplaceGrant: issuer-only atomic revocation of an ACTIVE/SUSPENDED grant paired with registration of a new ACTIVE grant
+//     sharing the same task, mode, parent, and root invariants.
+
 func (tx transaction) registerTask(t api.Task) error {
 	authority := tx.boot.TaskCreator
 	if t.Creator != authority.Subject || t.Domain != authority.Domain || tx.caller != authority.Management {
@@ -15,18 +23,18 @@ func (tx transaction) registerTask(t api.Task) error {
 		(t.Mode != api.RP && t.Mode != api.BM) {
 		return api.Reject(api.ErrCodeInvalidStructure)
 	}
-	key := api.Key("task", t.ID)
+	key := api.Key(api.KeyKindTask, t.ID)
 	if err := tx.vacant(key); err != nil {
 		return err
 	}
-	i, err := get[api.Identity](tx.stub, api.Key("identity", t.Creator))
+	i, err := get[api.Identity](tx.stub, api.Key(api.KeyKindIdentity, t.Creator))
 	if err != nil {
 		return err
 	}
-	if i.Domain != t.Domain || i.Kind != "USER" {
+	if i.Domain != t.Domain || i.Kind != api.EntityUser {
 		return api.Reject(api.ErrCodeInvalidStructure)
 	}
-	if err := tx.match(i.Management, binding{Domain: i.Domain, Subject: i.ID, Role: i.Kind}); err != nil {
+	if err := tx.requireBinding(i.Management, binding{Domain: i.Domain, Subject: i.ID, Role: i.Kind}, api.ErrCodeUnauthorized); err != nil {
 		return err
 	}
 	c, err := tx.validCredential(t.CreatorCredential, t.Creator, t.CreatorKeyVersion)
@@ -44,16 +52,19 @@ func (tx transaction) cancelTask(m api.Mutation) error {
 	if !tx.bound(m.Bound) || !api.IsDigest(m.ID) || m.ExpectedRevision == 0 {
 		return api.Reject(api.ErrCodeInvalidStructure)
 	}
-	key := api.Key("task", m.ID)
+	key := api.Key(api.KeyKindTask, m.ID)
 	t, err := get[api.Task](tx.stub, key)
 	if err != nil {
 		return err
 	}
-	creator, err := get[api.Identity](tx.stub, api.Key("identity", t.Creator))
+	creator, err := get[api.Identity](tx.stub, api.Key(api.KeyKindIdentity, t.Creator))
 	if err != nil {
 		return err
 	}
-	isCreator := tx.match(creator.Management, binding{Domain: creator.Domain, Subject: creator.ID, Role: creator.Kind}) == nil
+	isCreator, err := tx.matchesBinding(creator.Management, binding{Domain: creator.Domain, Subject: creator.ID, Role: creator.Kind})
+	if err != nil {
+		return err
+	}
 	isResource := tx.caller == tx.boot.ResourceManagement
 	if !isCreator && !isResource {
 		return api.Reject(api.ErrCodeUnauthorized)
@@ -74,18 +85,18 @@ func (tx transaction) registerGrant(g api.Grant) error {
 		return err
 	}
 	g.Version = api.Version{Status: api.Active, Revision: 1}
-	return tx.put(api.Key("grant", g.ID), g)
+	return tx.put(api.Key(api.KeyKindGrant, g.ID), g)
 }
 
 func (tx transaction) checkGrant(g api.Grant) error {
 	if !tx.bound(g.Bound) || !api.IsDigest(g.ID) || !api.IsDigest(g.Digest) ||
-		g.Schema != api.Schema || g.Issuer == g.Grantee || g.Depth > 32 {
+		g.Schema != api.Schema || g.Issuer == g.Grantee || g.Depth > api.MaxGrantDepth {
 		return api.Reject(api.ErrCodeInvalidStructure)
 	}
-	if err := tx.vacant(api.Key("grant", g.ID)); err != nil {
+	if err := tx.vacant(api.Key(api.KeyKindGrant, g.ID)); err != nil {
 		return err
 	}
-	t, err := get[api.Task](tx.stub, api.Key("task", g.Task))
+	t, err := get[api.Task](tx.stub, api.Key(api.KeyKindTask, g.Task))
 	if err != nil {
 		return err
 	}
@@ -95,11 +106,11 @@ func (tx transaction) checkGrant(g api.Grant) error {
 	if _, err := tx.validCredential(t.CreatorCredential, t.Creator, t.CreatorKeyVersion); err != nil {
 		return err
 	}
-	issuer, err := get[api.Identity](tx.stub, api.Key("identity", g.Issuer))
+	issuer, err := get[api.Identity](tx.stub, api.Key(api.KeyKindIdentity, g.Issuer))
 	if err != nil {
 		return err
 	}
-	if err := tx.match(issuer.Management, binding{Domain: issuer.Domain, Subject: issuer.ID, Role: issuer.Kind}); err != nil {
+	if err := tx.requireBinding(issuer.Management, binding{Domain: issuer.Domain, Subject: issuer.ID, Role: issuer.Kind}, api.ErrCodeUnauthorized); err != nil {
 		return err
 	}
 	if g.Mode != t.Mode || (g.Mode != api.RP && g.Mode != api.BM) || g.Resource != t.Resource || g.Domain != t.Domain || !tx.current(g.Interval) || !g.Interval.Within(t.Interval) {
@@ -114,7 +125,7 @@ func (tx transaction) checkGrant(g api.Grant) error {
 		}
 		if g.Mode == api.RP {
 			if g.Issuer != tx.boot.ResourceOwner ||
-				issuer.Management != tx.boot.ResourceManagement || issuer.Domain != "C" || issuer.Kind != "SERVICE" {
+				issuer.Management != tx.boot.ResourceManagement || issuer.Domain != "C" || issuer.Kind != api.EntityService {
 				return api.Reject(api.ErrCodeInvalidStructure)
 			}
 			return nil
@@ -123,13 +134,13 @@ func (tx transaction) checkGrant(g api.Grant) error {
 		if err != nil {
 			return err
 		}
-		if dom.PurchasingAuthority == "" || g.Issuer != dom.PurchasingAuthority || issuer.Domain != t.Domain || issuer.Kind != "SERVICE" {
+		if dom.PurchasingAuthority == "" || g.Issuer != dom.PurchasingAuthority || issuer.Domain != t.Domain || issuer.Kind != api.EntityService {
 			return api.Reject(api.ErrCodePurchasingAuthorityInvalid)
 		}
 		return nil
 	}
-	for child, depth := g, 0; depth <= 32; depth++ {
-		p, err := get[api.Grant](tx.stub, api.Key("grant", child.Parent))
+	for child, depth := g, 0; depth <= api.MaxGrantDepth; depth++ {
+		p, err := get[api.Grant](tx.stub, api.Key(api.KeyKindGrant, child.Parent))
 		if err != nil {
 			return err
 		}
@@ -173,31 +184,41 @@ func (tx transaction) grantCredentials(g api.Grant) error {
 	return nil
 }
 
-func (tx transaction) revocable(m api.Mutation, issuerOnly bool) (api.Grant, error) {
-	if !tx.bound(m.Bound) {
+// loadRevocableGrant performs side-effect-free validation and returns the target grant record
+// if the caller is authorized to revoke (or replace when issuerOnly is true) it.
+// Both ACTIVE and SUSPENDED grants may transition to terminal REVOKED; already-REVOKED grants
+// return ALREADY_REVOKED. ExpectedDigest is optional and verified when non-empty.
+func (tx transaction) loadRevocableGrant(m api.Mutation, issuerOnly bool) (api.Grant, error) {
+	if !tx.bound(m.Bound) || !api.IsDigest(m.ID) || m.ExpectedRevision == 0 {
 		return api.Grant{}, api.Reject(api.ErrCodeInvalidStructure)
 	}
-	g, err := get[api.Grant](tx.stub, api.Key("grant", m.ID))
+	g, err := get[api.Grant](tx.stub, api.Key(api.KeyKindGrant, m.ID))
 	if err != nil {
 		return g, err
 	}
 	if tx.caller == tx.boot.Root.Management {
 		return g, api.Reject(api.ErrCodeUnauthorized)
 	}
-	caller, err := get[binding](tx.stub, api.Key("binding", tx.caller.String()))
+	caller, err := get[binding](tx.stub, api.Key(api.KeyKindBinding, tx.caller.String()))
 	if err != nil {
-		return g, api.Reject(api.ErrCodeUnauthorized)
+		if api.HasCode(err, api.ErrCodeMissingDependency) {
+			return g, api.Reject(api.ErrCodeUnauthorized)
+		}
+		return g, err
 	}
-	i, err := get[api.Identity](tx.stub, api.Key("identity", caller.Subject))
+	i, err := get[api.Identity](tx.stub, api.Key(api.KeyKindIdentity, caller.Subject))
 	if err != nil {
-		return g, api.Reject(api.ErrCodeUnauthorized)
+		if api.HasCode(err, api.ErrCodeMissingDependency) {
+			return g, api.Reject(api.ErrCodeUnauthorized)
+		}
+		return g, err
 	}
 	if i.Management != tx.caller || i.Domain != caller.Domain || i.Kind != caller.Role {
 		return g, api.Reject(api.ErrCodeUnauthorized)
 	}
 	allowed := i.ID == g.Issuer
 	if !issuerOnly && !allowed {
-		root, err := get[api.Grant](tx.stub, api.Key("grant", g.Root))
+		root, err := get[api.Grant](tx.stub, api.Key(api.KeyKindGrant, g.Root))
 		if err != nil {
 			return g, err
 		}
@@ -210,38 +231,41 @@ func (tx transaction) revocable(m api.Mutation, issuerOnly bool) (api.Grant, err
 	if !allowed {
 		return g, api.Reject(api.ErrCodeUnauthorized)
 	}
-	if g.Revision != m.ExpectedRevision || g.Digest != m.ExpectedDigest {
+	if g.Status == api.Revoked {
+		return g, api.Reject(api.ErrCodeAlreadyRevoked)
+	}
+	if g.Status != api.Active && g.Status != api.Suspended {
+		return g, api.Reject(api.ErrCodeGrantStateConflict)
+	}
+	if g.Revision != m.ExpectedRevision || (m.ExpectedDigest != "" && g.Digest != m.ExpectedDigest) {
 		return g, api.Reject(api.ErrCodeStateChanged)
 	}
-	if g.Status != api.Active {
-		return g, api.Reject(api.ErrCodeInvalidState)
-	}
-	g.Status = api.Revoked
-	g.Revision++
 	return g, nil
 }
 
 func (tx transaction) revokeGrant(m api.Mutation) error {
-	g, err := tx.revocable(m, false)
+	g, err := tx.loadRevocableGrant(m, false)
 	if err != nil {
 		return err
 	}
-	return tx.put(api.Key("grant", g.ID), g)
+	g.Status = api.Revoked
+	g.Revision++
+	return tx.put(api.Key(api.KeyKindGrant, g.ID), g)
 }
 
 func (tx transaction) grantByIssuer(m api.Mutation) (api.Grant, api.Identity, error) {
 	if !tx.bound(m.Bound) || !api.IsDigest(m.ID) || m.ExpectedRevision == 0 {
 		return api.Grant{}, api.Identity{}, api.Reject(api.ErrCodeInvalidStructure)
 	}
-	g, err := get[api.Grant](tx.stub, api.Key("grant", m.ID))
+	g, err := get[api.Grant](tx.stub, api.Key(api.KeyKindGrant, m.ID))
 	if err != nil {
 		return g, api.Identity{}, err
 	}
-	iss, err := get[api.Identity](tx.stub, api.Key("identity", g.Issuer))
+	iss, err := get[api.Identity](tx.stub, api.Key(api.KeyKindIdentity, g.Issuer))
 	if err != nil {
 		return g, api.Identity{}, err
 	}
-	if err := tx.match(iss.Management, binding{Domain: iss.Domain, Subject: iss.ID, Role: iss.Kind}); err != nil {
+	if err := tx.requireBinding(iss.Management, binding{Domain: iss.Domain, Subject: iss.ID, Role: iss.Kind}, api.ErrCodeUnauthorized); err != nil {
 		return g, iss, err
 	}
 	if g.Revision != m.ExpectedRevision || (m.ExpectedDigest != "" && g.Digest != m.ExpectedDigest) {
@@ -263,7 +287,7 @@ func (tx transaction) suspendGrant(m api.Mutation) error {
 	}
 	g.Status = api.Suspended
 	g.Revision++
-	return tx.put(api.Key("grant", g.ID), g)
+	return tx.put(api.Key(api.KeyKindGrant, g.ID), g)
 }
 
 func (tx transaction) resumeGrant(m api.Mutation) error {
@@ -285,11 +309,11 @@ func (tx transaction) resumeGrant(m api.Mutation) error {
 	}
 	g.Status = api.Active
 	g.Revision++
-	return tx.put(api.Key("grant", g.ID), g)
+	return tx.put(api.Key(api.KeyKindGrant, g.ID), g)
 }
 
 func (tx transaction) replaceGrant(r api.Replacement) error {
-	old, err := tx.revocable(r.Old, true)
+	old, err := tx.loadRevocableGrant(r.Old, true)
 	if err != nil {
 		return err
 	}
@@ -301,9 +325,11 @@ func (tx transaction) replaceGrant(r api.Replacement) error {
 	if err := tx.checkGrant(next); err != nil {
 		return err
 	}
-	if err := tx.put(api.Key("grant", old.ID), old); err != nil {
+	old.Status = api.Revoked
+	old.Revision++
+	if err := tx.put(api.Key(api.KeyKindGrant, old.ID), old); err != nil {
 		return err
 	}
 	next.Version = api.Version{Status: api.Active, Revision: 1}
-	return tx.put(api.Key("grant", next.ID), next)
+	return tx.put(api.Key(api.KeyKindGrant, next.ID), next)
 }

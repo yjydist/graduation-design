@@ -44,7 +44,7 @@ func (p GrantDeliveryPackage) Digest() ([]byte, string, error) {
 // ordered by credential issuer DID using domain certification JWS documents mapped by domainID.
 func BuildAccessTrustPaths(certJWSByDomain map[string]string, snap *protocol.SnapshotView, issuerDIDs ...string) ([]protocol.TrustPathEntry, error) {
 	if snap == nil {
-		return nil, protocol.NewError(preg.ErrCodeStateUnavailable, "snapshot view required to build trustPaths")
+		return nil, preg.NewError(preg.ErrCodeStateUnavailable, "snapshot view required to build trustPaths")
 	}
 	seen := make(map[string]struct{}, len(issuerDIDs))
 	unique := make([]string, 0, len(issuerDIDs))
@@ -64,11 +64,11 @@ func BuildAccessTrustPaths(certJWSByDomain map[string]string, snap *protocol.Sna
 	for _, iss := range unique {
 		idRec, ok := snap.Identities[iss]
 		if !ok {
-			return nil, protocol.NewError(preg.ErrCodeIssuerScopeInvalid, fmt.Sprintf("issuer identity %q not found in snapshot", iss))
+			return nil, preg.NewError(preg.ErrCodeIssuerScopeInvalid, fmt.Sprintf("issuer identity %q not found in snapshot", iss))
 		}
 		certJWS := certJWSByDomain[idRec.Domain]
 		if certJWS == "" {
-			return nil, protocol.NewError(preg.ErrCodeMaterialNotSynced, fmt.Sprintf("missing domain certification JWS for domain %q", idRec.Domain))
+			return nil, preg.NewError(preg.ErrCodeMaterialNotSynced, fmt.Sprintf("missing domain certification JWS for domain %q", idRec.Domain))
 		}
 		out = append(out, protocol.TrustPathEntry{
 			Issuer:              iss,
@@ -120,14 +120,14 @@ func (ds *DeliveryService) ReceivedGrant(ctx context.Context, recipient, grantID
 func (ds *DeliveryService) storedGrant(ctx context.Context, table, recipient, grantID string) (GrantDeliveryPackage, string, error) {
 	var pkg GrantDeliveryPackage
 	if ds == nil || ds.db == nil || ds.deploymentID == "" {
-		return pkg, "", protocol.NewError(preg.ErrCodeStateUnavailable, "bound delivery store required")
+		return pkg, "", preg.NewError(preg.ErrCodeStateUnavailable, "bound delivery store required")
 	}
 	var raw []byte
 	var digest string
 	err := ds.db.QueryRow(ctx, `SELECT package_json, package_digest FROM `+table+
 		` WHERE deployment_id=$1 AND recipient=$2 AND grant_id=$3`, ds.deploymentID, recipient, grantID).Scan(&raw, &digest)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return pkg, "", protocol.NewError(preg.ErrCodeMaterialNotSynced, "grant material has not been delivered")
+		return pkg, "", preg.NewError(preg.ErrCodeMaterialNotSynced, "grant material has not been delivered")
 	}
 	if err != nil {
 		return pkg, "", err
@@ -140,7 +140,7 @@ func (ds *DeliveryService) storedGrant(ctx context.Context, table, recipient, gr
 		return GrantDeliveryPackage{}, "", err
 	}
 	if actual != digest || pkg.DeploymentID != ds.deploymentID || pkg.Recipient != recipient || pkg.GrantID != grantID {
-		return GrantDeliveryPackage{}, "", protocol.NewError(preg.ErrCodeDeliveryConflict, "stored grant package binding differs")
+		return GrantDeliveryPackage{}, "", preg.NewError(preg.ErrCodeDeliveryConflict, "stored grant package binding differs")
 	}
 	return pkg, digest, nil
 }
@@ -160,16 +160,16 @@ func (ds *DeliveryService) PublishDomainCertification(
 	now int64,
 ) error {
 	if ds == nil || ds.db == nil {
-		return protocol.NewError(preg.ErrCodeStateUnavailable, "delivery store not configured")
+		return preg.NewError(preg.ErrCodeStateUnavailable, "delivery store not configured")
 	}
 	if snap == nil {
-		return protocol.NewError(preg.ErrCodeStateUnavailable, "snapshot view required")
+		return preg.NewError(preg.ErrCodeStateUnavailable, "snapshot view required")
 	}
 	if !origValid {
-		return protocol.NewError(preg.ErrCodeMaterialInvalid, "original certification transaction is not VALID")
+		return preg.NewError(preg.ErrCodeMaterialInvalid, "original certification transaction is not VALID")
 	}
 	if recipient == "" || certJWS == "" {
-		return protocol.NewError(preg.ErrCodeInvalidSchema, "recipient and certJws are required")
+		return preg.NewError(preg.ErrCodeInvalidSchema, "recipient and certJws are required")
 	}
 	cert, err := verifyDomainCertAgainstSnap(snap, domainID, certJWS, rootPub, now)
 	if err != nil {
@@ -200,19 +200,19 @@ func (ds *DeliveryService) SyncCertificationReceipt(
 	now int64,
 ) (string, error) {
 	if ds == nil || ds.db == nil {
-		return "", protocol.NewError(preg.ErrCodeStateUnavailable, "delivery store not configured")
+		return "", preg.NewError(preg.ErrCodeStateUnavailable, "delivery store not configured")
 	}
 	if snap == nil {
-		return "", protocol.NewError(preg.ErrCodeStateUnavailable, "snapshot view required")
+		return "", preg.NewError(preg.ErrCodeStateUnavailable, "snapshot view required")
 	}
 	dom, ok := snap.Domains[domainID]
 	if !ok || dom.DeploymentID != snap.DeploymentID || dom.Status != preg.Active || dom.Certification == "" {
-		return "", protocol.NewError(preg.ErrCodeDomainCertificationInvalid, fmt.Sprintf("domain %q inactive or missing certification", domainID))
+		return "", preg.NewError(preg.ErrCodeDomainCertificationInvalid, fmt.Sprintf("domain %q inactive or missing certification", domainID))
 	}
 	certAnchor, ok := snap.Certifications[dom.Certification]
 	if !ok || certAnchor.DeploymentID != snap.DeploymentID || certAnchor.Status != preg.Active ||
 		now < certAnchor.NBF || now >= certAnchor.EXP {
-		return "", protocol.NewError(preg.ErrCodeDomainCertificationInvalid, fmt.Sprintf("certification %q inactive or expired", dom.Certification))
+		return "", preg.NewError(preg.ErrCodeDomainCertificationInvalid, fmt.Sprintf("certification %q inactive or expired", dom.Certification))
 	}
 
 	rows, err := ds.db.Query(ctx, `SELECT cert_jws, cert_digest FROM certification_outbox
@@ -223,14 +223,14 @@ func (ds *DeliveryService) SyncCertificationReceipt(
 	}
 	outbox, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[certOutboxRow])
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", protocol.NewError(preg.ErrCodeMaterialNotSynced,
+		return "", preg.NewError(preg.ErrCodeMaterialNotSynced,
 			fmt.Sprintf("certification %s for domain %s not synced in outbox for %s", certAnchor.ID, domainID, recipient))
 	}
 	if err != nil {
 		return "", err
 	}
 	if outbox.CertDigest != certAnchor.Digest {
-		return "", protocol.NewError(preg.ErrCodeDomainCertificationInvalid, "outbox certification digest mismatches ledger anchor")
+		return "", preg.NewError(preg.ErrCodeDomainCertificationInvalid, "outbox certification digest mismatches ledger anchor")
 	}
 	if _, err := verifyDomainCertAgainstSnap(snap, domainID, outbox.CertJWS, rootPub, now); err != nil {
 		return "", err
@@ -252,7 +252,7 @@ func (ds *DeliveryService) SyncCertificationReceipt(
 // Its signature directly satisfies gateway.CertificationChecker.
 func (ds *DeliveryService) HasSyncedCertification(ctx context.Context, domainID string) (bool, error) {
 	if ds == nil || ds.db == nil {
-		return false, protocol.NewError(preg.ErrCodeStateUnavailable, "delivery store not configured")
+		return false, preg.NewError(preg.ErrCodeStateUnavailable, "delivery store not configured")
 	}
 	if domainID == "" {
 		return false, nil
@@ -291,7 +291,7 @@ func (ds *DeliveryService) HasSyncedCertification(ctx context.Context, domainID 
 // certification_receipts (or certification_outbox) matching the exact anchor digest.
 func (ds *DeliveryService) SyncedCertificationJWS(ctx context.Context, deploymentID, domainID, certID, certDigest string) (string, error) {
 	if ds == nil || ds.db == nil {
-		return "", protocol.NewError(preg.ErrCodeStateUnavailable, "delivery store not configured")
+		return "", preg.NewError(preg.ErrCodeStateUnavailable, "delivery store not configured")
 	}
 	queryTable := func(table string) (string, error) {
 		rows, err := ds.db.Query(ctx, `SELECT cert_jws FROM `+table+`
@@ -311,7 +311,7 @@ func (ds *DeliveryService) SyncedCertificationJWS(ctx context.Context, deploymen
 		jws, err = queryTable("certification_outbox")
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", protocol.NewError(preg.ErrCodeMaterialNotSynced, fmt.Sprintf("domain %s certification %s JWS not synced", domainID, certID))
+		return "", preg.NewError(preg.ErrCodeMaterialNotSynced, fmt.Sprintf("domain %s certification %s JWS not synced", domainID, certID))
 	}
 	if err != nil {
 		return "", err
@@ -335,10 +335,10 @@ func (ds *DeliveryService) PublishGrantOutbox(
 	now int64,
 ) (string, error) {
 	if ds == nil || ds.db == nil {
-		return "", protocol.NewError(preg.ErrCodeStateUnavailable, "delivery store not configured")
+		return "", preg.NewError(preg.ErrCodeStateUnavailable, "delivery store not configured")
 	}
 	if !origValid {
-		return "", protocol.NewError(preg.ErrCodeMaterialInvalid, "original grant transaction is not VALID")
+		return "", preg.NewError(preg.ErrCodeMaterialInvalid, "original grant transaction is not VALID")
 	}
 	if err := ds.verifyGrantDeliveryPackage(ctx, snap, pkg, rootPub, grantorCredIssuerPub, grantorPub, now); err != nil {
 		return "", err
@@ -364,7 +364,7 @@ func (ds *DeliveryService) PublishGrantOutbox(
 			if existing.PackageDigest == pkgDigest {
 				return nil
 			}
-			return protocol.NewError(preg.ErrCodeDeliveryConflict,
+			return preg.NewError(preg.ErrCodeDeliveryConflict,
 				fmt.Sprintf("grant_outbox conflict for (%s, %s, %s): existing %s != %s", pkg.DeploymentID, pkg.Recipient, pkg.GrantID, existing.PackageDigest, pkgDigest))
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
@@ -399,7 +399,7 @@ func (ds *DeliveryService) DeliverGrantReceipt(
 	now int64,
 ) (*GrantDeliveryPackage, string, error) {
 	if ds == nil || ds.db == nil {
-		return nil, "", protocol.NewError(preg.ErrCodeStateUnavailable, "delivery store not configured")
+		return nil, "", preg.NewError(preg.ErrCodeStateUnavailable, "delivery store not configured")
 	}
 	var pkg GrantDeliveryPackage
 	if overridePkg != nil {
@@ -413,7 +413,7 @@ func (ds *DeliveryService) DeliverGrantReceipt(
 		}
 		outbox, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[grantPackageRow])
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, "", protocol.NewError(preg.ErrCodeMaterialNotSynced,
+			return nil, "", preg.NewError(preg.ErrCodeMaterialNotSynced,
 				fmt.Sprintf("grant %s package not synced in grant_outbox for %s", grantID, recipient))
 		}
 		if err != nil {
@@ -424,7 +424,7 @@ func (ds *DeliveryService) DeliverGrantReceipt(
 		}
 	}
 	if pkg.DeploymentID != deploymentID || pkg.Recipient != recipient || pkg.GrantID != grantID {
-		return nil, "", protocol.NewError(preg.ErrCodeBindingMismatch, "delivery package key mismatches target receipt key")
+		return nil, "", preg.NewError(preg.ErrCodeBindingMismatch, "delivery package key mismatches target receipt key")
 	}
 	if err := ds.verifyGrantDeliveryPackage(ctx, snap, pkg, rootPub, grantorCredIssuerPub, grantorPub, now); err != nil {
 		return nil, "", err
@@ -450,7 +450,7 @@ func (ds *DeliveryService) DeliverGrantReceipt(
 			if existing.PackageDigest == pkgDigest {
 				return nil
 			}
-			return protocol.NewError(preg.ErrCodeDeliveryConflict,
+			return preg.NewError(preg.ErrCodeDeliveryConflict,
 				fmt.Sprintf("wallet_receipts conflict for (%s, %s, %s): existing %s != %s", deploymentID, recipient, grantID, existing.PackageDigest, pkgDigest))
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
@@ -479,52 +479,52 @@ func (ds *DeliveryService) verifyGrantDeliveryPackage(
 	now int64,
 ) error {
 	if snap == nil || pkg.DeploymentID != snap.DeploymentID {
-		return protocol.NewError(preg.ErrCodeBindingMismatch, "snapshot deployment mismatch")
+		return preg.NewError(preg.ErrCodeBindingMismatch, "snapshot deployment mismatch")
 	}
 	grant, ok := snap.Grants[pkg.GrantID]
 	if !ok || grant.DeploymentID != snap.DeploymentID || grant.Status != preg.Active ||
 		now < grant.NBF || now >= grant.EXP {
-		return protocol.NewError(preg.ErrCodeMaterialInvalid, fmt.Sprintf("grant %q missing, inactive, or expired", pkg.GrantID))
+		return preg.NewError(preg.ErrCodeMaterialInvalid, fmt.Sprintf("grant %q missing, inactive, or expired", pkg.GrantID))
 	}
 	if (grant.Mode != preg.RP && grant.Mode != preg.BM) || grant.Grantee != pkg.Recipient {
-		return protocol.NewError(preg.ErrCodeMaterialInvalid, "grant is not an active RP/BM grant for recipient")
+		return preg.NewError(preg.ErrCodeMaterialInvalid, "grant is not an active RP/BM grant for recipient")
 	}
 	task, ok := snap.Tasks[grant.Task]
 	if !ok || task.DeploymentID != snap.DeploymentID || task.Status != preg.Active ||
 		now < task.NBF || now >= task.EXP {
-		return protocol.NewError(preg.ErrCodeTaskInactive, fmt.Sprintf("task %q missing, inactive, or expired", grant.Task))
+		return preg.NewError(preg.ErrCodeTaskInactive, fmt.Sprintf("task %q missing, inactive, or expired", grant.Task))
 	}
 	taskDig, err := pkg.TaskSpec.Digest()
 	if err != nil || taskDig != task.Digest {
-		return protocol.NewError(preg.ErrCodeBindingMismatch, "taskSpec digest mismatches ledger task anchor")
+		return preg.NewError(preg.ErrCodeBindingMismatch, "taskSpec digest mismatches ledger task anchor")
 	}
 
 	// Verify grantor identity, mode-specific root/parent constraints, and grantor domain certification sync.
 	grantorID, ok := snap.Identities[grant.Issuer]
 	if !ok || grantorID.Status != preg.Active || grantorID.KeyVersion != grant.IssuerKeyVersion {
-		return protocol.NewError(preg.ErrCodeMaterialInvalid, "grantor identity missing or inactive")
+		return preg.NewError(preg.ErrCodeMaterialInvalid, "grantor identity missing or inactive")
 	}
 	if pkg.DomainCertificationJWS == "" {
-		return protocol.NewError(preg.ErrCodeMaterialNotSynced, fmt.Sprintf("missing %s domain certification JWS in package", grantorID.Domain))
+		return preg.NewError(preg.ErrCodeMaterialNotSynced, fmt.Sprintf("missing %s domain certification JWS in package", grantorID.Domain))
 	}
 	if grant.Parent == "" {
 		switch grant.Mode {
 		case preg.RP:
 			if grantorID.Domain != "C" || grantorID.Kind != "SERVICE" {
-				return protocol.NewError(preg.ErrCodeRootAuthorityInvalid, "RP root grantor must be a SERVICE in domain C")
+				return preg.NewError(preg.ErrCodeRootAuthorityInvalid, "RP root grantor must be a SERVICE in domain C")
 			}
 		case preg.BM:
 			dom, ok := snap.Domains[task.Domain]
 			if !ok || dom.Status != preg.Active || dom.PurchasingAuthority != grant.Issuer ||
 				grantorID.Domain != task.Domain || grantorID.Kind != "SERVICE" {
-				return protocol.NewError(preg.ErrCodePurchasingAuthorityInvalid, "BM root grantor is not active purchasingAuthority for task domain")
+				return preg.NewError(preg.ErrCodePurchasingAuthorityInvalid, "BM root grantor is not active purchasingAuthority for task domain")
 			}
 		}
 	} else {
 		parentGrant, ok := snap.Grants[grant.Parent]
 		if !ok || parentGrant.DeploymentID != snap.DeploymentID || parentGrant.Status != preg.Active ||
 			now < parentGrant.NBF || now >= parentGrant.EXP || parentGrant.Grantee != grant.Issuer {
-			return protocol.NewError(preg.ErrCodeAncestorInactive, fmt.Sprintf("parent grant %q missing, inactive, or grantee mismatch", grant.Parent))
+			return preg.NewError(preg.ErrCodeAncestorInactive, fmt.Sprintf("parent grant %q missing, inactive, or grantee mismatch", grant.Parent))
 		}
 		for i, ancRaw := range pkg.AncestorGrants {
 			prelim, err := protocol.ParseCompactJWS(ancRaw, protocol.TypeGrantJWS)
@@ -537,7 +537,7 @@ func (ds *DeliveryService) verifyGrantDeliveryPackage(
 			}
 			ancOnChain, ok := snap.Grants[ancClaims.ID]
 			if !ok || ancOnChain.Status != preg.Active || now < ancOnChain.NBF || now >= ancOnChain.EXP {
-				return protocol.NewError(preg.ErrCodeAncestorInactive, fmt.Sprintf("ancestor grant[%d] %q missing or inactive", i, ancClaims.ID))
+				return preg.NewError(preg.ErrCodeAncestorInactive, fmt.Sprintf("ancestor grant[%d] %q missing or inactive", i, ancClaims.ID))
 			}
 		}
 	}
@@ -557,7 +557,7 @@ func (ds *DeliveryService) verifyGrantDeliveryPackage(
 	}
 	if pg.Digest != grant.Digest || pg.Claims.ID != grant.ID || pg.Claims.TaskID != grant.Task ||
 		pg.Claims.Issuer != grant.Issuer || pg.Claims.Grantee != grant.Grantee {
-		return protocol.NewError(preg.ErrCodeBindingMismatch, "grant JWS claims or digest mismatch ledger anchor")
+		return preg.NewError(preg.ErrCodeBindingMismatch, "grant JWS claims or digest mismatch ledger anchor")
 	}
 
 	// Verify grantor's minimal SD-JWT presentation.
@@ -568,21 +568,21 @@ func (ds *DeliveryService) verifyGrantDeliveryPackage(
 	credAnchor, ok := snap.Credentials[vc.Claims.ID]
 	if !ok || credAnchor.Status != preg.Active || credAnchor.Digest != vc.AnchorDigest ||
 		now < credAnchor.NBF || now >= credAnchor.EXP || credAnchor.Subject != grant.Issuer {
-		return protocol.NewError(preg.ErrCodeCredentialStatusInvalid, "grantor credential anchor invalid or inactive")
+		return preg.NewError(preg.ErrCodeCredentialStatusInvalid, "grantor credential anchor invalid or inactive")
 	}
 	if vc.Claims.ID != grant.IssuerCredential {
 		if vc.Role != "supplier-service" && vc.Role != "RESOURCE_AUTHORITY" && vc.Role != "PURCHASING_AUTHORITY" {
-			return protocol.NewError(preg.ErrCodeIssuerScopeInvalid, "grantor presentation credential mismatches grant.issuerCredentialId")
+			return preg.NewError(preg.ErrCodeIssuerScopeInvalid, "grantor presentation credential mismatches grant.issuerCredentialId")
 		}
 	} else if vc.Role != "supplier-service" && vc.Role != "purchasing-authority" &&
 		vc.Role != "procurement-authority" && vc.Role != "procurement-owner" &&
 		vc.Role != "procurement-agent" && vc.Role != "broker-agent" &&
 		vc.Role != "RESOURCE_AUTHORITY" && vc.Role != "PURCHASING_AUTHORITY" && vc.Role != grantorID.Kind {
-		return protocol.NewError(preg.ErrCodeIssuerScopeInvalid, fmt.Sprintf("unexpected grantor credential role %q", vc.Role))
+		return preg.NewError(preg.ErrCodeIssuerScopeInvalid, fmt.Sprintf("unexpected grantor credential role %q", vc.Role))
 	}
 	parts := strings.Split(pkg.ServicePresentation, "~")
 	if len(parts) < 2 || parts[1] == "" || !slices.Contains(vc.Claims.CredentialSubject.SD, protocol.DisclosureDigest(parts[1])) {
-		return protocol.NewError(preg.ErrCodeInvalidDisclosure, "invalid grantor disclosure")
+		return preg.NewError(preg.ErrCodeInvalidDisclosure, "invalid grantor disclosure")
 	}
 	return nil
 }
@@ -590,12 +590,12 @@ func (ds *DeliveryService) verifyGrantDeliveryPackage(
 func verifyDomainCertAgainstSnap(snap *protocol.SnapshotView, domainID, certJWS string, rootPub *ecdsa.PublicKey, now int64) (preg.Certification, error) {
 	dom, ok := snap.Domains[domainID]
 	if !ok || dom.DeploymentID != snap.DeploymentID || dom.Status != preg.Active || dom.Certification == "" {
-		return preg.Certification{}, protocol.NewError(preg.ErrCodeDomainCertificationInvalid, fmt.Sprintf("domain %q missing or inactive", domainID))
+		return preg.Certification{}, preg.NewError(preg.ErrCodeDomainCertificationInvalid, fmt.Sprintf("domain %q missing or inactive", domainID))
 	}
 	certAnchor, ok := snap.Certifications[dom.Certification]
 	if !ok || certAnchor.DeploymentID != snap.DeploymentID || certAnchor.Status != preg.Active ||
 		now < certAnchor.NBF || now >= certAnchor.EXP {
-		return preg.Certification{}, protocol.NewError(preg.ErrCodeDomainCertificationInvalid, fmt.Sprintf("certification %q missing, inactive, or expired", dom.Certification))
+		return preg.Certification{}, preg.NewError(preg.ErrCodeDomainCertificationInvalid, fmt.Sprintf("certification %q missing, inactive, or expired", dom.Certification))
 	}
 	parsedCert, dig, err := protocol.ParseAndVerifyDomainAuthorityCredential(certJWS, rootPub, snap.Root.KeyID)
 	if err != nil {
@@ -619,7 +619,7 @@ func verifyDomainCertAgainstSnap(snap *protocol.SnapshotView, domainID, certJWS 
 	for _, sc := range certAnchor.Scopes {
 		issID, ok := snap.Identities[sc.ID]
 		if !ok || issID.Status != preg.Active || issID.Kind != "ISSUER" || issID.Domain != domainID || issID.KeyVersion != sc.AppKeyVersion {
-			return preg.Certification{}, protocol.NewError(preg.ErrCodeIssuerScopeInvalid, fmt.Sprintf("certified issuer %q missing or inactive on ledger", sc.ID))
+			return preg.Certification{}, preg.NewError(preg.ErrCodeIssuerScopeInvalid, fmt.Sprintf("certified issuer %q missing or inactive on ledger", sc.ID))
 		}
 	}
 	return certAnchor, nil

@@ -427,14 +427,14 @@ func TestCertificationOutboxReceiptAndHasSyncedCertification(t *testing.T) {
 	assert.False(t, synced)
 
 	_, err = ds.SyncCertificationReceipt(ctx, f.snap, f.recipient, "C", &f.rootKey.PublicKey, f.now)
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeMaterialNotSynced))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeMaterialNotSynced))
 
 	// Invalid original tx or mismatched domain cert rejected.
 	err = ds.PublishDomainCertification(ctx, f.snap, f.recipient, "C", f.certCJWS, &f.rootKey.PublicKey, "tx-bad", 3, false, f.now)
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeMaterialInvalid))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeMaterialInvalid))
 
 	err = ds.PublishDomainCertification(ctx, f.snap, f.recipient, "C", f.certAJWS, &f.rootKey.PublicKey, "tx-mismatch", 3, true, f.now)
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeDomainCertificationInvalid))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeDomainCertificationInvalid))
 
 	// Publish & sync C certification.
 	require.NoError(t, ds.PublishDomainCertification(ctx, f.snap, f.recipient, "C", f.certCJWS, &f.rootKey.PublicKey, "tx-cert-C", 3, true, f.now))
@@ -463,7 +463,7 @@ func TestCertificationOutboxReceiptAndHasSyncedCertification(t *testing.T) {
 	assert.Equal(t, f.certCJWS, jws)
 
 	_, err = ds.SyncedCertificationJWS(ctx, f.depID, "C", certC.ID, preg.Digest([]byte("wrong-digest")))
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeMaterialNotSynced))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeMaterialNotSynced))
 }
 
 func TestGrantOutboxAndWalletReceiptDedupConflictAndSyncGuard(t *testing.T) {
@@ -474,10 +474,10 @@ func TestGrantOutboxAndWalletReceiptDedupConflictAndSyncGuard(t *testing.T) {
 
 	// Guard 1: missing synced C domain certification -> MATERIAL_NOT_SYNCED, zero wallet_receipts written.
 	_, err := ds.PublishGrantOutbox(ctx, f.snap, f.rpPkg, &f.rootKey.PublicKey, &f.icKey.PublicKey, &f.cKey.PublicKey, "tx-g0", 6, true, f.now)
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeMaterialNotSynced))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeMaterialNotSynced))
 
 	_, _, err = ds.DeliverGrantReceipt(ctx, f.snap, f.depID, f.recipient, f.rpPkg.GrantID, &f.rpPkg, &f.rootKey.PublicKey, &f.icKey.PublicKey, &f.cKey.PublicKey, f.now)
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeMaterialNotSynced))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeMaterialNotSynced))
 
 	var receiptCnt int
 	require.NoError(t, pool.QueryRow(ctx, `SELECT count(*) FROM wallet_receipts WHERE deployment_id=$1`, f.depID).Scan(&receiptCnt))
@@ -485,11 +485,11 @@ func TestGrantOutboxAndWalletReceiptDedupConflictAndSyncGuard(t *testing.T) {
 
 	// Guard 2: non-VALID original grant tx -> MATERIAL_INVALID.
 	_, err = ds.PublishGrantOutbox(ctx, f.snap, f.rpPkg, &f.rootKey.PublicKey, &f.icKey.PublicKey, &f.cKey.PublicKey, "tx-g0", 6, false, f.now)
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeMaterialInvalid))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeMaterialInvalid))
 
 	// Guard 3: DeliverGrantReceipt before grant_outbox exists -> MATERIAL_NOT_SYNCED.
 	_, _, err = ds.DeliverGrantReceipt(ctx, f.snap, f.depID, f.recipient, f.rpPkg.GrantID, nil, &f.rootKey.PublicKey, &f.icKey.PublicKey, &f.cKey.PublicKey, f.now)
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeMaterialNotSynced))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeMaterialNotSynced))
 
 	// Publish & sync domain A and C certifications.
 	require.NoError(t, ds.PublishDomainCertification(ctx, f.snap, f.recipient, "A", f.certAJWS, &f.rootKey.PublicKey, "tx-cert-A", 2, true, f.now))
@@ -577,8 +577,8 @@ func TestGrantOutboxAndWalletReceiptDedupConflictAndSyncGuard(t *testing.T) {
 	conflictPkg := f.rpPkg
 	conflictPkg.ServicePresentation = altSD.PresentationPrefix
 	_, err = ds.PublishGrantOutbox(ctx, f.snap, conflictPkg, &f.rootKey.PublicKey, &f.icKey.PublicKey, &f.cKey.PublicKey, "tx-g0-conflict", 8, true, f.now)
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeDeliveryConflict))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeDeliveryConflict))
 
 	_, _, err = ds.DeliverGrantReceipt(ctx, f.snap, f.depID, f.recipient, f.rpPkg.GrantID, &conflictPkg, &f.rootKey.PublicKey, &f.icKey.PublicKey, &f.cKey.PublicKey, f.now)
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeDeliveryConflict))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeDeliveryConflict))
 }

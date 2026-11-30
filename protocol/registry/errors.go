@@ -3,6 +3,7 @@ package registry
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -153,10 +154,13 @@ var knownErrorCodes = map[string]struct{}{
 }
 
 // Error represents a deterministic grad-auth-v1 failure carrying a canonical machine-readable code.
+// AliasCodes carries optional secondary canonical codes matched by HasCode without duplicating
+// message text in Error().
 type Error struct {
-	Code    string
-	Message string
-	Cause   error
+	Code       string
+	Message    string
+	AliasCodes []string
+	Cause      error
 }
 
 // Error returns the canonical error string. When Message and Cause are both empty, it emits Code directly.
@@ -181,6 +185,23 @@ func (e *Error) Unwrap() error {
 // NewError creates a structured error with the given canonical code and message.
 func NewError(code, msg string) *Error {
 	return &Error{Code: code, Message: msg}
+}
+
+// NewErrorWithAliases creates a single-layer structured error with a primary canonical code,
+// a single human-readable message, and optional secondary alias codes matched by HasCode.
+func NewErrorWithAliases(code, msg string, aliases ...string) *Error {
+	var cleaned []string
+	for _, alias := range aliases {
+		if alias == "" || alias == code || slices.Contains(cleaned, alias) {
+			continue
+		}
+		cleaned = append(cleaned, alias)
+	}
+	return &Error{
+		Code:       code,
+		Message:    msg,
+		AliasCodes: cleaned,
+	}
 }
 
 // WrapError creates a structured error wrapping an underlying cause.
@@ -233,7 +254,7 @@ func hasCodeInChain(err error, code string) bool {
 	if err == nil {
 		return false
 	}
-	if pe, ok := err.(*Error); ok && pe.Code == code {
+	if pe, ok := err.(*Error); ok && (pe.Code == code || slices.Contains(pe.AliasCodes, code)) {
 		return true
 	}
 	if plainCode(err) == code {

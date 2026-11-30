@@ -121,17 +121,17 @@ func (d Draft) Validate(delegate string, now time.Time) error {
 	spec := d.TaskSpec()
 	switch {
 	case d.Mode != preg.RP && d.Mode != preg.BM:
-		return protocol.NewError(preg.ErrCodeInvalidSchema, "mode must be RP or BM")
+		return preg.NewError(preg.ErrCodeInvalidSchema, "mode must be RP or BM")
 	case d.DelegateDID != delegate:
-		return protocol.NewError(preg.ErrCodeInvalidSchema, "delegate must be the configured A1")
+		return preg.NewError(preg.ErrCodeInvalidSchema, "delegate must be the configured A1")
 	case d.MaxAmountMinor < 1 || d.MaxAmountMinor > protocol.MaxSafeInt:
-		return protocol.NewError(preg.ErrCodeInvalidSchema, "amount outside supported range")
+		return preg.NewError(preg.ErrCodeInvalidSchema, "amount outside supported range")
 	case d.ExpiresAt <= now.Add(preg.ClockError).Unix() || d.ExpiresAt > now.Add(24*time.Hour).Unix():
-		return protocol.NewError(preg.ErrCodeInvalidSchema, "expiration must be within the next 24 hours")
+		return preg.NewError(preg.ErrCodeInvalidSchema, "expiration must be within the next 24 hours")
 	case d.ProductID != "urn:grad:product:P1" && d.ProductID != "urn:grad:product:P2":
-		return protocol.NewError(preg.ErrCodeInvalidSchema, "unknown product")
+		return preg.NewError(preg.ErrCodeInvalidSchema, "unknown product")
 	case utf8.RuneCountInString(d.Description) > MaxDraftDescriptionLength:
-		return protocol.NewError(preg.ErrCodeInvalidSchema, "description is too long")
+		return preg.NewError(preg.ErrCodeInvalidSchema, "description is too long")
 	default:
 		return spec.Validate()
 	}

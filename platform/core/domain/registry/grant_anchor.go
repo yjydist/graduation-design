@@ -11,7 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
-	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
 	"grad/protocol"
 	preg "grad/protocol/registry"
 )
@@ -29,13 +29,13 @@ type IssuerDeliveryMaterial struct {
 // GrantAnchorConfig configures GrantAnchorService for anchoring delegated and replacement
 // grants on Fabric and synchronizing controlled outbox/receipt deliveries.
 type GrantAnchorConfig struct {
-	Instance        *ledger.Instance
+	Instance        *fabric.Instance
 	DB              *pgxpool.Pool
-	Deployment      *ledger.Deployment
+	Deployment      *fabric.Deployment
 	DeploymentID    string
 	RootPublicKey   *ecdsa.PublicKey
-	WriteOperation  func(ctx context.Context, key, role, method string, raw []byte) (*ledger.Operation, error)
-	AwaitEndorsers  func(ctx context.Context, commit ledger.Outcome) error
+	WriteOperation  func(ctx context.Context, key, role, method string, raw []byte) (*fabric.Operation, error)
+	AwaitEndorsers  func(ctx context.Context, commit fabric.Outcome) error
 	Delivery        *DeliveryService
 	TaskSpec        protocol.TaskSpec
 	SnapshotBuilder func(time.Time) *protocol.SnapshotView
@@ -69,16 +69,16 @@ type ReplaceGrantAnchorRequest struct {
 type AnchorGrantResult struct {
 	Anchored  bool
 	Grant     preg.Grant
-	Operation *ledger.Operation
+	Operation *fabric.Operation
 }
 
 // GrantAnchorService coordinates chain grant construction, original-txID submission via
-// ledger.Journal, endorser commit awaiting, and controlled grant outbox/receipt delivery.
+// fabric.Journal, endorser commit awaiting, and controlled grant outbox/receipt delivery.
 type GrantAnchorService struct {
 	deploymentID    string
 	rootPub         *ecdsa.PublicKey
-	writeOp         func(ctx context.Context, key, role, method string, raw []byte) (*ledger.Operation, error)
-	awaitEndorsers  func(ctx context.Context, commit ledger.Outcome) error
+	writeOp         func(ctx context.Context, key, role, method string, raw []byte) (*fabric.Operation, error)
+	awaitEndorsers  func(ctx context.Context, commit fabric.Outcome) error
 	deliver         *DeliveryService
 	taskSpec        protocol.TaskSpec
 	snapshotBuilder func(time.Time) *protocol.SnapshotView
@@ -109,7 +109,7 @@ func NewGrantAnchorService(cfg GrantAnchorConfig) (*GrantAnchorService, error) {
 
 	writeOp := cfg.WriteOperation
 	if writeOp == nil && cfg.Instance != nil && cfg.DB != nil {
-		journal := ledger.NewJournal(cfg.Instance, cfg.DB, depID)
+		journal := fabric.NewJournal(cfg.Instance, cfg.DB, depID)
 		writeOp = journal.Write
 	}
 	if writeOp == nil {
@@ -184,7 +184,7 @@ func (s *GrantAnchorService) AnchorGrant(ctx context.Context, req AnchorGrantReq
 		return nil, errors.New("registry: GrantAnchorService is nil")
 	}
 	if strings.TrimSpace(req.Claims.ID) == "" || strings.TrimSpace(req.IssuerActor) == "" {
-		return nil, protocol.NewError(preg.ErrCodeInvalidSchema, "grant id and issuerActor are required")
+		return nil, preg.NewError(preg.ErrCodeInvalidSchema, "grant id and issuerActor are required")
 	}
 	chainGrant := BuildChainGrant(s.deploymentID, req.Claims, req.GrantDigest, req.ParentID)
 	raw, err := json.Marshal(chainGrant)
@@ -196,7 +196,7 @@ func (s *GrantAnchorService) AnchorGrant(ctx context.Context, req AnchorGrantReq
 	if err != nil {
 		return nil, err
 	}
-	if err := ledger.ExpectOperation(op, "VALID"); err != nil {
+	if err := fabric.ExpectOperation(op, "VALID"); err != nil {
 		return nil, err
 	}
 	if s.awaitEndorsers != nil {
@@ -221,7 +221,7 @@ func (s *GrantAnchorService) ReplaceGrant(ctx context.Context, req ReplaceGrantA
 		return nil, errors.New("registry: GrantAnchorService is nil")
 	}
 	if strings.TrimSpace(req.OldGrantID) == "" || strings.TrimSpace(req.NewClaims.ID) == "" || strings.TrimSpace(req.IssuerActor) == "" {
-		return nil, protocol.NewError(preg.ErrCodeInvalidSchema, "oldGrantId, replacement grant id, and issuerActor are required")
+		return nil, preg.NewError(preg.ErrCodeInvalidSchema, "oldGrantId, replacement grant id, and issuerActor are required")
 	}
 	rev := req.OldGrantRevision
 	if rev == 0 {
@@ -242,12 +242,12 @@ func (s *GrantAnchorService) ReplaceGrant(ctx context.Context, req ReplaceGrantA
 	if err != nil {
 		return nil, err
 	}
-	opKey := "mcp-replace/" + preg.Digest([]byte(req.OldGrantID+"/"+req.NewClaims.ID))[:24]
+	opKey := "mcp-replace/" + preg.Digest([]byte(req.OldGrantID + "/" + req.NewClaims.ID))[:24]
 	op, err := s.writeOp(ctx, opKey, req.IssuerActor, "ReplaceGrant", raw)
 	if err != nil {
 		return nil, err
 	}
-	if err := ledger.ExpectOperation(op, "VALID"); err != nil {
+	if err := fabric.ExpectOperation(op, "VALID"); err != nil {
 		return nil, err
 	}
 	if s.awaitEndorsers != nil {
@@ -270,7 +270,7 @@ func (s *GrantAnchorService) deliverAnchoredGrant(
 	issuerActor string,
 	chainGrant preg.Grant,
 	rawJWS string,
-	op *ledger.Operation,
+	op *fabric.Operation,
 ) error {
 	if s.deliver == nil || s.resolveIssuer == nil || s.snapshotBuilder == nil {
 		return nil
@@ -290,7 +290,7 @@ func (s *GrantAnchorService) deliverAnchoredGrant(
 	nowSec := s.now().UTC().Unix()
 	snap := s.snapshotBuilder(time.Unix(nowSec, 0).UTC())
 	if snap == nil {
-		return protocol.NewError(preg.ErrCodeStateUnavailable, "snapshot view required for grant delivery")
+		return preg.NewError(preg.ErrCodeStateUnavailable, "snapshot view required for grant delivery")
 	}
 	if snap.Grants == nil {
 		snap.Grants = make(map[string]preg.Grant)

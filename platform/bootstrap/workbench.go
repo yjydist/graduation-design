@@ -27,6 +27,8 @@ import (
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/domain/wallet"
 	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
+	"grad/platform/core/ledger/provision"
 	apigw "grad/platform/service/api/gateway"
 	"grad/platform/service/api/interdomain"
 	apiwb "grad/platform/service/api/workbench"
@@ -54,7 +56,7 @@ func (w *Workbench) Close() {
 // and L4 agent adapters from a local workbench config.json file.
 func StartWorkbench(parent context.Context, configPath string) (*Workbench, error) {
 	var cfg workbenchConfig
-	if err := ledger.ReadJSON(configPath, &cfg); err != nil {
+	if err := provision.ReadJSON(configPath, &cfg); err != nil {
 		return nil, fmt.Errorf("read workbench configuration: %w", err)
 	}
 	localRoles := workbenchLocalRoles(cfg.DomainID)
@@ -65,7 +67,7 @@ func StartWorkbench(parent context.Context, configPath string) (*Workbench, erro
 		return nil, fmt.Errorf("A, B and C peer bindings are required")
 	}
 	dir := filepath.Dir(configPath)
-	inst, err := ledger.OpenInstance(filepath.Join(dir, cfg.FabricDir))
+	inst, err := OpenInstance(filepath.Join(dir, cfg.FabricDir))
 	if err != nil {
 		return nil, err
 	}
@@ -154,7 +156,7 @@ func StartWorkbench(parent context.Context, configPath string) (*Workbench, erro
 	}
 
 	root := dep.Bootstrap.Root
-	rootDocRaw, err := os.ReadFile(inst.RegistryPath(ledger.DIDRelPath(root.DID)))
+	rootDocRaw, err := os.ReadFile(inst.RegistryPath(provision.DIDRelPath(root.DID)))
 	if err != nil {
 		return nil, err
 	}
@@ -326,7 +328,7 @@ func StartWorkbench(parent context.Context, configPath string) (*Workbench, erro
 	}
 	out.Browser = browserServer.Handler()
 
-	docs, err := inst.LoadAllDIDDocs()
+	docs, err := provision.LoadAllDIDDocs(inst)
 	if err != nil {
 		return nil, err
 	}
@@ -421,7 +423,7 @@ func openWorkbenchDB(ctx context.Context, dir string, cfg workbenchConfig) (*pgx
 	return pool, nil
 }
 
-func loadRawCertifications(inst *ledger.Instance) (map[string]string, error) {
+func loadRawCertifications(inst *fabric.Instance) (map[string]string, error) {
 	certs := make(map[string]string, 3)
 	for _, dom := range []string{"A", "B", "C"} {
 		raw, err := os.ReadFile(inst.RegistryPath("certifications", dom+".jws"))
@@ -433,14 +435,14 @@ func loadRawCertifications(inst *ledger.Instance) (map[string]string, error) {
 	return certs, nil
 }
 
-func accountSeeds(dir string, inst *ledger.Instance, cfg workbenchConfig) ([]procurement.AccountSeed, error) {
+func accountSeeds(dir string, inst *fabric.Instance, cfg workbenchConfig) ([]procurement.AccountSeed, error) {
 	var out []procurement.AccountSeed
 	for _, acct := range cfg.Accounts {
 		if !slices.Contains(workbenchLocalRoles(cfg.DomainID), acct.FabricRole) ||
 			acct.PasswordFile == "" || filepath.Base(acct.PasswordFile) != acct.PasswordFile {
 			return nil, fmt.Errorf("invalid local workbench account configuration")
 		}
-		_, mgmt, _, err := inst.Role(acct.FabricRole)
+		mgmt, _, err := inst.Role(acct.FabricRole)
 		if err != nil {
 			return nil, err
 		}
@@ -462,7 +464,7 @@ func accountSeeds(dir string, inst *ledger.Instance, cfg workbenchConfig) ([]pro
 	return out, nil
 }
 
-func readLocalActors(ctx context.Context, inst *ledger.Instance, cfg workbenchConfig) (map[string]procurement.GrantActor, error) {
+func readLocalActors(ctx context.Context, inst *fabric.Instance, cfg workbenchConfig) (map[string]procurement.GrantActor, error) {
 	peer, err := inst.ReadPeer()
 	if err != nil {
 		return nil, err
@@ -471,15 +473,15 @@ func readLocalActors(ctx context.Context, inst *ledger.Instance, cfg workbenchCo
 	out := make(map[string]procurement.GrantActor)
 	for _, role := range workbenchLocalActors(cfg.DomainID) {
 		ref := cfg.Actors[role]
-		identity, err := ledger.ReadLedgerRecord[registry.Identity](ctx, peer, "identity", ref.DID)
+		identity, err := fabric.ReadLedgerRecord[registry.Identity](ctx, peer, "identity", ref.DID)
 		if err != nil {
 			return nil, err
 		}
-		cred, err := ledger.ReadLedgerRecord[registry.Credential](ctx, peer, "credential", ref.CredentialID)
+		cred, err := fabric.ReadLedgerRecord[registry.Credential](ctx, peer, "credential", ref.CredentialID)
 		if err != nil {
 			return nil, err
 		}
-		_, management, _, err := inst.Role(role)
+		management, _, err := inst.Role(role)
 		if err != nil {
 			return nil, err
 		}
@@ -488,7 +490,7 @@ func readLocalActors(ctx context.Context, inst *ledger.Instance, cfg workbenchCo
 			!cred.Interval.Current(time.Now(), registry.ClockError) {
 			return nil, fmt.Errorf("workbench actor %s lacks active local binding", role)
 		}
-		private, err := ledger.LoadECPrivateKeyPEM(inst.PrivatePath("app", role+".key.pem"))
+		private, err := provision.LoadECPrivateKeyPEM(inst.PrivatePath("app", role+".key.pem"))
 		if err != nil {
 			return nil, err
 		}
@@ -537,10 +539,10 @@ func loadWorkbenchRunnerConfig(domainID string) (llm.RunnerConfig, error) {
 
 func startWorkbenchGateway(
 	ctx, setup context.Context,
-	inst *ledger.Instance,
-	dep *ledger.Deployment,
+	inst *fabric.Instance,
+	dep *fabric.Deployment,
 	db *pgxpool.Pool,
-	resolver *protocol.DIDWebResolver,
+	resolver protocol.DIDResolver,
 ) (*domgw.Service, *apigw.Server, func(), error) {
 	if err := domgw.EnsureSchema(setup, db, dep.DeploymentID, defaultSupplierID); err != nil {
 		return nil, nil, nil, err
@@ -587,7 +589,7 @@ func startWorkbenchGateway(
 }
 
 func newWorkbenchWallet(
-	dep *ledger.Deployment,
+	dep *fabric.Deployment,
 	cfg workbenchConfig,
 	db *pgxpool.Pool,
 	clientC *http.Client,
@@ -615,7 +617,7 @@ func newWorkbenchWallet(
 					return grants.ResolveRecipient(ctx, recipients[name])
 				}
 			}
-			return wallet.GrantRecipient{}, protocol.NewError(registry.ErrCodeBindingMismatch, "recipient outside workbench delegation path")
+			return wallet.GrantRecipient{}, registry.NewError(registry.ErrCodeBindingMismatch, "recipient outside workbench delegation path")
 		},
 	})
 	if err != nil {

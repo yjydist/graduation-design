@@ -15,6 +15,7 @@ import (
 	"grad/platform/internal/httpx"
 	"grad/platform/internal/mtls"
 	"grad/protocol"
+	"grad/protocol/registry"
 )
 
 // ErrorBody is the canonical structured error envelope returned by gateway HTTP endpoints.
@@ -293,11 +294,11 @@ func readJSONBody(r *http.Request, maxBytes int64) ([]byte, error) {
 	if err != nil {
 		switch {
 		case errors.Is(err, httpx.ErrUnsupportedMediaType):
-			return nil, protocol.WrapError(protocol.ErrCodeUnsupportedMediaType, "unsupported media type", err)
+			return nil, registry.WrapError(protocol.ErrCodeUnsupportedMediaType, "unsupported media type", err)
 		case errors.Is(err, httpx.ErrPayloadTooLarge):
-			return nil, protocol.WrapError(protocol.ErrCodePayloadTooLarge, fmt.Sprintf("request body exceeds %d bytes", maxBytes), err)
+			return nil, registry.WrapError(protocol.ErrCodePayloadTooLarge, fmt.Sprintf("request body exceeds %d bytes", maxBytes), err)
 		default:
-			return nil, protocol.WrapError(protocol.ErrCodeInvalidSchema, "failed reading request body", err)
+			return nil, registry.WrapError(protocol.ErrCodeInvalidSchema, "failed reading request body", err)
 		}
 	}
 	return body, nil
@@ -309,7 +310,7 @@ func writeError(w http.ResponseWriter, r *http.Request, status int, code string,
 
 func writeMappedError(w http.ResponseWriter, r *http.Request, err error) {
 	decisionID := domgw.DecisionIDOf(err)
-	code := protocol.CodeOf(err)
+	code := registry.CodeOf(err)
 	if code == "" {
 		code = protocol.ErrCodeInvalidSchema
 	}

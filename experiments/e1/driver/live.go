@@ -18,7 +18,7 @@ import (
 	domgw "grad/platform/core/domain/gateway"
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/domain/wallet"
-	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/provision"
 	svcmcp "grad/platform/service/mcp"
 	"grad/protocol"
 	"grad/protocol/registry"
@@ -157,7 +157,7 @@ func (e *e1Trial) writeHTTP() error {
 
 func (e *e1Trial) wallet(m *e1Mode) (*wallet.WalletContext, error) {
 	aID := e.f.Identities["A1"]
-	aPriv, err := ledger.LoadECPrivateKeyPEM(e.inst.PrivatePath("app", "A1.key.pem"))
+	aPriv, err := provision.LoadECPrivateKeyPEM(e.inst.PrivatePath("app", "A1.key.pem"))
 	if err != nil {
 		return nil, err
 	}
@@ -264,7 +264,7 @@ func (e *e1Trial) wallet(m *e1Mode) (*wallet.WalletContext, error) {
 	}
 	for _, role := range []string{"A1", "B1"} {
 		id := e.f.Identities[role]
-		key, err := ledger.LoadECPrivateKeyPEM(e.inst.PrivatePath("app", role+".key.pem"))
+		key, err := provision.LoadECPrivateKeyPEM(e.inst.PrivatePath("app", role+".key.pem"))
 		if err != nil {
 			return nil, err
 		}

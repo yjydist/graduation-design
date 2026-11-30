@@ -27,7 +27,7 @@ C 在同一份授权视图中核对主体密钥, 祖先授权和任务. Fabric �
 
 | Go 模块 | 目录 | 职责与边界 |
 | --- | --- | --- |
-| `grad/protocol` | `protocol/` | 规范化编解码 (`encoding/json/jsontext`), P-256/ES256 (`crypto/ecdsa`, `go-jose/v4`), DID/VC/SD-JWT/委托/证据包与固定高度校验; 子包 `grad/protocol/registry` 保持零第三方依赖 |
+| `grad/protocol` | `protocol/` | 纯协议核 (零 HTTP/TLS 传输依赖): 规范化编解码 (`encoding/json/jsontext`), 跨边界线协议 DTO (`wire.go`), P-256/ES256 (`crypto/ecdsa`, `go-jose/v4`), 抽象 `DIDResolver` 与深拷贝 `ArchivedDIDResolver`, VC/SD-JWT/委托/证据包与固定高度校验; 子包 `grad/protocol/registry` 保持零第三方依赖并统一提供严格 JSON 解码器, 实体/角色常量与单层 `AliasCodes` 错误语义 |
 | `grad/chaincode` | `chaincode/` | Fabric Go 链码 `authregistry`, 仅依赖 `grad/protocol/registry` 与 `fabric-chaincode-go/v2` |
 | `grad/platform` | `platform/` | 按五层架构组织: L2 数据访问与迁移 (`core/dao`, `core/dao/central`), 账本状态源 (`core/ledger`) 与无 HTTP 耦合领域逻辑 (`core/domain/{policy,registry,gateway,wallet,procurement,evidence}`), L3 入站服务 (`service/api/{gateway,registry,workbench,interdomain}`, `service/mcp`), L4 智能体 (`agent/{llm,orchestrator}`), 顶层装配 (`bootstrap`) 与 L5 进程入口 (`cmd/ledgerctl`, `cmd/workbench`), 并由 `arch_test.go` 强制校验分层边界 |
 | `grad/experiments` | `experiments/` | 论文实验底座 (`harness`), 统一 `exp` CLI (`cmd/exp`), 基线与各编号实验驱动, 仅依赖 `grad/protocol` 与 `grad/platform` 公开 API |
@@ -274,7 +274,7 @@ taskSpec 固定为下列七字段, 全部必填, 两个集合按升序签入. �
 | 公钥指纹 | 按 RFC 7638 对 crv/kty/x/y 四字段的规范 JSON UTF-8 求 SHA-256, 用无填充 base64url 表示, 不对整个 DID 文档求指纹 |
 | appKeyId 与版本 | appKeyId 为以 subjectId 加片段组成的绝对 DID URL, 对应 verificationMethod.id, controller 等于 subjectId. 每次换钥/恢复使用新 appKeyId, appKeyVersion 从 1 递增, 旧 keyId 不复用; 方法必须具有所需 authentication/assertionMethod 用途 |
 
-DID 主机提供 application/did+json. T 预置副本与在线解析文档采用同一摘要规则, 每个副本按摘要保存. 验证只取登记 keyId 对应的 JsonWebKey/publicKeyJwk, 不跟随任意外部密钥引用. 验签始终使用收到的原始 JWS 字节; DID 文档使用 JCS 不改变域认证, 凭证和委托以原始 compact 字节锚定的规则. [JCS](https://www.rfc-editor.org/rfc/rfc8785.html), [JWK 指纹](https://www.rfc-editor.org/rfc/rfc7638.html).
+DID 主机提供 application/did+json, 其受控 HTTPS/mTLS 传输适配与本地 TestCA 位于 `platform/internal/didweb`, 协议核仅依赖纯抽象 `DIDResolver` 接口与并发安全深拷贝的 `ArchivedDIDResolver`. T 预置副本与在线解析文档采用同一摘要规则, 每个副本按摘要保存. 验证只取登记 keyId 对应的 JsonWebKey/publicKeyJwk, 拒绝悬空或重复的 `authentication`/`assertionMethod` 引用, 不跟随任意外部密钥引用. 验签始终使用收到的原始 JWS 字节; DID 文档使用 JCS 不改变域认证, 凭证和委托以原始 compact 字节锚定的规则. [JCS](https://www.rfc-editor.org/rfc/rfc8785.html), [JWK 指纹](https://www.rfc-editor.org/rfc/rfc7638.html).
 
 两种凭证的 @context 精确取下列数组, 次序固定. 第二项是项目的内联扩展上下文, @vocab 为自定义类型和属性提供固定命名空间, 包括部署预配置的合成属性; 该命名空间是标识符, 不作为请求时下载入口. 封装字段与业务声明的区分仍由本协议 schema 决定, 不由 @vocab 推导签发权限. type 中的业务类型与 credentialTypes 逐字比较, 不接受语义别名替换.
 

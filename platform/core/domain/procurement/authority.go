@@ -7,15 +7,15 @@ import (
 	"time"
 
 	domreg "grad/platform/core/domain/registry"
-	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
 	"grad/protocol"
 	preg "grad/protocol/registry"
 )
 
 // FabricAuthority resolves browser principals and PA eligibility from the deployment's pinned peer.
 type FabricAuthority struct {
-	Deployment         *ledger.Deployment
-	Instance           *ledger.Instance
+	Deployment         *fabric.Deployment
+	Instance           *fabric.Instance
 	EligibleServiceIDs []string
 }
 
@@ -30,7 +30,7 @@ func (a FabricAuthority) VerifyPrincipal(ctx context.Context, principal Principa
 		return err
 	}
 	defer peer.Close()
-	domain, err := ledger.ReadLedgerRecord[preg.Domain](ctx, peer, "domain", principal.DomainID)
+	domain, err := fabric.ReadLedgerRecord[preg.Domain](ctx, peer, "domain", principal.DomainID)
 	if err != nil {
 		return authorityReadError(err)
 	}
@@ -38,7 +38,7 @@ func (a FabricAuthority) VerifyPrincipal(ctx context.Context, principal Principa
 		domain.Status != preg.Active || domain.Certification == "" {
 		return principalForbidden()
 	}
-	cert, err := ledger.ReadLedgerRecord[preg.Certification](ctx, peer, "certification", domain.Certification)
+	cert, err := fabric.ReadLedgerRecord[preg.Certification](ctx, peer, "certification", domain.Certification)
 	if err != nil {
 		return authorityReadError(err)
 	}
@@ -47,7 +47,7 @@ func (a FabricAuthority) VerifyPrincipal(ctx context.Context, principal Principa
 		!cert.Interval.Current(time.Now(), preg.PeerTimeWindow+preg.ClockError) {
 		return principalForbidden()
 	}
-	domainIdentity, err := ledger.ReadLedgerRecord[preg.Identity](ctx, peer, "identity", domain.DID)
+	domainIdentity, err := fabric.ReadLedgerRecord[preg.Identity](ctx, peer, "identity", domain.DID)
 	if err != nil {
 		return authorityReadError(err)
 	}
@@ -60,7 +60,7 @@ func (a FabricAuthority) VerifyPrincipal(ctx context.Context, principal Principa
 		}
 		return principalForbidden()
 	}
-	id, err := ledger.ReadLedgerRecord[preg.Identity](ctx, peer, "identity", principal.SubjectID)
+	id, err := fabric.ReadLedgerRecord[preg.Identity](ctx, peer, "identity", principal.SubjectID)
 	if err != nil {
 		return authorityReadError(err)
 	}
@@ -80,7 +80,7 @@ func identityMatches(id preg.Identity, deploymentID, domainID, subjectID string,
 }
 
 func authorityReadError(err error) error {
-	if ledger.IsMissingRecord(err) {
+	if fabric.IsMissingRecord(err) {
 		return principalForbidden()
 	}
 	return err
@@ -97,7 +97,7 @@ func (a FabricAuthority) ReadPurchasingAuthority(ctx context.Context, principal 
 		return view, err
 	}
 	defer peer.Close()
-	domain, err := ledger.ReadLedgerRecord[preg.Domain](ctx, peer, "domain", principal.DomainID)
+	domain, err := fabric.ReadLedgerRecord[preg.Domain](ctx, peer, "domain", principal.DomainID)
 	if err != nil {
 		return view, authorityReadError(err)
 	}
@@ -140,9 +140,9 @@ func (a FabricAuthority) CheckPurchasingAuthority(ctx context.Context, principal
 	return a.checkPurchasingAuthority(ctx, peer, principal, subject)
 }
 
-func (a FabricAuthority) checkPurchasingAuthority(ctx context.Context, peer *ledger.PeerClient, principal Principal, subject string) error {
-	id, err := ledger.ReadLedgerRecord[preg.Identity](ctx, peer, "identity", subject)
-	if err != nil && !ledger.IsMissingRecord(err) {
+func (a FabricAuthority) checkPurchasingAuthority(ctx context.Context, peer *fabric.PeerClient, principal Principal, subject string) error {
+	id, err := fabric.ReadLedgerRecord[preg.Identity](ctx, peer, "identity", subject)
+	if err != nil && !fabric.IsMissingRecord(err) {
 		return err
 	}
 	if !identityMatches(id, a.Deployment.DeploymentID, principal.DomainID, subject, id.Management) || id.Kind != "SERVICE" ||
@@ -204,10 +204,10 @@ func (s *AuthorityService) SetPurchasingAuthority(
 	}
 	if expectedRevision == 0 || expectedRevision > uint64(protocol.MaxSafeInt) ||
 		(authority != nil && (!strings.HasPrefix(*authority, "did:web:") || len(*authority) <= len("did:web:"))) {
-		return nil, protocol.NewError(preg.ErrCodeInvalidSchema, "positive expectedRevision and service DID or null required")
+		return nil, preg.NewError(preg.ErrCodeInvalidSchema, "positive expectedRevision and service DID or null required")
 	}
 	if idempotencyKey == "" {
-		return nil, protocol.NewError(preg.ErrCodeInvalidSchema, "idempotency key required")
+		return nil, preg.NewError(preg.ErrCodeInvalidSchema, "idempotency key required")
 	}
 	update := preg.PurchasingAuthorityUpdate{
 		Bound:            preg.Bound{DeploymentID: s.deploymentID},
@@ -243,7 +243,7 @@ func (s *AuthorityService) GetOperation(ctx context.Context, principal Principal
 	view, err := s.registry.Operation(ctx, principal.Management, opID)
 	if err != nil {
 		if preg.HasCode(err, preg.ErrCodeIdentityManagementForbidden) || preg.HasCode(err, preg.ErrCodeOperationUnknown) {
-			return nil, protocol.NewError(preg.ErrCodeOperationUnknown, "unknown operation")
+			return nil, preg.NewError(preg.ErrCodeOperationUnknown, "unknown operation")
 		}
 		return nil, err
 	}

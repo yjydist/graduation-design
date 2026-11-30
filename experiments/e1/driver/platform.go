@@ -16,6 +16,7 @@ import (
 
 	platformrt "grad/platform/bootstrap"
 	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
@@ -28,7 +29,7 @@ type deployment struct {
 }
 
 type seedReport struct {
-	Operations []*ledger.Operation `json:"operations"`
+	Operations []*fabric.Operation `json:"operations"`
 }
 
 func (e *e1Trial) command(ctx context.Context, output any, command string, extra ...string) error {
@@ -58,7 +59,7 @@ func (e *e1Trial) prepareRegistry() error {
 	}
 	e.f = *fx
 
-	pending := map[string]*ledger.Operation{}
+	pending := map[string]*fabric.Operation{}
 	for _, pair := range []struct{ domain, role string }{{"A", "U"}, {"B", "B1"}, {"C", "C"}} {
 		// Use the same operation key and bytes as seed so its normal retry resumes from this step.
 		if _, err := e.invoke("seed/domain-"+pair.domain, "T", "BootstrapDomain", e.f.Domains[pair.domain], "VALID"); err != nil {
@@ -82,7 +83,7 @@ func (e *e1Trial) prepareRegistry() error {
 	return runErr
 }
 
-func (e *e1Trial) invoke(label, role, method string, input any, expected string) (*ledger.Operation, error) {
+func (e *e1Trial) invoke(label, role, method string, input any, expected string) (*fabric.Operation, error) {
 	file, err := os.CreateTemp(e.instanceDir, "e1-input-*.json")
 	if err != nil {
 		return nil, err
@@ -102,7 +103,7 @@ func (e *e1Trial) invoke(label, role, method string, input any, expected string)
 		return nil, runErr
 	}
 	e.event("operation", raw)
-	var op ledger.Operation
+	var op fabric.Operation
 	if err := json.Unmarshal(raw, &op); err != nil {
 		return nil, errors.Join(runErr, err)
 	}
@@ -118,11 +119,11 @@ func (e *e1Trial) invoke(label, role, method string, input any, expected string)
 	return &op, fmt.Errorf("%s expected %s; observed %s at %s (%s)", label, expected, op.Status, op.Stage, op.Observation)
 }
 
-func (e *e1Trial) op(label, role, method string, input any, expected string) (*ledger.Operation, error) {
+func (e *e1Trial) op(label, role, method string, input any, expected string) (*fabric.Operation, error) {
 	return e.invoke(e.id+"/"+label, role, method, input, expected)
 }
 
-func (e *e1Trial) seedOperation(label string) *ledger.Operation {
+func (e *e1Trial) seedOperation(label string) *fabric.Operation {
 	for _, op := range e.seed.Operations {
 		if op != nil && op.Key == "seed/"+label {
 			return op
@@ -132,7 +133,7 @@ func (e *e1Trial) seedOperation(label string) *ledger.Operation {
 }
 
 type checkResult struct {
-	ledger.Point
+	fabric.Point
 	DeploymentID string                     `json:"deploymentId"`
 	Probe        ledger.ProbeLease          `json:"probe"`
 	Records      map[string]json.RawMessage `json:"records"`
@@ -158,7 +159,7 @@ func (e *e1Trial) refresh(ctx context.Context, leaf string) (checkResult, error)
 	var check checkResult
 	if err := e.command(ctx, &check, "check", "--grant", leaf, "--timeout", "18s"); err != nil {
 		e.event("probe_failed", e.redact(err.Error()))
-		return check, protocol.WrapError(protocol.ErrCodeStateUnavailable, "ledgerctl check", err)
+		return check, registry.WrapError(protocol.ErrCodeStateUnavailable, "ledgerctl check", err)
 	}
 	received := time.Now()
 	p := check.Probe
@@ -166,7 +167,7 @@ func (e *e1Trial) refresh(ctx context.Context, leaf string) (checkResult, error)
 	if check.DeploymentID != e.d.DeploymentID || p.TxID == "" || p.ProbeBlock > check.Number ||
 		p.SentAt.Before(send) || p.SentAt.After(received) || duration != registry.ProbeLifetime ||
 		p.DeadlineMonoNs-p.SentMonoNs != duration.Nanoseconds() || !received.Before(p.Deadline) {
-		return check, protocol.NewError(protocol.ErrCodeStateStale, "expired or foreign ledgerctl probe")
+		return check, registry.NewError(protocol.ErrCodeStateStale, "expired or foreign ledgerctl probe")
 	}
 	// Re-anchor wall timestamps to the driver's local monotonic clock on the same host.
 	// The probe ID, relative monotonic budget and original expiry come from the subprocess.
@@ -177,7 +178,7 @@ func (e *e1Trial) refresh(ctx context.Context, leaf string) (checkResult, error)
 	return check, nil
 }
 
-func (e *e1Trial) currentView(ctx context.Context, leaf string) (*ledger.ConsistentProtocolView, error) {
+func (e *e1Trial) currentView(ctx context.Context, leaf string) (*fabric.ConsistentProtocolView, error) {
 	if _, err := e.refresh(ctx, leaf); err != nil {
 		return nil, err
 	}

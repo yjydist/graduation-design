@@ -14,7 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"grad/platform/core/dao"
-	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
 	"grad/protocol"
 	preg "grad/protocol/registry"
 )
@@ -25,7 +25,7 @@ type IssueChallengeRequest struct {
 	DomainID          string
 	SubjectID         string
 	AppKeyID          string
-	AppKeyVersion     int64
+	AppKeyVersion     uint64
 	AppPublicKey      string
 	DIDDocumentDigest string
 	AccountCommitment string
@@ -68,7 +68,7 @@ func (rc *RegistrationCoordinator) IssueRegistrationChallenge(
 	req IssueChallengeRequest,
 ) (*protocol.RegistrationChallenge, string, error) {
 	if rc == nil || rc.db == nil {
-		return nil, "", protocol.NewError(preg.ErrCodeStateUnavailable, "registration store not configured")
+		return nil, "", preg.NewError(preg.ErrCodeStateUnavailable, "registration store not configured")
 	}
 	depID, err := protocol.ComputeDeploymentID(dep)
 	if err != nil {
@@ -91,7 +91,7 @@ func (rc *RegistrationCoordinator) IssueRegistrationChallenge(
 		ttl = 60
 	}
 	keyVer := req.AppKeyVersion
-	if keyVer <= 0 {
+	if keyVer == 0 {
 		keyVer = 1
 	}
 	chal := &protocol.RegistrationChallenge{
@@ -145,17 +145,17 @@ func (rc *RegistrationCoordinator) AcceptRegistrationBundle(
 	authorizedCerts []*x509.Certificate,
 	didDocBytes []byte,
 	now int64,
-	submitFn func(context.Context, string) (*ledger.Operation, error),
+	submitFn func(context.Context, string) (*fabric.Operation, error),
 ) error {
 	if rc == nil || rc.db == nil {
-		return protocol.NewError(preg.ErrCodeStateUnavailable, "registration store not configured")
+		return preg.NewError(preg.ErrCodeStateUnavailable, "registration store not configured")
 	}
 	if bundle == nil {
-		return protocol.NewError(preg.ErrCodeInvalidSchema, "nil ManagementDualProofBundle")
+		return preg.NewError(preg.ErrCodeInvalidSchema, "nil ManagementDualProofBundle")
 	}
 	if bundle.ManagementSignatureDER == "" || bundle.ManagementCertificateDER == "" ||
 		bundle.AppJWSProtected == "" || bundle.AppJWSSignature == "" {
-		return protocol.NewError(preg.ErrCodeRegistrationProofInvalid, "missing management or DID proof")
+		return preg.NewError(preg.ErrCodeRegistrationProofInvalid, "missing management or DID proof")
 	}
 
 	const method = "RegisterIdentity"
@@ -177,10 +177,10 @@ func (rc *RegistrationCoordinator) AcceptRegistrationBundle(
 		) FROM operations o WHERE o.operation_id=$1`, operationID, bundle.Challenge.ChallengeID).Scan(&existingHash, &registered)
 		if err == nil {
 			if payloadHash != existingHash {
-				return protocol.NewError(preg.ErrCodeIdempotencyConflict, "registration key already used for another request")
+				return preg.NewError(preg.ErrCodeIdempotencyConflict, "registration key already used for another request")
 			}
 			if !registered {
-				return protocol.NewError(preg.ErrCodeStateUnavailable, "confirmed registration evidence unavailable")
+				return preg.NewError(preg.ErrCodeStateUnavailable, "confirmed registration evidence unavailable")
 			}
 			return nil
 		}
@@ -196,19 +196,19 @@ func (rc *RegistrationCoordinator) AcceptRegistrationBundle(
 		}
 		stored, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[registrationChallengeRow])
 		if errors.Is(err, pgx.ErrNoRows) {
-			return protocol.NewError(preg.ErrCodeChallengeUnknown, "unknown registration challenge")
+			return preg.NewError(preg.ErrCodeChallengeUnknown, "unknown registration challenge")
 		}
 		if err != nil {
 			return err
 		}
 		if stored.Consumed {
-			return protocol.NewError(preg.ErrCodeChallengeReplay, "registration challenge already consumed")
+			return preg.NewError(preg.ErrCodeChallengeReplay, "registration challenge already consumed")
 		}
 		if expectedMSPID != "" && expectedMSPID != stored.MSPID {
-			return protocol.NewError(preg.ErrCodeRegistrationProofInvalid, "caller MSP mismatch")
+			return preg.NewError(preg.ErrCodeRegistrationProofInvalid, "caller MSP mismatch")
 		}
 		if now < stored.IssuedAt || now >= stored.ExpiresAt {
-			return protocol.NewError(preg.ErrCodeChallengeExpired, "registration challenge expired")
+			return preg.NewError(preg.ErrCodeChallengeExpired, "registration challenge expired")
 		}
 
 		if bundle.DeploymentID != stored.DeploymentID ||
@@ -220,20 +220,20 @@ func (rc *RegistrationCoordinator) AcceptRegistrationBundle(
 			bundle.Challenge.AppKeyID != stored.AppKeyID ||
 			bundle.Challenge.ManagementIdentity.MSPID != stored.MSPID ||
 			bundle.Challenge.ManagementIdentity.CertificateSHA256 != stored.CertificateSHA256 {
-			return protocol.NewError(preg.ErrCodeChallengeMismatch, "registration bundle does not match issued challenge")
+			return preg.NewError(preg.ErrCodeChallengeMismatch, "registration bundle does not match issued challenge")
 		}
 
 		if err := bundle.Verify(); err != nil {
-			return protocol.WrapError(preg.ErrCodeRegistrationProofInvalid, "dual proof verification failed", err)
+			return preg.WrapError(preg.ErrCodeRegistrationProofInvalid, "dual proof verification failed", err)
 		}
 
 		certDER, err := protocol.DecodeStrictBase64URL(bundle.ManagementCertificateDER)
 		if err != nil {
-			return protocol.WrapError(preg.ErrCodeRegistrationProofInvalid, "decode management certificate", err)
+			return preg.WrapError(preg.ErrCodeRegistrationProofInvalid, "decode management certificate", err)
 		}
 		leafCert, err := x509.ParseCertificate(certDER)
 		if err != nil {
-			return protocol.WrapError(preg.ErrCodeRegistrationProofInvalid, "parse management certificate", err)
+			return preg.WrapError(preg.ErrCodeRegistrationProofInvalid, "parse management certificate", err)
 		}
 		if len(authorizedCerts) > 0 {
 			if err := verifyAuthorizedMgmtCert(leafCert, authorizedCerts); err != nil {
@@ -244,23 +244,23 @@ func (rc *RegistrationCoordinator) AcceptRegistrationBundle(
 		if len(didDocBytes) > 0 {
 			doc, dig, err := protocol.ParseDIDDocument(didDocBytes)
 			if err != nil {
-				return protocol.WrapError(preg.ErrCodeRegistrationProofInvalid, "parse DID document", err)
+				return preg.WrapError(preg.ErrCodeRegistrationProofInvalid, "parse DID document", err)
 			}
 			if dig != bundle.Challenge.DIDDocumentDigest {
-				return protocol.NewError(preg.ErrCodeDIDDocumentMismatch, "DID document digest mismatches challenge")
+				return preg.NewError(preg.ErrCodeDIDDocumentMismatch, "DID document digest mismatches challenge")
 			}
 			pub, err := doc.ResolveKey(bundle.Challenge.AppKeyID, protocol.KeyPurposeAuthentication)
 			if err != nil {
-				return protocol.WrapError(preg.ErrCodeDIDDocumentMismatch, "DID key mismatch", err)
+				return preg.WrapError(preg.ErrCodeDIDDocumentMismatch, "DID key mismatch", err)
 			}
 			pubHex, err := protocol.FormatAppPublicKey(pub)
 			if err != nil || pubHex != bundle.Challenge.AppPublicKey {
-				return protocol.NewError(preg.ErrCodeDIDDocumentMismatch, "DID public key mismatches challenge appPublicKey")
+				return preg.NewError(preg.ErrCodeDIDDocumentMismatch, "DID public key mismatches challenge appPublicKey")
 			}
 		}
 
 		if submitFn == nil {
-			return protocol.NewError(preg.ErrCodeStateUnavailable, "registration submission unavailable")
+			return preg.NewError(preg.ErrCodeStateUnavailable, "registration submission unavailable")
 		}
 		res, err := submitFn(ctx, operationID)
 		if err != nil {
@@ -268,7 +268,7 @@ func (rc *RegistrationCoordinator) AcceptRegistrationBundle(
 		}
 		if res == nil || res.Key != operationID || res.Status != "CONFIRMED" ||
 			!hasValidCommit(res.TxID, res.Commit) {
-			return protocol.NewError(preg.ErrCodeStateUnavailable, "confirmed registration transaction evidence required")
+			return preg.NewError(preg.ErrCodeStateUnavailable, "confirmed registration transaction evidence required")
 		}
 
 		if _, err := tx.Exec(ctx, `UPDATE registration_challenges
@@ -313,7 +313,7 @@ func (rc *RegistrationCoordinator) IssueRecoveryChallenge(
 	req IssueRecoveryChallengeRequest,
 ) (*protocol.RecoveryChallenge, string, error) {
 	if rc == nil || rc.db == nil {
-		return nil, "", protocol.NewError(preg.ErrCodeStateUnavailable, "recovery store not configured")
+		return nil, "", preg.NewError(preg.ErrCodeStateUnavailable, "recovery store not configured")
 	}
 	depID, err := protocol.ComputeDeploymentID(dep)
 	if err != nil {
@@ -324,7 +324,7 @@ func (rc *RegistrationCoordinator) IssueRecoveryChallenge(
 		ttl = 300
 	}
 	if ttl > 300 {
-		return nil, "", protocol.NewError(preg.ErrCodeRecoveryProofInvalid, "recovery challenge TTL cannot exceed 300 seconds")
+		return nil, "", preg.NewError(preg.ErrCodeRecoveryProofInvalid, "recovery challenge TTL cannot exceed 300 seconds")
 	}
 	nonce, err := protocol.GenerateNonce()
 	if err != nil {
@@ -403,12 +403,12 @@ func verifyAuthorizedMgmtCert(leaf *x509.Certificate, authorized []*x509.Certifi
 			}
 		}
 		if !matched {
-			return protocol.NewError(preg.ErrCodeSignatureInvalid, "management certificate does not match authorized account certificate in MSP")
+			return preg.NewError(preg.ErrCodeSignatureInvalid, "management certificate does not match authorized account certificate in MSP")
 		}
 	}
 	if hasCA {
 		if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots}); err != nil {
-			return protocol.WrapError(preg.ErrCodeSignatureInvalid, "management certificate not issued by MSP CA", err)
+			return preg.WrapError(preg.ErrCodeSignatureInvalid, "management certificate not issued by MSP CA", err)
 		}
 	}
 	return nil
@@ -436,17 +436,17 @@ func recoveryMutation(c protocol.RecoveryChallenge) preg.RecoverIdentityInput {
 func (s *Service) parseRecoveryRequest(raw json.RawMessage) (*protocol.RecoveryDualProofBundle, json.RawMessage, error) {
 	var bundle protocol.RecoveryDualProofBundle
 	if err := protocol.DecodeStrictJSON(raw, &bundle); err != nil {
-		return nil, nil, protocol.WrapError(preg.ErrCodeRecoveryProofInvalid, "complete recovery proof bundle required", err)
+		return nil, nil, preg.WrapError(preg.ErrCodeRecoveryProofInvalid, "complete recovery proof bundle required", err)
 	}
 	if err := bundle.Verify(); err != nil {
-		return nil, nil, protocol.WrapError(preg.ErrCodeRecoveryProofInvalid, "invalid recovery dual proof", err)
+		return nil, nil, preg.WrapError(preg.ErrCodeRecoveryProofInvalid, "invalid recovery dual proof", err)
 	}
 	if bundle.DeploymentID != s.deploymentID {
-		return nil, nil, protocol.NewError(preg.ErrCodeRecoveryProofInvalid, "recovery deployment mismatch")
+		return nil, nil, preg.NewError(preg.ErrCodeRecoveryProofInvalid, "recovery deployment mismatch")
 	}
 	input, err := protocol.MarshalJCS(recoveryMutation(bundle.Challenge))
 	if err != nil {
-		return nil, nil, protocol.WrapError(preg.ErrCodeRecoveryProofInvalid, "encode recovery mutation", err)
+		return nil, nil, preg.WrapError(preg.ErrCodeRecoveryProofInvalid, "encode recovery mutation", err)
 	}
 	return &bundle, input, nil
 }
@@ -472,13 +472,13 @@ func consumeRecoveryChallenge(ctx context.Context, tx dao.Tx, deploymentID, opID
 	}
 	row, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[recoveryChallengeRow])
 	if errors.Is(err, pgx.ErrNoRows) {
-		return protocol.NewError(preg.ErrCodeChallengeUnknown, "server-issued recovery challenge required")
+		return preg.NewError(preg.ErrCodeChallengeUnknown, "server-issued recovery challenge required")
 	}
 	if err != nil {
 		return err
 	}
 	if row.Consumed {
-		return protocol.NewError(preg.ErrCodeChallengeReplay, "recovery challenge already consumed")
+		return preg.NewError(preg.ErrCodeChallengeReplay, "recovery challenge already consumed")
 	}
 	issued, err := protocol.CanonicalizeJSON(row.ChallengeJSON)
 	if err != nil {
@@ -489,10 +489,10 @@ func consumeRecoveryChallenge(ctx context.Context, tx dao.Tx, deploymentID, opID
 		return err
 	}
 	if row.ChallengeSHA256 != bundle.ChallengeSha256 || !bytes.Equal(issued, provided) {
-		return protocol.NewError(preg.ErrCodeChallengeMismatch, "recovery challenge differs from server approval")
+		return preg.NewError(preg.ErrCodeChallengeMismatch, "recovery challenge differs from server approval")
 	}
 	if row.Now < row.IssuedAt || row.Now >= row.ExpiresAt {
-		return protocol.NewError(preg.ErrCodeChallengeExpired, "recovery challenge expired")
+		return preg.NewError(preg.ErrCodeChallengeExpired, "recovery challenge expired")
 	}
 	_, err = tx.Exec(ctx, `UPDATE recovery_challenges SET consumed=TRUE, consumed_by_operation_id=$3, consumed_at=$4
 		WHERE deployment_id=$1 AND challenge_id=$2`,
@@ -518,7 +518,7 @@ func (s *Service) verifyRecoveryAdmission(ctx context.Context, key, opID string,
 	}
 	row, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[recoveryAdmissionRow])
 	if errors.Is(err, pgx.ErrNoRows) {
-		return protocol.NewError(preg.ErrCodeRecoveryProofInvalid, "durable recovery approval unavailable")
+		return preg.NewError(preg.ErrCodeRecoveryProofInvalid, "durable recovery approval unavailable")
 	}
 	if err != nil {
 		return err
@@ -533,7 +533,7 @@ func (s *Service) verifyRecoveryAdmission(ctx context.Context, key, opID string,
 	}
 	actual, err := protocol.CanonicalizeJSON(input)
 	if err != nil || !bytes.Equal(want, actual) {
-		return protocol.NewError(preg.ErrCodeRecoveryProofInvalid, "pending recovery differs from approved challenge")
+		return preg.NewError(preg.ErrCodeRecoveryProofInvalid, "pending recovery differs from approved challenge")
 	}
 	return nil
 }

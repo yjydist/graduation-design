@@ -86,7 +86,7 @@ func (s *Server) handleGetOperation(w http.ResponseWriter, r *http.Request) {
 	}
 	view, err := s.ops.Operation(r.Context(), caller, opID)
 	if err != nil {
-		if protocol.HasCode(err, preg.ErrCodeIdentityManagementForbidden) {
+		if preg.HasCode(err, preg.ErrCodeIdentityManagementForbidden) {
 			httpx.WriteError(w, http.StatusForbidden, reqID, preg.ErrCodeIdentityManagementForbidden, nil, "operation query forbidden")
 			return
 		}
@@ -135,7 +135,7 @@ func (s *Server) handlePostManagement(w http.ResponseWriter, r *http.Request) {
 }
 
 func statusForError(err error) (int, string) {
-	code := protocol.CodeOf(err)
+	code := preg.CodeOf(err)
 	switch code {
 	case preg.ErrCodeInvalidSchema,
 		preg.ErrCodeInvalidStructure:

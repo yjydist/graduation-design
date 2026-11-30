@@ -7,6 +7,8 @@ import (
 )
 
 // Error is the canonical grad-auth-v1 structured error shared with registry.
+// Construct and inspect structured errors directly with registry.NewError,
+// registry.NewErrorWithAliases, registry.WrapError, registry.CodeOf, and registry.HasCode.
 type Error = registry.Error
 
 // Canonical error codes re-exported from grad/protocol/registry.
@@ -85,38 +87,25 @@ const (
 	ErrCodeAlreadyRevoked    = registry.ErrCodeAlreadyRevoked
 )
 
-// Canonical protocol identifiers, modes, resources, and actions re-exported from registry.
+// Canonical protocol identifiers, modes, entities, resources, and actions re-exported from registry.
 const (
 	SchemaVersion             = registry.Schema
 	DeploymentPurpose         = registry.DeploymentPurpose
 	ModeResourcePreauthorized = registry.RP
 	ModeBuyerMandate          = registry.BM
 
+	EntityDomain  = registry.EntityDomain
+	EntityIssuer  = registry.EntityIssuer
+	EntityUser    = registry.EntityUser
+	EntityAgent   = registry.EntityAgent
+	EntityService = registry.EntityService
+	RoleRegistrar = registry.RoleRegistrar
+
 	ResourceQuotes    = registry.ResourceQuotes
 	ResourceOrders    = registry.ResourceOrders
 	ActionQuoteRead   = registry.ActionQuoteRead
 	ActionOrderCreate = registry.ActionOrderCreate
 )
-
-// NewError creates a structured protocol error with the given canonical code and message.
-func NewError(code, msg string) *Error {
-	return registry.NewError(code, msg)
-}
-
-// WrapError creates a structured protocol error wrapping an underlying cause.
-func WrapError(code, msg string, cause error) *Error {
-	return registry.WrapError(code, msg, cause)
-}
-
-// HasCode reports whether err or any wrapped error in its chain carries code.
-func HasCode(err error, code string) bool {
-	return registry.HasCode(err, code)
-}
-
-// CodeOf extracts the canonical error code from err or any wrapped error in its chain.
-func CodeOf(err error) string {
-	return registry.CodeOf(err)
-}
 
 // IsCanonicalResource reports whether resource is one of the canonical grad-auth-v1 resource URIs.
 func IsCanonicalResource(resource string) bool {
@@ -129,15 +118,15 @@ func ValidateCanonicalResource(action, resource string) error {
 	switch action {
 	case ActionQuoteRead:
 		if resource != ResourceQuotes {
-			return NewError(ErrCodeInvalidSchema, fmt.Sprintf("action %q requires canonical resource %q, got %q", action, ResourceQuotes, resource))
+			return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("action %q requires canonical resource %q, got %q", action, ResourceQuotes, resource))
 		}
 		return nil
 	case ActionOrderCreate:
 		if resource != ResourceOrders {
-			return NewError(ErrCodeInvalidSchema, fmt.Sprintf("action %q requires canonical resource %q, got %q", action, ResourceOrders, resource))
+			return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("action %q requires canonical resource %q, got %q", action, ResourceOrders, resource))
 		}
 		return nil
 	default:
-		return NewError(ErrCodeInvalidSchema, fmt.Sprintf("unsupported canonical action %q", action))
+		return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("unsupported canonical action %q", action))
 	}
 }

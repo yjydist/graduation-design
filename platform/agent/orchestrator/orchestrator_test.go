@@ -16,6 +16,7 @@ import (
 	"grad/platform/agent/llm"
 	"grad/platform/agent/orchestrator"
 	"grad/protocol"
+	"grad/protocol/registry"
 )
 
 type mockMCPState struct {
@@ -425,7 +426,7 @@ func TestRunDraftDialogueAndSuggestDraft(t *testing.T) {
 					APIKey:   "sk-draft",
 					Model:    "m",
 				}, "Buy P1", "", "", "", "")
-				if !protocol.HasCode(err, protocol.ErrCodeInvalidSchema) {
+				if !registry.HasCode(err, protocol.ErrCodeInvalidSchema) {
 					t.Fatalf("case %s: expected ErrCodeInvalidSchema, got %v", tc.name, err)
 				}
 			})
@@ -527,7 +528,7 @@ func TestRunDelegateTask(t *testing.T) {
 		t.Fatalf("unexpected delegate result: %+v", res)
 	}
 
-	if _, _, err := orchestrator.BuildDelegatePrompt(orchestrator.DelegateTaskParams{}); !protocol.HasCode(err, protocol.ErrCodeInvalidSchema) {
+	if _, _, err := orchestrator.BuildDelegatePrompt(orchestrator.DelegateTaskParams{}); !registry.HasCode(err, protocol.ErrCodeInvalidSchema) {
 		t.Fatalf("expected ErrCodeInvalidSchema on empty DelegateTaskParams, got %v", err)
 	}
 }
@@ -659,7 +660,7 @@ func TestRunExecuteTask(t *testing.T) {
 		t.Fatalf("unexpected execute result: %+v", res)
 	}
 
-	if _, _, err := orchestrator.BuildExecutePrompt(orchestrator.ExecuteTaskParams{}); !protocol.HasCode(err, protocol.ErrCodeInvalidSchema) {
+	if _, _, err := orchestrator.BuildExecutePrompt(orchestrator.ExecuteTaskParams{}); !registry.HasCode(err, protocol.ErrCodeInvalidSchema) {
 		t.Fatalf("expected ErrCodeInvalidSchema on empty ExecuteTaskParams, got %v", err)
 	}
 

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
@@ -101,8 +101,8 @@ func (r *baselineRun) checkRegistryReadback(ctx context.Context, expected *proto
 	}
 	readback.C0 = &baselineCentralReadback{
 		baselineAnchorEvidence: anchors,
-		Revision:               centralSnap.Revision,
-		StateReadAt:            centralSnap.StateReadAt,
+		Revision:               centralSnap.Centralized.Revision,
+		StateReadAt:            centralSnap.Centralized.StateReadAt,
 	}
 
 	keys := slices.Sorted(maps.Keys(baselineRegistryRecords(expected)))
@@ -111,7 +111,7 @@ func (r *baselineRun) checkRegistryReadback(ctx context.Context, expected *proto
 		kind, id, _ := strings.Cut(key, "/")
 		ledgerKeys[n] = registry.Key(kind, id)
 	}
-	applied, err := ledger.ReadAppliedRegistry(ctx, r.db, r.d, ledgerKeys)
+	applied, err := fabric.ReadAppliedRegistry(ctx, r.db, r.d, ledgerKeys)
 	if err != nil {
 		return fmt.Errorf("read Fabric registry: %w", err)
 	}

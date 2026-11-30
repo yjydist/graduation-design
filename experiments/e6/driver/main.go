@@ -31,6 +31,8 @@ import (
 	domreg "grad/platform/core/domain/registry"
 	"grad/platform/core/domain/wallet"
 	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
+	"grad/platform/core/ledger/provision"
 	apigw "grad/platform/service/api/gateway"
 	"grad/protocol"
 	"grad/protocol/registry"
@@ -231,7 +233,7 @@ func (o *observingStateSource) AssembleSnapshot(ctx context.Context, leafGrantID
 type instanceTracker struct {
 	id        string
 	probeRole string
-	provider  *ledger.StateProvider
+	provider  *fabric.StateProvider
 	stop      func()
 	server    *apigw.Server
 
@@ -239,7 +241,7 @@ type instanceTracker struct {
 	timings       map[string]domgw.DecisionTiming
 	firstAdoptRAt *time.Time
 	firstAdoptRH  *int64
-	adopts        []ledger.AdoptEvent
+	adopts        []fabric.AdoptEvent
 }
 
 func (t *instanceTracker) recordTiming(dt domgw.DecisionTiming) {
@@ -255,7 +257,7 @@ func (t *instanceTracker) lookupTiming(decisionID string) (domgw.DecisionTiming,
 	return dt, ok
 }
 
-func (t *instanceTracker) recordAdopt(ev ledger.AdoptEvent, revBlock int64) {
+func (t *instanceTracker) recordAdopt(ev fabric.AdoptEvent, revBlock int64) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.adopts = append(t.adopts, ev)
@@ -361,11 +363,11 @@ func runE6(ctx context.Context, cfg e6Config) (retErr error) {
 		eventMu.Unlock()
 	}()
 
-	inst, err := ledger.OpenInstance(cfg.dir)
+	inst, err := bootstrap.OpenInstance(cfg.dir)
 	if err != nil {
 		return fmt.Errorf("open Fabric instance: %w", err)
 	}
-	d, err := inst.Deploy(ctx, false)
+	d, err := bootstrap.DeployInstance(ctx, inst, false)
 	if err != nil {
 		return fmt.Errorf("deploy registry chaincode: %w", err)
 	}
@@ -390,7 +392,7 @@ func runE6(ctx context.Context, cfg e6Config) (retErr error) {
 	if err := bootstrap.SyncSeedDeliveries(ctx, inst, db, d, seedReport); err != nil {
 		return fmt.Errorf("sync seed deliveries: %w", err)
 	}
-	didServer, resolver, err := inst.StartRegistryDIDResolver(d)
+	didServer, resolver, err := bootstrap.StartRegistryDIDResolver(inst, d)
 	if err != nil {
 		return fmt.Errorf("start registry DID resolver: %w", err)
 	}
@@ -486,13 +488,13 @@ func runE6(ctx context.Context, cfg e6Config) (retErr error) {
 		provider, stopFn, err := inst.StartObservedStateProvider(ctx, db, d, role, g2.ID, cfg.probeInterval, cfg.probeLifetime, func(ev string, at time.Time, details any) {
 			emitEvent(ev, at, map[string]any{"instanceId": instID, "probeRole": role, "data": details})
 			switch v := details.(type) {
-			case ledger.BlockAppliedEvent:
+			case fabric.BlockAppliedEvent:
 				applyMu.Lock()
 				if _, exists := blockAppliedAt[v.BlockNumber]; !exists {
 					blockAppliedAt[v.BlockNumber] = v.AppliedAt
 				}
 				applyMu.Unlock()
-			case ledger.AdoptEvent:
+			case fabric.AdoptEvent:
 				tr.recordAdopt(v, revBlockAtomic.Load())
 			}
 		})
@@ -605,7 +607,7 @@ func runE6(ctx context.Context, cfg e6Config) (retErr error) {
 	}
 
 	emitEvent("revocation_submit_start", time.Now().UTC(), map[string]any{"grantId": g1.ID, "role": "U"})
-	revEvent, revErr := inst.RevokeGrant(ctx, db, d, runID+"-revoke-g1", "U", g1.ID, "E6 short-run revocation")
+	revEvent, revErr := revokeGrantOnFabric(ctx, inst, db, d, runID+"-revoke-g1", "U", g1.ID, "E6 short-run revocation")
 	if revErr != nil {
 		cancelProbing()
 		probeWG.Wait()
@@ -915,11 +917,13 @@ func executeOrderProbe(parentCtx context.Context, tr *instanceTracker, mat *prob
 	rec.HTTPStatus = &st
 	rec.RequestID = execResp.Header().Get("X-Request-Id")
 
-	if snap := snapCap.get(); snap != nil {
-		bn := snap.BlockNumber
+	if snap := snapCap.get(); snap != nil && snap.Fabric != nil {
+		bn := snap.Fabric.BlockNumber
 		rec.BlockNumber = &bn
-		rec.BlockHash = snap.BlockHash
-		applyProbeLease(&rec, snap.Probe)
+		rec.BlockHash = snap.Fabric.BlockHash
+		if snap.Fabric.Probe != nil {
+			applyProbeLease(&rec, *snap.Fabric.Probe)
+		}
 	}
 
 	var parsed struct {
@@ -1043,9 +1047,9 @@ func enrichProbeRecords(ctx context.Context, db *pgxpool.Pool, deploymentID, g1I
 	return nil
 }
 
-func loadProbeMaterial(inst *ledger.Instance, deploymentID string, fx *bootstrap.Fixtures, task registry.Task, g0, g1, g2 registry.Grant, quoteID string) (*probeMaterial, error) {
+func loadProbeMaterial(inst *fabric.Instance, deploymentID string, fx *bootstrap.Fixtures, task registry.Task, g0, g1, g2 registry.Grant, quoteID string) (*probeMaterial, error) {
 	b1 := fx.Identities["B1"]
-	b1Priv, err := ledger.LoadECPrivateKeyPEM(inst.PrivatePath("app", "B1.key.pem"))
+	b1Priv, err := provision.LoadECPrivateKeyPEM(inst.PrivatePath("app", "B1.key.pem"))
 	if err != nil {
 		return nil, err
 	}
@@ -1174,7 +1178,66 @@ func ensureNormalContext(handler http.Handler, taskID string, deadline int64) er
 	return nil
 }
 
-func buildRevocationCSVRows(runID, authMode string, cfg e6Config, rev *ledger.RevocationEvent, tApplyNs *int64, trackers []*instanceTracker, clockResNs int64) []revocationCSVRow {
+// revocationEvent captures the Fabric revocation submission and commit metadata
+// observed by E6 for revocation-window latency accounting.
+type revocationEvent struct {
+	GrantID         string    `json:"grantId"`
+	TxID            string    `json:"txId"`
+	BlockNumber     uint64    `json:"blockNumber"`
+	BlockHash       string    `json:"blockHash"`
+	TxIndex         int       `json:"txIndex"`
+	ValidationCode  string    `json:"validationCode"`
+	Status          string    `json:"status"`
+	SubmittedAt     time.Time `json:"submittedAt"`
+	ValidObservedAt time.Time `json:"validObservedAt"`
+}
+
+func revokeGrantOnFabric(ctx context.Context, inst *fabric.Instance, db *pgxpool.Pool, d *fabric.Deployment, key, role, grantID, reason string) (*revocationEvent, error) {
+	if inst == nil || db == nil || d == nil {
+		return nil, fmt.Errorf("instance, db, and deployment are required")
+	}
+	var raw []byte
+	if err := db.QueryRow(ctx, `SELECT value FROM fabric_current WHERE deployment=$1 AND key=$2`, d.DeploymentID, registry.Key("grant", grantID)).Scan(&raw); err != nil {
+		return nil, fmt.Errorf("read current grant %s: %w", grantID, err)
+	}
+	var cur registry.Grant
+	if err := json.Unmarshal(raw, &cur); err != nil {
+		return nil, fmt.Errorf("decode current grant %s: %w", grantID, err)
+	}
+	reqBytes, err := json.Marshal(registry.Mutation{
+		Bound:            registry.Bound{DeploymentID: d.DeploymentID},
+		ID:               grantID,
+		ExpectedRevision: cur.Revision,
+		ExpectedDigest:   cur.Digest,
+		Reason:           reason,
+	})
+	if err != nil {
+		return nil, err
+	}
+	submittedAt := time.Now().UTC()
+	j := fabric.Journal{Instance: inst, DB: db, DeploymentID: d.DeploymentID}
+	op, err := j.SubmitOrResume(ctx, d, key, role, "RevokeGrant", reqBytes)
+	validAt := time.Now().UTC()
+	if err != nil {
+		return nil, err
+	}
+	if op == nil || op.Status != "CONFIRMED" || op.Commit == nil || op.Commit.Code != "VALID" {
+		return nil, fmt.Errorf("revoke grant %s did not confirm VALID: %+v", grantID, op)
+	}
+	return &revocationEvent{
+		GrantID:         grantID,
+		TxID:            op.TxID,
+		BlockNumber:     op.Commit.Number,
+		BlockHash:       op.Commit.Hash,
+		TxIndex:         op.Commit.Index,
+		ValidationCode:  op.Commit.Code,
+		Status:          op.Status,
+		SubmittedAt:     submittedAt,
+		ValidObservedAt: validAt,
+	}, nil
+}
+
+func buildRevocationCSVRows(runID, authMode string, cfg e6Config, rev *revocationEvent, tApplyNs *int64, trackers []*instanceTracker, clockResNs int64) []revocationCSVRow {
 	rows := make([]revocationCSVRow, 0, len(trackers))
 	for _, tr := range trackers {
 		adoptAt, adoptH := tr.resolveFirstAdopt(int64(rev.BlockNumber))
@@ -1216,7 +1279,7 @@ func buildRevocationCSVRows(runID, authMode string, cfg e6Config, rev *ledger.Re
 	return rows
 }
 
-func writeRevocationsCSV(path, runID, authMode string, cfg e6Config, rev *ledger.RevocationEvent, tApplyNs *int64, trackers []*instanceTracker, clockResNs int64) error {
+func writeRevocationsCSV(path, runID, authMode string, cfg e6Config, rev *revocationEvent, tApplyNs *int64, trackers []*instanceTracker, clockResNs int64) error {
 	rows := buildRevocationCSVRows(runID, authMode, cfg, rev, tApplyNs, trackers, clockResNs)
 	return harness.WriteCSV(path, rows)
 }

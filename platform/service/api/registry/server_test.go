@@ -264,15 +264,15 @@ func (f *fakeOpService) Accept(
 	_ bool,
 ) (*domreg.OperationView, error) {
 	if opKey == "" || method == "" {
-		return nil, protocol.NewError(preg.ErrCodeInvalidSchema, "operationKey and method required")
+		return nil, preg.NewError(preg.ErrCodeInvalidSchema, "operationKey and method required")
 	}
 	if (method == "CertifyDomain" || method == "RevokeCertification" || method == "SetDomainStatus" || method == "UpdateAuthorityIdentity") &&
 		f.rootMgmt.Valid() && caller != f.rootMgmt {
-		return nil, protocol.NewError(preg.ErrCodeTrustManagementForbidden, fmt.Sprintf("caller %s not permitted for %s", caller, method))
+		return nil, preg.NewError(preg.ErrCodeTrustManagementForbidden, fmt.Sprintf("caller %s not permitted for %s", caller, method))
 	}
 	canon, err := protocol.CanonicalizeJSON(input)
 	if err != nil {
-		return nil, protocol.WrapError(preg.ErrCodeInvalidSchema, "canonicalize request", err)
+		return nil, preg.WrapError(preg.ErrCodeInvalidSchema, "canonicalize request", err)
 	}
 	payloadHash := preg.Digest(canon)
 	opID := domreg.ManagementOperationID(f.deploymentID, caller, method, opKey)
@@ -281,7 +281,7 @@ func (f *fakeOpService) Accept(
 	defer f.mu.Unlock()
 	if existing, ok := f.byKey[opID]; ok {
 		if existing.payloadHash != payloadHash {
-			return nil, protocol.NewError(preg.ErrCodeIdempotencyConflict, fmt.Sprintf("operationKey %q reused with different payload", opKey))
+			return nil, preg.NewError(preg.ErrCodeIdempotencyConflict, fmt.Sprintf("operationKey %q reused with different payload", opKey))
 		}
 		v := existing.view
 		return &v, nil
@@ -291,10 +291,10 @@ func (f *fakeOpService) Accept(
 		ExpectedRevision *uint64 `json:"expectedRevision"`
 	}
 	if err := json.Unmarshal(canon, &revCheck); err != nil {
-		return nil, protocol.WrapError(preg.ErrCodeInvalidSchema, "invalid revision target", err)
+		return nil, preg.WrapError(preg.ErrCodeInvalidSchema, "invalid revision target", err)
 	}
 	if revCheck.ExpectedRevision != nil && *revCheck.ExpectedRevision != f.currentRev {
-		return nil, protocol.NewError(preg.ErrCodeStateChanged, fmt.Sprintf("expected %d, current %d", *revCheck.ExpectedRevision, f.currentRev))
+		return nil, preg.NewError(preg.ErrCodeStateChanged, fmt.Sprintf("expected %d, current %d", *revCheck.ExpectedRevision, f.currentRev))
 	}
 
 	rec := &fakeOpRecord{
@@ -320,10 +320,10 @@ func (f *fakeOpService) Operation(_ context.Context, caller preg.Management, opI
 	defer f.mu.Unlock()
 	rec, ok := f.byID[opID]
 	if !ok {
-		return nil, protocol.NewError(preg.ErrCodeOperationUnknown, fmt.Sprintf("unknown operationId %q", opID))
+		return nil, preg.NewError(preg.ErrCodeOperationUnknown, fmt.Sprintf("unknown operationId %q", opID))
 	}
 	if caller != rec.owner && !(f.auditors[caller] && caller.MSPID == rec.owner.MSPID) {
-		return nil, protocol.NewError(preg.ErrCodeIdentityManagementForbidden, "operation query forbidden")
+		return nil, preg.NewError(preg.ErrCodeIdentityManagementForbidden, "operation query forbidden")
 	}
 	v := rec.view
 	return &v, nil
@@ -471,22 +471,22 @@ func TestStatusForErrorMapping(t *testing.T) {
 		wantStatus int
 		wantCode   string
 	}{
-		{protocol.NewError(preg.ErrCodeInvalidSchema, "bad"), http.StatusBadRequest, preg.ErrCodeInvalidSchema},
-		{protocol.NewError(preg.ErrCodeInvalidStructure, "bad"), http.StatusBadRequest, preg.ErrCodeInvalidStructure},
-		{protocol.NewError(preg.ErrCodeIdentityManagementForbidden, "forbid"), http.StatusForbidden, preg.ErrCodeIdentityManagementForbidden},
-		{protocol.NewError(preg.ErrCodeTrustManagementForbidden, "forbid"), http.StatusForbidden, preg.ErrCodeTrustManagementForbidden},
-		{protocol.NewError(preg.ErrCodeRecoveryProofInvalid, "bad proof"), http.StatusForbidden, preg.ErrCodeRecoveryProofInvalid},
-		{protocol.NewError(preg.ErrCodeSignatureInvalid, "bad sig"), http.StatusForbidden, preg.ErrCodeSignatureInvalid},
-		{protocol.NewError(preg.ErrCodeChallengeUnknown, "unknown"), http.StatusForbidden, preg.ErrCodeChallengeUnknown},
-		{protocol.NewError(preg.ErrCodeChallengeReplay, "replay"), http.StatusForbidden, preg.ErrCodeChallengeReplay},
-		{protocol.NewError(preg.ErrCodeChallengeMismatch, "mismatch"), http.StatusForbidden, preg.ErrCodeChallengeMismatch},
-		{protocol.NewError(preg.ErrCodeChallengeExpired, "expired"), http.StatusForbidden, preg.ErrCodeChallengeExpired},
-		{protocol.NewError(preg.ErrCodeOperationUnknown, "missing"), http.StatusNotFound, preg.ErrCodeOperationUnknown},
-		{protocol.NewError(preg.ErrCodeIdempotencyConflict, "conflict"), http.StatusConflict, preg.ErrCodeIdempotencyConflict},
-		{protocol.NewError(preg.ErrCodeStateChanged, "changed"), http.StatusConflict, preg.ErrCodeStateChanged},
-		{protocol.NewError(preg.ErrCodePayloadTooLarge, "too large"), http.StatusRequestEntityTooLarge, preg.ErrCodePayloadTooLarge},
-		{protocol.NewError(preg.ErrCodeUnsupportedMediaType, "bad media"), http.StatusUnsupportedMediaType, preg.ErrCodeUnsupportedMediaType},
-		{protocol.NewError(preg.ErrCodeStateUnavailable, "down"), http.StatusServiceUnavailable, preg.ErrCodeStateUnavailable},
+		{preg.NewError(preg.ErrCodeInvalidSchema, "bad"), http.StatusBadRequest, preg.ErrCodeInvalidSchema},
+		{preg.NewError(preg.ErrCodeInvalidStructure, "bad"), http.StatusBadRequest, preg.ErrCodeInvalidStructure},
+		{preg.NewError(preg.ErrCodeIdentityManagementForbidden, "forbid"), http.StatusForbidden, preg.ErrCodeIdentityManagementForbidden},
+		{preg.NewError(preg.ErrCodeTrustManagementForbidden, "forbid"), http.StatusForbidden, preg.ErrCodeTrustManagementForbidden},
+		{preg.NewError(preg.ErrCodeRecoveryProofInvalid, "bad proof"), http.StatusForbidden, preg.ErrCodeRecoveryProofInvalid},
+		{preg.NewError(preg.ErrCodeSignatureInvalid, "bad sig"), http.StatusForbidden, preg.ErrCodeSignatureInvalid},
+		{preg.NewError(preg.ErrCodeChallengeUnknown, "unknown"), http.StatusForbidden, preg.ErrCodeChallengeUnknown},
+		{preg.NewError(preg.ErrCodeChallengeReplay, "replay"), http.StatusForbidden, preg.ErrCodeChallengeReplay},
+		{preg.NewError(preg.ErrCodeChallengeMismatch, "mismatch"), http.StatusForbidden, preg.ErrCodeChallengeMismatch},
+		{preg.NewError(preg.ErrCodeChallengeExpired, "expired"), http.StatusForbidden, preg.ErrCodeChallengeExpired},
+		{preg.NewError(preg.ErrCodeOperationUnknown, "missing"), http.StatusNotFound, preg.ErrCodeOperationUnknown},
+		{preg.NewError(preg.ErrCodeIdempotencyConflict, "conflict"), http.StatusConflict, preg.ErrCodeIdempotencyConflict},
+		{preg.NewError(preg.ErrCodeStateChanged, "changed"), http.StatusConflict, preg.ErrCodeStateChanged},
+		{preg.NewError(preg.ErrCodePayloadTooLarge, "too large"), http.StatusRequestEntityTooLarge, preg.ErrCodePayloadTooLarge},
+		{preg.NewError(preg.ErrCodeUnsupportedMediaType, "bad media"), http.StatusUnsupportedMediaType, preg.ErrCodeUnsupportedMediaType},
+		{preg.NewError(preg.ErrCodeStateUnavailable, "down"), http.StatusServiceUnavailable, preg.ErrCodeStateUnavailable},
 		{errors.New("untyped transport failure"), http.StatusServiceUnavailable, preg.ErrCodeStateUnavailable},
 	}
 

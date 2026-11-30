@@ -3,7 +3,6 @@
 package central
 
 import (
-	"context"
 	"os"
 	"testing"
 	"time"
@@ -11,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"grad/platform/core/dao"
 	"grad/platform/core/ledger"
 	"grad/platform/internal/testutil"
 	"grad/protocol"
@@ -48,40 +48,46 @@ func TestCentralSourceLifecycleAndLocking(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, updated)
 	assert.Equal(t, ledger.SourceCentralized, snap1.StateSource)
-	assert.Equal(t, int64(1), snap1.Revision)
+	assert.Nil(t, snap1.Fabric)
+	require.NotNil(t, snap1.Centralized)
+	assert.Equal(t, int64(1), snap1.Centralized.Revision)
 	assert.Equal(t, registry.Active, snap1.Snapshot.Grants["g1"].Status)
 
 	// 2. Stale expected revision on Update returns STATE_CHANGED.
 	err = src.Update(ctx, 1, func(v *protocol.SnapshotView) error { return nil })
 	require.Error(t, err)
-	assert.True(t, protocol.HasCode(err, protocol.ErrCodeStateChanged))
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeStateChanged))
 
-	// 3. LockCheckpoint returns false for stale snap1 and true for fresh snap2.
-	tx1, err := pool.Begin(ctx)
-	require.NoError(t, err)
-	same, err := src.LockCheckpoint(ctx, tx1, snap1)
-	require.NoError(t, err)
-	assert.False(t, same)
-	require.NoError(t, tx1.Rollback(context.Background()))
+	// 3. LockCheckpoint returns false for stale snap1 and true for fresh snap2 using dao.Tx.
+	require.NoError(t, dao.RunInTx(ctx, pool, func(tx dao.Tx) error {
+		same, err := src.LockCheckpoint(ctx, tx, snap1)
+		require.NoError(t, err)
+		assert.False(t, same)
+		return nil
+	}))
 
 	snap2, err := src.AssembleSnapshot(ctx, "g1", time.Now().UTC())
 	require.NoError(t, err)
-	assert.Equal(t, int64(2), snap2.Revision)
+	require.NotNil(t, snap2.Centralized)
+	assert.Equal(t, int64(2), snap2.Centralized.Revision)
 	assert.Equal(t, registry.Revoked, snap2.Snapshot.Grants["g1"].Status)
 
-	tx2, err := pool.Begin(ctx)
-	require.NoError(t, err)
-	same, err = src.LockCheckpoint(ctx, tx2, snap2)
-	require.NoError(t, err)
-	assert.True(t, same)
-	require.NoError(t, tx2.Commit(ctx))
+	require.NoError(t, dao.RunInTx(ctx, pool, func(tx dao.Tx) error {
+		same, err := src.LockCheckpoint(ctx, tx, snap2)
+		require.NoError(t, err)
+		assert.True(t, same)
+		return nil
+	}))
 
-	// 4. Readiness snapshot (empty leafGrantID) succeeds and CheckFresh validates metadata.
+	// 4. Readiness snapshot (empty leafGrantID) succeeds and CheckFresh validates centralized metadata without ProbeLease.
 	readySnap, err := src.AssembleSnapshot(ctx, "", time.Now().UTC())
 	require.NoError(t, err)
 	assert.Contains(t, readySnap.Snapshot.Domains, "A")
 	assert.Contains(t, readySnap.Snapshot.Domains, "C")
-	lease, err := src.CheckFresh(ctx, readySnap)
+	fresh, err := src.CheckFresh(ctx, readySnap)
 	require.NoError(t, err)
-	assert.Equal(t, ledger.ProbeLease{}, lease)
+	assert.Equal(t, ledger.SourceCentralized, fresh.StateSource)
+	assert.Nil(t, fresh.FabricProbe)
+	require.NotNil(t, fresh.Centralized)
+	assert.Equal(t, int64(2), fresh.Centralized.Revision)
 }

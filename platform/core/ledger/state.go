@@ -1,14 +1,13 @@
-// Package ledger defines shared state-source contracts and the Hyperledger Fabric
-// ledger client, Deliver block stream, fixed-height PostgreSQL view, original-tx
-// journal, and liveness probe implementation.
+// Package ledger defines backend-agnostic state-source contracts and the shared
+// fixed-height / fixed-revision dependency closure assembler.
 package ledger
 
 import (
 	"context"
+	"errors"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-
+	"grad/platform/core/dao"
 	"grad/protocol"
 )
 
@@ -19,8 +18,21 @@ const (
 	SourceCentralized = "centralized"
 )
 
+var (
+	// ErrStale indicates that no unexpired original liveness probe has been applied to the view.
+	ErrStale = errors.New("no applied original probe within its deadline")
+	// ErrUnavailable indicates that the state view has not been continuously replayed or is missing dependencies.
+	ErrUnavailable = errors.New("view requires trusted continuous replay")
+	// ErrHistoryUnavailable indicates that the requested historical block height is unavailable or has gaps.
+	ErrHistoryUnavailable = errors.New("historical block range unavailable")
+	// ErrDeploymentMismatch indicates that the peer or persisted state disagrees with the pinned deployment manifest.
+	ErrDeploymentMismatch = errors.New("DEPLOYMENT_MISMATCH")
+	// ErrRecordNotFound indicates that a queried registry record does not exist at the current snapshot height/revision.
+	ErrRecordNotFound = errors.New("registry record not found")
+)
+
 // ProbeLease records the original liveness probe metadata and monotonic clock deadline
-// associated with a consistent state snapshot.
+// associated with a consistent Fabric state snapshot.
 type ProbeLease struct {
 	TxID           string    `json:"txId,omitempty"`
 	ProbeBlock     uint64    `json:"probeBlockNumber,omitempty"`
@@ -31,28 +43,48 @@ type ProbeLease struct {
 	CheckedMonoNs  int64     `json:"checkedMonoNs,omitempty"`
 }
 
-// StateSnapshot holds a fixed-height or fixed-revision consistent registry snapshot
-// assembled inside a single PostgreSQL REPEATABLE READ transaction.
-type StateSnapshot struct {
-	DeploymentID    string                 `json:"deploymentId"`
-	StateSource     string                 `json:"stateSource"`
-	Revision        int64                  `json:"revision,omitempty"`
-	StateReadAt     time.Time              `json:"stateReadAt,omitempty"`
-	BlockNumber     int64                  `json:"blockNumber,omitempty"`
-	BlockHash       string                 `json:"blockHash,omitempty"`
-	RevocationEpoch int64                  `json:"revocationEpoch,omitempty"`
-	Probe           ProbeLease             `json:"probe,omitempty"`
-	Snapshot        *protocol.SnapshotView `json:"snapshot,omitempty"`
-	CertJWSByID     map[string]string      `json:"certJwsById,omitempty"`
-	CertJWSByDom    map[string]string      `json:"certJwsByDom,omitempty"`
+// FabricCheckpoint captures the committed Fabric block coordinate and optional
+// original liveness probe lease for a Fabric-backed StateSnapshot.
+// Historical snapshots leave Probe nil.
+type FabricCheckpoint struct {
+	BlockNumber int64       `json:"blockNumber"`
+	BlockHash   string      `json:"blockHash"`
+	Probe       *ProbeLease `json:"probe,omitempty"`
 }
 
-// StateSource provides consistent snapshot reads, lock-then-recheck checkpoint verification,
-// and monotonic probe freshness checks.
+// CentralSnapshotMeta captures the primary-database revision and read timestamp
+// of a centralized registry StateSnapshot.
+type CentralSnapshotMeta struct {
+	Revision    int64     `json:"revision"`
+	StateReadAt time.Time `json:"stateReadAt"`
+}
+
+// FreshnessCheck is the discriminated result returned by StateSource.CheckFresh.
+// Exactly one backend-specific field is populated according to StateSource.
+type FreshnessCheck struct {
+	StateSource string               `json:"stateSource"`
+	FabricProbe *ProbeLease          `json:"fabricProbe,omitempty"`
+	Centralized *CentralSnapshotMeta `json:"centralized,omitempty"`
+}
+
+// StateSnapshot holds a fixed-height (Fabric) or fixed-revision (Centralized) consistent
+// registry snapshot assembled inside a single PostgreSQL REPEATABLE READ transaction.
+// Exactly one of Fabric or Centralized is populated according to StateSource.
+type StateSnapshot struct {
+	DeploymentID string                 `json:"deploymentId"`
+	StateSource  string                 `json:"stateSource"`
+	Fabric       *FabricCheckpoint      `json:"fabric,omitempty"`
+	Centralized  *CentralSnapshotMeta   `json:"centralized,omitempty"`
+	Snapshot     *protocol.SnapshotView `json:"snapshot,omitempty"`
+}
+
+// StateSource provides consistent snapshot reads, lock-then-recheck checkpoint verification
+// inside an active dao.Tx, and backend-appropriate freshness checks without exposing
+// concrete database drivers or Fabric-specific probe types on non-Fabric backends.
 type StateSource interface {
 	AssembleSnapshot(ctx context.Context, leafGrantID string, now time.Time) (*StateSnapshot, error)
-	LockCheckpoint(ctx context.Context, tx pgx.Tx, original *StateSnapshot) (bool, error)
-	CheckFresh(ctx context.Context, original *StateSnapshot) (ProbeLease, error)
+	LockCheckpoint(ctx context.Context, tx dao.Tx, original *StateSnapshot) (bool, error)
+	CheckFresh(ctx context.Context, original *StateSnapshot) (FreshnessCheck, error)
 }
 
 // HistoricalStateSource reconstructs historical snapshots at a specific committed block

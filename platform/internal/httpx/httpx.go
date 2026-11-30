@@ -15,7 +15,6 @@ import (
 	"mime"
 	"net/http"
 	"strings"
-	"time"
 )
 
 const (
@@ -241,7 +240,7 @@ func (w *responseBuffer) result(req *http.Request) *http.Response {
 func newUUID() string {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("fallback-%d", time.Now().UnixNano())
+		panic(fmt.Sprintf("httpx: crypto/rand.Read failed: %v", err))
 	}
 	b[6] = (b[6] & 0x0f) | 0x40
 	b[8] = (b[8] & 0x3f) | 0x80

@@ -6,8 +6,6 @@ import (
 	"errors"
 	"slices"
 
-	"github.com/jackc/pgx/v5"
-
 	"grad/platform/core/dao"
 	"grad/protocol"
 	"grad/protocol/registry"
@@ -78,14 +76,14 @@ func (o *BoundOperations) Scope() ExecutionBinding {
 }
 
 func executionMismatch(message string) error {
-	return protocol.NewError(protocol.ErrCodeBindingMismatch, message)
+	return registry.NewError(protocol.ErrCodeBindingMismatch, message)
 }
 
 func executionFailure(err error) error {
-	if err == nil || protocol.CodeOf(err) != "" {
+	if err == nil || registry.CodeOf(err) != "" {
 		return err
 	}
-	return protocol.WrapError(protocol.ErrCodeStateUnavailable, "wallet operation failed", err)
+	return registry.WrapError(protocol.ErrCodeStateUnavailable, "wallet operation failed", err)
 }
 
 func (o *BoundOperations) verifyWallet(requireCurrent bool) error {
@@ -104,7 +102,7 @@ func (o *BoundOperations) verifyWallet(requireCurrent bool) error {
 	}
 	now := w.cfg.Now().UTC().Unix()
 	if requireCurrent && (now < grant.Claims.NBF || now >= grant.Claims.EXP) {
-		return protocol.NewError(protocol.ErrCodeAncestorInactive, "bound grant is outside its validity interval")
+		return registry.NewError(protocol.ErrCodeAncestorInactive, "bound grant is outside its validity interval")
 	}
 	if b.Stage == StageExecute && (grant.TaskSpec.ProductID != b.ProductID || grant.TaskSpec.MaxQuantity < b.Quantity) {
 		return executionMismatch("confirmed item differs from delivered task specification")
@@ -167,7 +165,7 @@ func (o *BoundOperations) DelegateGrant(ctx context.Context, in DelegateGrantInp
 		return DelegateGrantOutput{}, executionMismatch("delegation differs from run binding")
 	}
 	if in.MaxAmountMinor <= 0 || in.RemainingDepth < 0 || in.ExpiresInSeconds < 0 {
-		return DelegateGrantOutput{}, protocol.NewError(protocol.ErrCodeInvalidSchema, "invalid delegation amount, depth or duration")
+		return DelegateGrantOutput{}, registry.NewError(protocol.ErrCodeInvalidSchema, "invalid delegation amount, depth or duration")
 	}
 	if err := o.verify(ctx); err != nil {
 		return DelegateGrantOutput{}, err
@@ -194,14 +192,14 @@ func (o *BoundOperations) RequestQuote(ctx context.Context, in RequestQuoteInput
 	return out, executionFailure(err)
 }
 
-func (w *WalletContext) saveBoundQuote(ctx context.Context, req protocol.AccessRequest, quote *QuotePayload) error {
+func (w *WalletContext) saveBoundQuote(ctx context.Context, req protocol.AccessRequest, quote *protocol.QuotePayload) error {
 	if quote == nil || quote.QuoteID == "" || quote.Actor != req.Actor || quote.TaskID != req.TaskID ||
 		quote.SupplierID != req.SupplierID || quote.ProductID != req.ProductID || quote.Quantity != req.Quantity ||
 		quote.Currency != req.Currency || quote.TotalAmountMinor <= 0 {
 		return executionMismatch("gateway quote differs from the run request")
 	}
 	// A repeat of the same quote may confirm the stored terms, but may never change them.
-	matched, err := w.store.SaveBoundQuote(ctx, dao.BoundQuote{
+	matched, err := w.repo.SaveBoundQuote(ctx, dao.BoundQuote{
 		DeploymentID:     req.DeploymentID,
 		Actor:            req.Actor,
 		TaskID:           req.TaskID,
@@ -247,32 +245,20 @@ func (o *BoundOperations) CreateOrder(ctx context.Context, in CreateOrderInput) 
 
 func (o *BoundOperations) orderQuoteTerms(ctx context.Context, id string) (string, int64, error) {
 	w, b := o.wallet, o.scope
-	if w.store.Pool() != nil {
-		q, err := w.store.GetBoundQuote(ctx, b.DeploymentID, b.DID, b.TaskID, o.QuoteKey())
-		if err == nil {
-			if id != q.QuoteID {
-				return "", 0, executionMismatch("quote differs from the run binding")
-			}
-			return q.Currency, q.TotalAmountMinor, nil
+	q, err := w.repo.GetBoundQuote(ctx, b.DeploymentID, b.DID, b.TaskID, o.QuoteKey())
+	if err == nil {
+		if id != q.QuoteID {
+			return "", 0, executionMismatch("quote differs from the run binding")
 		}
-		if !errors.Is(err, pgx.ErrNoRows) {
-			return "", 0, executionFailure(err)
-		}
-	} else {
-		w.mu.Lock()
-		quote, found := w.quotes[id]
-		w.mu.Unlock()
-		if found {
-			if quote.Actor != b.Actor || quote.TaskID != b.TaskID || quote.IdempotencyKey != o.QuoteKey() {
-				return "", 0, executionMismatch("quote differs from the run binding")
-			}
-			return quote.Currency, quote.TotalAmountMinor, nil
-		}
+		return q.Currency, q.TotalAmountMinor, nil
+	}
+	if !errors.Is(err, dao.ErrNotFound) {
+		return "", 0, executionFailure(err)
 	}
 
 	// An existing order intent can still supply its original terms after an upgrade.
 	action, err := w.GetClientActionByKey(ctx, b.DID, b.TaskID, protocol.ActionOrderCreate, o.OrderKey())
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, dao.ErrNotFound) {
 		return "", 0, executionMismatch("order must use the confirmed run quote")
 	}
 	if err != nil {

@@ -13,7 +13,6 @@ import (
 	domgw "grad/platform/core/domain/gateway"
 	"grad/platform/core/domain/procurement"
 	"grad/platform/internal/httpx"
-	"grad/protocol"
 	"grad/protocol/registry"
 )
 
@@ -114,15 +113,15 @@ func (c *PeerClient) FetchRootAmount(ctx context.Context, taskID string) (eviden
 
 func (c *PeerClient) callPeer(ctx context.Context, domain, method, path string, payload, out any) error {
 	if c == nil {
-		return protocol.NewError(registry.ErrCodeStateUnavailable, "peer client unavailable")
+		return registry.NewError(registry.ErrCodeStateUnavailable, "peer client unavailable")
 	}
 	peer, ok := c.peers[domain]
 	if !ok || peer.URL == "" {
-		return protocol.NewError(registry.ErrCodeStateUnavailable, fmt.Sprintf("peer binding for domain %s unavailable", domain))
+		return registry.NewError(registry.ErrCodeStateUnavailable, fmt.Sprintf("peer binding for domain %s unavailable", domain))
 	}
 	client, ok := c.clients[domain]
 	if !ok || client == nil {
-		return protocol.NewError(registry.ErrCodeStateUnavailable, fmt.Sprintf("peer client for domain %s unavailable", domain))
+		return registry.NewError(registry.ErrCodeStateUnavailable, fmt.Sprintf("peer client for domain %s unavailable", domain))
 	}
 	var raw []byte
 	var err error
@@ -156,7 +155,7 @@ func readPeerResponse(status int, body io.Reader, out any) error {
 	if status < 200 || status >= 300 {
 		var envelope httpx.ErrorEnvelope
 		if json.Unmarshal(raw, &envelope) == nil && envelope.Code != "" {
-			return protocol.NewError(envelope.Code, "service operation rejected")
+			return registry.NewError(envelope.Code, "service operation rejected")
 		}
 		return fmt.Errorf("service operation returned HTTP %d", status)
 	}

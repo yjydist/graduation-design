@@ -19,7 +19,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/fabric"
 	"grad/platform/internal/testutil"
 	"grad/protocol"
 	preg "grad/protocol/registry"
@@ -117,31 +117,31 @@ func TestRegistrationChallengeDualProofFlow(t *testing.T) {
 	replacedBundle, err := protocol.SignManagementDualProofBundle(dep, otherChal, mgmtCertDER, mgmtPriv, appPriv)
 	require.NoError(t, err)
 	err = rc.AcceptRegistrationBundle(ctx, "reg-replaced-nonce", caller, replacedBundle, "AMsp", []*x509.Certificate{mgmtCert}, docBytes, now.Unix(), nil)
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeChallengeMismatch))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeChallengeMismatch))
 	checkNotConsumed()
 
 	// Negative 3: missing management signature.
 	missingMgmtSig := *validBundle
 	missingMgmtSig.ManagementSignatureDER = ""
 	err = rc.AcceptRegistrationBundle(ctx, "reg-no-mgmt-sig", caller, &missingMgmtSig, "AMsp", []*x509.Certificate{mgmtCert}, docBytes, now.Unix(), nil)
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeRegistrationProofInvalid))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeRegistrationProofInvalid))
 	checkNotConsumed()
 
 	// Negative 4: missing DID application proof.
 	missingAppSig := *validBundle
 	missingAppSig.AppJWSSignature = ""
 	err = rc.AcceptRegistrationBundle(ctx, "reg-no-app-sig", caller, &missingAppSig, "AMsp", []*x509.Certificate{mgmtCert}, docBytes, now.Unix(), nil)
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeRegistrationProofInvalid))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeRegistrationProofInvalid))
 	checkNotConsumed()
 
 	// Negative 5: expired challenge.
 	err = rc.AcceptRegistrationBundle(ctx, "reg-expired", caller, validBundle, "AMsp", []*x509.Certificate{mgmtCert}, docBytes, now.Unix()+61, nil)
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeChallengeExpired))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeChallengeExpired))
 	checkNotConsumed()
 
 	// Negative 6: wrong MSPID.
 	err = rc.AcceptRegistrationBundle(ctx, "reg-wrong-msp", caller, validBundle, "BMsp", []*x509.Certificate{mgmtCert}, docBytes, now.Unix(), nil)
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeRegistrationProofInvalid))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeRegistrationProofInvalid))
 	checkNotConsumed()
 
 	// Negative 7: DID document mismatch.
@@ -152,15 +152,15 @@ func TestRegistrationChallengeDualProofFlow(t *testing.T) {
 	wrongDocBytes, err := protocol.MarshalJCS(wrongDoc)
 	require.NoError(t, err)
 	err = rc.AcceptRegistrationBundle(ctx, "reg-bad-did", caller, validBundle, "AMsp", []*x509.Certificate{mgmtCert}, wrongDocBytes, now.Unix(), nil)
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeDIDDocumentMismatch))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeDIDDocumentMismatch))
 	checkNotConsumed()
 
 	// Positive: valid dual proof consumes challenge and records CONFIRMED operations row.
 	opKey := "reg-valid-pa"
 	opID := ManagementOperationID(depID, caller, "RegisterIdentity", opKey)
-	err = rc.AcceptRegistrationBundle(ctx, opKey, caller, validBundle, "AMsp", []*x509.Certificate{mgmtCert}, docBytes, now.Unix(), func(_ context.Context, key string) (*ledger.Operation, error) {
+	err = rc.AcceptRegistrationBundle(ctx, opKey, caller, validBundle, "AMsp", []*x509.Certificate{mgmtCert}, docBytes, now.Unix(), func(_ context.Context, key string) (*fabric.Operation, error) {
 		require.Equal(t, opID, key)
-		return &ledger.Operation{Key: key, Status: "CONFIRMED",
+		return &fabric.Operation{Key: key, Status: "CONFIRMED",
 			TxID:   preg.Digest([]byte("tx-" + opID)),
 			Commit: testCommit(42, preg.Digest([]byte("block-42")), "VALID"),
 		}, nil
@@ -184,7 +184,7 @@ func TestRegistrationChallengeDualProofFlow(t *testing.T) {
 
 	// Replay of consumed challenge must fail with CHALLENGE_REPLAY.
 	err = rc.AcceptRegistrationBundle(ctx, "reg-replay", caller, validBundle, "AMsp", []*x509.Certificate{mgmtCert}, docBytes, now.Unix(), nil)
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeChallengeReplay))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeChallengeReplay))
 }
 
 type recoveryTestBackend struct {
@@ -199,7 +199,7 @@ func (b *recoveryTestBackend) CurrentRevision(context.Context, string, string) (
 
 func (b *recoveryTestBackend) AuthorizeRecovery(_ context.Context, caller preg.Management, bundle *protocol.RecoveryDualProofBundle) error {
 	if caller != b.caller {
-		return protocol.NewError(preg.ErrCodeIdentityManagementForbidden, "registrar required")
+		return preg.NewError(preg.ErrCodeIdentityManagementForbidden, "registrar required")
 	}
 	der, err := protocol.DecodeStrictBase64URL(bundle.NewManagementCertificateDER)
 	if err != nil {
@@ -277,7 +277,7 @@ func newRecoveryServiceFixture(t *testing.T) *recoveryServiceFixture {
 		IssuedAt:              now.Unix(),
 		TTLSeconds:            301,
 	})
-	require.True(t, protocol.HasCode(err, preg.ErrCodeRecoveryProofInvalid))
+	require.True(t, preg.HasCode(err, preg.ErrCodeRecoveryProofInvalid))
 
 	c, _, err := rc.IssueRecoveryChallenge(t.Context(), dep, IssueRecoveryChallengeRequest{
 		DomainID:              "A",
@@ -377,7 +377,7 @@ func TestRecoveryAcceptRejectsMissingProofTamperingAndReplay(t *testing.T) {
 			}
 			view, err := f.accept(t, tc.name, caller, payload)
 			assert.Nil(t, view)
-			assert.True(t, protocol.HasCode(err, tc.wantCode), "got err=%v want code=%s", err, tc.wantCode)
+			assert.True(t, preg.HasCode(err, tc.wantCode), "got err=%v want code=%s", err, tc.wantCode)
 
 			var count int
 			require.NoError(t, f.svc.db.QueryRow(t.Context(), `SELECT COUNT(*) FROM operations WHERE deployment_id=$1`, f.svc.deploymentID).Scan(&count))
@@ -394,7 +394,7 @@ func TestRecoveryAcceptRejectsMissingProofTamperingAndReplay(t *testing.T) {
 	_, otherCert, _ := makeSelfSignedUserCert(t, "other", time.Now())
 	f.backend.certificate = otherCert
 	_, err := f.accept(t, "unapproved-cert", f.caller, f.bundle)
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeSignatureInvalid))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeSignatureInvalid))
 	f.backend.certificate = originalCert
 
 	// Valid recovery bundle -> accepted and derived RecoverIdentityInput dispatched.
@@ -418,7 +418,7 @@ func TestRecoveryAcceptRejectsMissingProofTamperingAndReplay(t *testing.T) {
 
 	// Replay under new key -> CHALLENGE_REPLAY.
 	_, err = f.accept(t, "new-key", f.caller, f.bundle)
-	assert.True(t, protocol.HasCode(err, preg.ErrCodeChallengeReplay))
+	assert.True(t, preg.HasCode(err, preg.ErrCodeChallengeReplay))
 }
 
 func TestRecoveryCrashResumeConcurrencyRollbackAndTamperFailClosed(t *testing.T) {
@@ -518,7 +518,7 @@ func TestRecoveryCrashResumeConcurrencyRollbackAndTamperFailClosed(t *testing.T)
 		for err := range errs {
 			if err == nil {
 				accepted++
-			} else if protocol.HasCode(err, preg.ErrCodeChallengeReplay) {
+			} else if preg.HasCode(err, preg.ErrCodeChallengeReplay) {
 				replayed++
 			} else {
 				t.Fatalf("unexpected concurrent recovery error: %v", err)
@@ -539,7 +539,7 @@ func TestRecoveryCrashResumeConcurrencyRollbackAndTamperFailClosed(t *testing.T)
 		require.NoError(t, err)
 		_, err = f.svc.Accept(t.Context(), "blocked", f.caller, "RecoverIdentity", raw, false)
 		require.Error(t, err)
-		assert.True(t, protocol.HasCode(err, preg.ErrCodeStateUnavailable))
+		assert.True(t, preg.HasCode(err, preg.ErrCodeStateUnavailable))
 
 		var consumed bool
 		require.NoError(t, f.svc.db.QueryRow(t.Context(), `SELECT consumed FROM recovery_challenges WHERE deployment_id=$1`, f.svc.deploymentID).Scan(&consumed))

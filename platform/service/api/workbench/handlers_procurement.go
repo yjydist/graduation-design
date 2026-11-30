@@ -6,7 +6,6 @@ import (
 
 	"grad/platform/core/domain/procurement"
 	"grad/platform/internal/httpx"
-	"grad/protocol"
 	preg "grad/protocol/registry"
 )
 
@@ -24,7 +23,7 @@ func writeProcurementError(w http.ResponseWriter, r *http.Request, err error) {
 		WriteError(w, r, http.StatusNotFound, "NOT_FOUND", "object not found")
 	case errors.Is(err, procurement.ErrDraftVersionConflict):
 		WriteError(w, r, http.StatusConflict, "DRAFT_VERSION_CONFLICT", "reload the draft and confirm its current version")
-	case protocol.CodeOf(err) == preg.ErrCodeInvalidSchema:
+	case preg.CodeOf(err) == preg.ErrCodeInvalidSchema:
 		WriteError(w, r, http.StatusBadRequest, preg.ErrCodeInvalidSchema, "invalid procurement input")
 	default:
 		WriteError(w, r, http.StatusServiceUnavailable, preg.ErrCodeStateUnavailable, "procurement state unavailable")
@@ -75,7 +74,7 @@ func (s *Server) updateDraft(w http.ResponseWriter, r *http.Request, principal p
 	}
 	id := r.PathValue("draftId")
 	if draft.DraftID != "" && draft.DraftID != id {
-		writeProcurementError(w, r, protocol.NewError(preg.ErrCodeInvalidSchema, "draft ID mismatch"))
+		writeProcurementError(w, r, preg.NewError(preg.ErrCodeInvalidSchema, "draft ID mismatch"))
 		return
 	}
 	draft.DraftID = id

@@ -21,6 +21,7 @@ import (
 	"grad/platform/core/domain/policy"
 	"grad/platform/core/ledger"
 	"grad/protocol"
+	"grad/protocol/registry"
 )
 
 const (
@@ -67,7 +68,7 @@ func (e *DecisionError) Error() string {
 	return e.Err.Error()
 }
 
-// Unwrap exposes the underlying protocol error for errors.Is/errors.As/protocol.CodeOf.
+// Unwrap exposes the underlying protocol error for errors.Is/errors.As/registry.CodeOf.
 func (e *DecisionError) Unwrap() error {
 	if e == nil {
 		return nil
@@ -125,7 +126,7 @@ type Config struct {
 	DB                      *pgxpool.Pool
 	State                   ledger.StateSource
 	CertChecker             CertificationChecker
-	DIDs                    *protocol.DIDWebResolver
+	DIDs                    protocol.DIDResolver
 	Policy                  *policy.VerifiedBundle
 	PolicyArchive           map[string]*policy.VerifiedBundle
 	SignatureCache          *protocol.SignatureCache
@@ -393,7 +394,7 @@ func (s *Service) now() time.Time {
 func newUUID() string {
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("fallback-%d", time.Now().UnixNano())
+		panic(fmt.Sprintf("gateway: crypto/rand.Read failed: %v", err))
 	}
 	b[6] = (b[6] & 0x0f) | 0x40
 	b[8] = (b[8] & 0x3f) | 0x80
@@ -404,12 +405,12 @@ func newUUID() string {
 // UpdateContext performs an optimistic-concurrency update of the trusted context row for taskID.
 func (s *Service) UpdateContext(ctx context.Context, taskID string, req ContextUpdateRequest) (*ContextResponse, error) {
 	if strings.TrimSpace(taskID) == "" {
-		return nil, protocol.NewError(protocol.ErrCodeInvalidSchema, "taskId path parameter is required")
+		return nil, registry.NewError(protocol.ErrCodeInvalidSchema, "taskId path parameter is required")
 	}
 	if strings.TrimSpace(req.SourceID) == "" ||
 		(req.RiskLevel != policy.RiskNormal && req.RiskLevel != policy.RiskElevated && req.RiskLevel != policy.RiskBlocked) ||
 		req.ObservedAt <= 0 || req.AccessDeadline <= req.ObservedAt || req.ExpectedContextVersion < 0 {
-		return nil, protocol.NewError(protocol.ErrCodeInvalidSchema, "invalid context observation fields")
+		return nil, registry.NewError(protocol.ErrCodeInvalidSchema, "invalid context observation fields")
 	}
 
 	var newVersion int64
@@ -422,10 +423,10 @@ func (s *Service) UpdateContext(ctx context.Context, taskID string, req ContextU
 			s.cfg.DeploymentID, taskID, req.SourceID, req.ObservedAt, req.RiskLevel, req.AccessDeadline,
 		)
 		if err != nil {
-			return nil, protocol.WrapError(protocol.ErrCodeStateUnavailable, "insert trusted context", err)
+			return nil, registry.WrapError(protocol.ErrCodeStateUnavailable, "insert trusted context", err)
 		}
 		if tag.RowsAffected() == 0 {
-			return nil, protocol.NewError(protocol.ErrCodeStateChanged, "trusted context already exists with higher version")
+			return nil, registry.NewError(protocol.ErrCodeStateChanged, "trusted context already exists with higher version")
 		}
 	} else {
 		newVersion = req.ExpectedContextVersion + 1
@@ -436,10 +437,10 @@ func (s *Service) UpdateContext(ctx context.Context, taskID string, req ContextU
 			s.cfg.DeploymentID, taskID, req.ExpectedContextVersion,
 		)
 		if err != nil {
-			return nil, protocol.WrapError(protocol.ErrCodeStateUnavailable, "update trusted context", err)
+			return nil, registry.WrapError(protocol.ErrCodeStateUnavailable, "update trusted context", err)
 		}
 		if tag.RowsAffected() == 0 {
-			return nil, protocol.NewError(protocol.ErrCodeStateChanged, "trusted context expectedContextVersion mismatch")
+			return nil, registry.NewError(protocol.ErrCodeStateChanged, "trusted context expectedContextVersion mismatch")
 		}
 	}
 
@@ -457,7 +458,7 @@ func (s *Service) UpdateContext(ctx context.Context, taskID string, req ContextU
 // GetDecision loads a persisted decision record by ID within this service's deployment.
 func (s *Service) GetDecision(ctx context.Context, id string) (*DecisionRecord, error) {
 	if strings.TrimSpace(id) == "" {
-		return nil, protocol.NewError(protocol.ErrCodeInvalidSchema, "decision id is required")
+		return nil, registry.NewError(protocol.ErrCodeInvalidSchema, "decision id is required")
 	}
 
 	rows, err := s.cfg.DB.Query(ctx, `SELECT `+selectDecisionColumns+`
@@ -465,14 +466,14 @@ func (s *Service) GetDecision(ctx context.Context, id string) (*DecisionRecord, 
 		s.cfg.DeploymentID, id,
 	)
 	if err != nil {
-		return nil, protocol.WrapError(protocol.ErrCodeStateUnavailable, "query decision", err)
+		return nil, registry.WrapError(protocol.ErrCodeStateUnavailable, "query decision", err)
 	}
 	rec, err := pgx.CollectOneRow(rows, pgx.RowToStructByName[DecisionRecord])
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, protocol.WrapError(protocol.ErrCodeInvalidSchema, "decision not found", ErrDecisionNotFound)
+		return nil, registry.WrapError(protocol.ErrCodeInvalidSchema, "decision not found", ErrDecisionNotFound)
 	}
 	if err != nil {
-		return nil, protocol.WrapError(protocol.ErrCodeStateUnavailable, "scan decision", err)
+		return nil, registry.WrapError(protocol.ErrCodeStateUnavailable, "scan decision", err)
 	}
 	return &rec, nil
 }
@@ -481,27 +482,27 @@ func (s *Service) GetDecision(ctx context.Context, id string) (*DecisionRecord, 
 // domain authority certifications are ready to serve requests.
 func (s *Service) CheckReady(ctx context.Context) (*ReadyStatus, error) {
 	if s.cfg.Policy == nil {
-		return nil, protocol.NewError(protocol.ErrCodeStateUnavailable, "policy bundle not loaded")
+		return nil, registry.NewError(protocol.ErrCodeStateUnavailable, "policy bundle not loaded")
 	}
 	view, err := s.cfg.State.AssembleSnapshot(ctx, "", s.now())
 	if err != nil {
 		return nil, err
 	}
-	probe, err := s.cfg.State.CheckFresh(ctx, view)
+	fresh, err := s.cfg.State.CheckFresh(ctx, view)
 	if err != nil {
 		return nil, err
 	}
 	if err := s.cfg.DB.Ping(ctx); err != nil {
-		return nil, protocol.WrapError(protocol.ErrCodeStateUnavailable, "ping database", err)
+		return nil, registry.WrapError(protocol.ErrCodeStateUnavailable, "ping database", err)
 	}
 	if s.cfg.CertChecker != nil {
 		for _, domID := range []string{"A", "C"} {
 			dom, ok := view.Snapshot.Domains[domID]
 			if !ok {
-				return nil, protocol.NewError(protocol.ErrCodeStateUnavailable, "required readiness domain missing")
+				return nil, registry.NewError(protocol.ErrCodeStateUnavailable, "required readiness domain missing")
 			}
 			if _, ok := view.Snapshot.Certifications[dom.Certification]; !ok {
-				return nil, protocol.NewError(protocol.ErrCodeStateUnavailable, "required readiness certification missing")
+				return nil, registry.NewError(protocol.ErrCodeStateUnavailable, "required readiness certification missing")
 			}
 			if err := s.checkSyncedCertification(ctx, domID); err != nil {
 				return nil, err
@@ -510,8 +511,8 @@ func (s *Service) CheckReady(ctx context.Context) (*ReadyStatus, error) {
 	}
 
 	var probeBlock *uint64
-	if view.StateSource == ledger.SourceFabric {
-		b := probe.ProbeBlock
+	if view.StateSource == ledger.SourceFabric && fresh.FabricProbe != nil {
+		b := fresh.FabricProbe.ProbeBlock
 		probeBlock = &b
 	}
 	return &ReadyStatus{
@@ -532,13 +533,13 @@ func (s *Service) checkSyncedCertification(ctx context.Context, domainID string)
 	}
 	synced, err := s.cfg.CertChecker.HasSyncedCertification(ctx, domainID)
 	if err != nil {
-		if protocol.CodeOf(err) != "" {
+		if registry.CodeOf(err) != "" {
 			return err
 		}
-		return protocol.WrapError(protocol.ErrCodeMaterialNotSynced, fmt.Sprintf("check synced certification for domain %q", domainID), err)
+		return registry.WrapError(protocol.ErrCodeMaterialNotSynced, fmt.Sprintf("check synced certification for domain %q", domainID), err)
 	}
 	if !synced {
-		return protocol.NewError(protocol.ErrCodeMaterialNotSynced, fmt.Sprintf("domain %q certification material is not synced", domainID))
+		return registry.NewError(protocol.ErrCodeMaterialNotSynced, fmt.Sprintf("domain %q certification material is not synced", domainID))
 	}
 	return nil
 }

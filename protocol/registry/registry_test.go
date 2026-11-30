@@ -373,3 +373,139 @@ func TestIntervalIssuerScopeBoundAndKeys(t *testing.T) {
 		t.Fatal("canonical resource or action constants mismatch")
 	}
 }
+
+func TestErrorAliasCodesAndSingleMessage(t *testing.T) {
+	msg := "grant g1 status SUSPENDED != ACTIVE"
+	err := NewErrorWithAliases(ErrCodeGrantInactive, msg, ErrCodeGrantChainInvalid, ErrCodeGrantInactive, "")
+	if got, want := err.Error(), ErrCodeGrantInactive+": "+msg; got != want {
+		t.Fatalf("Error() = %q, want %q (must not duplicate message)", got, want)
+	}
+	if strings.Count(err.Error(), msg) != 1 {
+		t.Fatalf("Error() duplicated message: %q", err.Error())
+	}
+	if CodeOf(err) != ErrCodeGrantInactive {
+		t.Fatalf("CodeOf = %q, want %q", CodeOf(err), ErrCodeGrantInactive)
+	}
+	if !HasCode(err, ErrCodeGrantInactive) || !HasCode(err, ErrCodeGrantChainInvalid) {
+		t.Fatal("HasCode must match primary and alias codes")
+	}
+	if HasCode(err, ErrCodePolicyDenied) {
+		t.Fatal("HasCode matched unrelated code")
+	}
+	wrapped := fmt.Errorf("outer context: %w", err)
+	if CodeOf(wrapped) != ErrCodeGrantInactive || !HasCode(wrapped, ErrCodeGrantChainInvalid) {
+		t.Fatal("wrapped error chain lost primary or alias code")
+	}
+}
+
+func TestEntityKindsAndPublicReadKeys(t *testing.T) {
+	if !IsAuthorityEntityKind(EntityDomain) || !IsAuthorityEntityKind(EntityIssuer) || IsAuthorityEntityKind(EntityUser) {
+		t.Fatal("IsAuthorityEntityKind mismatch")
+	}
+	if !IsOrdinaryEntityKind(EntityUser) || !IsOrdinaryEntityKind(EntityAgent) || !IsOrdinaryEntityKind(EntityService) || IsOrdinaryEntityKind(EntityDomain) {
+		t.Fatal("IsOrdinaryEntityKind mismatch")
+	}
+	if RoleRegistrar != "REGISTRAR" {
+		t.Fatalf("RoleRegistrar = %q", RoleRegistrar)
+	}
+
+	if !IsPublicReadKey(BootstrapKey) {
+		t.Fatal("bootstrap key must be public")
+	}
+	for _, kind := range []string{
+		KeyKindDomain, KeyKindCertification, KeyKindIdentity,
+		KeyKindCredential, KeyKindTask, KeyKindGrant, KeyKindLink, KeyKindProbe,
+	} {
+		if !IsPublicReadKey(Key(kind, "sample-id")) {
+			t.Fatalf("public key kind %q should be allowed", kind)
+		}
+	}
+	for _, bad := range []string{
+		"",
+		"nonexistent-key",
+		Key(KeyKindBinding, "AMsp/"+strings.Repeat("a", 64)),
+		"binding/" + strings.Repeat("a", 64),
+		"domain/not-a-digest",
+		"domain/" + strings.Repeat("0", 64),
+		"unknown/" + strings.Repeat("a", 64),
+	} {
+		if IsPublicReadKey(bad) {
+			t.Fatalf("IsPublicReadKey(%q) = true, want false", bad)
+		}
+	}
+}
+
+func TestStrictJSONDecoderRejectsDuplicateCaseMismatchAndUnsafeInts(t *testing.T) {
+	type payload struct {
+		Bound
+		DomainID         string   `json:"domainId"`
+		ExpectedRevision uint64   `json:"expectedRevision"`
+		Items            []string `json:"items"`
+		Reason           string   `json:"reason,omitempty"`
+	}
+
+	depID := strings.Repeat("a", 64)
+	valid := []byte(fmt.Sprintf(`{"deploymentId":%q,"domainId":"A","expectedRevision":1,"items":["x"]}`, depID))
+	var got payload
+	if err := DecodeStrictJSON(valid, &got); err != nil {
+		t.Fatalf("DecodeStrictJSON valid failed: %v", err)
+	}
+	if got.DeploymentID != depID || got.DomainID != "A" || got.ExpectedRevision != 1 || len(got.Items) != 1 {
+		t.Fatalf("unexpected decoded payload: %+v", got)
+	}
+
+	// Reject duplicate keys, case-folded keys, unknown keys, unsafe integers, floats for int, trailing data.
+	badInputs := []struct {
+		name string
+		raw  string
+	}{
+		{"duplicate key", fmt.Sprintf(`{"deploymentId":%q,"domainId":"A","domainId":"B","expectedRevision":1,"items":[]}`, depID)},
+		{"unicode escaped duplicate key", fmt.Sprintf(`{"deploymentId":%q,"domainId":"A","\u0064omainId":"A","expectedRevision":1,"items":[]}`, depID)},
+		{"case-insensitive field name", fmt.Sprintf(`{"deploymentId":%q,"DomainId":"A","expectedRevision":1,"items":[]}`, depID)},
+		{"unknown field", fmt.Sprintf(`{"deploymentId":%q,"domainId":"A","expectedRevision":1,"items":[],"extra":true}`, depID)},
+		{"exceeds max safe int", fmt.Sprintf(`{"deploymentId":%q,"domainId":"A","expectedRevision":9007199254740992,"items":[]}`, depID)},
+		{"below min safe int", fmt.Sprintf(`{"deploymentId":%q,"domainId":"A","expectedRevision":-9007199254740992,"items":[]}`, depID)},
+		{"float literal for uint", fmt.Sprintf(`{"deploymentId":%q,"domainId":"A","expectedRevision":1.0,"items":[]}`, depID)},
+		{"null string", fmt.Sprintf(`{"deploymentId":%q,"domainId":null,"expectedRevision":1,"items":[]}`, depID)},
+		{"trailing garbage", fmt.Sprintf(`{"deploymentId":%q,"domainId":"A","expectedRevision":1,"items":[]}{}`, depID)},
+	}
+	for _, tc := range badInputs {
+		t.Run(tc.name, func(t *testing.T) {
+			var dst payload
+			err := DecodeStrictJSON([]byte(tc.raw), &dst)
+			if err == nil || !HasCode(err, ErrCodeInvalidSchema) {
+				t.Fatalf("strict decode %s: got err=%v, want INVALID_SCHEMA", tc.name, err)
+			}
+			// Also verify optional-fields chaincode mode still rejects all of these.
+			err = DecodeStrictJSONWithOptions([]byte(tc.raw), &dst, StrictJSONOptions{
+				AllowOmittedFields: true,
+				AllowNullSlice:     true,
+			})
+			if err == nil || !HasCode(err, ErrCodeInvalidSchema) {
+				t.Fatalf("chaincode mode %s: got err=%v, want INVALID_SCHEMA", tc.name, err)
+			}
+		})
+	}
+
+	// Oversized input returns PAYLOAD_TOO_LARGE.
+	oversized := make([]byte, MaxJSONBytes+1)
+	for i := range oversized {
+		oversized[i] = ' '
+	}
+	if err := DecodeStrictJSON(oversized, &got); !HasCode(err, ErrCodePayloadTooLarge) {
+		t.Fatalf("oversized decode got %v, want PAYLOAD_TOO_LARGE", err)
+	}
+
+	// AllowOmittedFields + AllowNullSlice supports chaincode struct marshaling while staying strict on keys.
+	var partial payload
+	if err := DecodeStrictJSONWithOptions(
+		[]byte(fmt.Sprintf(`{"deploymentId":%q,"domainId":"A","items":null}`, depID)),
+		&partial,
+		StrictJSONOptions{AllowOmittedFields: true, AllowNullSlice: true},
+	); err != nil {
+		t.Fatalf("DecodeStrictJSONWithOptions partial failed: %v", err)
+	}
+	if partial.Items != nil || partial.DomainID != "A" {
+		t.Fatalf("unexpected partial result: %+v", partial)
+	}
+}

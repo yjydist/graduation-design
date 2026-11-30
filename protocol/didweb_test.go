@@ -266,4 +266,46 @@ func TestArchivedDIDResolverDeepCopyNilMapAndConcurrency(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+
+	// Nil receiver and zero-value resolver must never panic on RegisterPreseed.
+	var nilPtr *ArchivedDIDResolver
+	_, err = nilPtr.RegisterPreseed(preT)
+	assert.True(t, registry.HasCode(err, ErrCodeInvalidSchema), "got %v", err)
+
+	zeroResolver := &ArchivedDIDResolver{}
+	_, err = zeroResolver.RegisterPreseed(preT)
+	require.NoError(t, err)
+	_, _, err = zeroResolver.ResolvePreseededKey("did:web:t.local", "did:web:t.local#key-1", 1, KeyPurposeAssertionMethod, pubTHex)
+	require.NoError(t, err)
+
+	// Multi-key root DID doc: ResolvePreseededKey must reject unpinned #key-2 and mismatched pubkey.
+	privT2, pubT2Hex := mustGenKeyPair(t)
+	jwk1, err := JWKFromPublicKey(&privT.PublicKey)
+	require.NoError(t, err)
+	jwk2, err := JWKFromPublicKey(&privT2.PublicKey)
+	require.NoError(t, err)
+	multiDoc := &DIDDocument{
+		ID: "did:web:t.local",
+		VerificationMethod: []VerificationMethod{
+			{ID: "did:web:t.local#key-1", Type: "JsonWebKey", Controller: "did:web:t.local", PublicKeyJWK: jwk1},
+			{ID: "did:web:t.local#key-2", Type: "JsonWebKey", Controller: "did:web:t.local", PublicKeyJWK: jwk2},
+		},
+		AssertionMethod: []string{"did:web:t.local#key-1", "did:web:t.local#key-2"},
+	}
+	multiRaw, err := MarshalJCS(multiDoc)
+	require.NoError(t, err)
+	multiDig, err := multiDoc.Digest()
+	require.NoError(t, err)
+	multiPre := RootPreseed{
+		DID:               "did:web:t.local",
+		KeyID:             "did:web:t.local#key-1",
+		KeyVersion:        1,
+		PublicKeyHex:      pubTHex,
+		DIDDocumentDigest: multiDig,
+		RawDocument:       multiRaw,
+	}
+	_, _, err = ResolvePreseededKey(multiPre, "did:web:t.local", "did:web:t.local#key-2", 1, KeyPurposeAssertionMethod, pubT2Hex)
+	assert.True(t, registry.HasCode(err, ErrCodeDIDDocumentMismatch), "unpinned root key must be rejected, got %v", err)
+	_, _, err = ResolvePreseededKey(multiPre, "did:web:t.local", "did:web:t.local#key-1", 1, KeyPurposeAssertionMethod, pubT2Hex)
+	assert.True(t, registry.HasCode(err, ErrCodeDIDDocumentMismatch), "mismatched root pubkey must be rejected, got %v", err)
 }

@@ -369,4 +369,4 @@ type Probe struct {
 }
 
 // ProbeKey returns the ledger state key for a probe record bound to management identity m.
-func ProbeKey(m Management) string { return Key("probe", m.String()) }
+func ProbeKey(m Management) string { return Key(KeyKindProbe, m.String()) }

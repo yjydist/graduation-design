@@ -2,8 +2,6 @@ package dao
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -187,7 +185,7 @@ func (r *PostgresActionRepository) BeginClientAction(
 		return nil, err
 	}
 	nowSec := r.now().UTC().Unix()
-	actionID := "urn:grad:action:" + newUUID()
+	actionID := "urn:grad:action:" + protocol.NewUUID()
 	if _, err := r.db.Exec(ctx, `INSERT INTO client_actions(
 			deployment_id, action_id, actor, task_id, action, idempotency_key,
 			request_hash, request_json, send_revision, status, created_at, updated_at
@@ -370,7 +368,7 @@ func (r *PostgresActionRepository) StopClientActionSend(
 	requestedCaseID := strings.TrimSpace(caseID)
 	effectiveCaseID := requestedCaseID
 	if effectiveCaseID == "" {
-		effectiveCaseID = "urn:grad:case:" + newUUID()
+		effectiveCaseID = "urn:grad:case:" + protocol.NewUUID()
 	}
 
 	var out ClientAction
@@ -523,6 +521,12 @@ func (r *PostgresActionRepository) ApplyOrderOutcomeReceipt(
 	nowSec := r.now().UTC().Unix()
 	var app ReceiptApplication
 	err := RunInTx(ctx, r.db, func(tx Tx) error {
+		// 0. Serialize concurrent deliveries of the same receipt key so the second
+		// arrival observes the committed row and returns IDEMPOTENT_REPLAY instead of 23505.
+		receiptLockKey := fmt.Sprintf("receipt:%s:%s:%d:%d", r.deploymentID, rec.CaseID, rec.SendRevision, rec.CheckNo)
+		if err := tx.AdvisoryXactLock(ctx, receiptLockKey); err != nil {
+			return registry.WrapError(protocol.ErrCodeStateUnavailable, "lock order_outcome_receipts key", err)
+		}
 		// 1. Idempotent deduplication by (deployment_id, case_id, send_revision, check_no).
 		rows, err := tx.Query(ctx, `SELECT
 				deployment_id, case_id, check_no, send_revision, actor, task_id, request_hash,
@@ -704,7 +708,7 @@ func (r *MemoryActionRepository) BeginClientAction(
 	}
 	rec := &ClientAction{
 		DeploymentID:   r.deploymentID,
-		ActionID:       "urn:grad:action:" + newUUID(),
+		ActionID:       "urn:grad:action:" + protocol.NewUUID(),
 		Actor:          actor,
 		TaskID:         taskID,
 		Action:         action,
@@ -823,7 +827,7 @@ func (r *MemoryActionRepository) StopClientActionSend(
 	requestedCaseID := strings.TrimSpace(caseID)
 	effectiveCaseID := requestedCaseID
 	if effectiveCaseID == "" {
-		effectiveCaseID = "urn:grad:case:" + newUUID()
+		effectiveCaseID = "urn:grad:case:" + protocol.NewUUID()
 	}
 	key := actionBizKey{actor: actor, taskID: taskID, action: action, idempotencyKey: idempotencyKey}
 
@@ -1101,15 +1105,4 @@ func receiptsEqual(a, b protocol.OrderOutcomeReceipt) bool {
 		equalStringPtr(a.CreationDecisionID, b.CreationDecisionID) &&
 		a.HistoricalStatus == b.HistoricalStatus &&
 		a.AuditAt == b.AuditAt
-}
-
-func newUUID() string {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		panic(fmt.Sprintf("dao: crypto/rand.Read failed: %v", err))
-	}
-	b[6] = (b[6] & 0x0f) | 0x40
-	b[8] = (b[8] & 0x3f) | 0x80
-	h := hex.EncodeToString(b[:])
-	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
 }

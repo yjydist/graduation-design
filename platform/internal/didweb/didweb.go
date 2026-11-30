@@ -342,6 +342,9 @@ func newResolver(caPool *x509.CertPool, hostRoutes map[string]string, certs []tl
 
 // RegisterPreseed validates and stores a deep copy of an offline pre-seeded trust root DID document.
 func (r *Resolver) RegisterPreseed(pre protocol.RootPreseed) (*protocol.DIDDocument, error) {
+	if r == nil {
+		return nil, registry.NewError(protocol.ErrCodeInvalidSchema, "nil didweb.Resolver")
+	}
 	cloned := pre
 	cloned.RawDocument = bytes.Clone(pre.RawDocument)
 	doc, _, err := protocol.VerifyPreseededRootDID(cloned)
@@ -349,6 +352,9 @@ func (r *Resolver) RegisterPreseed(pre protocol.RootPreseed) (*protocol.DIDDocum
 		return nil, err
 	}
 	r.mu.Lock()
+	if r.preseeded == nil {
+		r.preseeded = make(map[string]protocol.RootPreseed)
+	}
 	r.preseeded[cloned.DID] = cloned
 	r.mu.Unlock()
 	return doc, nil

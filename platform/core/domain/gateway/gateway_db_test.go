@@ -21,6 +21,7 @@ import (
 	"grad/platform/core/domain/gateway"
 	"grad/platform/core/domain/policy"
 	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/central"
 	"grad/platform/core/ledger/fabric"
 	"grad/platform/internal/didweb"
 	"grad/platform/internal/testutil"
@@ -986,6 +987,83 @@ func TestPostLockRiskEscalationAndRevocationAdoption(t *testing.T) {
 
 	var orderCount int
 	require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT COUNT(*) FROM orders WHERE deployment_id=$1 AND idempotency_key='rev-o-1'`, f.depID).Scan(&orderCount))
+	assert.Equal(t, 0, orderCount)
+}
+
+func TestGatewayCheckpointRetryExhaustionAndCentralRecheck(t *testing.T) {
+	f := newGatewayFixture(t)
+	svc := f.newService(t, nil)
+	f.updateContext(t, svc, f.rp.taskID, 0, policy.RiskNormal, f.fixedNow.Unix()+3600)
+
+	// Issue a valid quote first.
+	qReq := f.buildRequest(f.didB1, f.rp, protocol.ActionQuoteRead, protocol.ResourceQuotes, gateway.DefaultProductID, 1, nil, 0, "exhaust-q-1")
+	qHash, _ := qReq.Hash(false)
+	qChal := f.requestChallenge(t, svc, f.didB1, f.rp.taskID, qHash)
+	qPkg := f.assemblePackage(t, qReq, f.rp, qChal, f.b1PresPrefix, f.b1KeyID, f.privB1, f.fixedNow.Unix())
+	qResp, err := f.executePkg(t, svc, qPkg)
+	require.NoError(t, err)
+
+	// 1. Exhaust all 3 Fabric checkpoint retries -> returns 409 STATE_CHANGED, 0 orders written, challenge unconsumed.
+	var nextBlock atomic.Int64
+	nextBlock.Store(2)
+	svc.SetTestHooks(nil, nil, func(attempt int) {
+		blk := nextBlock.Add(1) - 1
+		var prevHash string
+		require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT hash FROM fabric_head WHERE deployment=$1`, f.depID).Scan(&prevHash))
+		h := registry.Digest([]byte(fmt.Sprintf("blk:%d:%s", blk, f.depID)))
+		_, execErr := f.pool.Exec(t.Context(), `INSERT INTO fabric_block(deployment, block_no, hash, parent, data) VALUES($1, $2, $3, $4, ''::bytea)`, f.depID, blk, h, prevHash)
+		require.NoError(t, execErr)
+		_, execErr = f.pool.Exec(t.Context(), `UPDATE fabric_head SET block_no=$2, hash=$3 WHERE deployment=$1`, f.depID, blk, h)
+		require.NoError(t, execErr)
+	})
+
+	oReq := f.buildRequest(f.didB1, f.rp, protocol.ActionOrderCreate, protocol.ResourceOrders, gateway.DefaultProductID, 1, &qResp.Quote.QuoteID, 80000, "exhaust-o-1")
+	oHash, _ := oReq.Hash(false)
+	oChal := f.requestChallenge(t, svc, f.didB1, f.rp.taskID, oHash)
+	oPkg := f.assemblePackage(t, oReq, f.rp, oChal, f.b1PresPrefix, f.b1KeyID, f.privB1, f.fixedNow.Unix())
+	_, err = f.executePkg(t, svc, oPkg)
+	require.Error(t, err)
+	assert.Equal(t, protocol.ErrCodeStateChanged, registry.CodeOf(err))
+
+	var orderCount int
+	require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT COUNT(*) FROM orders WHERE deployment_id=$1 AND idempotency_key='exhaust-o-1'`, f.depID).Scan(&orderCount))
+	assert.Equal(t, 0, orderCount)
+	var consumedAt *int64
+	require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT consumed_at FROM challenges WHERE deployment_id=$1 AND challenge_id=$2`, f.depID, oChal.ChallengeID).Scan(&consumedAt))
+	assert.Nil(t, consumedAt, "challenge must stay unconsumed when retries exhaust with STATE_CHANGED")
+
+	// 2. Centralized (C0) state source end-to-end post-lock rollback & re-verify on concurrent revocation.
+	baseSnap, err := f.state.AssembleSnapshot(t.Context(), f.rp.g2ID, f.fixedNow)
+	require.NoError(t, err)
+	centralSrc, err := central.Initialize(t.Context(), f.pool, baseSnap.Snapshot)
+	require.NoError(t, err)
+
+	centralSvc := f.newService(t, func(cfg *gateway.Config) {
+		cfg.State = centralSrc
+	})
+	revokedCentral := false
+	centralSvc.SetTestHooks(nil, nil, func(attempt int) {
+		if attempt == 0 && !revokedCentral {
+			revokedCentral = true
+			require.NoError(t, centralSrc.Update(t.Context(), 1, func(v *protocol.SnapshotView) error {
+				g := v.Grants[f.rp.g1ID]
+				g.Status = registry.Revoked
+				g.Revision++
+				v.Grants[f.rp.g1ID] = g
+				return nil
+			}))
+		}
+	})
+
+	cReq := f.buildRequest(f.didB1, f.rp, protocol.ActionOrderCreate, protocol.ResourceOrders, gateway.DefaultProductID, 1, &qResp.Quote.QuoteID, 80000, "central-rev-o-1")
+	cHash, _ := cReq.Hash(false)
+	cChal := f.requestChallenge(t, centralSvc, f.didB1, f.rp.taskID, cHash)
+	cPkg := f.assemblePackage(t, cReq, f.rp, cChal, f.b1PresPrefix, f.b1KeyID, f.privB1, f.fixedNow.Unix())
+	_, err = f.executePkg(t, centralSvc, cPkg)
+	require.Error(t, err)
+	assert.Equal(t, protocol.ErrCodeAncestorInactive, registry.CodeOf(err))
+
+	require.NoError(t, f.pool.QueryRow(t.Context(), `SELECT COUNT(*) FROM orders WHERE deployment_id=$1 AND idempotency_key='central-rev-o-1'`, f.depID).Scan(&orderCount))
 	assert.Equal(t, 0, orderCount)
 }
 

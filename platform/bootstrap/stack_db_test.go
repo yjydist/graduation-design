@@ -63,7 +63,7 @@ func TestCentralStackEndToEndQuoteOrderResponseLossAndReconcile(t *testing.T) {
 	require.NoError(t, db.QueryRow(ctx, `SELECT count(*) FROM wallet_receipts WHERE deployment_id=$1`, dep.DeploymentID).Scan(&receiptCount))
 	assert.GreaterOrEqual(t, receiptCount, 7)
 
-	// 2. Start the full centralized Stack (core/dao/central + core/domain/{policy,registry,gateway,wallet} + service/api/gateway).
+	// 2. Start the full centralized Stack (core/ledger/central + core/domain/{policy,registry,gateway,wallet} + service/api/gateway).
 	stack, err := StartCentralGatewayStack(ctx, inst, db, dep, f)
 	require.NoError(t, err)
 	defer stack.Close()

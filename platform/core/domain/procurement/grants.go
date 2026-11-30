@@ -107,7 +107,7 @@ func (g *GrantOperations) ResolveRecipient(ctx context.Context, recipient GrantR
 }
 
 func recipientKeys(r GrantRecipient) []string {
-	return []string{preg.Key("identity", r.DID), preg.Key("credential", r.CredentialID)}
+	return []string{preg.Key(preg.KeyKindIdentity, r.DID), preg.Key(preg.KeyKindCredential, r.CredentialID)}
 }
 
 func grantRecord[T any](read *fabric.RegistryReadback, kind, id string) (T, error) {
@@ -117,11 +117,11 @@ func grantRecord[T any](read *fabric.RegistryReadback, kind, id string) (T, erro
 }
 
 func (g *GrantOperations) participant(read *fabric.RegistryReadback, recipient GrantRecipient, now time.Time) (preg.Identity, preg.Credential, error) {
-	id, err := grantRecord[preg.Identity](read, "identity", recipient.DID)
+	id, err := grantRecord[preg.Identity](read, preg.KeyKindIdentity, recipient.DID)
 	if err != nil {
 		return id, preg.Credential{}, err
 	}
-	cred, err := grantRecord[preg.Credential](read, "credential", recipient.CredentialID)
+	cred, err := grantRecord[preg.Credential](read, preg.KeyKindCredential, recipient.CredentialID)
 	if err != nil {
 		return id, cred, err
 	}
@@ -156,7 +156,7 @@ func (g *GrantOperations) IssueRoot(ctx context.Context, actor, key string, req 
 	}
 	now := g.Now().UTC()
 	dep := g.cfg.Deployment
-	keys := []string{preg.Key("task", req.TaskID), preg.Key("domain", dep.Bootstrap.TaskCreator.Domain)}
+	keys := []string{preg.Key(preg.KeyKindTask, req.TaskID), preg.Key(preg.KeyKindDomain, dep.Bootstrap.TaskCreator.Domain)}
 	keys = append(keys, recipientKeys(req.Recipient)...)
 	keys = append(keys, recipientKeys(GrantRecipient{DID: issuer.Signer.DID, CredentialID: issuer.Signer.CredentialID})...)
 	read, err := fabric.ReadAppliedRegistry(ctx, g.cfg.DB, dep, keys)
@@ -195,12 +195,12 @@ func (g *GrantOperations) IssueRoot(ctx context.Context, actor, key string, req 
 	}
 	switch task.Mode {
 	case preg.RP:
-		if issuerID.Domain != "C" || issuerID.Kind != "SERVICE" ||
+		if issuerID.Domain != "C" || issuerID.Kind != preg.EntityService ||
 			issuerID.ID != dep.Bootstrap.ResourceOwner || issuer.Management != dep.Bootstrap.ResourceManagement {
 			return nil, nil, preg.NewError(preg.ErrCodeRootAuthorityInvalid, "RP root issuer must be the resource service")
 		}
 	case preg.BM:
-		if issuerID.Domain != task.Domain || issuerID.Kind != "SERVICE" || ownerDomain.Status != preg.Active ||
+		if issuerID.Domain != task.Domain || issuerID.Kind != preg.EntityService || ownerDomain.Status != preg.Active ||
 			issuerID.ID != ownerDomain.PurchasingAuthority {
 			return nil, nil, preg.NewError(preg.ErrCodePurchasingAuthorityInvalid, "BM root issuer must be the active purchasing authority")
 		}
@@ -487,7 +487,7 @@ func SyncCertifications(
 	if now.IsZero() {
 		now = time.Now()
 	}
-	domainKeys := []string{preg.Key("domain", "A"), preg.Key("domain", "B"), preg.Key("domain", "C")}
+	domainKeys := []string{preg.Key(preg.KeyKindDomain, "A"), preg.Key(preg.KeyKindDomain, "B"), preg.Key(preg.KeyKindDomain, "C")}
 	read, err := fabric.ReadAppliedRegistry(ctx, db, dep, domainKeys)
 	if err != nil {
 		return nil, err
@@ -509,9 +509,9 @@ func SyncCertifications(
 		if err := json.Unmarshal(read.Records[key], &item); err != nil {
 			return nil, err
 		}
-		keys = append(keys, preg.Key("certification", item.Certification))
+		keys = append(keys, preg.Key(preg.KeyKindCertification, item.Certification))
 		for _, issuer := range item.Issuers {
-			issuerKeys = append(issuerKeys, preg.Key("identity", issuer))
+			issuerKeys = append(issuerKeys, preg.Key(preg.KeyKindIdentity, issuer))
 		}
 	}
 	read, err = fabric.ReadAppliedRegistry(ctx, db, dep, append(keys, issuerKeys...))
@@ -554,7 +554,7 @@ func SyncCertifications(
 			return nil, preg.NewError(preg.ErrCodeMaterialNotSynced, fmt.Sprintf("missing raw certification JWS for domain %s", domain))
 		}
 		certID := snap.Domains[domain].Certification
-		txID, block, found, err := view.FirstVersionCommit(ctx, preg.Key("certification", certID), 0)
+		txID, block, found, err := view.FirstVersionCommit(ctx, preg.Key(preg.KeyKindCertification, certID), 0)
 		if err != nil {
 			return nil, err
 		}

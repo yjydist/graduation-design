@@ -162,7 +162,7 @@ func ensureWorkbenchBService(ctx context.Context, inst *fabric.Instance, dep *fa
 	}
 	existing, err := fabric.ReadLedgerRecord[registry.Identity](ctx, peer, "identity", workbenchBService)
 	if err == nil {
-		if existing.Domain != "B" || existing.Kind != "SERVICE" || existing.Status != registry.Active {
+		if existing.Domain != "B" || existing.Kind != registry.EntityService || existing.Status != registry.Active {
 			return fmt.Errorf("configured B purchasing authority is ineligible")
 		}
 		return nil
@@ -188,7 +188,7 @@ func ensureWorkbenchBService(ctx context.Context, inst *fabric.Instance, dep *fa
 	}
 	defer db.Close()
 	identity := registry.Identity{
-		Bound: registry.Bound{DeploymentID: dep.DeploymentID}, ID: workbenchBService, Domain: "B", Kind: "SERVICE",
+		Bound: registry.Bound{DeploymentID: dep.DeploymentID}, ID: workbenchBService, Domain: "B", Kind: registry.EntityService,
 		Management: mgmt, DocumentDigest: document, KeyID: key, KeyVersion: 1, PublicKey: public,
 		AccountCommitment: registry.Digest([]byte(dep.DeploymentID + "/" + workbenchBService)),
 	}

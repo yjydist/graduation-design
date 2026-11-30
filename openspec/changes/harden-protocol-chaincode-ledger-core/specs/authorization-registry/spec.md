@@ -4,7 +4,7 @@
 
 ### Requirement: 链码严格编码解析与受控读取边界
 
-登记链码 (`grad/chaincode/registry`) SHALL 采用与 `grad-auth-v1` 一致的零第三方依赖严格 JSON 解码规则, 拒绝重复 JSON 键, 未知字段, 大小写不敏感字段匹配以及超出 IEEE 754 安全整数范围的数值, 并与协议核共享负载大小上限与角色/实体类型常量. 链码 `Read` 方法 SHALL 在访问世界状态前校验调用者的通道 X.509 身份, 且仅允许读取公开登记键前缀 (`bootstrap`, `domain/`, `cert/`, `identity/`, `credential/`, `task/`, `grant/`, `link/`, `probe/`), 拒绝读取内部绑定键 (`binding/`) 或非法键. 链码内部所有状态读取错误与反序列化异常 SHALL 返回规范错误码且不得被吞并伪装成鉴权否定.
+登记链码 (`grad/chaincode/registry`) SHALL 采用与 `grad-auth-v1` 一致的零第三方依赖严格 JSON 解码规则, 拒绝重复 JSON 键, 未知字段, 大小写不敏感字段匹配以及超出 IEEE 754 安全整数范围的数值, 并与协议核共享负载大小上限与角色/实体类型常量. 链码 `Read` 方法 SHALL 在访问世界状态前校验调用者的通道 X.509 身份, 且仅允许读取公开登记键前缀 (`bootstrap`, `domain/`, `certification/`, `identity/`, `credential/`, `task/`, `grant/`, `link/`, `probe/`), 拒绝读取内部绑定键 (`binding/`) 或非法键. 链码内部所有状态读取错误与反序列化异常 SHALL 返回规范错误码且不得被吞并伪装成鉴权否定.
 
 #### Scenario: 链码拒绝重复键与大小写变形 JSON 载荷
 

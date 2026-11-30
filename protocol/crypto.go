@@ -376,6 +376,20 @@ func GenerateNonce() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
+// NewUUID generates a random RFC 4122 version 4 UUID using crypto/rand.
+// Per the Just Crash principle, entropy source failures panic immediately rather
+// than falling back to predictable timestamps.
+func NewUUID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic(fmt.Sprintf("protocol: crypto/rand.Read failed: %v", err))
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	h := hex.EncodeToString(b[:])
+	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
+}
+
 // ValidateNonce validates nonce as a canonical 43-char unpadded base64url encoding of 32 bytes.
 func ValidateNonce(nonce string) error {
 	if len(nonce) != ChallengeNonceLen {

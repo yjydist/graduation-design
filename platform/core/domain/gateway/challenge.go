@@ -27,7 +27,7 @@ func (s *Service) CreateChallenge(ctx context.Context, req ChallengeRequest) (*C
 	}
 	issuedAt := s.now().Unix()
 	expiresAt := issuedAt + ChallengeTTLSeconds
-	challengeID := "urn:grad:challenge:" + newUUID()
+	challengeID := "urn:grad:challenge:" + protocol.NewUUID()
 
 	if _, err := s.cfg.DB.Exec(ctx, `INSERT INTO challenges(
 		deployment_id, challenge_id, nonce, actor, task_id, request_hash, audience, issued_at, expires_at

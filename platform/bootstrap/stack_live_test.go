@@ -146,7 +146,7 @@ func TestFabricLiveFullStackAcceptance(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "ALLOW", bmOrder.Decision, "code=%s msg=%s", bmOrder.ErrorCode, bmOrder.ErrorMessage)
 
-	// 4. Delegate a fresh child grant via wallet (using ledger.Journal + DeliveryService), execute an order,
+	// 4. Delegate a fresh child grant via wallet (using fabric.Journal + DeliveryService), execute an order,
 	//    revoke it at block r, confirm subsequent access is DENIED, and verify historical h < r audit is MATCHED!
 	childID := registry.Digest([]byte("live-child-" + runSuffix))
 	delOut, err := stack.Wallet.DelegateGrant(ctx, wallet.DelegateGrantInput{

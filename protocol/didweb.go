@@ -135,6 +135,15 @@ func ResolvePreseededKey(pre RootPreseed, did, keyID string, keyVersion uint64, 
 	if pre.KeyVersion != keyVersion || keyVersion == 0 {
 		return nil, nil, registry.NewError(ErrCodeDIDDocumentMismatch, fmt.Sprintf("root keyVersion %d mismatches registered %d", keyVersion, pre.KeyVersion))
 	}
+	if keyID == "" || (pre.KeyID != "" && keyID != pre.KeyID) {
+		return nil, nil, registry.NewError(ErrCodeDIDDocumentMismatch, fmt.Sprintf("root keyID %q mismatches preseeded %q", keyID, pre.KeyID))
+	}
+	if err := CheckVersionedKeyID(did, keyID, keyVersion); err != nil {
+		return nil, nil, err
+	}
+	if expectedPubHex != "" && pre.PublicKeyHex != "" && expectedPubHex != pre.PublicKeyHex {
+		return nil, nil, registry.NewError(ErrCodeDIDDocumentMismatch, fmt.Sprintf("root appPublicKey %s mismatches preseeded %s", expectedPubHex, pre.PublicKeyHex))
+	}
 	doc, _, err := VerifyPreseededRootDID(pre)
 	if err != nil {
 		return nil, nil, err
@@ -198,6 +207,9 @@ func NewArchivedDIDResolver(documents map[string]json.RawMessage, root RootPrese
 
 // RegisterPreseed validates and stores a deep copy of an offline pre-seeded trust root DID document.
 func (r *ArchivedDIDResolver) RegisterPreseed(pre RootPreseed) (*DIDDocument, error) {
+	if r == nil {
+		return nil, registry.NewError(ErrCodeInvalidSchema, "nil ArchivedDIDResolver")
+	}
 	cloned := pre
 	cloned.RawDocument = bytes.Clone(pre.RawDocument)
 	doc, _, err := VerifyPreseededRootDID(cloned)
@@ -205,6 +217,9 @@ func (r *ArchivedDIDResolver) RegisterPreseed(pre RootPreseed) (*DIDDocument, er
 		return nil, err
 	}
 	r.mu.Lock()
+	if r.preseeded == nil {
+		r.preseeded = make(map[string]RootPreseed)
+	}
 	r.preseeded[cloned.DID] = cloned
 	r.mu.Unlock()
 	return doc, nil

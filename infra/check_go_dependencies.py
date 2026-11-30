@@ -57,3 +57,7 @@ if __name__ == "__main__":
     external = dependencies(registry) - {registry}
     if external:
         raise SystemExit(f"{registry} requires non-standard packages: {', '.join(sorted(external))}")
+    forbidden_protocol_transport = {"net/http", "net/http/httptest", "crypto/tls"}
+    protocol_transport = direct_imports("grad/protocol/...") & forbidden_protocol_transport
+    if protocol_transport:
+        raise SystemExit(f"grad/protocol must not import transport packages: {', '.join(sorted(protocol_transport))}")

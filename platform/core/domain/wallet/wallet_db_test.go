@@ -5,6 +5,7 @@ package wallet_test
 import (
 	"context"
 	"os"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -333,4 +334,49 @@ func TestDBDispatchClientActionReleasesRowLockBeforeNetworkSend(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.True(t, registry.HasCode(err, protocol.ErrCodeStateChanged))
+}
+
+func TestDBDispatchClientActionConcurrentMutualExclusion(t *testing.T) {
+	pool := testutil.OpenMigratedPool(t)
+	ctx := t.Context()
+
+	fx := newUnitFixture(t, func(cfg *wallet.WalletConfig) {
+		cfg.DB = pool
+	})
+
+	reqHash := protocol.DigestBytes([]byte("db-dispatch-concurrent-mutex"))
+	act, err := fx.wallet.BeginClientAction(ctx, fx.didB1, fx.taskID, protocol.ActionOrderCreate, "db-mutex-1", reqHash, `{}`)
+	require.NoError(t, err)
+
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	var completed atomic.Int32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			dErr := fx.wallet.DispatchClientAction(ctx, act.ActionID, 1, func() error {
+				cur := inFlight.Add(1)
+				for {
+					prev := maxInFlight.Load()
+					if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				time.Sleep(15 * time.Millisecond)
+				inFlight.Add(-1)
+				completed.Add(1)
+				return nil
+			})
+			assert.NoError(t, dErr)
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	assert.Equal(t, int32(1), maxInFlight.Load(), "per-action mutex must serialize concurrent dispatches for the same actionId")
+	assert.Equal(t, int32(6), completed.Load())
 }

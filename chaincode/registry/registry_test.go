@@ -1370,18 +1370,38 @@ func TestCredentialTaskAndGrantLifecycle(t *testing.T) {
 func TestStrictJSONDispatchAndReadBoundary(t *testing.T) {
 	h := newRegistryHarness(t)
 
-	// Authenticated caller can Read public keys, but NEVER internal binding/ keys.
+	// Authenticated caller can Read public keys (including certification/), but NEVER cert/ or internal binding/ keys.
 	h.stub.creator = h.aU
 	rawDom, err := invoke(h.stub, "Read", []byte(api.Key(api.KeyKindDomain, "A")))
 	require.NoError(t, err)
 	assert.NotEmpty(t, rawDom)
 
+	rawCert, err := invoke(h.stub, "Read", []byte(api.Key(api.KeyKindCertification, "urn:grad:cert:A")))
+	require.NoError(t, err)
+	assert.NotEmpty(t, rawCert)
+
+	_, err = invoke(h.stub, "Read", []byte("cert/"+api.Digest([]byte("urn:grad:cert:A"))))
+	requireCode(t, err, api.ErrCodeInvalidStructure)
+
 	_, err = invoke(h.stub, "Read", []byte(api.Key(api.KeyKindBinding, h.aRegMgmt.String())))
 	requireCode(t, err, api.ErrCodeInvalidStructure)
 
+	// Unauthenticated Read must fail BEFORE touching GetState.
+	getStateCalled := false
+	h.stub.getStateErr = func(string) error {
+		getStateCalled = true
+		return errors.New("should not be reached")
+	}
 	h.stub.creator = nil
 	_, err = invoke(h.stub, "Read", []byte(api.Key(api.KeyKindDomain, "A")))
 	requireCode(t, err, api.ErrCodeUnauthorized)
+	assert.False(t, getStateCalled, "Read must verify cid.New before calling GetState")
+
+	// Underlying GetState error on authenticated Read returns STATE_UNAVAILABLE.
+	h.stub.creator = h.aU
+	_, err = invoke(h.stub, "Read", []byte(api.Key(api.KeyKindDomain, "A")))
+	requireCode(t, err, api.ErrCodeStateUnavailable)
+	h.stub.getStateErr = nil
 
 	// Strict JSON rejection on write methods: duplicate keys, case-folded keys, unknown keys, unsafe int, float int.
 	h.stub.creator = h.tCreator
@@ -1535,6 +1555,205 @@ func TestUnifiedTrustManagementForbiddenSuspendedGrantRevokeAndStorageErrors(t *
 
 	_, err = invoke(h.stub, "RevokeGrant", mustJSON(t, api.Mutation{
 		Bound: api.Bound{DeploymentID: h.depID}, ID: g0.ID, ExpectedRevision: 3,
+	}))
+	requireCode(t, err, api.ErrCodeStateUnavailable)
+}
+
+func TestGrantRevocationAuthoritiesReplacementAtomicityAndCorruptState(t *testing.T) {
+	h := newRegistryHarness(t)
+	nbf := h.now.Add(-time.Hour).Unix()
+	exp := h.now.Add(24 * time.Hour).Unix()
+
+	// Configure PA in domain A so we can test BM grants as well as RP child grants.
+	h.stub.creator = h.aAdmin
+	_, err := invoke(h.stub, "SetPurchasingAuthority", mustJSON(t, api.PurchasingAuthorityUpdate{
+		Bound:               api.Bound{DeploymentID: h.depID},
+		DomainID:            "A",
+		PurchasingAuthority: "did:web:a.local:pa",
+		ExpectedRevision:    2,
+	}))
+	require.NoError(t, err)
+
+	// 1. Register RP task -> G0 (C->U) -> G1 (U->A1).
+	taskRP := api.Task{
+		Bound:             api.Bound{DeploymentID: h.depID},
+		ID:                api.Digest([]byte("auth-task-rp")),
+		Creator:           "did:web:a.local:u",
+		CreatorCredential: "cred-U",
+		CreatorKeyVersion: 1,
+		Domain:            "A",
+		Mode:              api.RP,
+		Resource:          api.Digest([]byte("resource:c")),
+		Digest:            api.Digest([]byte("auth-task-rp-spec")),
+		Interval:          api.Interval{NBF: nbf, EXP: exp},
+	}
+	h.stub.creator = h.aU
+	_, err = invoke(h.stub, "RegisterTask", mustJSON(t, taskRP))
+	require.NoError(t, err)
+
+	g0 := api.Grant{
+		Bound:             api.Bound{DeploymentID: h.depID},
+		ID:                api.Digest([]byte("auth-g0-rp")),
+		Schema:            api.Schema,
+		Root:              api.Digest([]byte("auth-g0-rp")),
+		Task:              taskRP.ID,
+		Mode:              api.RP,
+		Domain:            "A",
+		Resource:          api.Digest([]byte("resource:c")),
+		Issuer:            "did:web:c.local:supplier",
+		Grantee:           "did:web:a.local:u",
+		IssuerKeyVersion:  1,
+		GranteeKeyVersion: 1,
+		IssuerCredential:  "cred-C",
+		GranteeCredential: "cred-U",
+		Depth:             2,
+		Digest:            api.Digest([]byte("auth-g0-rp-jws")),
+		Interval:          api.Interval{NBF: nbf, EXP: exp},
+	}
+	h.stub.creator = h.cSvc
+	_, err = invoke(h.stub, "RegisterGrant", mustJSON(t, g0))
+	require.NoError(t, err)
+
+	g1 := api.Grant{
+		Bound:             api.Bound{DeploymentID: h.depID},
+		ID:                api.Digest([]byte("auth-g1-rp")),
+		Schema:            api.Schema,
+		Parent:            g0.ID,
+		ParentDigest:      g0.Digest,
+		Root:              g0.ID,
+		Task:              taskRP.ID,
+		Mode:              api.RP,
+		Domain:            "A",
+		Resource:          api.Digest([]byte("resource:c")),
+		Issuer:            "did:web:a.local:u",
+		Grantee:           "did:web:a.local:a1",
+		IssuerKeyVersion:  1,
+		GranteeKeyVersion: 1,
+		IssuerCredential:  "cred-U",
+		GranteeCredential: "cred-A1",
+		Depth:             1,
+		Digest:            api.Digest([]byte("auth-g1-rp-jws")),
+		Interval:          api.Interval{NBF: nbf, EXP: exp},
+	}
+	h.stub.creator = h.aU
+	_, err = invoke(h.stub, "RegisterGrant", mustJSON(t, g1))
+	require.NoError(t, err)
+
+	// 2. ReplaceGrant with non-compliant new grant (depth not strictly decreasing) must produce ZERO writes.
+	badNext := g1
+	badNext.ID = api.Digest([]byte("auth-g1-bad-next"))
+	badNext.Digest = api.Digest([]byte("auth-g1-bad-next-jws"))
+	badNext.Depth = g0.Depth // invalid: must be < parent.Depth
+	h.stub.creator = h.aU
+	_, err = invoke(h.stub, "ReplaceGrant", mustJSON(t, api.Replacement{
+		Old: api.Mutation{
+			Bound:            api.Bound{DeploymentID: h.depID},
+			ID:               g1.ID,
+			ExpectedRevision: 1,
+			ExpectedDigest:   g1.Digest,
+		},
+		New: badNext,
+	}))
+	requireCode(t, err, api.ErrCodeInvalidStructure)
+
+	g1Unchanged, err := get[api.Grant](h.stub, api.Key(api.KeyKindGrant, g1.ID))
+	require.NoError(t, err)
+	assert.Equal(t, api.Active, g1Unchanged.Status)
+	assert.Equal(t, uint64(1), g1Unchanged.Revision)
+	_, err = get[api.Grant](h.stub, api.Key(api.KeyKindGrant, badNext.ID))
+	requireCode(t, err, api.ErrCodeMissingDependency)
+
+	// 3. T identity root NEVER holds grant revocation authority.
+	h.stub.creator = h.tCreator
+	_, err = invoke(h.stub, "RevokeGrant", mustJSON(t, api.Mutation{
+		Bound:            api.Bound{DeploymentID: h.depID},
+		ID:               g1.ID,
+		ExpectedRevision: 1,
+		ExpectedDigest:   g1.Digest,
+	}))
+	requireCode(t, err, api.ErrCodeUnauthorized)
+
+	// 4. Root issuer (C) can revoke descendant G1; ResumeGrant on REVOKED grant returns ALREADY_REVOKED even with stale revision.
+	h.stub.creator = h.cSvc
+	_, err = invoke(h.stub, "RevokeGrant", mustJSON(t, api.Mutation{
+		Bound:            api.Bound{DeploymentID: h.depID},
+		ID:               g1.ID,
+		ExpectedRevision: 1,
+		ExpectedDigest:   g1.Digest,
+	}))
+	require.NoError(t, err)
+
+	h.stub.creator = h.aU
+	_, err = invoke(h.stub, "ResumeGrant", mustJSON(t, api.Mutation{
+		Bound:            api.Bound{DeploymentID: h.depID},
+		ID:               g1.ID,
+		ExpectedRevision: 1, // stale pre-revocation revision still yields ALREADY_REVOKED
+	}))
+	requireCode(t, err, api.ErrCodeAlreadyRevoked)
+
+	// 5. BM mode: resource owner (C) is also permitted to revoke a BM grant per spec.
+	taskBM := taskRP
+	taskBM.ID = api.Digest([]byte("auth-task-bm"))
+	taskBM.Mode = api.BM
+	taskBM.Digest = api.Digest([]byte("auth-task-bm-spec"))
+	h.stub.creator = h.aU
+	_, err = invoke(h.stub, "RegisterTask", mustJSON(t, taskBM))
+	require.NoError(t, err)
+
+	g0BM := api.Grant{
+		Bound:             api.Bound{DeploymentID: h.depID},
+		ID:                api.Digest([]byte("auth-g0-bm")),
+		Schema:            api.Schema,
+		Root:              api.Digest([]byte("auth-g0-bm")),
+		Task:              taskBM.ID,
+		Mode:              api.BM,
+		Domain:            "A",
+		Resource:          api.Digest([]byte("resource:c")),
+		Issuer:            "did:web:a.local:pa",
+		Grantee:           "did:web:a.local:u",
+		IssuerKeyVersion:  1,
+		GranteeKeyVersion: 1,
+		IssuerCredential:  "cred-PA",
+		GranteeCredential: "cred-U",
+		Depth:             1,
+		Digest:            api.Digest([]byte("auth-g0-bm-jws")),
+		Interval:          api.Interval{NBF: nbf, EXP: exp},
+	}
+	h.stub.creator = h.aPA
+	_, err = invoke(h.stub, "RegisterGrant", mustJSON(t, g0BM))
+	require.NoError(t, err)
+
+	h.stub.creator = h.cSvc
+	_, err = invoke(h.stub, "RevokeGrant", mustJSON(t, api.Mutation{
+		Bound:            api.Bound{DeploymentID: h.depID},
+		ID:               g0BM.ID,
+		ExpectedRevision: 1,
+		ExpectedDigest:   g0BM.Digest,
+	}))
+	require.NoError(t, err)
+	g0BMRevoked, err := get[api.Grant](h.stub, api.Key(api.KeyKindGrant, g0BM.ID))
+	require.NoError(t, err)
+	assert.Equal(t, api.Revoked, g0BMRevoked.Status)
+
+	// 6. Corrupt JSON in world state (binding/ and grant/) returns STATE_UNAVAILABLE instead of UNAUTHORIZED.
+	bindingKey := api.Key(api.KeyKindBinding, h.uMgmt.String())
+	origBinding := h.stub.state[bindingKey]
+	h.stub.state[bindingKey] = []byte("{corrupt-json")
+	h.stub.creator = h.aU
+	_, err = invoke(h.stub, "RevokeGrant", mustJSON(t, api.Mutation{
+		Bound:            api.Bound{DeploymentID: h.depID},
+		ID:               g0.ID,
+		ExpectedRevision: 1,
+	}))
+	requireCode(t, err, api.ErrCodeStateUnavailable)
+	h.stub.state[bindingKey] = origBinding
+
+	grantKey := api.Key(api.KeyKindGrant, g0.ID)
+	h.stub.state[grantKey] = []byte("{corrupt-json")
+	_, err = invoke(h.stub, "RevokeGrant", mustJSON(t, api.Mutation{
+		Bound:            api.Bound{DeploymentID: h.depID},
+		ID:               g0.ID,
+		ExpectedRevision: 1,
 	}))
 	requireCode(t, err, api.ErrCodeStateUnavailable)
 }

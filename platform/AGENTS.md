@@ -18,7 +18,7 @@
 | `core/ledger/central/` | L2 集中式状态源: 业务主库集中登记状态源 (`centralized_registry`), 与 `core/ledger/fabric` 并列实现 `ledger.StateSource`, 复用 `ledger.AssembleDependencyClosure` 并提供 `REPEATABLE READ` 快照与 `FOR SHARE` 锁重检. |
 | `core/ledger/provision/` | L2 链码构建与网络部署编排: `Deploy`, 链码编译与 CCaaS 打包 (`ChaincodeBuild`, `BuildChaincodePackage`, `RegistrySourceDigest`), `network.sh` 调用及 DID/TLS 夹具材料初始化 (仅限 CLI, `bootstrap` 与实机测试依赖, 禁止领域层导入). |
 | `core/domain/policy/` | L2 策略领域: 确定性 OPA Rego v1 策略包构建, 清单与文件 SHA-256 校验, 固定 T 根检查, 禁用非确定性内置函数扫描与求值. |
-| `core/domain/registry/` | L2 登记管理领域: 管理操作受理与状态投影, 注册与恢复双证明挑战协调, 受控 outbox/receipt 同步交付 (`DeliveryService`), 复用 `ledger.Journal` (`NewFabricService`, `NewFabricServiceWithDB`). |
+| `core/domain/registry/` | L2 登记管理领域: 管理操作受理与状态投影, 注册与恢复双证明挑战协调, 受控 outbox/receipt 同步交付 (`DeliveryService`), 复用 `fabric.Journal` (`NewFabricService`, `NewFabricServiceWithDB`). |
 | `core/domain/gateway/` | L2 供应商网关领域: 挑战签发, 风险上下文管理, 锁后重检与订单执行, `h < r` 历史复核, 核账单与 `order_outcome_outbox` 回执投递, 不含入站 HTTP 路由. |
 | `core/domain/wallet/` | L2 隔离钱包领域: 隔离密钥与 SD-JWT 钱包 (`WalletContext`), 持久化意图锁 (`client_actions`, `order_outcome_receipts`), 出站纯 HTTP 网关客户端以及强类型任务绑定操作 (`BoundOperations`). |
 | `core/domain/procurement/` | L2 采购编排领域: 本域会话与权限, 采购草稿与运行状态机, 委托发放调度及域间派单状态维护. |

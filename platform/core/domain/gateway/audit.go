@@ -536,7 +536,7 @@ func (s *Service) AuditOrderOutcome(
 			effectiveCaseID = strings.TrimSpace(req.CaseID)
 		}
 		if effectiveCaseID == "" {
-			effectiveCaseID = "urn:grad:audit:" + newUUID()
+			effectiveCaseID = "urn:grad:audit:" + protocol.NewUUID()
 		}
 
 		var nextCheckNo int64
@@ -740,14 +740,14 @@ func (s *Service) auditHistoricalCreation(
 	}
 
 	for _, gid := range d1.GrantPath {
-		if cErr := checkInactive("grant", gid); cErr != nil {
+		if cErr := checkInactive(registry.KeyKindGrant, gid); cErr != nil {
 			if strings.HasPrefix(cErr.Error(), "incomplete:") {
 				return creationDecID, "INCOMPLETE", cErr.Error(), decBlock, revBlock, nil
 			}
 			return creationDecID, "MISMATCH", cErr.Error(), decBlock, revBlock, nil
 		}
 	}
-	for _, pair := range [][2]string{{"task", d1.TaskID}, {"domain", d1.DomainID}, {"identity", d1.Actor}} {
+	for _, pair := range [][2]string{{registry.KeyKindTask, d1.TaskID}, {registry.KeyKindDomain, d1.DomainID}, {registry.KeyKindIdentity, d1.Actor}} {
 		if cErr := checkInactive(pair[0], pair[1]); cErr != nil {
 			if strings.HasPrefix(cErr.Error(), "incomplete:") {
 				return creationDecID, "INCOMPLETE", cErr.Error(), decBlock, revBlock, nil
@@ -784,7 +784,7 @@ func (s *Service) auditHistoricalCreation(
 		return creationDecID, "MISMATCH", "historical task invalid at decisionAt", decBlock, revBlock, nil
 	}
 	for idName, idRec := range snap.Identities {
-		if cErr := checkInactive("identity", idName); cErr != nil {
+		if cErr := checkInactive(registry.KeyKindIdentity, idName); cErr != nil {
 			if strings.HasPrefix(cErr.Error(), "incomplete:") {
 				return creationDecID, "INCOMPLETE", cErr.Error(), decBlock, revBlock, nil
 			}

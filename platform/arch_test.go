@@ -580,6 +580,33 @@ func TestArchRulesEngine(t *testing.T) {
 			wantError: false,
 		},
 		{
+			name: "core/ledger root contract importing pgxpool is rejected",
+			spec: archFileSpec{
+				RelPath: "core/ledger/state.go",
+				PkgRel:  "core/ledger",
+				Imports: []string{"github.com/jackc/pgx/v5/pgxpool"},
+			},
+			wantError: true,
+		},
+		{
+			name: "core/ledger/central importing fabric-gateway is rejected",
+			spec: archFileSpec{
+				RelPath: "core/ledger/central/source.go",
+				PkgRel:  "core/ledger/central",
+				Imports: []string{"github.com/hyperledger/fabric-gateway/pkg/client"},
+			},
+			wantError: true,
+		},
+		{
+			name: "core/domain importing core/ledger/provision is rejected",
+			spec: archFileSpec{
+				RelPath: "core/domain/registry/operations.go",
+				PkgRel:  "core/domain/registry",
+				Imports: []string{"grad/platform/core/ledger/provision"},
+			},
+			wantError: true,
+		},
+		{
 			name: "production wallet code importing net/http/httptest is rejected",
 			spec: archFileSpec{
 				RelPath: "core/domain/wallet/client.go",

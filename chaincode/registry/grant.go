@@ -9,7 +9,7 @@ import (
 // Task and grant delegation state machines:
 //   - Task: ACTIVE (task creator only) -> CANCELLED (task creator or resource owner, terminal; repeat -> TASK_STATE_CONFLICT).
 //   - Grant: ACTIVE <-> SUSPENDED (issuer only; resume requires active issuer, active domain, and valid interval),
-//     ACTIVE/SUSPENDED -> REVOKED (issuer, grantee, path root issuer, or RP resource owner; terminal; repeat -> ALREADY_REVOKED).
+//     ACTIVE/SUSPENDED -> REVOKED (issuer, grantee, path root issuer, or resource owner; terminal; repeat -> ALREADY_REVOKED).
 //     T's identity root never holds grant revocation authority.
 //   - ReplaceGrant: issuer-only atomic revocation of an ACTIVE/SUSPENDED grant paired with registration of a new ACTIVE grant
 //     sharing the same task, mode, parent, and root invariants.
@@ -222,10 +222,7 @@ func (tx transaction) loadRevocableGrant(m api.Mutation, issuerOnly bool) (api.G
 		if err != nil {
 			return g, err
 		}
-		candidates := []string{g.Grantee, root.Issuer}
-		if root.Mode == api.RP {
-			candidates = append(candidates, tx.boot.ResourceOwner)
-		}
+		candidates := []string{g.Grantee, root.Issuer, tx.boot.ResourceOwner}
 		allowed = slices.Contains(candidates, i.ID)
 	}
 	if !allowed {
@@ -268,6 +265,9 @@ func (tx transaction) grantByIssuer(m api.Mutation) (api.Grant, api.Identity, er
 	if err := tx.requireBinding(iss.Management, binding{Domain: iss.Domain, Subject: iss.ID, Role: iss.Kind}, api.ErrCodeUnauthorized); err != nil {
 		return g, iss, err
 	}
+	if g.Status == api.Revoked {
+		return g, iss, api.Reject(api.ErrCodeAlreadyRevoked)
+	}
 	if g.Revision != m.ExpectedRevision || (m.ExpectedDigest != "" && g.Digest != m.ExpectedDigest) {
 		return g, iss, api.Reject(api.ErrCodeStateChanged)
 	}
@@ -278,9 +278,6 @@ func (tx transaction) suspendGrant(m api.Mutation) error {
 	g, _, err := tx.grantByIssuer(m)
 	if err != nil {
 		return err
-	}
-	if g.Status == api.Revoked {
-		return api.Reject(api.ErrCodeAlreadyRevoked)
 	}
 	if g.Status != api.Active {
 		return api.Reject(api.ErrCodeGrantStateConflict)
@@ -294,9 +291,6 @@ func (tx transaction) resumeGrant(m api.Mutation) error {
 	g, iss, err := tx.grantByIssuer(m)
 	if err != nil {
 		return err
-	}
-	if g.Status == api.Revoked {
-		return api.Reject(api.ErrCodeAlreadyRevoked)
 	}
 	if g.Status != api.Suspended {
 		return api.Reject(api.ErrCodeGrantStateConflict)

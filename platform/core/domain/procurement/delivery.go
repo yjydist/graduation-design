@@ -41,7 +41,7 @@ func (g *GrantOperations) verifyOriginal(ctx context.Context, op domreg.Operatio
 	}
 	// AppliedVersionValue verifies writes from independently validated VALID
 	// transactions in the continuous locally applied block history.
-	raw, found, err := g.view.AppliedVersionValue(ctx, preg.Key("grant", grantID), op.TxID, op.BlockNumber, op.BlockHash, *op.TransactionIndex)
+	raw, found, err := g.view.AppliedVersionValue(ctx, preg.Key(preg.KeyKindGrant, grantID), op.TxID, op.BlockNumber, op.BlockHash, *op.TransactionIndex)
 	if err != nil {
 		return err
 	}
@@ -510,7 +510,7 @@ func (g *GrantOperations) syncCertification(ctx context.Context, snap *protocol.
 	if existing, err := g.delivery.SyncedCertificationJWS(ctx, snap.DeploymentID, domainID, cert.ID, cert.Digest); err == nil && existing == raw {
 		return nil
 	}
-	txID, blockNo, found, err := g.view.FirstVersionCommit(ctx, preg.Key("certification", cert.ID), snap.Height)
+	txID, blockNo, found, err := g.view.FirstVersionCommit(ctx, preg.Key(preg.KeyKindCertification, cert.ID), snap.Height)
 	if err != nil {
 		return err
 	}

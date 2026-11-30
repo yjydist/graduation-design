@@ -359,7 +359,7 @@ func StartFabricGatewayStack(
 }
 
 // StartCentralGatewayStack assembles a PostgreSQL centralized-registry Stack
-// (core/dao/central + core/domain/policy + core/domain/registry + core/domain/gateway +
+// (core/ledger/central + core/domain/policy + core/domain/registry + core/domain/gateway +
 // service/api/gateway + core/domain/wallet).
 func StartCentralGatewayStack(
 	ctx context.Context,

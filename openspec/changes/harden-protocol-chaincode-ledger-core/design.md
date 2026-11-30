@@ -50,7 +50,7 @@
 ### 决策 4: 加固链码 `Read` 与撤销状态机
 
 - **选择**:
-  - `chaincode/registry` 的 `Read` 移至 `cid.New(stub)` 通道身份核验之后, 并仅允许查询明确列出的公开键前缀 (`bootstrap`, `domain/`, `cert/`, `identity/`, `credential/`, `task/`, `grant/`, `link/`, `probe/`), 拒绝 `binding/` 及任意其他键.
+  - `chaincode/registry` 的 `Read` 移至 `cid.New(stub)` 通道身份核验之后, 并仅允许查询明确列出的公开键前缀 (`bootstrap`, `domain/`, `certification/`, `identity/`, `credential/`, `task/`, `grant/`, `link/`, `probe/`), 拒绝 `binding/` 及任意其他键.
   - 重命名并纯化 `revocable` 为无副作用查询 `loadRevocableGrant` + 显式变更, 允许对 `ACTIVE` 与 `SUSPENDED` 委托执行撤销, 对已 `REVOKED` 统一返回 `ErrCodeAlreadyRevoked`, 统一 `ExpectedDigest` 可选校验语义; 将所有 `tx.match(...) == nil` 改为显式区分 `ErrCodeUnauthorized` 与底层 `GetState` 存储错误.
 
 ### 决策 5: 按 CCP 拆分 `core/ledger/instance.go` 并统一状态源架构

@@ -202,6 +202,32 @@ func TestManagementDualProofVectorAndTampering(t *testing.T) {
 	badTTLOver := bundle
 	badTTLOver.Challenge.ExpiresAt = badTTLOver.Challenge.IssuedAt + MaxDualProofChallengeTTLSeconds + 1
 	assert.True(t, registry.HasCode(badTTLOver.Verify(), ErrCodeInvalidSchema))
+
+	// Negative 6: wrong management certificate SHA-256 fingerprint rejected.
+	badCertFP := bundle
+	badCertFP.Challenge.ManagementIdentity.CertificateSHA256 = strings.Repeat("b", 64)
+	badCertFPBytes, err := MarshalJCS(badCertFP.Challenge)
+	require.NoError(t, err)
+	badCertFP.ChallengeSha256 = DigestBytes(badCertFPBytes)
+	assert.True(t, registry.HasCode(badCertFP.Verify(), ErrCodeBindingMismatch))
+
+	// Negative 7: empty domainId, challengeId, subjectId, or empty key fragment rejected.
+	emptyDom := bundle
+	emptyDom.Challenge.DomainID = ""
+	assert.True(t, registry.HasCode(emptyDom.Verify(), ErrCodeInvalidSchema))
+
+	emptyChal := bundle
+	emptyChal.Challenge.ChallengeID = ""
+	assert.True(t, registry.HasCode(emptyChal.Verify(), ErrCodeInvalidSchema))
+
+	emptySub := bundle
+	emptySub.Challenge.SubjectID = ""
+	emptySub.Challenge.AppKeyID = "#key-1"
+	assert.True(t, registry.HasCode(emptySub.Verify(), ErrCodeInvalidSchema))
+
+	emptyFrag := bundle
+	emptyFrag.Challenge.AppKeyID = bundle.Challenge.SubjectID + "#"
+	assert.True(t, registry.HasCode(emptyFrag.Verify(), ErrCodeInvalidSchema))
 }
 
 func TestRecoveryDualProofAndDIDCanonicalVectors(t *testing.T) {
@@ -292,11 +318,41 @@ func TestRecoveryDualProofAndDIDCanonicalVectors(t *testing.T) {
 	badChalID.Challenge.ChallengeID = "rec-chal-tampered"
 	assert.True(t, registry.HasCode(badChalID.Verify(), ErrCodeChallengeMismatch))
 
-	// Negative 3: TTL > 300s rejected.
+	// Negative 3: TTL > 300s and ExpiresAt <= IssuedAt rejected.
 	badTTL := chal
 	badTTL.ExpiresAt = badTTL.IssuedAt + 301
 	_, err = SignRecoveryDualProofBundle(dep, badTTL, mgmtDER, mgmtPriv, newAppPriv)
 	assert.True(t, registry.HasCode(err, ErrCodeRecoveryProofInvalid))
+
+	badTTLZero := *bundle
+	badTTLZero.Challenge.ExpiresAt = badTTLZero.Challenge.IssuedAt
+	assert.True(t, registry.HasCode(badTTLZero.Verify(), ErrCodeRecoveryProofInvalid))
+
+	// Negative 4: wrong management certificate fingerprint rejected.
+	badRecFP := *bundle
+	badRecFP.Challenge.NewManagementIdentity.CertificateSHA256 = strings.Repeat("c", 64)
+	badRecFPBytes, err := MarshalJCS(badRecFP.Challenge)
+	require.NoError(t, err)
+	badRecFP.ChallengeSha256 = DigestBytes(badRecFPBytes)
+	assert.True(t, registry.HasCode(badRecFP.Verify(), ErrCodeBindingMismatch))
+
+	// Negative 5: invalid management P-256 ASN.1 signature rejected.
+	badRecMgmt := *bundle
+	rawMgmtSig, err := DecodeStrictBase64URL(badRecMgmt.NewManagementSignatureDER)
+	require.NoError(t, err)
+	rawMgmtSig[len(rawMgmtSig)-1] ^= 0xff
+	badRecMgmt.NewManagementSignatureDER = base64.RawURLEncoding.EncodeToString(rawMgmtSig)
+	assert.True(t, registry.HasCode(badRecMgmt.Verify(), ErrCodeRecoveryProofInvalid))
+
+	// Negative 6: empty domainId, challengeId, or subjectId rejected.
+	emptyRecDom := *bundle
+	emptyRecDom.Challenge.DomainID = ""
+	assert.True(t, registry.HasCode(emptyRecDom.Verify(), ErrCodeRecoveryProofInvalid))
+
+	emptyRecSub := *bundle
+	emptyRecSub.Challenge.SubjectID = ""
+	emptyRecSub.Challenge.NewAppKeyID = "#key-2"
+	assert.True(t, registry.HasCode(emptyRecSub.Verify(), ErrCodeRecoveryProofInvalid))
 }
 
 func TestIdentityLinkProofBundleSignVerifyAndTamper(t *testing.T) {

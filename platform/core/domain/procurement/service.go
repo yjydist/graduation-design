@@ -379,7 +379,7 @@ func (s *Service) readGrantFromLedger(ctx context.Context, grantID string) (preg
 		return preg.Grant{}, err
 	}
 	defer p.Close()
-	g, err := fabric.ReadLedgerRecord[preg.Grant](ctx, p, "grant", grantID)
+	g, err := fabric.ReadLedgerRecord[preg.Grant](ctx, p, preg.KeyKindGrant, grantID)
 	if fabric.IsMissingRecord(err) {
 		return preg.Grant{}, ErrNotFound
 	}
@@ -1044,7 +1044,7 @@ func (s *Service) ReadWorkbenchTask(ctx context.Context, taskID string) (preg.Ta
 			return preg.Task{}, peerErr
 		}
 		defer p.Close()
-		task, err = fabric.ReadLedgerRecord[preg.Task](ctx, p, "task", taskID)
+		task, err = fabric.ReadLedgerRecord[preg.Task](ctx, p, preg.KeyKindTask, taskID)
 		if fabric.IsMissingRecord(err) {
 			return preg.Task{}, ErrNotFound
 		}

@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"maps"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -544,6 +545,51 @@ func TestSignatureCacheBoundedLRUEviction(t *testing.T) {
 	require.NoError(t, cache.verifyJWS(k2, p2, &priv.PublicKey, p2.Header.Kid, pubHex, true))
 	assert.Equal(t, 2, cache.Len())
 	assert.Equal(t, int64(4), cache.Misses())
+
+	// Non-positive capacity defaults to DefaultMaxSignatureCacheEntries.
+	assert.Equal(t, DefaultMaxSignatureCacheEntries, NewSignatureCacheWithCapacity(0).Capacity())
+	assert.Equal(t, DefaultMaxSignatureCacheEntries, NewSignatureCacheWithCapacity(-5).Capacity())
+
+	// End-to-end bounded capacity & concurrent -race verification through VerifyAccessEvidencePackageWithCache.
+	env := newDynamicProtocolFixture(t, false)
+	smallCache := NewSignatureCacheWithCapacity(4) // 1 package verifies 8 static JWS signatures
+	pkg1, chal1 := env.signPackage(t, "chal-e2e-1", env.sdB1Dept.PresentationPrefix)
+	_, err := VerifyAccessEvidencePackageWithCache(env.ctx, &pkg1, env.snap, env.dids, chal1, smallCache)
+	require.NoError(t, err)
+	assert.Equal(t, 4, smallCache.Len(), "cache must stay bounded at configured capacity 4")
+	assert.Equal(t, int64(8), smallCache.Misses())
+
+	// Second call must re-verify evicted entries (so misses > 0) while never exceeding capacity 4.
+	smallCache.ResetStats()
+	pkg2, chal2 := env.signPackage(t, "chal-e2e-2", env.sdB1Dept.PresentationPrefix)
+	_, err = VerifyAccessEvidencePackageWithCache(env.ctx, &pkg2, env.snap, env.dids, chal2, smallCache)
+	require.NoError(t, err)
+	assert.Equal(t, 4, smallCache.Len())
+	assert.Greater(t, smallCache.Misses(), int64(0), "evicted entries must trigger real re-verification")
+
+	// Root KeyID mismatch must still be rejected even when certification JWS is warm in cache.
+	warmCache := NewSignatureCache()
+	pkgWarm, chalWarm := env.signPackage(t, "chal-warm-root", env.sdB1Dept.PresentationPrefix)
+	_, err = VerifyAccessEvidencePackageWithCache(env.ctx, &pkgWarm, env.snap, env.dids, chalWarm, warmCache)
+	require.NoError(t, err)
+	badRootSnap := *env.snap
+	badRootSnap.Root.KeyID = "did:web:t.local#key-99"
+	_, err = VerifyAccessEvidencePackageWithCache(env.ctx, &pkgWarm, &badRootSnap, env.dids, chalWarm, warmCache)
+	assert.True(t, registry.HasCode(err, ErrCodeDIDDocumentMismatch), "got %v", err)
+
+	// Concurrent verification sharing a bounded SignatureCache under -race.
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			p, c := env.signPackage(t, "chal-conc-"+string(rune('a'+idx)), env.sdB1Dept.PresentationPrefix)
+			_, vErr := VerifyAccessEvidencePackageWithCache(env.ctx, &p, env.snap, env.dids, c, smallCache)
+			assert.NoError(t, vErr)
+		}(i)
+	}
+	wg.Wait()
+	assert.LessOrEqual(t, smallCache.Len(), 4)
 }
 
 func TestAssembleAccessEvidencePackageFailureIsImmutable(t *testing.T) {
@@ -564,7 +610,7 @@ func TestAssembleAccessEvidencePackageFailureIsImmutable(t *testing.T) {
 		TrustPaths:          append([]TrustPathEntry(nil), origTP...),
 		Grants:              []string{"grant-jws"},
 	}
-	// Failing because Request is empty/invalid -> pkg must stay untouched and never contain "pending-kb".
+	// Early failure (Request is empty/invalid) -> pkg must stay untouched and never contain "pending-kb".
 	_, _, err = AssembleAccessEvidencePackage(&pkg, "a.b.c~d~", "did:web:a.local:u#key-1", nil, ChallengeContext{
 		ChallengeID: "new-chal",
 		Nonce:       nonce,
@@ -575,4 +621,32 @@ func TestAssembleAccessEvidencePackageFailureIsImmutable(t *testing.T) {
 	assert.NotContains(t, pkg.LeafPresentation, "pending-kb")
 	assert.Equal(t, origAnc, pkg.AncestorCredentials)
 	assert.Equal(t, origTP, pkg.TrustPaths)
+
+	// Late failure (computePackageBindings succeeds, SignCompactJWS fails because holderPriv is nil) -> pkg remains untouched.
+	env := newDynamicProtocolFixture(t, false)
+	latePkg := env.pkg
+	latePkg.ChallengeID = "original-late-chal"
+	latePkg.LeafPresentation = "original-late-leaf"
+	// Reverse slices so we verify even sorting does not mutate caller's pkg on signing error.
+	unsortedAnc := append([]AncestorCredential(nil), latePkg.AncestorCredentials...)
+	for i, j := 0, len(unsortedAnc)-1; i < j; i, j = i+1, j-1 {
+		unsortedAnc[i], unsortedAnc[j] = unsortedAnc[j], unsortedAnc[i]
+	}
+	unsortedTP := append([]TrustPathEntry(nil), latePkg.TrustPaths...)
+	for i, j := 0, len(unsortedTP)-1; i < j; i, j = i+1, j-1 {
+		unsortedTP[i], unsortedTP[j] = unsortedTP[j], unsortedTP[i]
+	}
+	latePkg.AncestorCredentials = append([]AncestorCredential(nil), unsortedAnc...)
+	latePkg.TrustPaths = append([]TrustPathEntry(nil), unsortedTP...)
+
+	_, _, err = AssembleAccessEvidencePackage(&latePkg, env.sdB1Dept.PresentationPrefix, "did:web:b.local:b1#key-1", nil, ChallengeContext{
+		ChallengeID: "late-new-chal",
+		Nonce:       nonce,
+		Audience:    latePkg.Request.Audience,
+	}, env.now.Unix(), false)
+	require.Error(t, err)
+	assert.Equal(t, "original-late-chal", latePkg.ChallengeID)
+	assert.Equal(t, "original-late-leaf", latePkg.LeafPresentation)
+	assert.Equal(t, unsortedAnc, latePkg.AncestorCredentials)
+	assert.Equal(t, unsortedTP, latePkg.TrustPaths)
 }

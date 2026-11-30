@@ -15,6 +15,7 @@ import (
 
 	"grad/platform/core/dao"
 	"grad/platform/core/ledger"
+	"grad/platform/core/ledger/central"
 	"grad/platform/internal/testutil"
 	"grad/protocol"
 	"grad/protocol/registry"
@@ -645,4 +646,113 @@ func TestViewFirstVersionCommitAndAppliedVersionValue(t *testing.T) {
 	_, found, err = v.AppliedVersionValue(ctx, grantKey, certTx1, 3, hashes[3], 2)
 	require.NoError(t, err)
 	assert.False(t, found)
+}
+
+func TestFabricAndCentralAssembleSnapshotEquivalenceAndCorruptInactiveBlock(t *testing.T) {
+	pool := testutil.OpenMigratedPool(t)
+	ctx := t.Context()
+	f := makeTestFixtureSet(t, "fabric-central-parity")
+
+	// Add an active IdentityLink plus an unrelated domain Z to verify identical link loading and pruning.
+	link := registry.IdentityLink{
+		Bound:           registry.Bound{DeploymentID: f.dep.DeploymentID},
+		ID:              "urn:grad:link:u-a-b",
+		SourceDomain:    "A",
+		SourceSubject:   f.ids["U"].ID,
+		TargetDomain:    "B",
+		TargetSubject:   f.ids["B1"].ID,
+		EffectiveActive: true,
+		Version:         registry.Version{Status: registry.Active, Revision: 1},
+	}
+	domZ := registry.Domain{
+		Bound:         registry.Bound{DeploymentID: f.dep.DeploymentID},
+		ID:            "Z",
+		DID:           "did:web:z.local",
+		Certification: "urn:grad:cert:Z",
+		Version:       registry.Version{Status: registry.Active, Revision: 1},
+	}
+	certZ := registry.Certification{
+		Bound:   registry.Bound{DeploymentID: f.dep.DeploymentID},
+		ID:      "urn:grad:cert:Z",
+		Domain:  "Z",
+		Version: registry.Version{Status: registry.Active, Revision: 1},
+	}
+
+	seedViewState(t, pool, f, 10, registry.Digest([]byte("parity-blk-10")))
+	putCurrent := func(k string, v any) {
+		raw, err := json.Marshal(v)
+		require.NoError(t, err)
+		_, err = pool.Exec(ctx, `INSERT INTO fabric_current(deployment, key, value) VALUES($1,$2,$3) ON CONFLICT (deployment, key) DO UPDATE SET value=EXCLUDED.value`,
+			f.dep.DeploymentID, k, raw)
+		require.NoError(t, err)
+	}
+	putCurrent(registry.Key(registry.KeyKindLink, link.ID), link)
+	putCurrent(registry.Key(registry.KeyKindDomain, domZ.ID), domZ)
+	putCurrent(registry.Key(registry.KeyKindCertification, certZ.ID), certZ)
+
+	now := time.Unix(1770000100, 0).UTC()
+	sp := NewStateProvider(pool, f.dep, nil)
+	baseMono := time.Now()
+	sp.SetStaticProbe(&ledger.ProbeLease{
+		TxID:       registry.Digest([]byte("probe-parity")),
+		ProbeBlock: 10,
+		SentAt:     baseMono,
+		Deadline:   baseMono.Add(30 * time.Second),
+	})
+	sp.SetMonoClock(func() time.Time { return baseMono })
+
+	fabricSnap, err := sp.AssembleSnapshot(ctx, f.g1.ID, now)
+	require.NoError(t, err)
+
+	// Build full centralized input containing all identical records including unrelated domain Z.
+	centralInput := &protocol.SnapshotView{
+		DeploymentID:  f.dep.DeploymentID,
+		ResourceOwner: f.dep.Bootstrap.ResourceOwner,
+		Root:          f.dep.Bootstrap.Root,
+		Domains: map[string]registry.Domain{
+			f.domA.ID: f.domA, f.domB.ID: f.domB, f.domC.ID: f.domC, domZ.ID: domZ,
+		},
+		Certifications: map[string]registry.Certification{
+			f.certA.ID: f.certA, f.certB.ID: f.certB, f.certC.ID: f.certC, certZ.ID: certZ,
+		},
+		Identities:  map[string]registry.Identity{},
+		Credentials: map[string]registry.Credential{},
+		Tasks:       map[string]registry.Task{f.task.ID: f.task},
+		Grants:      map[string]registry.Grant{f.g0.ID: f.g0, f.g1.ID: f.g1},
+		Links:       map[string]registry.IdentityLink{link.ID: link},
+	}
+	for _, id := range f.ids {
+		centralInput.Identities[id.ID] = id
+	}
+	for _, cred := range f.creds {
+		centralInput.Credentials[cred.ID] = cred
+	}
+	centralSrc, err := central.Initialize(ctx, pool, centralInput)
+	require.NoError(t, err)
+
+	centralSnap, err := centralSrc.AssembleSnapshot(ctx, f.g1.ID, now)
+	require.NoError(t, err)
+
+	// Both backends must produce identical dependency closures (same domains, certs, identities, creds, tasks, grants, links; domain Z pruned).
+	assert.Equal(t, fabricSnap.Snapshot.Domains, centralSnap.Snapshot.Domains)
+	assert.Equal(t, fabricSnap.Snapshot.Certifications, centralSnap.Snapshot.Certifications)
+	assert.Equal(t, fabricSnap.Snapshot.Identities, centralSnap.Snapshot.Identities)
+	assert.Equal(t, fabricSnap.Snapshot.Credentials, centralSnap.Snapshot.Credentials)
+	assert.Equal(t, fabricSnap.Snapshot.Tasks, centralSnap.Snapshot.Tasks)
+	assert.Equal(t, fabricSnap.Snapshot.Grants, centralSnap.Snapshot.Grants)
+	assert.Equal(t, fabricSnap.Snapshot.Links, centralSnap.Snapshot.Links)
+	assert.NotContains(t, fabricSnap.Snapshot.Domains, "Z")
+	assert.Contains(t, fabricSnap.Snapshot.Links, link.ID)
+
+	// FindInactiveBlock must fail closed when a non-empty fabric_version payload is corrupt JSON.
+	corruptKey := registry.Key(registry.KeyKindGrant, "corrupt-history-grant")
+	_, err = pool.Exec(ctx, `INSERT INTO fabric_block(deployment, block_no, hash, parent, data) VALUES($1,10,$2,$3,$4) ON CONFLICT DO NOTHING`,
+		f.dep.DeploymentID, registry.Digest([]byte("parity-blk-10")), registry.Digest([]byte("parity-blk-9")), []byte("raw"))
+	require.NoError(t, err)
+	_, err = pool.Exec(ctx, `INSERT INTO fabric_version(deployment, key, block_no, tx_index, tx_id, value) VALUES($1,$2,10,0,$3,$4)`,
+		f.dep.DeploymentID, corruptKey, registry.Digest([]byte("tx-corrupt")), []byte(`{"status":`))
+	require.NoError(t, err)
+	_, _, _, err = sp.FindInactiveBlock(ctx, registry.KeyKindGrant, "corrupt-history-grant", 1)
+	require.Error(t, err)
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeStateUnavailable))
 }

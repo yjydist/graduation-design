@@ -456,7 +456,15 @@ func (b *ManagementDualProofBundle) Verify() error {
 	if b == nil {
 		return registry.NewError(ErrCodeInvalidSchema, "nil ManagementDualProofBundle")
 	}
-	if b.Challenge.AppKeyVersion == 0 || !strings.HasPrefix(b.Challenge.AppKeyID, b.Challenge.SubjectID+"#") {
+	if strings.TrimSpace(b.Challenge.DomainID) == "" || strings.TrimSpace(b.Challenge.ChallengeID) == "" {
+		return registry.NewError(ErrCodeInvalidSchema, "domainId and challengeId are required in challenge")
+	}
+	if _, err := ParseDIDWebURL(b.Challenge.SubjectID); err != nil {
+		return err
+	}
+	if b.Challenge.AppKeyVersion == 0 ||
+		!strings.HasPrefix(b.Challenge.AppKeyID, b.Challenge.SubjectID+"#") ||
+		len(b.Challenge.AppKeyID) <= len(b.Challenge.SubjectID)+1 {
 		return registry.NewError(ErrCodeInvalidSchema, "invalid appKeyId or appKeyVersion in challenge")
 	}
 	if !IsHexDigest(b.Challenge.AccountCommitment, false) || !IsHexDigest(b.Challenge.DIDDocumentDigest, false) {
@@ -563,9 +571,16 @@ func (b *RecoveryDualProofBundle) Verify() error {
 	if b == nil {
 		return registry.NewError(ErrCodeInvalidSchema, "nil RecoveryDualProofBundle")
 	}
+	if strings.TrimSpace(b.Challenge.DomainID) == "" || strings.TrimSpace(b.Challenge.ChallengeID) == "" {
+		return registry.NewError(ErrCodeRecoveryProofInvalid, "domainId and challengeId are required in recovery challenge")
+	}
+	if _, err := ParseDIDWebURL(b.Challenge.SubjectID); err != nil {
+		return registry.WrapError(ErrCodeRecoveryProofInvalid, "invalid subjectId in recovery challenge", err)
+	}
 	if b.Challenge.ExpectedRevision == 0 || b.Challenge.ExpectedKeyVersion == 0 ||
 		b.Challenge.NewAppKeyVersion != b.Challenge.ExpectedKeyVersion+1 ||
-		!strings.HasPrefix(b.Challenge.NewAppKeyID, b.Challenge.SubjectID+"#") {
+		!strings.HasPrefix(b.Challenge.NewAppKeyID, b.Challenge.SubjectID+"#") ||
+		len(b.Challenge.NewAppKeyID) <= len(b.Challenge.SubjectID)+1 {
 		return registry.NewError(ErrCodeRecoveryProofInvalid, "invalid expectedRevision, expectedKeyVersion, or newAppKeyId")
 	}
 	if !IsHexDigest(b.Challenge.AccountCommitment, false) || !IsHexDigest(b.Challenge.DIDDocumentDigest, false) {

@@ -548,21 +548,13 @@ func (w *WalletContext) requestQuote(ctx context.Context, in RequestQuoteInput, 
 			out.TotalAmountMinor = execResp.Quote.TotalAmountMinor
 			out.Currency = execResp.Quote.Currency
 			out.ValidUntil = execResp.Quote.ValidUntil
-			w.mu.Lock()
-			w.quotes[execResp.Quote.QuoteID] = QuoteRecord{
-				QuoteID:          execResp.Quote.QuoteID,
-				TaskID:           execResp.Quote.TaskID,
-				Actor:            in.Actor,
-				SupplierID:       execResp.Quote.SupplierID,
-				ProductID:        execResp.Quote.ProductID,
-				Quantity:         execResp.Quote.Quantity,
-				Currency:         execResp.Quote.Currency,
-				UnitPriceMinor:   execResp.Quote.UnitPriceMinor,
-				TotalAmountMinor: execResp.Quote.TotalAmountMinor,
-				IssuedAt:         execResp.Quote.IssuedAt,
-				ValidUntil:       execResp.Quote.ValidUntil,
-				IdempotencyKey:   idem,
+			qRec := QuoteRecord{
+				QuotePayload:   *execResp.Quote,
+				IdempotencyKey: idem,
 			}
+			qRec.Actor = in.Actor
+			w.mu.Lock()
+			w.quotes[execResp.Quote.QuoteID] = qRec
 			w.mu.Unlock()
 		}
 		return out, nil
@@ -767,21 +759,10 @@ func (w *WalletContext) CreateOrder(ctx context.Context, in CreateOrderInput) (C
 		if err := w.repo.UpdateClientAction(ctx, actionRec.ActionID, ActionStatusCompleted, chalID, in.QuoteID, execResp.Order.OrderID, execResp.DecisionID); err != nil {
 			return CreateOrderOutput{}, errors.New(w.SanitizeString(err.Error()))
 		}
+		oRec := *execResp.Order
+		oRec.Actor = in.Actor
 		w.mu.Lock()
-		w.orders[execResp.Order.OrderID] = OrderRecord{
-			OrderID:          execResp.Order.OrderID,
-			QuoteID:          execResp.Order.QuoteID,
-			TaskID:           execResp.Order.TaskID,
-			Actor:            in.Actor,
-			SupplierID:       execResp.Order.SupplierID,
-			ProductID:        execResp.Order.ProductID,
-			Quantity:         execResp.Order.Quantity,
-			Currency:         execResp.Order.Currency,
-			TotalAmountMinor: execResp.Order.TotalAmountMinor,
-			IdempotencyKey:   execResp.Order.IdempotencyKey,
-			Status:           execResp.Order.Status,
-			CreatedAt:        execResp.Order.CreatedAt,
-		}
+		w.orders[execResp.Order.OrderID] = oRec
 		w.mu.Unlock()
 		return out, nil
 	}

@@ -23,11 +23,6 @@ type Tx struct {
 	pgx.Tx
 }
 
-// Unwrap returns the underlying pgx.Tx for state-source checkpoint locks.
-func (t Tx) Unwrap() pgx.Tx {
-	return t.Tx
-}
-
 // AdvisoryXactLock acquires a transaction-scoped advisory lock keyed by a
 // deterministic string hash.
 func (t Tx) AdvisoryXactLock(ctx context.Context, key string) error {

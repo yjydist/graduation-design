@@ -131,7 +131,7 @@ func (s *Service) ProjectRun(ctx context.Context, run procurement.Run) (*Workben
 		}
 		defer peer.Close()
 		readGrant = func(ctx context.Context, id string) (preg.Grant, error) {
-			return fabric.ReadLedgerRecord[preg.Grant](ctx, peer, "grant", id)
+			return fabric.ReadLedgerRecord[preg.Grant](ctx, peer, preg.KeyKindGrant, id)
 		}
 	}
 
@@ -211,14 +211,14 @@ func (s *Service) ReadRemoteRootAmount(ctx context.Context, taskID string) (Root
 	if err := s.cfg.Grants.Sync(ctx); err != nil {
 		return RootGrantAmount{}, err
 	}
-	view, err := fabric.ReadAppliedRegistry(ctx, s.cfg.DB, s.cfg.Deployment, []string{preg.Key("task", taskID), preg.Key("grant", rootID)})
+	view, err := fabric.ReadAppliedRegistry(ctx, s.cfg.DB, s.cfg.Deployment, []string{preg.Key(preg.KeyKindTask, taskID), preg.Key(preg.KeyKindGrant, rootID)})
 	if err != nil {
 		return RootGrantAmount{}, err
 	}
 	var task preg.Task
 	var root preg.Grant
-	taskErr := protocol.DecodeStrictJSON(view.Records[preg.Key("task", taskID)], &task)
-	rootErr := protocol.DecodeStrictJSON(view.Records[preg.Key("grant", rootID)], &root)
+	taskErr := protocol.DecodeStrictJSON(view.Records[preg.Key(preg.KeyKindTask, taskID)], &task)
+	rootErr := protocol.DecodeStrictJSON(view.Records[preg.Key(preg.KeyKindGrant, rootID)], &root)
 	dep := s.cfg.Deployment
 	if taskErr != nil || rootErr != nil || task.Creator != dep.Bootstrap.TaskCreator.Subject || task.Domain != "A" ||
 		task.DeploymentID != dep.DeploymentID || task.Mode != preg.RP || root.Mode != preg.RP ||

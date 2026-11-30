@@ -2,6 +2,7 @@ package central
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -109,6 +110,65 @@ func TestCentralClosureParityWithFabricRules(t *testing.T) {
 	})
 	require.Error(t, err)
 	assert.True(t, registry.HasCode(err, protocol.ErrCodeGrantChainInvalid))
+
+	// MaxGrantDepth (>32 hops) must fail closed identically to Fabric views.
+	deep := sampleCentralSnapshot()
+	prevID := "g0"
+	prevDig := deep.Grants["g0"].Digest
+	for hop := 1; hop <= registry.MaxGrantDepth+1; hop++ {
+		id := fmt.Sprintf("g-hop-%d", hop)
+		dig := registry.Digest([]byte(id))
+		deep.Grants[id] = registry.Grant{
+			Bound:             registry.Bound{DeploymentID: deep.DeploymentID},
+			ID:                id,
+			Parent:            prevID,
+			ParentDigest:      prevDig,
+			Root:              "g0",
+			Task:              "task-1",
+			Mode:              registry.RP,
+			Domain:            "A",
+			Issuer:            "did:web:a.local:u",
+			Grantee:           "did:web:a.local:a1",
+			IssuerCredential:  "cred-u",
+			GranteeCredential: "cred-a1",
+			Digest:            dig,
+			Version:           registry.Version{Status: registry.Active, Revision: 1},
+		}
+		prevID = id
+		prevDig = dig
+	}
+	deepReader, err := newSnapshotStateReader(deep)
+	require.NoError(t, err)
+	_, err = ledger.AssembleDependencyClosure(deepReader, prevID, ledger.ClosureOptions{
+		DeploymentID: deep.DeploymentID,
+		Root:         deep.Root,
+		IncludeLinks: true,
+	})
+	require.Error(t, err)
+	assert.True(t, registry.HasCode(err, protocol.ErrCodeGrantChainInvalid))
+
+	// BM mode purchasingAuthority mismatch must fail with PURCHASING_AUTHORITY_INVALID / GRANT_CHAIN_INVALID.
+	bmBad := sampleCentralSnapshot()
+	g0BM := bmBad.Grants["g0"]
+	g0BM.Mode = registry.BM
+	g0BM.Issuer = "did:web:a.local:u" // not purchasingAuthority
+	g0BM.IssuerCredential = "cred-u"
+	bmBad.Grants["g0"] = g0BM
+	g1BM := bmBad.Grants["g1"]
+	g1BM.Mode = registry.BM
+	bmBad.Grants["g1"] = g1BM
+	domA := bmBad.Domains["A"]
+	domA.PurchasingAuthority = "did:web:a.local:pa"
+	bmBad.Domains["A"] = domA
+	bmReader, err := newSnapshotStateReader(bmBad)
+	require.NoError(t, err)
+	_, err = ledger.AssembleDependencyClosure(bmReader, "g1", ledger.ClosureOptions{
+		DeploymentID: bmBad.DeploymentID,
+		Root:         bmBad.Root,
+		IncludeLinks: true,
+	})
+	require.Error(t, err)
+	assert.True(t, registry.HasCode(err, protocol.ErrCodePurchasingAuthorityInvalid))
 }
 
 func sampleCentralSnapshot() *protocol.SnapshotView {

@@ -16,7 +16,7 @@
 | `credential.go` | 一次初始化缓存的离线 W3C VC v2 上下文校验, 域认证 (`vc+jwt`) 与企业身份 SD-JWT (`vc+sd-jwt`) 签验. |
 | `grant.go` | 委托声明 (`grad-delegation+jwt`) 签验与单调缩权链校验. |
 | `request.go` | `TaskSpec`, `AccessRequest`, 部署绑定, 统一双证明核心的注册/恢复管理双证明与双域关联双证明. |
-| `evidence.go` | 访问证据包无副作用组装, 绑定摘要复算, 固定高度 `SnapshotView` 分阶段校验与容量有界的 B1 静态签名缓存. |
+| `evidence.go` | 访问证据包无副作用组装, 绑定摘要复算, 固定高度 `SnapshotView` 分阶段校验与容量有界的静态验签缓存. |
 | `contexts/vc-v2.json` | 离线固定 SHA-256 的 W3C VC v2 基础上下文副本. |
 
 ## 模块边界与不变量
@@ -25,7 +25,7 @@
 - `grad/protocol` 仅通过 `DIDResolver` 抽象接口消费 DID 文档, 严禁引入 `net/http`, `crypto/tls`, `TestCA` 或本地服务实现; 所有 HTTPS/mTLS `did:web` 传输适配由外围 `platform/internal/didweb` 实现并注入.
 - 根包 `grad/protocol` 复用 `registry.Management`, `registry.DeploymentFields`, `registry.IssuerScope` 等共享类型, 禁止重复定义同类结构或引入历史短资源别名 (`"quotes"`, `"urn:grad:resource:quotes"` 等).
 - 校验逻辑坚持 fail-closed: 拒绝重复 JSON 键, 未知或大小写变形字段, 超过 `2^53-1` 的数值, 超过 `256 KiB` 的载荷, 非规范 base64url, 非曲线点, 悬空 DID 密钥引用及非规范资源 URI.
-- B1 `SignatureCache` 容量有界且并发安全, 仅缓存静态 JWS 数学验签结果, 绝不缓存或跳过任何动态链上状态 (`Status`, `KeyVersion`, `Certification`, `ClaimNames`, `Interval`, KB-JWT 绑定).
+- 静态验签缓存 (`SignatureCache`) 容量有界且并发安全, 仅缓存静态 JWS 数学验签结果, 绝不缓存或跳过任何动态链上状态 (`Status`, `KeyVersion`, `Certification`, `ClaimNames`, `Interval`, KB-JWT 绑定).
 
 ## 验证命令
 

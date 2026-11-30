@@ -183,27 +183,15 @@ func (r fabricSQLReader) ReadRecord(key string) ([]byte, error) {
 }
 
 func (r fabricSQLReader) ListPrefix(prefix string) (map[string][]byte, error) {
-	upper, hasUpper := prefixUpperBound(prefix)
 	var rows pgx.Rows
 	var err error
 	if r.historicalBlock != nil {
-		if hasUpper {
-			rows, err = r.tx.Query(r.ctx, `SELECT DISTINCT ON (key) key, value FROM fabric_version
-				WHERE deployment=$1 AND key >= $2 AND key < $3 AND block_no <= $4
-				ORDER BY key, block_no DESC, tx_index DESC`, r.deploymentID, prefix, upper, *r.historicalBlock)
-		} else {
-			rows, err = r.tx.Query(r.ctx, `SELECT DISTINCT ON (key) key, value FROM fabric_version
-				WHERE deployment=$1 AND key >= $2 AND block_no <= $3
-				ORDER BY key, block_no DESC, tx_index DESC`, r.deploymentID, prefix, *r.historicalBlock)
-		}
+		rows, err = r.tx.Query(r.ctx, `SELECT DISTINCT ON (key) key, value FROM fabric_version
+			WHERE deployment=$1 AND starts_with(key, $2) AND block_no <= $3
+			ORDER BY key, block_no DESC, tx_index DESC`, r.deploymentID, prefix, *r.historicalBlock)
 	} else {
-		if hasUpper {
-			rows, err = r.tx.Query(r.ctx, `SELECT key, value FROM fabric_current
-				WHERE deployment=$1 AND key >= $2 AND key < $3 ORDER BY key`, r.deploymentID, prefix, upper)
-		} else {
-			rows, err = r.tx.Query(r.ctx, `SELECT key, value FROM fabric_current
-				WHERE deployment=$1 AND key >= $2 ORDER BY key`, r.deploymentID, prefix)
-		}
+		rows, err = r.tx.Query(r.ctx, `SELECT key, value FROM fabric_current
+			WHERE deployment=$1 AND starts_with(key, $2) ORDER BY key`, r.deploymentID, prefix)
 	}
 	if err != nil {
 		return nil, err
@@ -223,17 +211,6 @@ func (r fabricSQLReader) ListPrefix(prefix string) (map[string][]byte, error) {
 		return nil, err
 	}
 	return out, nil
-}
-
-func prefixUpperBound(prefix string) (string, bool) {
-	b := []byte(prefix)
-	for i := len(b) - 1; i >= 0; i-- {
-		if b[i] < 0xff {
-			b[i]++
-			return string(b[:i+1]), true
-		}
-	}
-	return "", false
 }
 
 func readVerifiedBootstrap(reader ledger.StateReader, expected registry.Bootstrap, expectedDigest string) (registry.Bootstrap, []byte, error) {
@@ -1090,10 +1067,16 @@ func (sp *StateProvider) FindInactiveBlock(ctx context.Context, kind, id string,
 		return 0, "", false, err
 	}
 	for _, row := range versions {
+		if len(row.Value) == 0 {
+			continue
+		}
 		var st struct {
 			Status string `json:"status"`
 		}
-		if json.Unmarshal(row.Value, &st) == nil && (st.Status == registry.Suspended || st.Status == registry.Revoked || st.Status == registry.Cancelled) {
+		if err := json.Unmarshal(row.Value, &st); err != nil {
+			return 0, "", false, registry.WrapError(protocol.ErrCodeStateUnavailable, fmt.Sprintf("decode fabric_version %s at block %d", key, row.BlockNo), err)
+		}
+		if st.Status == registry.Suspended || st.Status == registry.Revoked || st.Status == registry.Cancelled {
 			return row.BlockNo, row.TxID, true, nil
 		}
 	}

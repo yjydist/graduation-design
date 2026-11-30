@@ -51,7 +51,7 @@ func (a FabricAuthority) VerifyPrincipal(ctx context.Context, principal Principa
 	if err != nil {
 		return authorityReadError(err)
 	}
-	if !identityMatches(domainIdentity, a.Deployment.DeploymentID, domain.ID, domain.DID, domain.Admin) || domainIdentity.Kind != "DOMAIN" {
+	if !identityMatches(domainIdentity, a.Deployment.DeploymentID, domain.ID, domain.DID, domain.Admin) || domainIdentity.Kind != preg.EntityDomain {
 		return principalForbidden()
 	}
 	if principal.Role == RoleAdmin || principal.Role == RoleAuditor {
@@ -68,7 +68,7 @@ func (a FabricAuthority) VerifyPrincipal(ctx context.Context, principal Principa
 		return principalForbidden()
 	}
 	buyer := a.Deployment.Bootstrap.TaskCreator
-	if principal.Role == RoleBuyer && id.Kind == "USER" && buyer.Domain == domain.ID && buyer.Subject == id.ID && buyer.Management == id.Management {
+	if principal.Role == RoleBuyer && id.Kind == preg.EntityUser && buyer.Domain == domain.ID && buyer.Subject == id.ID && buyer.Management == id.Management {
 		return nil
 	}
 	return principalForbidden()
@@ -145,7 +145,7 @@ func (a FabricAuthority) checkPurchasingAuthority(ctx context.Context, peer *fab
 	if err != nil && !fabric.IsMissingRecord(err) {
 		return err
 	}
-	if !identityMatches(id, a.Deployment.DeploymentID, principal.DomainID, subject, id.Management) || id.Kind != "SERVICE" ||
+	if !identityMatches(id, a.Deployment.DeploymentID, principal.DomainID, subject, id.Management) || id.Kind != preg.EntityService ||
 		!id.Management.Valid() || id.Management.MSPID != principal.DomainID+"Msp" {
 		return preg.Reject(preg.ErrCodePurchasingAuthorityInvalid)
 	}

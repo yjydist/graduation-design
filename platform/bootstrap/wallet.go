@@ -74,7 +74,7 @@ func WithReceiptClient(c *http.Client) WalletOption {
 
 // BuildWallet constructs an isolated wallet.WalletContext wired with actor private keys,
 // SD-JWT credentials, RP and BM grant bundles, Fabric AnchorChildFunc/ReplaceGrantFunc
-// (backed by ledger.Journal + domreg.DeliveryService), gateway/mTLS clients,
+// (backed by fabric.Journal + domreg.DeliveryService), gateway/mTLS clients,
 // and outbox receipt delivery bridged to interdomain.NewWalletReceiptHandler.
 func BuildWallet(
 	ctx context.Context,

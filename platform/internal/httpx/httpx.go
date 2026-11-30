@@ -5,8 +5,6 @@ package httpx
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	jsonv2 "encoding/json/v2"
 	"errors"
@@ -15,6 +13,8 @@ import (
 	"mime"
 	"net/http"
 	"strings"
+
+	"grad/protocol"
 )
 
 const (
@@ -44,7 +44,7 @@ type requestIDKey struct{}
 
 // NewRequestID generates a fresh urn:grad:req:<uuid> correlation identifier.
 func NewRequestID() string {
-	return "urn:grad:req:" + newUUID()
+	return "urn:grad:req:" + protocol.NewUUID()
 }
 
 // RequestID returns the request ID from context or the X-Request-Id header,
@@ -235,15 +235,4 @@ func (w *responseBuffer) result(req *http.Request) *http.Response {
 		ContentLength: int64(len(data)),
 		Request:       req,
 	}
-}
-
-func newUUID() string {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		panic(fmt.Sprintf("httpx: crypto/rand.Read failed: %v", err))
-	}
-	b[6] = (b[6] & 0x0f) | 0x40
-	b[8] = (b[8] & 0x3f) | 0x80
-	h := hex.EncodeToString(b[:])
-	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:32]
 }

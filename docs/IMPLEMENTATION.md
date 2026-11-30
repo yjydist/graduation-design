@@ -29,7 +29,7 @@ C 在同一份授权视图中核对主体密钥, 祖先授权和任务. Fabric �
 | --- | --- | --- |
 | `grad/protocol` | `protocol/` | 纯协议核 (零 HTTP/TLS 传输依赖): 规范化编解码 (`encoding/json/jsontext`), 跨边界线协议 DTO (`wire.go`), P-256/ES256 (`crypto/ecdsa`, `go-jose/v4`), 抽象 `DIDResolver` 与深拷贝 `ArchivedDIDResolver`, VC/SD-JWT/委托/证据包与固定高度校验; 子包 `grad/protocol/registry` 保持零第三方依赖并统一提供严格 JSON 解码器, 实体/角色常量与单层 `AliasCodes` 错误语义 |
 | `grad/chaincode` | `chaincode/` | Fabric Go 链码 `authregistry`, 仅依赖 `grad/protocol/registry` 与 `fabric-chaincode-go/v2` |
-| `grad/platform` | `platform/` | 按五层架构组织: L2 数据访问与迁移 (`core/dao`, `core/dao/central`), 账本状态源 (`core/ledger`) 与无 HTTP 耦合领域逻辑 (`core/domain/{policy,registry,gateway,wallet,procurement,evidence}`), L3 入站服务 (`service/api/{gateway,registry,workbench,interdomain}`, `service/mcp`), L4 智能体 (`agent/{llm,orchestrator}`), 顶层装配 (`bootstrap`) 与 L5 进程入口 (`cmd/ledgerctl`, `cmd/workbench`), 并由 `arch_test.go` 强制校验分层边界 |
+| `grad/platform` | `platform/` | 按五层架构组织: L2 数据访问与迁移 (`core/dao`), 账本状态源与部署编排 (`core/ledger`, `core/ledger/{fabric,central,provision}`) 及无 HTTP 耦合领域逻辑 (`core/domain/{policy,registry,gateway,wallet,procurement,evidence}`), L3 入站服务 (`service/api/{gateway,registry,workbench,interdomain}`, `service/mcp`), L4 智能体 (`agent/{llm,orchestrator}`), 顶层装配 (`bootstrap`) 与 L5 进程入口 (`cmd/ledgerctl`, `cmd/workbench`), 并由 `arch_test.go` 强制校验分层边界 |
 | `grad/experiments` | `experiments/` | 论文实验底座 (`harness`), 统一 `exp` CLI (`cmd/exp`), 基线与各编号实验驱动, 仅依赖 `grad/protocol` 与 `grad/platform` 公开 API |
 
 平台运行时遵循五层单向依赖架构原则 (L5 -> L4 -> L3 -> L2 -> L1, 并行共享纯协议核 `grad/protocol`):
@@ -108,7 +108,8 @@ Fabric 为每次调用验证客户端签名. 链码从该 X.509 客户端证书�
 | 凭证锚 | 本域当前具资格的签发者, 核对凭证类型, 声明名, 主体归属和双方密钥版本. 签发区间满足 `cert.nbf <= credential.nbf` 及 `credential.exp <= cert.exp` |
 | U 任务与 RP G0 | 受信清单固定 A 域/U 的任务创建资格. U 须具当前身份和凭证, C 以该资源所有者身份签发给任务创建者 |
 | RP 子授权 | 父 grantee 调用, 核对父 ID/摘要, 根, 任务, 模式, 双方凭证/密钥, 期限和剩余深度 |
-| 撤销或替换 | issuer, grantee, 根 issuer 或资源方可撤销, REVOKED 为终态, T 没有采购撤销权. 仅原 issuer 可撤旧并建新 ID, 保持父, 根权源, 任务与模式 |
+| 撤销或替换 | issuer, grantee, 根 issuer 或资源方可撤销 (`ACTIVE` 与 `SUSPENDED` 均允许终态撤销, 重复撤销返回 `ALREADY_REVOKED`), REVOKED 为终态, T 没有采购撤销权. 仅原 issuer 可撤旧并建新 ID, 保持父, 根权源, 任务与模式 |
+| 公开读取 (`Read`) | 须先经 `cid.New` 校验通道 X.509 客户端身份, 仅允许查询公开前缀 (`bootstrap`, `domain/`, `certification/`, `identity/`, `credential/`, `task/`, `grant/`, `link/`, `probe/`), 拒绝 `binding/` 等内部键 |
 | 探针 | 每实例专用证书, 写入该证书的专用键, 写集与登记键分开 |
 
 完整业务生命周期延续相同角色边界. 域认证的续发, 替换及撤销由 T 控制, 域管理员不能独立改变被认证的角色和范围. 普通身份状态和恢复按第 2.3 节办理, 双域关联由两端注册机构审批同一摘要. BM 根限 A 域当前获准的 PA, grantee 为任务创建者. 策略发布由 C 策略管理员签名, 采用递增版本和摘要, 内容寻址签名包先保存并预编译. 采购方和资源方的授权各遵循自己的权源.
@@ -133,7 +134,7 @@ Fabric 为每次调用验证客户端签名. 链码从该 X.509 客户端证书�
 
 新请求在受理前发现版本冲突返回 409 STATE_CHANGED. 已受理请求返回 202 和原 operationId. 查询为 200, 并返回原操作的 PENDING, CONFIRMED 或 FAILED. 原因以原提案响应或原区块校验码为准, 事后模拟没有取证效力. 只有确认 VALID 且交付时资格及期限仍有效才开放材料. 见[6.2 REST 接口](#62-rest-接口)与[4 证据交付与网关执行](#4-证据交付与网关执行).
 
-管理 HTTP 服务 (`platform/service/api/registry`) 与管理领域服务 (`platform/core/domain/registry`) 使用与 `platform/cmd/ledgerctl` (`ledgerctl invoke` / `operation`) 及 `platform/bootstrap` 共用的原交易日志 (`platform/core/ledger` 的 `ledger.Journal`). 宿主通过 `core/domain/registry` 的 `NewFabricService` 或 `NewFabricServiceWithDB` (以及 `bootstrap.StartFabricGatewayStack`) 装配真实 Fabric 后端, 经 `service/api/registry` 挂载经过客户端证书验证的 Handler, 并运行 `RunRecovery` 消费持久化待定请求. 请求的规范输入与调用者随受理事务保存; HTTP 202 后推进原提案, 背书和提交, 进程恢复仍以同一操作键读取原签名字节与 txID. 原提交结果及交付状态持久化, 已确认结果不被迟到的 PENDING 或重复提交覆盖. 管理证书指纹映射到宿主持有的签名身份, 不使用调用者自报头选择管理账户.
+管理 HTTP 服务 (`platform/service/api/registry`) 与管理领域服务 (`platform/core/domain/registry`) 使用与 `platform/cmd/ledgerctl` (`ledgerctl invoke` / `operation`) 及 `platform/bootstrap` 共用的原交易日志 (`platform/core/ledger/fabric` 的 `fabric.Journal`). 宿主通过 `core/domain/registry` 的 `NewFabricService` 或 `NewFabricServiceWithDB` (以及 `bootstrap.StartFabricGatewayStack`) 装配真实 Fabric 后端, 经 `service/api/registry` 挂载经过客户端证书验证的 Handler, 并运行 `RunRecovery` 消费持久化待定请求. 请求的规范输入与调用者随受理事务保存; HTTP 202 后推进原提案, 背书和提交, 进程恢复仍以同一操作键读取原签名字节与 txID. 原提交结果及交付状态持久化, 已确认结果不被迟到的 PENDING 或重复提交覆盖. 管理证书指纹映射到宿主持有的签名身份, 不使用调用者自报头选择管理账户.
 
 ### 2.3 身份状态与管理账户恢复
 

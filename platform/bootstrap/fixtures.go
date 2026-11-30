@@ -246,12 +246,12 @@ func PrepareFixtures(inst *fabric.Instance, d *fabric.Deployment, setup *Procure
 	// 1. Domains A, B, C and T-signed DomainAuthorityCredentials.
 	for _, dom := range []string{"A", "B", "C"} {
 		domDID := "did:web:" + strings.ToLower(dom) + ".local"
-		domID, _, err := makeIdentity("domain"+dom, domDID, dom, "DOMAIN", protocol.KeyPurposeAssertionMethod)
+		domID, _, err := makeIdentity("domain"+dom, domDID, dom, registry.EntityDomain, protocol.KeyPurposeAssertionMethod)
 		if err != nil {
 			return nil, err
 		}
 		issuerDID := domDID + ":issuer"
-		issuerID, _, err := makeIdentity("I"+dom, issuerDID, dom, "ISSUER", protocol.KeyPurposeAssertionMethod)
+		issuerID, _, err := makeIdentity("I"+dom, issuerDID, dom, registry.EntityIssuer, protocol.KeyPurposeAssertionMethod)
 		if err != nil {
 			return nil, err
 		}
@@ -314,14 +314,14 @@ func PrepareFixtures(inst *fabric.Instance, d *fabric.Deployment, setup *Procure
 	// 2. All ordinary identities and standardized SD-JWT credentials (C uses key "C" with role "supplier-service").
 	sdCreds := make(map[string]*protocol.SignedSDJWTCredential, 8)
 	actorSpecs := []struct{ role, did, domain, kind, sdRole string }{
-		{"U", SubjectU, "A", "USER", "procurement-owner"},
-		{"PA", "did:web:a.local:pa", "A", "SERVICE", "procurement-authority"},
-		{"U-in-B", "did:web:b.local:u-in-b", "B", "USER", "procurement-owner"},
-		{"A1", "did:web:a.local:a1", "A", "AGENT", "procurement-agent"},
-		{"alt", "did:web:a.local:other", "A", "USER", "procurement-owner"},
-		{"B1", "did:web:b.local:b1", "B", "AGENT", "broker-agent"},
-		{"B2", "did:web:b.local:b2", "B", "AGENT", "broker-agent"},
-		{"C", SubjectC, "C", "SERVICE", "supplier-service"},
+		{"U", SubjectU, "A", registry.EntityUser, "procurement-owner"},
+		{"PA", "did:web:a.local:pa", "A", registry.EntityService, "procurement-authority"},
+		{"U-in-B", "did:web:b.local:u-in-b", "B", registry.EntityUser, "procurement-owner"},
+		{"A1", "did:web:a.local:a1", "A", registry.EntityAgent, "procurement-agent"},
+		{"alt", "did:web:a.local:other", "A", registry.EntityUser, "procurement-owner"},
+		{"B1", "did:web:b.local:b1", "B", registry.EntityAgent, "broker-agent"},
+		{"B2", "did:web:b.local:b2", "B", registry.EntityAgent, "broker-agent"},
+		{"C", SubjectC, "C", registry.EntityService, "supplier-service"},
 	}
 	for _, r := range actorSpecs {
 		idRec, priv, err := makeIdentity(r.role, r.did, r.domain, r.kind, protocol.KeyPurposeAuthentication, protocol.KeyPurposeAssertionMethod)

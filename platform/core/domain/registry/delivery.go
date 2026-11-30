@@ -510,13 +510,13 @@ func (ds *DeliveryService) verifyGrantDeliveryPackage(
 	if grant.Parent == "" {
 		switch grant.Mode {
 		case preg.RP:
-			if grantorID.Domain != "C" || grantorID.Kind != "SERVICE" {
+			if grantorID.Domain != "C" || grantorID.Kind != preg.EntityService {
 				return preg.NewError(preg.ErrCodeRootAuthorityInvalid, "RP root grantor must be a SERVICE in domain C")
 			}
 		case preg.BM:
 			dom, ok := snap.Domains[task.Domain]
 			if !ok || dom.Status != preg.Active || dom.PurchasingAuthority != grant.Issuer ||
-				grantorID.Domain != task.Domain || grantorID.Kind != "SERVICE" {
+				grantorID.Domain != task.Domain || grantorID.Kind != preg.EntityService {
 				return preg.NewError(preg.ErrCodePurchasingAuthorityInvalid, "BM root grantor is not active purchasingAuthority for task domain")
 			}
 		}
@@ -618,7 +618,7 @@ func verifyDomainCertAgainstSnap(snap *protocol.SnapshotView, domainID, certJWS 
 	// Verify every certified issuer identity in this domain is registered and active on-chain.
 	for _, sc := range certAnchor.Scopes {
 		issID, ok := snap.Identities[sc.ID]
-		if !ok || issID.Status != preg.Active || issID.Kind != "ISSUER" || issID.Domain != domainID || issID.KeyVersion != sc.AppKeyVersion {
+		if !ok || issID.Status != preg.Active || issID.Kind != preg.EntityIssuer || issID.Domain != domainID || issID.KeyVersion != sc.AppKeyVersion {
 			return preg.Certification{}, preg.NewError(preg.ErrCodeIssuerScopeInvalid, fmt.Sprintf("certified issuer %q missing or inactive on ledger", sc.ID))
 		}
 	}

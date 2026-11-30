@@ -139,37 +139,15 @@ type SanitizedGrantView struct {
 	AncestorCount     int      `json:"ancestorCount"`
 }
 
-// QuoteRecord caches an immutable supplier quote inside the wallet for deterministic order creation.
+// QuoteRecord caches an immutable supplier quote inside the wallet for deterministic order creation,
+// embedding the shared protocol.QuotePayload wire DTO alongside the local idempotency key.
 type QuoteRecord struct {
-	QuoteID          string `json:"quoteId"`
-	TaskID           string `json:"taskId"`
-	Actor            string `json:"actor"`
-	SupplierID       string `json:"supplierId"`
-	ProductID        string `json:"productId"`
-	Quantity         int64  `json:"quantity"`
-	Currency         string `json:"currency"`
-	UnitPriceMinor   int64  `json:"unitPriceMinor"`
-	TotalAmountMinor int64  `json:"totalAmountMinor"`
-	IssuedAt         int64  `json:"issuedAt,omitempty"`
-	ValidUntil       int64  `json:"validUntil"`
-	IdempotencyKey   string `json:"-"`
+	protocol.QuotePayload
+	IdempotencyKey string `json:"-"`
 }
 
-// OrderRecord caches a confirmed supplier order inside the wallet.
-type OrderRecord struct {
-	OrderID          string `json:"orderId"`
-	QuoteID          string `json:"quoteId"`
-	TaskID           string `json:"taskId"`
-	Actor            string `json:"actor"`
-	SupplierID       string `json:"supplierId"`
-	ProductID        string `json:"productId"`
-	Quantity         int64  `json:"quantity"`
-	Currency         string `json:"currency"`
-	TotalAmountMinor int64  `json:"totalAmountMinor"`
-	IdempotencyKey   string `json:"idempotencyKey"`
-	Status           string `json:"status"`
-	CreatedAt        int64  `json:"createdAt"`
-}
+// OrderRecord caches a confirmed supplier order inside the wallet, aliasing the shared protocol.OrderPayload DTO.
+type OrderRecord = protocol.OrderPayload
 
 // AnchorChildGrantRequest provides inputs from delegate_grant when anchoring a child grant onto a ledger.
 type AnchorChildGrantRequest struct {

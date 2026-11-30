@@ -104,7 +104,7 @@ func (s *Service) ExecuteAccess(ctx context.Context, requestID string, rawBody [
 		return nil, err
 	}
 	if strings.TrimSpace(requestID) == "" {
-		requestID = "urn:grad:req:" + newUUID()
+		requestID = "urn:grad:req:" + protocol.NewUUID()
 	}
 
 	reqHash, err := pkg.Request.Hash(false)
@@ -562,7 +562,7 @@ func (s *Service) executeInTx(
 		}
 
 		// Verified-holder business rejections record a DENY decision and consume the challenge.
-		decID := "urn:grad:decision:" + newUUID()
+		decID := "urn:grad:decision:" + protocol.NewUUID()
 		recordDeny := func(code, reason string, failedObj *string) error {
 			if _, err := tx.Exec(ctx, `UPDATE challenges SET consumed_at=$1, decision_id=$2
 				WHERE deployment_id=$3 AND challenge_id=$4`,
@@ -789,7 +789,7 @@ func (s *Service) executeInTx(
 					validUntil = task.Interval.EXP
 				}
 				quote = QuotePayload{
-					QuoteID:          "urn:grad:quote:" + newUUID(),
+					QuoteID:          "urn:grad:quote:" + protocol.NewUUID(),
 					TaskID:           pre.pkg.Request.TaskID,
 					Actor:            pre.pkg.Request.Actor,
 					SupplierID:       pre.pkg.Request.SupplierID,
@@ -833,7 +833,7 @@ func (s *Service) executeInTx(
 				}
 			} else {
 				order = OrderPayload{
-					OrderID:          "urn:grad:order:" + newUUID(),
+					OrderID:          "urn:grad:order:" + protocol.NewUUID(),
 					QuoteID:          lockedQuote.QuoteID,
 					TaskID:           pre.pkg.Request.TaskID,
 					Actor:            pre.pkg.Request.Actor,

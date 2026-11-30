@@ -132,7 +132,7 @@ func (b *FabricBackend) AuthorizeRecovery(ctx context.Context, caller preg.Manag
 		}
 		return err
 	}
-	if id.Domain != domain.ID || (id.Kind != "USER" && id.Kind != "AGENT" && id.Kind != "SERVICE") ||
+	if id.Domain != domain.ID || !preg.IsOrdinaryEntityKind(id.Kind) ||
 		(id.Status != preg.Active && id.Status != preg.Suspended) || id.Management != recoveryMutation(c).OldManagement ||
 		id.AccountCommitment != c.AccountCommitment || id.KeyVersion != c.ExpectedKeyVersion {
 		return preg.NewError(preg.ErrCodeRecoveryProofInvalid, "recovery approval does not match current ordinary identity")
@@ -202,30 +202,30 @@ func revisionTarget(method string, input json.RawMessage) (string, string, *uint
 	kind, id := "", v.ID
 	switch method {
 	case "CertifyDomain":
-		kind = "domain"
+		kind = preg.KeyKindDomain
 		id = v.Certification.Domain
 	case "SetDomainStatus", "SetPurchasingAuthority":
-		kind = "domain"
+		kind = preg.KeyKindDomain
 		if id == "" {
 			id = v.DomainID
 		}
 	case "RotateIdentity", "SetIdentityStatus", "RecoverIdentity", "UpdateAuthorityIdentity":
-		kind = "identity"
+		kind = preg.KeyKindIdentity
 		if id == "" {
 			id = v.SubjectID
 		}
 	case "RevokeCertification":
-		kind = "certification"
+		kind = preg.KeyKindCertification
 	case "RevokeCredential":
-		kind = "credential"
+		kind = preg.KeyKindCredential
 	case "CancelTask":
-		kind = "task"
+		kind = preg.KeyKindTask
 	case "ReplaceGrant":
-		return "grant", v.Old.ID, &v.Old.ExpectedRevision, nil
+		return preg.KeyKindGrant, v.Old.ID, &v.Old.ExpectedRevision, nil
 	case "RevokeGrant", "SuspendGrant", "ResumeGrant":
-		kind = "grant"
+		kind = preg.KeyKindGrant
 	case "ApproveIdentityLink", "RevokeIdentityLink":
-		kind = "link"
+		kind = preg.KeyKindLink
 	default:
 		return "", "", nil, nil
 	}

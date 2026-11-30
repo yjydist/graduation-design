@@ -20,7 +20,7 @@ import (
 // DefaultMaxSignatureCacheEntries is the default bounded LRU capacity for SignatureCache.
 const DefaultMaxSignatureCacheEntries = 4096
 
-// SignatureCacheKey uniquely indexes a statically verified JWS signature under B1 mode:
+// SignatureCacheKey uniquely indexes a statically verified JWS signature:
 // (SHA256(rawMaterialBytes), alg, appKeyId, appKeyVersion).
 type SignatureCacheKey struct {
 	MaterialDigest string `json:"materialDigest"`
@@ -47,13 +47,13 @@ type SignatureCache struct {
 	misses     atomic.Int64
 }
 
-// NewSignatureCache constructs a concurrency-safe B1 static JWS signature cache with
+// NewSignatureCache constructs a concurrency-safe static JWS signature cache with
 // DefaultMaxSignatureCacheEntries capacity.
 func NewSignatureCache() *SignatureCache {
 	return NewSignatureCacheWithCapacity(DefaultMaxSignatureCacheEntries)
 }
 
-// NewSignatureCacheWithCapacity constructs a bounded LRU B1 static JWS signature cache.
+// NewSignatureCacheWithCapacity constructs a bounded LRU static JWS signature cache.
 // Non-positive maxEntries falls back to DefaultMaxSignatureCacheEntries.
 func NewSignatureCacheWithCapacity(maxEntries int) *SignatureCache {
 	if maxEntries <= 0 {
@@ -538,7 +538,7 @@ type evidenceVerifySession struct {
 }
 
 // VerifyAccessEvidencePackageWithCache verifies pkg end-to-end against an immutable fixed-height Ledger SnapshotView,
-// using cache (B1 mode) solely to avoid repeated static ECDSA JWS math while always enforcing dynamic ledger state.
+// using cache solely to avoid repeated static ECDSA JWS math while always enforcing dynamic ledger state.
 func VerifyAccessEvidencePackageWithCache(
 	ctx context.Context,
 	pkg *AccessEvidencePackage,
@@ -717,6 +717,9 @@ func (v *evidenceVerifySession) verifyGrantChainAndRoot() error {
 		if issuerDom.Status != registry.Active {
 			msg := fmt.Sprintf("grant[%d] issuer domain %q status %q != ACTIVE", i, issuerID.Domain, issuerDom.Status)
 			return registry.NewErrorWithAliases(ErrCodeDomainInactive, msg, ErrCodeDomainCertificationInvalid)
+		}
+		if issuerID.KeyID != "" && prelim.Header.Kid != issuerID.KeyID {
+			return registry.NewError(ErrCodeDIDDocumentMismatch, fmt.Sprintf("grant[%d] kid %q mismatches registered %q", i, prelim.Header.Kid, issuerID.KeyID))
 		}
 		issuerDoc, issuerPub, _, err := v.dids.ResolveDID(v.ctx, issuerID.ID, DIDResolutionExpectation{
 			ExpectedDigest:       issuerID.DocumentDigest,
@@ -952,6 +955,9 @@ func (v *evidenceVerifySession) verifyOneSDJWT(sdJWT string, requireKB bool) (*V
 		msg := fmt.Sprintf("credential holder %q appKeyVersion %d != registered %d", prelimClaims.Sub, prelimClaims.AppKeyVersion, holderID.KeyVersion)
 		return nil, nil, nil, registry.NewErrorWithAliases(ErrCodeKeyVersionStale, msg, ErrCodeHolderMismatch)
 	}
+	if issuerID.KeyID != "" && prelim.Header.Kid != issuerID.KeyID {
+		return nil, nil, nil, registry.NewError(ErrCodeDIDDocumentMismatch, fmt.Sprintf("credential issuer kid %q mismatches registered %q", prelim.Header.Kid, issuerID.KeyID))
+	}
 	issuerDoc, issuerPub, _, err := v.dids.ResolveDID(v.ctx, issuerID.ID, DIDResolutionExpectation{
 		ExpectedDigest:       issuerID.DocumentDigest,
 		ExpectedKeyID:        prelim.Header.Kid,
@@ -1026,6 +1032,9 @@ func (v *evidenceVerifySession) verifyTrustPaths() error {
 		var parsedCert DomainAuthorityCredential
 		if err := DecodeStrictJSON(prelimCert.PayloadBytes, &parsedCert); err != nil {
 			return err
+		}
+		if v.snap.Root.KeyID != "" && prelimCert.Header.Kid != v.snap.Root.KeyID {
+			return registry.NewError(ErrCodeDIDDocumentMismatch, fmt.Sprintf("domain certification kid %q mismatches pinned root %q", prelimCert.Header.Kid, v.snap.Root.KeyID))
 		}
 		certCacheKey := SignatureCacheKey{
 			MaterialDigest: prelimCert.Digest,
@@ -1112,6 +1121,9 @@ func (v *evidenceVerifySession) verifyKBJWTBinding() error {
 	parsedKB, err := ParseCompactJWS(v.leafVerCred.KBJWT, TypeKBJWT)
 	if err != nil {
 		return err
+	}
+	if v.leafHolderID.KeyID != "" && parsedKB.Header.Kid != v.leafHolderID.KeyID {
+		return registry.NewError(ErrCodeDIDDocumentMismatch, fmt.Sprintf("KB-JWT kid %q mismatches registered %q", parsedKB.Header.Kid, v.leafHolderID.KeyID))
 	}
 	actorDoc, actorAuthPub, _, err := v.dids.ResolveDID(v.ctx, v.leafHolderID.ID, DIDResolutionExpectation{
 		ExpectedDigest:       v.leafHolderID.DocumentDigest,

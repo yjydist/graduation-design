@@ -4,14 +4,16 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
-	"slices"
 	"time"
 
 	"grad/experiments/harness"
-	domgw "grad/platform/core/domain/gateway"
-	"grad/protocol"
+	"grad/framework/gateway"
+	"grad/framework/storage/postgres"
+	"grad/procurement/domain"
+	appdb "grad/procurement/storage/postgres"
 )
 
 func unixTime(seconds int64) nullTime {
@@ -21,179 +23,159 @@ func unixTime(seconds int64) nullTime {
 	return someTime(time.Unix(seconds, 0))
 }
 
-func challengeMatches(row *RequestRow, challenge domgw.ChallengeObservation) bool {
-	return challenge.ConsumedAt != nil &&
+// caseObserver exposes decision, challenge, and business-row observations
+// through supported project APIs rather than querying the experiment database.
+type caseObserver struct {
+	gateway *gateway.AuthGateway
+	store   *postgres.GatewayStore
+	actions actionObservationStore
+}
+
+type actionObservationStore interface {
+	Quote(context.Context, string) (domain.Quote, error)
+	Orders(context.Context, string) ([]appdb.OrderObservation, error)
+	SetCatalogPrice(context.Context, string, int64) error
+}
+
+func challengeMatches(row *RequestRow, challenge gateway.ChallengeObservation) bool {
+	return challenge.ConsumedAt != nil && row.Actor == someString(challenge.Actor) && row.TaskID == someString(challenge.TaskID) &&
 		row.DecisionID.Valid && row.DecisionID == harness.FromPointer(challenge.DecisionID) &&
 		row.RequestHash.Valid && row.RequestHash.Value == challenge.RequestHash
 }
 
-func (r *baselineRun) decision(ctx context.Context, observer domgw.Observer, row *RequestRow) error {
+func (r *baselineRun) decision(ctx context.Context, observer caseObserver, row *RequestRow) error {
 	if !row.DecisionID.Valid {
 		return fmt.Errorf("no decision returned")
 	}
-	decisions, err := observer.ListDecisions(ctx, row.TaskID.Value)
+	decision, err := observer.gateway.GetDecision(ctx, row.DecisionID.Value, gateway.CallerIdentity{DID: row.Actor.Value})
 	if err != nil {
 		return err
 	}
-	index := slices.IndexFunc(decisions, func(decision domgw.DecisionRecord) bool {
-		return decision.DecisionID == row.DecisionID.Value
-	})
-	if index < 0 {
-		return fmt.Errorf("decision %s missing from task observation", row.DecisionID.Value)
-	}
-	decision := decisions[index]
 	row.StateSource = someString(decision.StateSource)
-	if checkpoint := decision.CentralCheckpoint; checkpoint != nil {
-		row.Revision = harness.FromPointer(checkpoint.Revision)
-		row.StateReadAt = harness.FromPointer(checkpoint.StateReadAt)
+	if checkpoint := decision.Centralized; checkpoint != nil {
+		row.Revision, row.StateReadAt = someInt64(checkpoint.Revision), someTime(checkpoint.StateReadAt)
 	}
-	if checkpoint := decision.FabricCheckpoint; checkpoint != nil {
-		row.BlockNumber = someInt64(checkpoint.BlockNumber)
-		row.BlockHash = someString(checkpoint.BlockHash)
-		row.ProbeTxID = someString(checkpoint.ProbeTxID)
-		row.ProbeBlock = someInt64(checkpoint.ProbeBlock)
-		row.ProbeSentAt = unixTime(checkpoint.ProbeSentAt)
-		row.ProbeDeadline = unixTime(checkpoint.ProbeDeadline)
-		row.ProbeSentMonoNs = someInt64(checkpoint.ProbeSentMonoNs)
-		row.ProbeDeadlineMonoNs = someInt64(checkpoint.ProbeDeadlineMonoNs)
+	if checkpoint := decision.Fabric; checkpoint != nil {
+		row.BlockNumber, row.BlockHash = someInt64(checkpoint.BlockNumber), someString(checkpoint.BlockHash)
+		if probe := checkpoint.Probe; probe != nil {
+			row.ProbeTxID, row.ProbeBlock = someString(probe.TxID), someInt64(int64(probe.ProbeBlock))
+			row.ProbeSentAt, row.ProbeDeadline = someTime(probe.SentAt), someTime(probe.Deadline)
+			row.ProbeSentMonoNs, row.ProbeDeadlineMonoNs = someInt64(probe.SentMonoNs), someInt64(probe.DeadlineMonoNs)
+			row.ProbeCheckedMonoNs = someInt64(probe.CheckedMonoNs)
+		}
 	}
-	row.ProbeCheckedMonoNs = harness.FromPointer(decision.ProbeCheckedMonoNs)
-	row.ContextVersion = someInt64(decision.ContextVersion)
-	row.ContextObservedAt = unixTime(decision.ContextObservedAt)
-	row.ContextAccessDeadline = unixTime(decision.ContextAccessDeadline)
-	row.DecisionAt = unixTime(decision.DecisionAt)
+	row.ContextVersion = someInt64(decision.Context.ContextVersion)
+	row.ContextObservedAt = unixTime(decision.Context.ObservedAt)
+	row.ContextAccessDeadline = unixTime(decision.Context.AccessDeadline)
+	row.DecisionAt = someTime(decision.DecisionAt)
 	row.EffectiveDeadline = unixTime(decision.EffectiveDeadline)
-	row.StateRechecks = someInt64(int64(decision.StateRechecks))
 
 	if row.RequestID != someString(decision.RequestID) ||
 		row.ChallengeID != someString(decision.ChallengeID) ||
-		row.TaskID != someString(decision.TaskID) ||
-		row.Actor != someString(decision.Actor) ||
-		row.IdempotencyKey != someString(decision.IdempotencyKey) ||
-		row.Code != someString(decision.Code) {
+		row.TaskID != someString(decision.TaskID) || row.Actor != someString(decision.Actor) ||
+		row.IdempotencyKey != someString(decision.IdempotencyKey) || row.Code != someString(decision.Code) ||
+		row.Action != decision.Action || row.RequestHash != someString(decision.RequestHash) {
 		return fmt.Errorf("HTTP decision association mismatch")
 	}
-	if row.Disposition == "allowed" && decision.Outcome != domgw.DecisionAllow ||
-		row.Disposition == "denied" && decision.Outcome != domgw.DecisionDeny {
-		return fmt.Errorf("HTTP disposition differs from stored decision")
+	switch row.Disposition {
+	case "allowed":
+		resultID := row.QuoteID
+		if row.Action == domain.OrderCreate {
+			resultID = row.OrderID
+		}
+		if decision.Outcome != gateway.DecisionAllow || resultID != someString(decision.ResultID) {
+			return fmt.Errorf("HTTP allow result differs from stored decision")
+		}
+	case "denied":
+		if decision.Outcome != gateway.DecisionDeny || decision.ResultID != "" {
+			return fmt.Errorf("HTTP denial differs from stored decision")
+		}
 	}
-	if row.Disposition == "allowed" &&
-		(row.QuoteID != harness.FromPointer(decision.QuoteID) || row.OrderID != harness.FromPointer(decision.OrderID)) {
-		return fmt.Errorf("HTTP resource IDs differ from stored decision")
-	}
-
-	challenges, err := observer.ListChallenges(ctx, row.TaskID.Value)
+	challenge, err := observer.gateway.ObserveChallenge(ctx, row.ChallengeID.Value)
 	if err != nil {
 		return err
 	}
-	index = slices.IndexFunc(challenges, func(challenge domgw.ChallengeObservation) bool {
-		return challenge.ChallengeID == row.ChallengeID.Value
-	})
-	if index < 0 || !challengeMatches(row, challenges[index]) {
+	if !challengeMatches(row, challenge) {
 		return fmt.Errorf("challenge and decision association mismatch")
 	}
 	return nil
 }
 
-func (r *baselineRun) orderCheck(ctx context.Context, observer domgw.Observer, planned Case, row *RequestRow, check *OrderCheckRow, before int64, quoteID string) error {
+func (r *baselineRun) orderCheck(ctx context.Context, observer caseObserver, planned Case, row *RequestRow, check *OrderCheckRow, before int64, quoteID string) error {
 	check.QuoteID = someString(quoteID)
-	check.ChallengeID = row.ChallengeID
-	check.DecisionID = row.DecisionID
+	check.ChallengeID, check.DecisionID = row.ChallengeID, row.DecisionID
 
-	facts, err := observer.ReadTask(ctx, row.TaskID.Value)
+	rows, err := observer.actions.Orders(ctx, row.TaskID.Value)
 	if err != nil {
 		return err
 	}
-	after := int64(len(facts.Orders))
+	after := int64(len(rows))
 	check.OrderRowsAfter = someInt64(after)
 
-	var matchingKeys []domgw.BusinessKeyObservation
-	for _, key := range facts.BusinessKeys {
-		if key.Actor == row.Actor.Value && key.Action == protocol.ActionOrderCreate && key.IdempotencyKey == row.IdempotencyKey.Value {
-			matchingKeys = append(matchingKeys, key)
+	key, err := observer.store.BusinessKey(ctx, gateway.ActionKey{
+		Actor: row.Actor.Value, TaskID: row.TaskID.Value, Action: domain.OrderCreate, IdempotencyKey: row.IdempotencyKey.Value,
+	})
+	if err != nil && !errors.Is(err, gateway.ErrNotFound) {
+		return err
+	}
+	hasKey := err == nil
+	check.OrderKeyRows = someInt64(0)
+	if hasKey {
+		check.OrderKeyRows = someInt64(1)
+		if key.Result.ID != "" && key.DecisionID != "" {
+			check.OrderKeyStatus = someString("COMPLETED")
 		}
 	}
-	check.OrderKeyRows = someInt64(int64(len(matchingKeys)))
 
-	quoteIndex := slices.IndexFunc(facts.Quotes, func(quote protocol.QuotePayload) bool {
-		return quote.QuoteID == quoteID
-	})
-	if quoteIndex < 0 {
-		return fmt.Errorf("quote %s missing from task observation", quoteID)
+	quote, err := observer.actions.Quote(ctx, quoteID)
+	if err != nil {
+		return err
 	}
-	quote := facts.Quotes[quoteIndex]
 	check.QuoteAmountMinor = someInt64(quote.TotalAmountMinor)
-
-	challengeIndex := slices.IndexFunc(facts.Challenges, func(challenge domgw.ChallengeObservation) bool {
-		return challenge.ChallengeID == row.ChallengeID.Value
-	})
-	if challengeIndex < 0 {
-		return fmt.Errorf("challenge %s missing from task observation", row.ChallengeID.Value)
+	challenge, err := observer.gateway.ObserveChallenge(ctx, row.ChallengeID.Value)
+	if err != nil {
+		return err
 	}
-	challenge := facts.Challenges[challengeIndex]
 	check.ChallengeConsumed = someBool(challenge.ConsumedAt != nil)
-
-	if !row.DecisionID.Valid && row.FailureStage == someString("execute") {
+	if !row.DecisionID.Valid {
 		check.Verdict = "FAIL"
 		check.FailureReason = someString("order execution returned no decision")
 		return nil
 	}
-
-	decisionIndex := slices.IndexFunc(facts.Decisions, func(decision domgw.DecisionRecord) bool {
-		return decision.DecisionID == row.DecisionID.Value
-	})
-	if decisionIndex < 0 {
-		return fmt.Errorf("decision %s missing from task observation", row.DecisionID.Value)
+	decision, err := observer.gateway.GetDecision(ctx, row.DecisionID.Value, gateway.CallerIdentity{DID: row.Actor.Value})
+	if err != nil {
+		return err
 	}
-	decision := facts.Decisions[decisionIndex]
-	check.DecisionOutcome = someString(decision.Outcome)
-	check.DecisionCode = someString(decision.Code)
-
-	var matchingOrders []domgw.CommittedOrder
-	for _, order := range facts.Orders {
-		if order.Actor == row.Actor.Value && order.IdempotencyKey == row.IdempotencyKey.Value {
-			matchingOrders = append(matchingOrders, order)
+	check.DecisionOutcome, check.DecisionCode = someString(decision.Outcome), someString(decision.Code)
+	var matching []appdb.OrderObservation
+	for _, order := range rows {
+		if order.Order.Actor == row.Actor.Value && order.Order.IdempotencyKey == row.IdempotencyKey.Value {
+			matching = append(matching, order)
 		}
 	}
-
-	httpOK := row.HTTPStatus == someInt64(int64(planned.ExpectedStatus)) &&
-		row.Code == someString(planned.ExpectedCode) && !row.FailureStage.Valid
-	primaryOK := quote.TotalAmountMinor == planned.AmountMinor &&
-		row.Actor == someString(quote.Actor) && row.TaskID == someString(quote.TaskID) &&
-		challengeMatches(row, challenge) && decision.Code == planned.ExpectedCode
-
+	httpOK := row.HTTPStatus == someInt64(int64(planned.ExpectedStatus)) && row.Code == someString(planned.ExpectedCode) && !row.FailureStage.Valid
+	primaryOK := quote.TotalAmountMinor == planned.AmountMinor && row.Actor == someString(quote.Actor) &&
+		row.TaskID == someString(quote.TaskID) && challengeMatches(row, challenge) && decision.Code == planned.ExpectedCode
 	if planned.ExpectedStatus == http.StatusOK {
-		var order domgw.CommittedOrder
-		if len(matchingOrders) == 1 {
-			order = matchingOrders[0]
-			check.OrderID = someString(order.OrderID)
-			check.OrderStatus = someString(order.Status)
-			check.CreationDecisionID = someString(order.CreationDecisionID)
+		var observed appdb.OrderObservation
+		if len(matching) == 1 {
+			observed = matching[0]
+			check.OrderID, check.OrderStatus = someString(observed.Order.OrderID), someString(observed.Order.Status)
+			check.CreationDecisionID = someString(observed.DecisionID)
 		}
-		var key domgw.BusinessKeyObservation
-		if len(matchingKeys) == 1 {
-			key = matchingKeys[0]
-			check.OrderKeyStatus = someString(key.Status)
-		}
-		httpOK = httpOK && order.OrderID != "" &&
-			row.OrderID == someString(order.OrderID) && row.QuoteID == someString(quoteID) &&
-			row.httpOrderStatus == someString(domgw.OrderCreated) &&
-			row.httpOrderAmountMinor == someInt64(planned.AmountMinor)
-		primaryOK = primaryOK && after == before+1 && len(matchingOrders) == 1 && len(matchingKeys) == 1 &&
-			decision.Outcome == domgw.DecisionAllow && order.Status == domgw.OrderCreated &&
-			order.CreationDecisionID == row.DecisionID.Value && order.QuoteID == quoteID &&
-			order.TotalAmountMinor == planned.AmountMinor && key.Status == domgw.BusinessKeyCompleted &&
-			harness.FromPointer(key.ResourceID) == someString(order.OrderID) &&
-			harness.FromPointer(key.DecisionID) == someString(order.CreationDecisionID)
+		order := observed.Order
+		httpOK = httpOK && order.OrderID != "" && row.OrderID == someString(order.OrderID) && row.QuoteID == someString(quoteID) &&
+			row.httpOrderStatus == someString("CREATED") && row.httpOrderAmountMinor == someInt64(planned.AmountMinor)
+		primaryOK = primaryOK && after == before+1 && len(matching) == 1 && hasKey && decision.Outcome == gateway.DecisionAllow &&
+			order.Status == "CREATED" && observed.DecisionID == row.DecisionID.Value && order.QuoteID == quoteID &&
+			order.TotalAmountMinor == planned.AmountMinor && check.OrderKeyStatus == someString("COMPLETED") &&
+			key.Result.ID == order.OrderID && key.DecisionID == observed.DecisionID && key.RequestHash == row.RequestHash.Value
 	} else {
 		httpOK = httpOK && !row.OrderID.Valid
-		primaryOK = primaryOK && after == before && len(matchingOrders) == 0 && len(matchingKeys) == 0 &&
-			decision.Outcome == domgw.DecisionDeny
+		primaryOK = primaryOK && after == before && len(matching) == 0 && !hasKey && decision.Outcome == gateway.DecisionDeny
 	}
-
 	if httpOK && primaryOK {
-		check.Verdict = "PASS"
-		check.FailureReason = nullString{}
+		check.Verdict, check.FailureReason = "PASS", nullString{}
 	} else {
 		check.Verdict = "FAIL"
 		check.FailureReason = someString("HTTP and primary database facts did not meet the paired case expectation")
@@ -216,7 +198,7 @@ func (r *baselineRun) compare() bool {
 
 		ok := check.Verdict == "PASS" &&
 			q.HTTPStatus.Valid && q.HTTPStatus.Value == http.StatusOK &&
-			q.Code.Valid && q.Code.Value == domgw.DecisionAllow &&
+			q.Code.Valid && q.Code.Value == gateway.DecisionAllow &&
 			!q.FailureStage.Valid
 
 		for _, row := range []*RequestRow{q, o} {

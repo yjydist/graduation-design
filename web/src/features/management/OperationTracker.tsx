@@ -83,7 +83,7 @@ export function OperationTracker({
           原交易与入块状态核对
         </CardTitle>
         <CardDescription className="text-sm text-muted-foreground">
-          输入操作 ID 查询提交阶段、Fabric 交易 txId、入块校验码与区块哈希。
+          输入操作 ID 查询提交阶段, Fabric 交易 txId, 入块校验码与区块哈希.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-5">
@@ -207,7 +207,7 @@ export function OperationTracker({
           <EmptyState
             icon={<FileSearch className="size-5" strokeWidth={2} />}
             title="尚未查询操作记录"
-            description="在左侧提交 PA 资格变更后将自动追踪，或在上方输入已有操作 ID 核对链上交易。"
+            description="在左侧提交 PA 资格变更后将自动追踪, 或在上方输入已有操作 ID 核对链上交易."
           />
         ) : null}
       </CardContent>

@@ -10,12 +10,13 @@ import (
 	"net/http"
 	"time"
 
+	"grad/procurement/domain"
 	"grad/protocol"
 )
 
 const (
-	ChallengePath = "/v1/auth/challenges"
-	ExecutePath   = "/v1/access/execute"
+	ChallengePath = "/auth/challenges"
+	ExecutePath   = "/access/execute"
 )
 
 // GatewayExchange contains public correlation fields and timing for one HTTP
@@ -23,7 +24,7 @@ const (
 type GatewayExchange struct {
 	Method, Path                   string
 	Started, Finished              time.Time
-	Status                         int
+	Status, RequestBytes           int
 	RequestID, Code                string
 	ChallengeID, RequestHash       string
 	DecisionID, QuoteID, OrderID   string
@@ -88,12 +89,18 @@ func (exchange *GatewayExchange) readExecuteRequest(request *http.Request) {
 		exchange.ObservationError = errors.New("could not decode gateway execute request")
 		return
 	}
+	exchange.RequestBytes = len(raw)
 	exchange.ChallengeID = input.ChallengeID
 	exchange.TaskID = input.Request.TaskID
 	exchange.Action = input.Request.Action
 	exchange.IdempotencyKey = input.Request.IdempotencyKey
-	exchange.AmountMinor = input.Request.AmountMinor
-	if input.Request.SchemaVersion != "" {
+	if input.Request.Action == domain.OrderCreate {
+		var terms domain.OrderInput
+		if json.Unmarshal(input.Request.Payload, &terms) == nil {
+			exchange.AmountMinor = terms.AmountMinor
+		}
+	}
+	if input.Request.TaskID != "" {
 		hash, err := input.Request.Hash(false)
 		if err != nil {
 			exchange.ObservationError = errors.New("could not hash gateway execute request")
@@ -122,12 +129,24 @@ func (exchange *GatewayExchange) readReply(raw []byte) {
 		exchange.ChallengeID = reply.ChallengeID
 	}
 	exchange.DecisionID, exchange.Code = reply.DecisionID, reply.Code
-	if reply.Quote != nil {
-		exchange.QuoteID = reply.Quote.QuoteID
-	}
-	if reply.Order != nil {
-		exchange.QuoteID, exchange.OrderID = reply.Order.QuoteID, reply.Order.OrderID
-		exchange.OrderAmountMinor, exchange.OrderStatus = reply.Order.TotalAmountMinor, reply.Order.Status
+	if exchange.Status == http.StatusOK {
+		switch exchange.Action {
+		case domain.QuoteRead:
+			var quote domain.Quote
+			if err := json.Unmarshal(reply.Result, &quote); err != nil {
+				exchange.ObservationError = errors.New("could not decode quote reply")
+				return
+			}
+			exchange.QuoteID = quote.QuoteID
+		case domain.OrderCreate:
+			var order domain.Order
+			if err := json.Unmarshal(reply.Result, &order); err != nil {
+				exchange.ObservationError = errors.New("could not decode order reply")
+				return
+			}
+			exchange.QuoteID, exchange.OrderID = order.QuoteID, order.OrderID
+			exchange.OrderAmountMinor, exchange.OrderStatus = order.TotalAmountMinor, order.Status
+		}
 	}
 }
 

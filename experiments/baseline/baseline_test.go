@@ -18,9 +18,10 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"grad/experiments/harness"
-	domgw "grad/platform/core/domain/gateway"
-	"grad/platform/core/ledger"
-	"grad/platform/core/ledger/fabric"
+	"grad/framework/ledger"
+	"grad/framework/storage/fabric"
+	"grad/procurement/domain"
+	appdb "grad/procurement/storage/postgres"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
@@ -66,12 +67,12 @@ func TestBaselineReproduciblePlan(t *testing.T) {
 		require.Len(t, a.Cases, 12)
 		for n, c := range a.Cases {
 			assert.Equal(t, []string{"C0", "B0", "B1"}[n/4], c.Configuration)
-			assert.Equal(t, []string{registry.RP, registry.BM}[(n%4)/2], c.Mode)
+			assert.Equal(t, []string{registry.ModeResourcePreauth, registry.ModeDomainAuthority}[(n%4)/2], c.Mode)
 			assert.Equal(t, []int64{80000, 120000}[n%2], c.AmountMinor)
 			assert.Equal(t, []int{200, 403}[n%2], c.ExpectedStatus)
 			assert.Equal(t, a.Cases[n%4].CaseID, c.CaseID, "configurations are not paired")
 		}
-		assert.Equal(t, domgw.ChallengeTTLSeconds, a.Fixture.TimeRules.ChallengeTTL)
+		assert.Equal(t, int64(30), a.Fixture.TimeRules.ChallengeTTL)
 		assert.Equal(t, int64(registry.ProbeLifetime.Seconds()), a.Fixture.TimeRules.ProbeLifetime)
 		assert.Equal(t, int64(registry.ProbeInterval.Seconds()), a.Fixture.TimeRules.ProbeInterval)
 	}
@@ -155,11 +156,10 @@ func TestOptionsValidation(t *testing.T) {
 func TestBaselineProcurementUsesCanonicalResources(t *testing.T) {
 	in, err := Baseline(DefaultSeed)
 	require.NoError(t, err)
-	depID := registry.Digest([]byte("dep-test"))
-	setup := baselineProcurement(depID, in)
-	require.NoError(t, setup.Validate())
-	assert.Equal(t, []string{protocol.ResourceOrders, protocol.ResourceQuotes}, setup.Spec.Resources)
-	assert.Equal(t, []string{protocol.ActionOrderCreate, protocol.ActionQuoteRead}, setup.Spec.Actions)
+	spec := taskSpec(in)
+	require.NoError(t, spec.Validate())
+	assert.Equal(t, []string{domain.OrdersURI, domain.QuotesURI}, spec.Resources)
+	assert.Equal(t, []string{domain.OrderCreate, domain.QuoteRead}, spec.Actions)
 }
 
 func TestEvidenceCSVPlanNullsAndWhitelist(t *testing.T) {
@@ -236,7 +236,7 @@ func TestRequestAccountingIncludesDenialsAndMissingActions(t *testing.T) {
 }
 
 func TestBaselineRejectsDefaultInstanceAliases(t *testing.T) {
-	const defaultDir = ".local/fabric-d0"
+	const defaultDir = ".local/fabric"
 	for _, tc := range []struct {
 		name, dir string
 		link      string
@@ -287,12 +287,19 @@ func TestBaselineClaimsIsolatedInstanceThroughAlias(t *testing.T) {
 	assert.Equal(t, "first\n", string(marker))
 }
 
-type failingTaskObserver struct {
-	domgw.Observer
+func TestResolveRepoPathRootsRelativeOutDir(t *testing.T) {
+	repo := t.TempDir()
+	abs := filepath.Join(t.TempDir(), "abs-out")
+	assert.Equal(t, filepath.Join(repo, "out", "run-1"), resolveRepoPath(repo, filepath.Join("out", "run-1")))
+	assert.Equal(t, abs, resolveRepoPath(repo, abs))
 }
 
-func (failingTaskObserver) ReadTask(context.Context, string) (domgw.TaskObservation, error) {
-	return domgw.TaskObservation{}, errors.New("task observation unavailable")
+type failingTaskObserver struct {
+	actionObservationStore
+}
+
+func (failingTaskObserver) Orders(context.Context, string) ([]appdb.OrderObservation, error) {
+	return nil, errors.New("task observation unavailable")
 }
 
 func TestBaselineManagedFailuresRetainPlan(t *testing.T) {
@@ -339,7 +346,7 @@ func TestBaselineManagedFailuresRetainPlan(t *testing.T) {
 	})
 	t.Run("primary-query", func(t *testing.T) {
 		r := newBaselineTestRun(t)
-		observer := failingTaskObserver{}
+		observer := caseObserver{actions: failingTaskObserver{}}
 		row, check := &r.evidence.Requests[1], &r.evidence.Orders[0]
 		r.checkOrder(t.Context(), observer, r.inputs.Cases[0], row, check, 0, "quote")
 		assert.Equal(t, "FAIL", check.Verdict)
@@ -358,10 +365,10 @@ func TestBaselineQuoteExecuteFailureRetainsResponse(t *testing.T) {
 	quote, order, check := &r.evidence.Requests[0], &r.evidence.Requests[1], &r.evidence.Orders[0]
 	handler := harness.GatewayObserver(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		switch req.URL.Path {
-		case "/v1/auth/challenges":
+		case harness.ChallengePath:
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"challengeId":"issued-challenge"}`))
-		case "/v1/access/execute":
+		case harness.ExecutePath:
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = w.Write([]byte(`{"requestId":"failed-execute","code":"STATE_UNAVAILABLE","message":"private response detail"}`))
 		default:
@@ -371,14 +378,14 @@ func TestBaselineQuoteExecuteFailureRetainsResponse(t *testing.T) {
 
 	r.action(t.Context(), quote, nil, func(ctx context.Context) error {
 		challenge := httptest.NewRecorder()
-		handler.ServeHTTP(challenge, httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/auth/challenges", nil))
+		handler.ServeHTTP(challenge, httptest.NewRequestWithContext(ctx, http.MethodPost, harness.ChallengePath, nil))
 		require.Equal(t, http.StatusCreated, challenge.Code)
-		execute := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/access/execute", strings.NewReader(`{"challengeId":"issued-challenge"}`))
+		execute := httptest.NewRequestWithContext(ctx, http.MethodPost, harness.ExecutePath, strings.NewReader(`{"challengeId":"issued-challenge"}`))
 		handler.ServeHTTP(httptest.NewRecorder(), execute)
 		return nil // RequestQuote returns an HTTP result without a Go error for a 503 response.
 	})
 
-	id := r.checkQuote(t.Context(), nil, quote, order, check)
+	id := r.checkQuote(t.Context(), caseObserver{}, quote, order, check)
 	assert.Empty(t, id)
 	assert.Equal(t, "dropped", order.Disposition)
 	assert.Equal(t, someString("quote-dependency"), order.FailureStage)
@@ -453,7 +460,7 @@ func TestBaselineExecuteDeadlineRetainsResponse(t *testing.T) {
 	}))
 
 	r.action(t.Context(), row, nil, func(ctx context.Context) error {
-		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/access/execute", strings.NewReader(`{"challengeId":"challenge"}`))
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, harness.ExecutePath, strings.NewReader(`{"challengeId":"challenge"}`))
 		handler.ServeHTTP(httptest.NewRecorder(), req)
 		return nil
 	})
@@ -481,13 +488,13 @@ func TestBaselineExecuteDeadlineRetainsResponse(t *testing.T) {
 }
 
 func TestBaselineChallengeFailureRetainsResponse(t *testing.T) {
-	for _, action := range []string{protocol.ActionQuoteRead, protocol.ActionOrderCreate} {
+	for _, action := range []string{domain.QuoteRead, domain.OrderCreate} {
 		t.Run(action, func(t *testing.T) {
 			r := newBaselineTestRun(t)
 			r.options.RequestTimeout = time.Second
 			quote, order, check := &r.evidence.Requests[0], &r.evidence.Requests[1], &r.evidence.Orders[0]
 			row := quote
-			if action == protocol.ActionOrderCreate {
+			if action == domain.OrderCreate {
 				row = order
 			}
 			handler := harness.GatewayObserver(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -497,19 +504,19 @@ func TestBaselineChallengeFailureRetainsResponse(t *testing.T) {
 			}))
 
 			r.action(t.Context(), row, nil, func(ctx context.Context) error {
-				req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/v1/auth/challenges", nil)
+				req := httptest.NewRequestWithContext(ctx, http.MethodPost, harness.ChallengePath, nil)
 				handler.ServeHTTP(httptest.NewRecorder(), req)
 				return nil
 			})
 
-			if action == protocol.ActionQuoteRead {
-				id := r.checkQuote(t.Context(), nil, quote, order, check)
+			if action == domain.QuoteRead {
+				id := r.checkQuote(t.Context(), caseObserver{}, quote, order, check)
 				assert.Empty(t, id)
 				assert.Equal(t, "dropped", order.Disposition)
 				assert.Equal(t, someString("quote-dependency"), order.FailureStage)
 			} else {
-				r.checkDecision(t.Context(), nil, order, "order-decision")
-				r.checkOrder(t.Context(), nil, r.inputs.Cases[0], order, check, 0, "quote")
+				r.checkDecision(t.Context(), caseObserver{}, order, "order-decision")
+				r.checkOrder(t.Context(), caseObserver{}, r.inputs.Cases[0], order, check, 0, "quote")
 				assert.Equal(t, someString("order challenge failed"), check.FailureReason)
 				assert.False(t, check.OrderRowsAfter.Valid)
 				assert.False(t, check.OrderKeyRows.Valid)
@@ -523,7 +530,7 @@ func TestBaselineChallengeFailureRetainsResponse(t *testing.T) {
 			records, err := csv.NewReader(f).ReadAll()
 			require.NoError(t, err)
 			data := records[1]
-			if action == protocol.ActionOrderCreate {
+			if action == domain.OrderCreate {
 				data = records[2]
 			}
 			for i, name := range records[0] {

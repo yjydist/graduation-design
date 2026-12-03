@@ -1,0 +1,11 @@
+**
+!protocol/
+!protocol/**
+!framework/
+!framework/**
+!apps/
+!apps/procurement/
+!apps/procurement/**
+**/.DS_Store
+**/*.env
+**/.local/

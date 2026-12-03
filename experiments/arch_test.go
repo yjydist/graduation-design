@@ -4,6 +4,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -15,7 +16,10 @@ var forbiddenExperimentImports = []struct {
 	prefix string
 	reason string
 }{
-	{"grad/platform/internal", "platform internal package"},
+	{"grad/platform", "retired module"},
+	{"grad/framework/internal", "framework internal package"},
+	{"grad/procurement/internal", "application internal package"},
+	{"grad/agent/internal", "agent internal package"},
 	{"grad/chaincode", "chaincode package"},
 	{"github.com/jackc/pgx/v5", "PostgreSQL driver"},
 	{"github.com/hyperledger/fabric-protos-go-apiv2", "Fabric wire types"},
@@ -107,33 +111,33 @@ func TestExperimentsImportRulesEngine(t *testing.T) {
 		wantError bool
 	}{
 		{
-			name: "public platform and protocol imports are allowed",
+			name: "public framework and protocol imports are allowed",
 			spec: expFileSpec{
-				RelPath: "e1/driver/run.go",
-				Imports: []string{"grad/protocol", "grad/platform/bootstrap", "grad/platform/core/domain/wallet"},
+				RelPath: "exp1_functional/run.go",
+				Imports: []string{"grad/protocol", "grad/procurement/seed", "grad/framework/wallet"},
 			},
 			wantError: false,
 		},
 		{
-			name: "platform internal import is rejected",
+			name: "framework internal import is rejected",
 			spec: expFileSpec{
 				RelPath: "harness/client.go",
-				Imports: []string{"grad/platform/internal/mtls"},
+				Imports: []string{"grad/framework/internal/mtls"},
 			},
 			wantError: true,
 		},
 		{
-			name: "platform internal root import is rejected",
+			name: "framework internal root import is rejected",
 			spec: expFileSpec{
 				RelPath: "harness/client_test.go",
-				Imports: []string{"grad/platform/internal/testutil"},
+				Imports: []string{"grad/framework/internal/testutil"},
 			},
 			wantError: true,
 		},
 		{
 			name: "chaincode direct import is rejected",
 			spec: expFileSpec{
-				RelPath: "e6/driver/run.go",
+				RelPath: "exp3_dynamic/run.go",
 				Imports: []string{"grad/chaincode/registry"},
 			},
 			wantError: true,
@@ -149,7 +153,7 @@ func TestExperimentsImportRulesEngine(t *testing.T) {
 		{
 			name: "Fabric Protobuf types are rejected",
 			spec: expFileSpec{
-				RelPath: "e1/evidence.go",
+				RelPath: "exp1_functional/evidence.go",
 				Imports: []string{"github.com/hyperledger/fabric-protos-go-apiv2/common"},
 			},
 			wantError: true,
@@ -157,7 +161,7 @@ func TestExperimentsImportRulesEngine(t *testing.T) {
 		{
 			name: "Protobuf runtime is rejected even in tests",
 			spec: expFileSpec{
-				RelPath: "e1/evidence_test.go",
+				RelPath: "exp1_functional/evidence_test.go",
 				Imports: []string{"google.golang.org/protobuf/proto"},
 			},
 			wantError: true,
@@ -165,8 +169,8 @@ func TestExperimentsImportRulesEngine(t *testing.T) {
 		{
 			name: "public ledger observation and similar package names are allowed",
 			spec: expFileSpec{
-				RelPath: "e1/evidence.go",
-				Imports: []string{"grad/platform/core/ledger/fabric", "google.golang.org/protobuf-example"},
+				RelPath: "exp1_functional/evidence.go",
+				Imports: []string{"grad/framework/storage/fabric", "google.golang.org/protobuf-example"},
 			},
 		},
 	}
@@ -202,5 +206,13 @@ func TestExperimentsModuleBoundary(t *testing.T) {
 	}
 	if len(violations) > 0 {
 		t.Fatalf("experiments module boundary violations (%d):\n%s", len(violations), strings.Join(violations, "\n"))
+	}
+}
+
+// TestModuleArchitecture applies the repository architecture rules to this module.
+func TestModuleArchitecture(t *testing.T) {
+	command := exec.Command("python3", "../infra/check_go_dependencies.py", "experiments")
+	if output, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("architecture check: %v\n%s", err, output)
 	}
 }

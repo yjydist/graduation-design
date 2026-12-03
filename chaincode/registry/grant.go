@@ -15,13 +15,15 @@ import (
 //     sharing the same task, mode, parent, and root invariants.
 
 func (tx transaction) registerTask(t api.Task) error {
-	authority := tx.boot.TaskCreator
-	if t.Creator != authority.Subject || t.Domain != authority.Domain || tx.caller != authority.Management {
+	authority, allowed := tx.boot.TaskAuthority(t.Creator)
+	if !allowed || t.Domain != authority.Domain {
 		return api.Reject(api.ErrCodeUnauthorized)
 	}
-	if !tx.bound(t.Bound) || !api.IsDigest(t.ID) || !api.IsDigest(t.Digest) || t.Resource != tx.boot.ResourceID ||
-		(t.Mode != api.RP && t.Mode != api.BM) {
+	if !tx.bound(t.Bound) || !api.IsDigest(t.ID) || !api.IsDigest(t.Digest) || t.Resource != tx.boot.ResourceID {
 		return api.Reject(api.ErrCodeInvalidStructure)
+	}
+	if _, err := tx.authMode(t.Mode); err != nil {
+		return err
 	}
 	key := api.Key(api.KeyKindTask, t.ID)
 	if err := tx.vacant(key); err != nil {
@@ -65,9 +67,17 @@ func (tx transaction) cancelTask(m api.Mutation) error {
 	if err != nil {
 		return err
 	}
-	isResource := tx.caller == tx.boot.ResourceManagement
-	if !isCreator && !isResource {
-		return api.Reject(api.ErrCodeUnauthorized)
+	if !isCreator {
+		owner, err := get[api.Identity](tx.stub, api.Key(api.KeyKindIdentity, tx.boot.ResourceOwner))
+		if err != nil {
+			if api.HasCode(err, api.ErrCodeMissingDependency) {
+				return api.Reject(api.ErrCodeUnauthorized)
+			}
+			return err
+		}
+		if err := tx.requireBinding(owner.Management, binding{Domain: owner.Domain, Subject: owner.ID, Role: owner.Kind}, api.ErrCodeUnauthorized); err != nil {
+			return err
+		}
 	}
 	if t.Status != api.Active {
 		return api.Reject(api.ErrCodeTaskStateConflict)
@@ -90,7 +100,7 @@ func (tx transaction) registerGrant(g api.Grant) error {
 
 func (tx transaction) checkGrant(g api.Grant) error {
 	if !tx.bound(g.Bound) || !api.IsDigest(g.ID) || !api.IsDigest(g.Digest) ||
-		g.Schema != api.Schema || g.Issuer == g.Grantee || g.Depth > api.MaxGrantDepth {
+		g.Issuer == g.Grantee || g.Depth > api.MaxGrantDepth {
 		return api.Reject(api.ErrCodeInvalidStructure)
 	}
 	if err := tx.vacant(api.Key(api.KeyKindGrant, g.ID)); err != nil {
@@ -113,31 +123,21 @@ func (tx transaction) checkGrant(g api.Grant) error {
 	if err := tx.requireBinding(issuer.Management, binding{Domain: issuer.Domain, Subject: issuer.ID, Role: issuer.Kind}, api.ErrCodeUnauthorized); err != nil {
 		return err
 	}
-	if g.Mode != t.Mode || (g.Mode != api.RP && g.Mode != api.BM) || g.Resource != t.Resource || g.Domain != t.Domain || !tx.current(g.Interval) || !g.Interval.Within(t.Interval) {
+	if g.Mode != t.Mode {
+		return api.Reject(api.ErrCodeAuthorizationModeMismatch)
+	}
+	mode, err := tx.authMode(g.Mode)
+	if err != nil {
+		return err
+	}
+	if g.Resource != t.Resource || g.Domain != t.Domain || !tx.current(g.Interval) || !g.Interval.Within(t.Interval) {
 		return api.Reject(api.ErrCodeInvalidStructure)
 	}
 	if err := tx.grantCredentials(g); err != nil {
 		return err
 	}
 	if g.Parent == "" {
-		if g.ParentDigest != "" || g.Root != g.ID || g.Grantee != t.Creator {
-			return api.Reject(api.ErrCodeInvalidStructure)
-		}
-		if g.Mode == api.RP {
-			if g.Issuer != tx.boot.ResourceOwner ||
-				issuer.Management != tx.boot.ResourceManagement || issuer.Domain != "C" || issuer.Kind != api.EntityService {
-				return api.Reject(api.ErrCodeInvalidStructure)
-			}
-			return nil
-		}
-		dom, _, err := tx.activeDomain(t.Domain)
-		if err != nil {
-			return err
-		}
-		if dom.PurchasingAuthority == "" || g.Issuer != dom.PurchasingAuthority || issuer.Domain != t.Domain || issuer.Kind != api.EntityService {
-			return api.Reject(api.ErrCodePurchasingAuthorityInvalid)
-		}
-		return nil
+		return tx.checkRootGrant(mode, t, g, issuer)
 	}
 	for child, depth := g, 0; depth <= api.MaxGrantDepth; depth++ {
 		p, err := get[api.Grant](tx.stub, api.Key(api.KeyKindGrant, child.Parent))
@@ -162,11 +162,53 @@ func (tx transaction) checkGrant(g api.Grant) error {
 			if p.ID != g.Root {
 				return api.Reject(api.ErrCodeInvalidStructure)
 			}
-			return nil
+			rootIssuer, err := get[api.Identity](tx.stub, api.Key(api.KeyKindIdentity, p.Issuer))
+			if err != nil {
+				return err
+			}
+			return tx.checkRootGrant(mode, t, p, rootIssuer)
 		}
 		child = p
 	}
 	return api.Reject(api.ErrCodeInvalidStructure)
+}
+
+// authMode loads an approved rule by identifier. Missing modes are input errors.
+func (tx transaction) authMode(id string) (api.AuthModeRule, error) {
+	if !api.ValidModeID(id) {
+		return api.AuthModeRule{}, api.Reject(api.ErrCodeAuthorizationModeMismatch)
+	}
+	rule, err := get[api.AuthModeRule](tx.stub, api.Key(api.KeyKindMode, id))
+	if api.HasCode(err, api.ErrCodeMissingDependency) {
+		return rule, api.Reject(api.ErrCodeAuthorizationModeMismatch)
+	}
+	if err == nil && (rule.ModeID != id || !rule.Valid()) {
+		return rule, api.Reject(api.ErrCodeStateUnavailable)
+	}
+	return rule, err
+}
+
+// checkRootGrant evaluates the mode and current authority from the same ledger
+// view used for the task and its credential checks.
+func (tx transaction) checkRootGrant(mode api.AuthModeRule, task api.Task, grant api.Grant, issuer api.Identity) error {
+	if grant.ParentDigest != "" || grant.Root != grant.ID {
+		return api.Reject(api.ErrCodeInvalidStructure)
+	}
+	grantee, err := get[api.Identity](tx.stub, api.Key(api.KeyKindIdentity, grant.Grantee))
+	if err != nil {
+		return err
+	}
+	var principal api.Domain
+	if mode.IssuerRule == api.IssuerDomainAuthority {
+		principal, _, err = tx.activeDomain(task.Domain)
+		if err != nil {
+			return err
+		}
+	}
+	if !mode.AllowsRoot(task, issuer, grantee, principal, tx.boot.ResourceOwner) {
+		return api.Reject(api.ErrCodeRootAuthorityInvalid)
+	}
+	return nil
 }
 
 func (tx transaction) grantCredentials(g api.Grant) error {

@@ -1,19 +1,19 @@
 package protocol
 
 import (
-	"fmt"
+	"regexp"
 
 	"grad/protocol/registry"
 )
 
-// Error is the canonical grad-auth-v1 structured error shared with registry.
+// Error is the canonical structured error shared with registry.
 // Construct and inspect structured errors directly with registry.NewError,
 // registry.NewErrorWithAliases, registry.WrapError, registry.CodeOf, and registry.HasCode.
 type Error = registry.Error
 
 // Canonical error codes re-exported from grad/protocol/registry.
 const (
-	// Protocol and gateway error codes (58).
+	// Protocol and gateway error codes.
 	ErrCodeInvalidSchema               = registry.ErrCodeInvalidSchema
 	ErrCodeInvalidDisclosure           = registry.ErrCodeInvalidDisclosure
 	ErrCodeSignatureInvalid            = registry.ErrCodeSignatureInvalid
@@ -37,25 +37,18 @@ const (
 	ErrCodeStateStale                  = registry.ErrCodeStateStale
 	ErrCodeStateChanged                = registry.ErrCodeStateChanged
 	ErrCodePolicyDenied                = registry.ErrCodePolicyDenied
-	ErrCodeSupplierPolicyDenied        = registry.ErrCodeSupplierPolicyDenied
 	ErrCodeRootAuthorityInvalid        = registry.ErrCodeRootAuthorityInvalid
 	ErrCodeIdempotencyConflict         = registry.ErrCodeIdempotencyConflict
 	ErrCodeContextStale                = registry.ErrCodeContextStale
-	ErrCodePriceUnavailable            = registry.ErrCodePriceUnavailable
 	ErrCodeTaskScopeMismatch           = registry.ErrCodeTaskScopeMismatch
 	ErrCodeTaskInactive                = registry.ErrCodeTaskInactive
 	ErrCodeGrantExpired                = registry.ErrCodeGrantExpired
 	ErrCodePayloadTooLarge             = registry.ErrCodePayloadTooLarge
 	ErrCodeUnsupportedMediaType        = registry.ErrCodeUnsupportedMediaType
-	ErrCodePurchasingAuthorityInvalid  = registry.ErrCodePurchasingAuthorityInvalid
 	ErrCodeDelegationExpansion         = registry.ErrCodeDelegationExpansion
 	ErrCodePathInvalid                 = registry.ErrCodePathInvalid
 	ErrCodeAuthorizationModeMismatch   = registry.ErrCodeAuthorizationModeMismatch
 	ErrCodeAncestorInactive            = registry.ErrCodeAncestorInactive
-	ErrCodeAmountLimitExceeded         = registry.ErrCodeAmountLimitExceeded
-	ErrCodeQuoteScopeMismatch          = registry.ErrCodeQuoteScopeMismatch
-	ErrCodeQuoteExpired                = registry.ErrCodeQuoteExpired
-	ErrCodeAmountMismatch              = registry.ErrCodeAmountMismatch
 	ErrCodeLinkProofInvalid            = registry.ErrCodeLinkProofInvalid
 	ErrCodeLinkApprovalForbidden       = registry.ErrCodeLinkApprovalForbidden
 	ErrCodeLinkProposalMismatch        = registry.ErrCodeLinkProposalMismatch
@@ -87,12 +80,11 @@ const (
 	ErrCodeAlreadyRevoked    = registry.ErrCodeAlreadyRevoked
 )
 
-// Canonical protocol identifiers, modes, entities, resources, and actions re-exported from registry.
+// Canonical protocol identifiers, built-in modes, and entity kinds.
 const (
-	SchemaVersion             = registry.Schema
-	DeploymentPurpose         = registry.DeploymentPurpose
-	ModeResourcePreauthorized = registry.RP
-	ModeBuyerMandate          = registry.BM
+	DeploymentPurpose   = registry.DeploymentPurpose
+	ModeResourcePreauth = registry.ModeResourcePreauth
+	ModeDomainAuthority = registry.ModeDomainAuthority
 
 	EntityDomain  = registry.EntityDomain
 	EntityIssuer  = registry.EntityIssuer
@@ -100,33 +92,12 @@ const (
 	EntityAgent   = registry.EntityAgent
 	EntityService = registry.EntityService
 	RoleRegistrar = registry.RoleRegistrar
-
-	ResourceQuotes    = registry.ResourceQuotes
-	ResourceOrders    = registry.ResourceOrders
-	ActionQuoteRead   = registry.ActionQuoteRead
-	ActionOrderCreate = registry.ActionOrderCreate
 )
 
-// IsCanonicalResource reports whether resource is one of the canonical grad-auth-v1 resource URIs.
-func IsCanonicalResource(resource string) bool {
-	return resource == ResourceQuotes || resource == ResourceOrders
-}
+var canonicalResource = regexp.MustCompile(`^urn:grad:resource:[A-Za-z0-9._~-]+:[A-Za-z0-9._~-]+(?::[A-Za-z0-9._~-]+)*$`)
 
-// ValidateCanonicalResource enforces the strict action-to-canonical-resource-URI mapping,
-// rejecting historical short aliases such as "quotes", "orders", or "urn:grad:resource:quotes".
-func ValidateCanonicalResource(action, resource string) error {
-	switch action {
-	case ActionQuoteRead:
-		if resource != ResourceQuotes {
-			return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("action %q requires canonical resource %q, got %q", action, ResourceQuotes, resource))
-		}
-		return nil
-	case ActionOrderCreate:
-		if resource != ResourceOrders {
-			return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("action %q requires canonical resource %q, got %q", action, ResourceOrders, resource))
-		}
-		return nil
-	default:
-		return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("unsupported canonical action %q", action))
-	}
+// IsCanonicalResource checks that resource is a qualified resource URN with
+// an explicit namespace and identifier. Applications bind actions to resources.
+func IsCanonicalResource(resource string) bool {
+	return canonicalResource.MatchString(resource)
 }

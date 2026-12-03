@@ -1,7 +1,7 @@
 import { useMemo } from "react";
 import { CSPProvider } from "@base-ui/react/csp-provider";
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
-import { Building2, ListChecks, MessageSquare, Scale } from "lucide-react";
+import { Bot, Building2, ClipboardList, FilePlus2, KeyRound, ListChecks, Scale } from "lucide-react";
 import { AppShell } from "@/components/app/AppShell";
 import { ErrorBoundary } from "@/components/app/ErrorBoundary";
 import type { NavItemConfig } from "@/components/app/Sidebar";
@@ -10,7 +10,10 @@ import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { AuthProvider } from "@/features/auth/AuthContext";
 import { useAuth } from "@/features/auth/useAuth";
-import { ChatPage } from "@/pages/ChatPage";
+import { AssistantPage } from "@/pages/AssistantPage";
+import { DispatchesPage } from "@/pages/DispatchesPage";
+import { McpAccessPage } from "@/pages/McpAccessPage";
+import { ProcurePage } from "@/pages/ProcurePage";
 import { DecisionsAuditPage } from "@/pages/DecisionsAuditPage";
 import { ForbiddenPage } from "@/pages/ForbiddenPage";
 import { LoginPage } from "@/pages/LoginPage";
@@ -20,6 +23,7 @@ import { RunsListPage } from "@/pages/RunsListPage";
 
 function WorkbenchRouter() {
   const { domainId, session, initializing, hasAction } = useAuth();
+  const canViewDispatches = domainId === "B" && session?.role === "ADMIN";
 
   const navItems = useMemo<NavItemConfig[]>(() => {
     const items: NavItemConfig[] = [];
@@ -34,9 +38,9 @@ function WorkbenchRouter() {
     if (hasAction("procure")) {
       items.push(
         {
-          to: "/chat",
-          label: "采购对话",
-          icon: MessageSquare,
+          to: "/procure",
+          label: "发起采购",
+          icon: FilePlus2,
           group: "跨域采购",
         },
         {
@@ -47,6 +51,9 @@ function WorkbenchRouter() {
         },
       );
     }
+    if (canViewDispatches) {
+      items.push({ to: "/dispatches", label: "协作派单", icon: ClipboardList, group: "跨域采购" });
+    }
     if (hasAction("auditDecisions")) {
       items.push({
         to: "/decisions",
@@ -55,15 +62,20 @@ function WorkbenchRouter() {
         group: "合规审计",
       });
     }
+    items.push(
+      { to: "/assistant", label: "Agent 助手", icon: Bot, group: "智能体接入" },
+      { to: "/mcp-access", label: "MCP 接入", icon: KeyRound, group: "智能体接入" },
+    );
     return items;
-  }, [hasAction]);
+  }, [canViewDispatches, hasAction]);
 
   const homePath = useMemo(() => {
     if (hasAction("procure")) return "/runs";
+    if (canViewDispatches) return "/dispatches";
     if (hasAction("managePurchasingAuthority")) return "/management";
     if (hasAction("auditDecisions")) return "/decisions";
-    return "/forbidden";
-  }, [hasAction]);
+    return "/assistant";
+  }, [canViewDispatches, hasAction]);
 
   if (initializing) {
     return (
@@ -101,8 +113,8 @@ function WorkbenchRouter() {
 
         {hasAction("procure") && (
           <>
-            <Route path="/chat" element={<ChatPage />} />
-            <Route path="/chat/:draftId" element={<ChatPage />} />
+            <Route path="/procure" element={<ProcurePage />} />
+            <Route path="/procure/:draftId" element={<ProcurePage />} />
             <Route path="/runs" element={<RunsListPage />} />
             <Route path="/runs/:runId" element={<RunDetailPage />} />
           </>
@@ -118,6 +130,9 @@ function WorkbenchRouter() {
           </>
         )}
 
+        {canViewDispatches && <Route path="/dispatches" element={<DispatchesPage />} />}
+        <Route path="/assistant" element={<AssistantPage />} />
+        <Route path="/mcp-access" element={<McpAccessPage />} />
         <Route path="*" element={<ForbiddenPage homePath={homePath} />} />
       </Routes>
     </AppShell>

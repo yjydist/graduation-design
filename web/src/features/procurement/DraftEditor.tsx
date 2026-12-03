@@ -44,19 +44,19 @@ import { cn } from "@/lib/utils";
 import { createDraftForm, isDraftDirty, reduceDraftForm, type DraftFormField } from "./draftFormState";
 
 export interface DraftEditorProps {
-  draft: Draft;
+  draft?: Draft;
   onUpdated: (draft: Draft) => void;
   onConfirmed: (run: Run) => void;
 }
 
 const MODE_OPTIONS = [
   {
-    value: "RESOURCE_PREAUTHORIZED",
-    label: MODE_LABELS.RESOURCE_PREAUTHORIZED,
+    value: "RESOURCE_PREAUTH",
+    label: MODE_LABELS.RESOURCE_PREAUTH,
   },
   {
-    value: "BUYER_MANDATE",
-    label: MODE_LABELS.BUYER_MANDATE,
+    value: "DOMAIN_AUTHORITY",
+    label: MODE_LABELS.DOMAIN_AUTHORITY,
   },
 ] as const;
 
@@ -69,13 +69,13 @@ const PRODUCT_OPTIONS: Array<{ value: string; label: string }> =
 /** Keeps edits on the draft revision they were made against. */
 export function DraftEditor(props: DraftEditorProps) {
   return (
-    <DraftEditorForm key={JSON.stringify([props.draft.draftId, props.draft.version])} {...props} />
+    <DraftEditorForm key={JSON.stringify([props.draft?.draftId, props.draft?.version])} {...props} />
   );
 }
 
 function DraftEditorForm({ draft, onUpdated, onConfirmed }: DraftEditorProps) {
-  const { agentApi } = useAuth();
-  const request = useActionRequest(draft.draftId);
+  const { backendApi } = useAuth();
+  const request = useActionRequest(draft?.draftId ?? "new-draft");
   const [form, dispatch] = useReducer(reduceDraftForm, draft, createDraftForm);
   const { fields, fieldErrors, formError, confirmOpen } = form;
   const { productId, quantity, mode, maxAmountMinor, expiresAtLocal, delegateDid, description } = fields;
@@ -84,7 +84,7 @@ function DraftEditorForm({ draft, onUpdated, onConfirmed }: DraftEditorProps) {
   const dirty = isDraftDirty(form);
   const editField = (field: DraftFormField, value: string) => {
     if (field === "mode") {
-      if (value === "RESOURCE_PREAUTHORIZED" || value === "BUYER_MANDATE") {
+      if (value === "RESOURCE_PREAUTH" || value === "DOMAIN_AUTHORITY") {
         dispatch({ kind: "edit", field, value });
       }
       return;
@@ -106,7 +106,7 @@ function DraftEditorForm({ draft, onUpdated, onConfirmed }: DraftEditorProps) {
       ? null
       : descOverLimit
         ? `任务说明超出 ${MAX_DRAFT_DESCRIPTION_CODEPOINTS} 个字符上限, 请精简后再保存.`
-        : !dirty
+        : draft && !dirty
           ? "当前草稿尚无未保存的修改."
           : null;
 
@@ -126,7 +126,7 @@ function DraftEditorForm({ draft, onUpdated, onConfirmed }: DraftEditorProps) {
       expiresAt: fromDatetimeLocalValue(expiresAtLocal),
       delegateDid,
       description,
-    });
+    }, undefined, !draft);
     if (!check.ok) dispatch({ kind: "invalid", errors: check.errors });
     return check;
   };
@@ -142,7 +142,7 @@ function DraftEditorForm({ draft, onUpdated, onConfirmed }: DraftEditorProps) {
 
   const handleSave = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!dirty) return;
+    if (draft && !dirty) return;
     const check = validateForm();
     if (!check.ok) return;
 
@@ -150,15 +150,14 @@ function DraftEditorForm({ draft, onUpdated, onConfirmed }: DraftEditorProps) {
     if (!signal) return;
     dispatch({ kind: "pending", action: "save" });
     try {
-      const updated = await agentApi.updateDraft(
-        draft.draftId,
-        { ...check.fields, version: draft.version },
-        signal,
-      );
+      const { delegateDid, ...fields } = check.fields;
+      const updated = draft
+        ? await backendApi.updateDraft(draft.draftId, { ...check.fields, version: draft.version }, signal)
+        : await backendApi.createDraft({ ...fields, ...(delegateDid ? { delegateDid } : {}) }, signal);
       if (signal.aborted) return;
       dispatch({ kind: "saved", draft: updated });
       onUpdated(updated);
-      notify.success(`已保存草稿修改 (版本 v${updated.version}).`);
+      notify.success(draft ? "已保存草稿修改." : "采购草稿已建立, 请核对后确认.");
     } catch (error) {
       handleRequestError(error, signal);
     } finally {
@@ -171,12 +170,12 @@ function DraftEditorForm({ draft, onUpdated, onConfirmed }: DraftEditorProps) {
   };
 
   const handleConfirm = async () => {
-    if (dirty || !validateForm().ok) return;
+    if (!draft || dirty || !validateForm().ok) return;
     const signal = request.begin();
     if (!signal) return;
     dispatch({ kind: "pending", action: "confirm" });
     try {
-      const run = await agentApi.confirmDraft(draft.draftId, draft.version, signal);
+      const run = await backendApi.confirmDraft(draft.draftId, draft.version, signal);
       if (signal.aborted) return;
       dispatch({ kind: "pending", action: null });
       dispatch({ kind: "confirmation", open: false });
@@ -197,14 +196,16 @@ function DraftEditorForm({ draft, onUpdated, onConfirmed }: DraftEditorProps) {
             结构化采购草稿
           </CardTitle>
           <CardDescription className="text-sm text-muted-foreground">
-            核对或修订下方参数；修改后须先保存版本，再确认并启动跨域派单。
+            {draft ? "核对任务参数, 保存修改后确认并派单." : "填写任务参数并保存草稿."}
           </CardDescription>
         </div>
         <div className="flex items-center gap-2">
-          <Badge variant="secondary" className="font-mono text-xs tabular-nums">
-            v{draft.version}
-          </Badge>
-          {dirty && (
+          {draft && (
+            <Badge variant="secondary" className="font-mono text-xs tabular-nums">
+              v{draft.version}
+            </Badge>
+          )}
+          {draft && dirty && (
             <Badge
               variant="outline"
               className="border-warning text-warning-text text-xs"
@@ -217,12 +218,12 @@ function DraftEditorForm({ draft, onUpdated, onConfirmed }: DraftEditorProps) {
 
       <CardContent>
         <form onSubmit={(e) => void handleSave(e)} className="space-y-4" noValidate>
-          <div className="rounded-lg border border-border bg-muted px-3 py-2 text-xs text-muted-foreground">
-            草稿 ID：
-            <span className="ml-1 break-all font-mono text-foreground">
-              {draft.draftId}
-            </span>
-          </div>
+          {draft && (
+            <div className="rounded-lg border border-border bg-muted px-3 py-2 text-xs text-muted-foreground">
+              草稿 ID
+              <span className="ml-2 break-all font-mono text-foreground">{draft.draftId}</span>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <div className="space-y-1.5">
@@ -335,6 +336,9 @@ function DraftEditorForm({ draft, onUpdated, onConfirmed }: DraftEditorProps) {
             id="draft-delegate"
             label="受托者 DID"
             type="text"
+            required={Boolean(draft)}
+            placeholder={draft ? undefined : "本域默认受托者"}
+            hint={draft ? undefined : "留空时使用本域配置的受托者."}
             autoComplete="off"
             spellCheck={false}
             autoCapitalize="none"
@@ -385,8 +389,8 @@ function DraftEditorForm({ draft, onUpdated, onConfirmed }: DraftEditorProps) {
             >
               {fieldErrors.description ??
                 (descOverLimit
-                  ? `已超出 ${MAX_DRAFT_DESCRIPTION_CODEPOINTS} 个 Unicode 码点上限，请精简后再保存。`
-                  : "长度按 Unicode 码点计数，须为 1 至 512 个字符。")}
+                  ? `已超出 ${MAX_DRAFT_DESCRIPTION_CODEPOINTS} 个 Unicode 码点上限, 请精简后再保存.`
+                  : "长度按 Unicode 码点计数, 须为 1 至 512 个字符.")}
             </p>
           </div>
 
@@ -404,8 +408,8 @@ function DraftEditorForm({ draft, onUpdated, onConfirmed }: DraftEditorProps) {
             <DisabledReasonTooltip reason={saveDisabledReason}>
               <Button
                 type="submit"
-                variant="secondary"
-                disabled={!dirty || saving || confirming || descOverLimit}
+                variant={draft ? "secondary" : "default"}
+                disabled={(Boolean(draft) && !dirty) || saving || confirming || descOverLimit}
                 className="h-9 gap-1.5 rounded-lg"
               >
                 {saving ? (
@@ -413,10 +417,11 @@ function DraftEditorForm({ draft, onUpdated, onConfirmed }: DraftEditorProps) {
                 ) : (
                   <Save className="size-4" strokeWidth={2} aria-hidden="true" />
                 )}
-                <span>{saving ? "正在保存…" : "保存草稿修改"}</span>
+                <span>{saving ? "正在保存..." : draft ? "保存草稿修改" : "创建草稿"}</span>
               </Button>
             </DisabledReasonTooltip>
 
+            {draft && (
             <DisabledReasonTooltip reason={confirmDisabledReason}>
               <Button
                 type="button"
@@ -432,20 +437,23 @@ function DraftEditorForm({ draft, onUpdated, onConfirmed }: DraftEditorProps) {
                 <span>确认并派单</span>
               </Button>
             </DisabledReasonTooltip>
+            )}
           </div>
         </form>
       </CardContent>
 
+      {draft && (
       <ConfirmDialog
         open={confirmOpen}
         onOpenChange={(open) => dispatch({ kind: "confirmation", open })}
-        title={`确认草稿 v${draft.version} 并启动采购？`}
+        title={`确认草稿 v${draft.version} 并启动采购?`}
         description={`将以"${MODE_LABELS[draft.mode]}"模式采购 ${draft.quantity} 件 ${resolveProductLabel(draft.productId)}, 单笔上限 ${formatMinorAmount(draft.maxAmountMinor)}, 截止时间 ${formatUnixSeconds(draft.expiresAt)}.确认后将登记链上任务并签发委托.`}
         confirmLabel="启动采购派单"
         cancelLabel="返回核对"
         loading={confirming}
         onConfirm={handleConfirm}
       />
+      )}
     </Card>
   );
 }
@@ -463,6 +471,7 @@ function DraftInputField({
   issue,
   hint,
   className,
+  required = true,
   ...inputProps
 }: DraftInputFieldProps) {
   const description = issue ?? hint;
@@ -471,13 +480,13 @@ function DraftInputField({
   return (
     <div className="space-y-1.5">
       <Label htmlFor={id} className="text-sm font-medium">
-        {label} <span className="text-destructive" aria-hidden="true">*</span>
+        {label} {required && <span className="text-destructive" aria-hidden="true">*</span>}
       </Label>
       <Input
         {...inputProps}
         id={id}
-        required
-        aria-required="true"
+        required={required}
+        aria-required={required}
         aria-invalid={Boolean(issue)}
         aria-describedby={descriptionId}
         className={cn("h-9 rounded-lg", className, issue && "border-destructive")}

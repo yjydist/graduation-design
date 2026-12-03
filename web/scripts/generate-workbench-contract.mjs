@@ -1,7 +1,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 
-const openAPIPath = new URL("../../platform/service/api/workbench/openapi.json", import.meta.url);
+const openAPIPath = new URL("../../apps/procurement/api/openapi.json", import.meta.url);
 const contractPath = new URL("../src/api/contract.generated.ts", import.meta.url);
 
 function schemaType(schema) {
@@ -62,6 +62,9 @@ export async function generateContract() {
         throw new Error(`Missing or duplicate operation ID for ${method} ${path}`);
       }
       const pathInputs = [...path.matchAll(/\{(\w+)\}/g)].map(([, name]) => `${name}: string`);
+      const queryInputs = (operation.parameters ?? [])
+        .filter((parameter) => parameter.in === "query")
+        .map(({ name, required, schema }) => `${name}${required ? "" : "?"}: ${schemaType(schema)}`);
       const requestSchema = requestBody?.content["application/json"].schema;
       const operationHeaders = (operation.parameters ?? [])
         .filter(({ $ref }) => $ref?.startsWith("#/components/parameters/"))
@@ -74,6 +77,7 @@ export async function generateContract() {
       const response = success === "204" ? "null" : schemaType(responses[success].content["application/json"].schema);
       const input = [
         pathInputs.length ? `path: { ${pathInputs.join("; ")} }` : null,
+        queryInputs.length ? `query?: { ${queryInputs.join("; ")} }` : null,
         requestSchema ? `body${requestBody.required ? "" : "?"}: ${schemaType(requestSchema)}` : null,
         idempotent ? "idempotencyKey: string" : null,
       ].filter(Boolean);

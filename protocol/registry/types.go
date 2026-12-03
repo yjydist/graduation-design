@@ -7,17 +7,9 @@ import (
 )
 
 const (
-	Channel           = "procurement"
+	DefaultChannel    = "authchannel"
 	Registry          = "authregistry"
-	Schema            = "grad-auth-v1"
-	DeploymentPurpose = "grad-fabric-deployment-v1"
-	RP                = "RESOURCE_PREAUTHORIZED"
-	BM                = "BUYER_MANDATE"
-
-	ResourceQuotes    = "urn:grad:resource:C:quotes"
-	ResourceOrders    = "urn:grad:resource:C:orders"
-	ActionQuoteRead   = "quote.read"
-	ActionOrderCreate = "order.create"
+	DeploymentPurpose = "deployment"
 
 	Active    = "ACTIVE"
 	Pending   = "PENDING"
@@ -37,12 +29,14 @@ const (
 
 	// Canonical ledger state key prefixes (excluding BootstrapKey).
 	KeyKindDomain        = "domain"
+	KeyKindMode          = "mode"
 	KeyKindCertification = "certification"
 	KeyKindIdentity      = "identity"
 	KeyKindCredential    = "credential"
 	KeyKindTask          = "task"
 	KeyKindGrant         = "grant"
 	KeyKindLink          = "link"
+	KeyKindLinkPair      = "link-pair"
 	KeyKindProbe         = "probe"
 	KeyKindBinding       = "binding"
 
@@ -64,8 +58,14 @@ const (
 	MinSafeInt   int64 = -((1 << 53) - 1)
 )
 
-// Key separates ledger object kinds and permits an arbitrary UTF-8 protocol identifier.
-func Key(kind, id string) string { return kind + "/" + Digest([]byte(id)) }
+// Key returns the ledger key. Mode identifiers are restricted to ASCII identifiers,
+// while all other object kinds accept arbitrary UTF-8 identifiers by hashing them.
+func Key(kind, id string) string {
+	if kind == KeyKindMode {
+		return kind + "/" + id
+	}
+	return kind + "/" + Digest([]byte(id))
+}
 
 // Management binds an X.509 client identity to an MSP and SHA-256 DER certificate fingerprint.
 type Management struct {
@@ -76,14 +76,13 @@ type Management struct {
 // String returns the canonical "<mspId>/<certificateSha256>" identifier.
 func (m Management) String() string { return m.MSPID + "/" + m.CertificateSHA256 }
 
-// DeploymentFields defines the 6 canonical fields whose JCS SHA-256 produces deploymentId.
+// DeploymentFields defines the canonical fields whose JCS SHA-256 produces deploymentId.
 type DeploymentFields struct {
-	ChannelID     string `json:"channelId"`
-	GenesisHash   string `json:"genesisHash"`
-	InstanceID    string `json:"instanceId"`
-	Purpose       string `json:"purpose,omitempty"`
-	RegistryName  string `json:"registryName"`
-	SchemaVersion string `json:"schemaVersion"`
+	ChannelID    string `json:"channelId"`
+	GenesisHash  string `json:"genesisHash"`
+	InstanceID   string `json:"instanceId"`
+	Purpose      string `json:"purpose,omitempty"`
+	RegistryName string `json:"registryName"`
 }
 
 // Canonical returns the RFC 8785 JCS UTF-8 JSON bytes for DeploymentFields.
@@ -97,19 +96,17 @@ func (d DeploymentFields) Canonical() []byte {
 	enc.SetEscapeHTML(false)
 	// Field names are fixed ASCII keys already ordered per RFC 8785.
 	_ = enc.Encode(struct {
-		ChannelID     string `json:"channelId"`
-		GenesisHash   string `json:"genesisHash"`
-		InstanceID    string `json:"instanceId"`
-		Purpose       string `json:"purpose"`
-		RegistryName  string `json:"registryName"`
-		SchemaVersion string `json:"schemaVersion"`
+		ChannelID    string `json:"channelId"`
+		GenesisHash  string `json:"genesisHash"`
+		InstanceID   string `json:"instanceId"`
+		Purpose      string `json:"purpose"`
+		RegistryName string `json:"registryName"`
 	}{
-		ChannelID:     d.ChannelID,
-		GenesisHash:   d.GenesisHash,
-		InstanceID:    d.InstanceID,
-		Purpose:       purpose,
-		RegistryName:  d.RegistryName,
-		SchemaVersion: d.SchemaVersion,
+		ChannelID:    d.ChannelID,
+		GenesisHash:  d.GenesisHash,
+		InstanceID:   d.InstanceID,
+		Purpose:      purpose,
+		RegistryName: d.RegistryName,
 	})
 	return bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
 }
@@ -134,12 +131,23 @@ type TaskAuthority struct {
 
 type Bootstrap struct {
 	DeploymentFields
-	Root               RootRecord    `json:"root"`
-	Initializer        Management    `json:"initializer"`
-	TaskCreator        TaskAuthority `json:"taskCreator"`
-	ResourceID         string        `json:"resourceId"`
-	ResourceOwner      string        `json:"resourceOwner"`
-	ResourceManagement Management    `json:"resourceManagement"`
+	Root               RootRecord      `json:"root"`
+	Initializer        Management      `json:"initializer"`
+	TaskCreators       []TaskAuthority `json:"taskCreators"`
+	AuthModeRules      []AuthModeRule  `json:"authModeRules"`
+	ResourceID         string          `json:"resourceId"`
+	ResourceOwner      string          `json:"resourceOwner"`
+	ResourceManagement Management      `json:"resourceManagement"`
+}
+
+// TaskAuthority locates the approved initial enrollment binding by subject DID.
+func (b Bootstrap) TaskAuthority(subject string) (TaskAuthority, bool) {
+	for _, authority := range b.TaskCreators {
+		if authority.Subject == subject {
+			return authority, true
+		}
+	}
+	return TaskAuthority{}, false
 }
 
 type Version struct {
@@ -158,21 +166,23 @@ type Bound struct {
 
 type Domain struct {
 	Bound
-	ID                  string     `json:"domainId"`
-	DID                 string     `json:"domainDid"`
-	Admin               Management `json:"administrator"`
-	Registrar           Management `json:"registrar"`
-	Issuers             []string   `json:"identityIssuers"`
-	PurchasingAuthority string     `json:"purchasingAuthority,omitempty"`
-	Certification       string     `json:"currentCertificationId"`
+	ID            string            `json:"domainId"`
+	DID           string            `json:"domainDid"`
+	Admin         Management        `json:"administrator"`
+	Registrar     Management        `json:"registrar"`
+	Issuers       []string          `json:"identityIssuers"`
+	Authorities   map[string]string `json:"authorities,omitempty"`
+	Certification string            `json:"currentCertificationId"`
 	Version
 }
 
-type PurchasingAuthorityUpdate struct {
+// DomainAuthorityUpdate assigns a subject to a domain scope, or clears it when Subject is empty.
+type DomainAuthorityUpdate struct {
 	Bound
-	DomainID            string `json:"domainId"`
-	PurchasingAuthority string `json:"purchasingAuthority"`
-	ExpectedRevision    uint64 `json:"expectedRevision"`
+	DomainID         string `json:"domainId"`
+	Scope            string `json:"scope"`
+	Subject          string `json:"subject"`
+	ExpectedRevision uint64 `json:"expectedRevision"`
 }
 
 type IdentityLink struct {
@@ -282,7 +292,6 @@ type Task struct {
 type Grant struct {
 	Bound
 	ID                string `json:"grantId"`
-	Schema            string `json:"schemaVersion"`
 	Parent            string `json:"parentId"`
 	ParentDigest      string `json:"parentDigest"`
 	Root              string `json:"rootId"`

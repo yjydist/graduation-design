@@ -76,7 +76,7 @@ func TestDomainAuthorityCredentialSignVerifyAndChainConsistency(t *testing.T) {
 
 	cred := DomainAuthorityCredential{
 		Type:             []string{CredentialTypeVC, CredentialTypeDomainAuthority},
-		ID:               "urn:grad:domain-certification:A-v1",
+		ID:               "urn:grad:domain-certification:A",
 		DeploymentID:     depID,
 		Issuer:           "did:web:t.local",
 		Iss:              "did:web:t.local",
@@ -87,7 +87,7 @@ func TestDomainAuthorityCredentialSignVerifyAndChainConsistency(t *testing.T) {
 		NBF:              nbf,
 		EXP:              exp,
 		CredentialStatus: CredentialStatus{
-			ID:   "urn:grad:domain-certification:A-v1",
+			ID:   "urn:grad:domain-certification:A",
 			Type: StatusTypeDomainCertification,
 		},
 		CredentialSubject: DomainAuthoritySubject{
@@ -107,6 +107,7 @@ func TestDomainAuthorityCredentialSignVerifyAndChainConsistency(t *testing.T) {
 	assert.Equal(t, digest, verifiedDigest)
 
 	chainState := DomainAnchorState{
+		DeploymentID:       cred.DeploymentID,
 		RootDID:            "did:web:t.local",
 		RootKeyVersion:     1,
 		DomainID:           "A",
@@ -135,11 +136,13 @@ func TestDomainAuthorityCredentialSignVerifyAndChainConsistency(t *testing.T) {
 	_, _, err = ParseAndVerifyDomainAuthorityCredential(wrongTypJWS, &privT.PublicKey, "did:web:t.local#key-1")
 	assert.True(t, registry.HasCode(err, ErrCodeInvalidSchema), "got %v", err)
 
-	// Negative 3: unsorted identityIssuers rejected.
+	// Negative 3: unsorted identityIssuers rejected without mutating caller input.
 	badCred := cred
+	badCred.Context = nil
 	badCred.CredentialSubject.IdentityIssuers = []IssuerScope{scopes[1], scopes[0]}
 	_, _, err = SignDomainAuthorityCredential(privT, "did:web:t.local#key-1", &badCred)
 	assert.True(t, registry.HasCode(err, ErrCodeInvalidSchema), "got %v", err)
+	assert.Nil(t, badCred.Context)
 
 	// Negative 4: identityIssuers > 8 rejected.
 	tooMany := make([]IssuerScope, 9)
@@ -177,7 +180,7 @@ func TestEnterpriseIdentityCredentialSDJWTAndNegatives(t *testing.T) {
 
 	claims := EnterpriseIdentityCredential{
 		Type:             []string{CredentialTypeVC, CredentialTypeEnterpriseIdentity},
-		ID:               "urn:grad:credential:U-v1",
+		ID:               "urn:grad:credential:U",
 		DeploymentID:     depID,
 		Issuer:           "did:web:a.local:ia",
 		Iss:              "did:web:a.local:ia",
@@ -189,7 +192,7 @@ func TestEnterpriseIdentityCredentialSDJWTAndNegatives(t *testing.T) {
 		NBF:              nbf,
 		EXP:              exp,
 		CredentialStatus: CredentialStatus{
-			ID:   "urn:grad:credential:U-v1",
+			ID:   "urn:grad:credential:U",
 			Type: StatusTypeCredential,
 		},
 		Cnf: ConfirmationKey{JWK: holderJWK},
@@ -204,7 +207,7 @@ func TestEnterpriseIdentityCredentialSDJWTAndNegatives(t *testing.T) {
 		claims,
 		"A",
 		"USER",
-		map[string]string{"department": "procurement"},
+		map[string]string{"department": "records"},
 	)
 	require.NoError(t, err)
 
@@ -228,7 +231,7 @@ func TestEnterpriseIdentityCredentialSDJWTAndNegatives(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "A", verified.Domain)
 	assert.Equal(t, "USER", verified.Role)
-	assert.Equal(t, "procurement", verified.Disclosed["department"])
+	assert.Equal(t, "records", verified.Disclosed["department"])
 	assert.Equal(t, wantThumb, verified.HolderThumb)
 	assert.Equal(t, signed.AnchorDigest, verified.AnchorDigest)
 
@@ -256,6 +259,44 @@ func TestEnterpriseIdentityCredentialSDJWTAndNegatives(t *testing.T) {
 	withDup := signed.IssuerSignedJWT + "~" + signed.DisclosureByClaim["domain"] + "~" + signed.DisclosureByClaim["domain"] + "~" + signed.DisclosureByClaim["role"] + "~"
 	_, err = VerifySDJWTCredential(withDup, &privIA.PublicKey, "did:web:a.local:ia#key-1", pubUHex, false)
 	assert.True(t, registry.HasCode(err, ErrCodeInvalidDisclosure), "got %v", err)
+
+	t.Run("S05", func(t *testing.T) {
+		const kid = "did:web:a.local:ia#key-1"
+		_, err := VerifySDJWTCredential(signed.PresentationPrefix, &privU.PublicKey, kid, pubUHex, false)
+		require.Equal(t, ErrCodeSignatureInvalid, registry.CodeOf(err))
+		parts := strings.Split(signed.IssuerSignedJWT, ".")
+		signature, err := base64.RawURLEncoding.DecodeString(parts[2])
+		require.NoError(t, err)
+		signature[0] ^= 1
+		parts[2] = base64.RawURLEncoding.EncodeToString(signature)
+		disclosures := strings.TrimPrefix(signed.PresentationPrefix, signed.IssuerSignedJWT)
+		_, err = VerifySDJWTCredential(strings.Join(parts, ".")+disclosures, &privIA.PublicKey, kid, pubUHex, false)
+		require.Equal(t, ErrCodeSignatureInvalid, registry.CodeOf(err))
+		header, err := MarshalJCS(JWSHeader{Alg: "none", Kid: kid, Typ: TypeSDJWT})
+		require.NoError(t, err)
+		parts[0] = base64.RawURLEncoding.EncodeToString(header)
+		_, err = VerifySDJWTCredential(strings.Join(parts, ".")+disclosures, &privIA.PublicKey, kid, pubUHex, false)
+		require.Equal(t, ErrCodeSignatureInvalid, registry.CodeOf(err))
+	})
+	t.Run("S06", func(t *testing.T) {
+		disclosure, err := base64.RawURLEncoding.DecodeString(signed.DisclosureByClaim["role"])
+		require.NoError(t, err)
+		var original []string
+		require.NoError(t, DecodeStrictJSON(disclosure, &original))
+		require.Len(t, original, 3)
+		for _, fields := range [][]string{{"changed-salt", "role", original[2]}, {original[0], "role", "OTHER"}} {
+			raw, err := MarshalJCS(fields)
+			require.NoError(t, err)
+			presentation := strings.Replace(signed.PresentationPrefix, signed.DisclosureByClaim["role"], base64.RawURLEncoding.EncodeToString(raw), 1)
+			_, err = VerifySDJWTCredential(presentation, &privIA.PublicKey, "did:web:a.local:ia#key-1", pubUHex, false)
+			require.Equal(t, ErrCodeInvalidDisclosure, registry.CodeOf(err))
+		}
+		noRole := strings.Replace(signed.PresentationPrefix, signed.DisclosureByClaim["role"]+"~", "", 1)
+		for _, invalid := range []string{noRole, withDup} {
+			_, err := VerifySDJWTCredential(invalid, &privIA.PublicKey, "did:web:a.local:ia#key-1", pubUHex, false)
+			require.Equal(t, ErrCodeInvalidDisclosure, registry.CodeOf(err))
+		}
+	})
 
 	// Negative 4: mismatched cnf.jwk holder key rejected.
 	_, otherPubHex := mustGenKeyPair(t)

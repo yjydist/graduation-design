@@ -53,7 +53,7 @@ func CanonicalStringSet(values []string, maxLen int) ([]string, error) {
 	return out, nil
 }
 
-// CanonicalizeJSON strictly validates raw JSON under grad-auth-v1 rules and emits RFC 8785 JCS bytes.
+// CanonicalizeJSON strictly validates raw JSON according to the protocol rules and emits RFC 8785 JCS bytes.
 func CanonicalizeJSON(raw []byte) ([]byte, error) {
 	if err := registry.ValidateStrictJSON(raw); err != nil {
 		return nil, err
@@ -95,7 +95,7 @@ func DigestValueJCS(v any) (string, error) {
 	return registry.Digest(canon), nil
 }
 
-// DecodeStrictJSON validates raw JSON under grad-auth-v1 rules and decodes it strictly into dst.
+// DecodeStrictJSON validates raw JSON according to the protocol rules and decodes it strictly into dst.
 // It delegates to registry.DecodeStrictJSON as the single zero-third-party implementation.
 func DecodeStrictJSON(raw []byte, dst any) error {
 	return registry.DecodeStrictJSON(raw, dst)

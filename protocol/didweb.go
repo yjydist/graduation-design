@@ -25,35 +25,7 @@ type DIDResolver interface {
 
 // ParseDIDWebURL maps a did:web identifier to its HTTPS resolution URL per the W3C did:web spec.
 func ParseDIDWebURL(did string) (*url.URL, error) {
-	if !strings.HasPrefix(did, "did:web:") {
-		return nil, registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("DID %q does not use did:web method", did))
-	}
-	rest := strings.TrimPrefix(did, "did:web:")
-	if rest == "" || strings.ContainsAny(rest, "?#/") {
-		return nil, registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("malformed did:web identifier %q", did))
-	}
-	parts := strings.Split(rest, ":")
-	for _, seg := range parts {
-		if seg == "" || seg == "." || seg == ".." {
-			return nil, registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("illegal path segment in did:web %q", did))
-		}
-	}
-	host, err := url.PathUnescape(parts[0])
-	if err != nil || host == "" || strings.ContainsAny(host, "/\\?#") {
-		return nil, registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("invalid host segment in did:web %q", did))
-	}
-	var path string
-	if len(parts) == 1 {
-		path = "/.well-known/did.json"
-	} else {
-		path = "/" + strings.Join(parts[1:], "/") + "/did.json"
-	}
-	rawURL := "https://" + host + path
-	u, err := url.Parse(rawURL)
-	if err != nil || u.Scheme != "https" || u.Host != host {
-		return nil, registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("invalid resolved did:web URL for %q", did))
-	}
-	return u, nil
+	return registry.DIDWebURL(did)
 }
 
 // RootPreseed pins the local offline root DID document alongside its expected registry metadata.

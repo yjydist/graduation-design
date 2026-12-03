@@ -7,12 +7,12 @@ python = "3.15"
 CGO_ENABLED = "0"
 
 [tasks.build]
-description = "构建链码, 账本及实验 CLI, 工作台后端和 web/dist"
-depends = ["chaincode:build", "ledger:build", "workbench:build", "experiment:build", "web:build"]
+description = "构建链码, 框架运维, 采购节点, 独立 Agent, 实验 CLI 和 Web"
+depends = ["chaincode:build", "fw:build", "procurement:build", "agent:build", "experiment:build", "web:build"]
 
 [tasks.test]
-description = "运行项目, 实验, 前端单测和演示编排离线回归"
-depends = ["test:unit", "experiment:test", "web:test", "test:demo"]
+description = "运行六模块离线测试, 架构守卫, 前端单测和演示编排回归"
+depends = ["test:unit", "test:arch", "experiment:test", "web:test", "test:demo"]
 
 [tasks.spec]
 description = "调用本仓 OpenSpec CLI, 例如 list --specs 或 validate <变更名>"
@@ -22,42 +22,49 @@ run = "openspec"
 description = "构建 Fabric 登记链码 build/authregistry"
 run = "go build -o build/authregistry grad/chaincode/registry"
 
-[tasks."ledger:build"]
-description = "构建 build/ledgerctl 可执行文件"
-run = "go build -o build/ledgerctl grad/platform/cmd/ledgerctl"
-
 [tasks."test:unit"]
-description = "运行项目三模块离线单元测试 (protocol, chaincode, platform)"
-run = "go test grad/protocol/... grad/chaincode/... grad/platform/..."
+description = "运行协议, 链码, 框架, 采购和 Agent 离线单测"
+run = "go test grad/protocol/... grad/chaincode/... grad/framework/... grad/procurement/... grad/agent/..."
 
 [tasks."test:db"]
-description = "运行 platform PostgreSQL 集成测试 (//go:build db)"
-run = "go test -tags=db -count=1 grad/platform/..."
+description = "在隔离数据库运行框架, 采购和实验基线的 PostgreSQL 集成测试"
+run = "go test -p 1 -tags=db -count=1 grad/framework/... grad/procurement/... grad/experiments/baseline"
 
 [tasks."test:demo"]
 description = "离线验证三域演示的预检, 恢复, 诊断及定向清理"
-run = "python -m unittest discover -s infra/workbench -p 'test_*.py'"
+run = "python -m unittest discover -s infra/demo -p 'test_*.py'"
 
 [tasks."test:arch"]
-description = "检查平台五层架构, 实验边界及工作区依赖图"
-run = ["go test -count=1 grad/platform grad/experiments", "python infra/check_go_dependencies.py"]
+description = "检查六模块依赖图, 领域边界和纯协议约束"
+run = [
+  "python -m unittest discover -s infra -p test_check_go_dependencies.py",
+  "python infra/check_go_dependencies.py",
+  "go test -count=1 -run 'Architecture|Boundary|RulesEngine' grad/protocol grad/chaincode grad/framework grad/procurement grad/agent grad/experiments",
+]
 
 [tasks."test:vet"]
-description = "静态检查四模块及 db, fabriclive 构建标签"
+description = "静态检查六模块及 db, fabriclive 构建标签"
 run = [
-  "go vet grad/protocol/... grad/chaincode/... grad/platform/... grad/experiments/...",
-  "go vet -tags=db grad/platform/... grad/experiments/...",
-  "go vet -tags=fabriclive grad/platform/...",
+  "go vet grad/protocol/... grad/chaincode/... grad/framework/... grad/procurement/... grad/agent/... grad/experiments/...",
+  "go vet -tags=db grad/framework/... grad/procurement/... grad/experiments/...",
+  "go vet -tags=fabriclive grad/framework/...",
 ]
 
 [tasks."test:race"]
-description = "启用 CGO 运行竞态检查, 可指定 go test 参数和包"
+description = "启用 CGO 检查六模块竞态, 传入 go test 参数时同时指定包路径"
 env.CGO_ENABLED = "1"
-run = '''sh -c 'if [ "$#" -eq 0 ]; then set -- grad/protocol/... grad/chaincode/... grad/platform/...; fi; exec go test -race "$@"' race'''
-
-[tasks."test:fabric:compile"]
-description = "仅编译 Fabric 实机验收测试"
-run = "go test -tags=fabriclive -c -o /dev/null grad/platform/core/ledger/fabric grad/platform/bootstrap"
+run = """
+sh -c '
+  if [ "$(uname -s)" = Darwin ] && [ -z "${SDKROOT:-}" ]; then
+    SDKROOT=$(xcrun --sdk macosx --show-sdk-path) || exit
+    export SDKROOT
+  fi
+  if [ "$#" -eq 0 ]; then
+    set -- grad/protocol/... grad/chaincode/... grad/framework/... grad/procurement/... grad/agent/... grad/experiments/...
+  fi
+  exec go test -race "$@"
+' race
+"""
 
 [tasks."fabric:config"]
 description = "首次准备隔离实例材料并校验 Fabric Compose 配置"
@@ -68,7 +75,7 @@ description = "准备隔离 Fabric 实例的身份和创世材料"
 run = "sh infra/fabric/network.sh init"
 
 [tasks."fabric:up"]
-description = "启动并加入 Fabric procurement 通道"
+description = "启动并加入配置的 Fabric 许可通道"
 run = "sh infra/fabric/network.sh up"
 
 [tasks."fabric:down"]
@@ -107,70 +114,89 @@ run = "sh infra/fabric/network.sh peer"
 description = "对指定排序节点运行 osnadmin channel 命令"
 run = "sh infra/fabric/network.sh orderer"
 
-[tasks."ledger:deploy"]
-description = "安装, 三域批准并初始化 Fabric 登记链码"
-run = "go run grad/platform/cmd/ledgerctl deploy"
+[tasks."fabric:verify"]
+description = "验收框架和第二业务的隔离通道, 需要两个运行中的 Fabric 实例"
+run = '''
+: "${FABRIC_INSTANCE:?请设置框架验收的 FABRIC_INSTANCE}"
+: "${FABRIC_DOCUMENT_INSTANCE:?请设置第二业务验收的 FABRIC_DOCUMENT_INSTANCE}"
+exec go test -p 1 -tags=fabriclive -v -count=1 grad/framework/cmd/fwctl grad/framework/storage/fabric/... grad/framework/testkit/document
+'''
 
-[tasks."ledger:seed"]
-description = "生成协议夹具并提交 Fabric 登记锚点与交付"
-run = "go run grad/platform/cmd/ledgerctl seed"
+[tasks."fw:build"]
+description = "构建框架运维 CLI build/fwctl"
+run = "go build -o build/fwctl grad/framework/cmd/fwctl"
 
-[tasks."ledger:check"]
-description = "使用本进程的提交探针装配在线 Fabric 视图"
-run = "go run grad/platform/cmd/ledgerctl check"
+[tasks."fw:deploy"]
+description = "根据批准清单安装, 批准并初始化通用登记链码"
+run = "go run grad/framework/cmd/fwctl deploy"
 
-[tasks."ledger:inspect"]
-description = "按 --block 复查 Fabric 历史"
-run = "go run grad/platform/cmd/ledgerctl inspect"
+[tasks."fw:check"]
+description = "检查 Fabric 在线状态和原探针租约"
+run = "go run grad/framework/cmd/fwctl check"
 
-[tasks."ledger:invoke"]
-description = "提交或恢复指定幂等键的登记操作"
-run = "go run grad/platform/cmd/ledgerctl invoke"
+[tasks."fw:inspect"]
+description = "按 --block 复查 Fabric 历史状态"
+run = "go run grad/framework/cmd/fwctl inspect"
 
-[tasks."ledger:operation"]
-description = "按幂等键核查原交易"
-run = "go run grad/platform/cmd/ledgerctl operation"
+[tasks."fw:invoke"]
+description = "用原幂等键提交登记操作"
+run = "go run grad/framework/cmd/fwctl invoke"
 
-[tasks."ledger:mcp"]
-description = "通过原始标准输入输出运行钱包 MCP 服务"
-raw = true
-run = "go run grad/platform/cmd/ledgerctl mcp"
+[tasks."fw:operation"]
+description = "按操作键核查原交易"
+run = "go run grad/framework/cmd/fwctl operation"
 
-[tasks."ledger:verify"]
-description = "运行 Fabric 实机集成验收 (//go:build fabriclive, 需设置绝对路径 FABRIC_INSTANCE)"
-run = "go test -tags=fabriclive -v -count=1 -timeout=0 grad/platform/core/ledger/fabric grad/platform/bootstrap"
+[tasks."procurement:build"]
+description = "构建 build/procurement-node"
+run = "go build -o build/procurement-node grad/procurement/cmd/procurement-node"
 
-[tasks."workbench:build"]
-description = "构建单域后端 build/workbench"
-run = "go build -o build/workbench grad/platform/cmd/workbench"
+[tasks."procurement:seed"]
+description = "提交三域采购示范身份的登记交易"
+run = "go run grad/procurement/cmd/procurement-node seed"
 
-[tasks."workbench:prepare"]
-description = "为已登记的 Fabric 实例准备三域工作台挂载目录"
-run = "go run grad/platform/cmd/workbench prepare"
+[tasks."procurement:prepare"]
+description = "为已登记的实例准备三域工作台挂载目录"
+run = "go run grad/procurement/cmd/procurement-node prepare"
 
-[tasks."workbench:serve"]
-description = "按 --config 启动一个域的工作台后端"
-run = "go run grad/platform/cmd/workbench"
+[tasks."procurement:serve"]
+description = "按 --config 启动单域采购节点"
+run = "go run grad/procurement/cmd/procurement-node serve"
 
-[tasks."workbench:images"]
+[tasks."procurement:issue-actor-token"]
+description = "为本域 Agent 主体签发 ACTOR 令牌到私有文件"
+run = "go run grad/procurement/cmd/procurement-node issue-actor-token"
+
+[tasks."procurement:images"]
 description = "构建三域共用镜像并输出镜像 ID"
-run = "python infra/workbench/ops.py images"
+run = "python infra/demo/ops.py images"
 
-[tasks."workbench:compose"]
-description = "按域运行 Compose 命令: <a|b|c> <动作> [参数...]"
-run = "python infra/workbench/ops.py compose"
+[tasks."procurement:compose"]
+description = "按域运行 Compose 命令"
+run = "python infra/demo/ops.py compose"
 
-[tasks."workbench:certs"]
-description = "导出指定域或所有域的浏览器 CA 公钥证书"
-run = "python infra/workbench/ops.py certs"
+[tasks."procurement:certs"]
+description = "导出本域浏览器信任 CA 证书"
+run = "python infra/demo/ops.py certs"
 
-[tasks."workbench:ready"]
-description = "从各域 HTTPS 入口核对 CA, ready 和 domainId"
-run = "python infra/workbench/ops.py ready"
+[tasks."procurement:ready"]
+description = "通过 HTTPS 核对各域就绪状态"
+run = "python infra/demo/ops.py ready"
 
-[tasks."workbench:probe"]
-description = "以 A 域身份和给定运行 ID, 重试键调用 B 域探针"
-run = "python infra/workbench/ops.py probe"
+[tasks."agent:build"]
+description = "构建独立 Agent build/grad-agent"
+run = "go build -o build/grad-agent grad/agent/cmd/grad-agent"
+
+[tasks."agent:doctor"]
+description = "检查 Agent 配置, 模型工具调用与 MCP"
+run = "go run grad/agent/cmd/grad-agent doctor"
+
+[tasks."agent:worker"]
+description = "启动指定角色的独立 Agent"
+run = "go run grad/agent/cmd/grad-agent worker"
+
+[tasks."agent:serve"]
+description = "启动独立助手回调服务"
+run = "go run grad/agent/cmd/grad-agent serve"
 
 [tasks."web:install"]
 description = "按锁文件安装工作台前端依赖"
@@ -196,6 +222,11 @@ description = "预览当前工作台构建"
 dir = "web"
 depends = ["web:build"]
 run = "npm run preview --"
+
+[tasks."web:api:generate"]
+description = "从采购 OpenAPI 重新生成工作台 TypeScript 契约"
+dir = "web"
+run = "npm run api:generate"
 
 [tasks."web:typecheck"]
 description = "检查工作台 TypeScript 类型"
@@ -227,18 +258,18 @@ depends = ["web:typecheck", "web:lint", "web:test"]
 
 [tasks."experiment:build"]
 description = "构建统一实验 CLI build/exp"
-run = "go build -o build/exp grad/experiments/cmd/exp"
+run = "go build -buildvcs=true -o build/exp grad/experiments/cmd/exp"
 
 [tasks."experiment:baseline"]
 description = "在独立实例上运行 C0/B0/B1 三组采购基线"
 run = "go run grad/experiments/cmd/exp baseline"
 
 [tasks."experiment:run"]
-description = "编排 E1/E6 正式实验或仅生成计划"
-run = "go run grad/experiments/cmd/exp run"
+description = "编排 Exp-1 至 Exp-4 或仅生成计划"
+run = "go run -buildvcs=true grad/experiments/cmd/exp run"
 
 [tasks."experiment:analyze"]
-description = "从根目录指定的原始记录离线复算 E1/E6"
+description = "从根目录指定的原始记录离线复算 Exp-1 至 Exp-4"
 run = "go run grad/experiments/cmd/exp analyze"
 
 [tasks."experiment:test"]
@@ -247,20 +278,24 @@ run = "go test -p 1 grad/experiments/..."
 
 [tasks."demo:up"]
 description = "在 arm64 主机启动或恢复本仓库的三域采购演示"
-run = "python infra/workbench/demo.py up"
+run = "python infra/demo/demo.py up"
 
 [tasks."demo:down"]
 description = "依次停止三域及 Fabric, 保留账本, 数据卷及凭据"
-run = "python infra/workbench/demo.py down"
+run = "python infra/demo/demo.py down"
 
 [tasks."demo:clean"]
 description = "关闭并定向删除本仓的演示容器, 网络, 卷和生成目录"
-run = "python infra/workbench/demo.py clean"
+run = "python infra/demo/demo.py clean"
 
 [tasks."demo:status"]
 description = "核对本仓演示的阶段, 夹具期限和各域 HTTPS 状态"
-run = "python infra/workbench/demo.py status"
+run = "python infra/demo/demo.py status"
 
 [tasks."demo:logs"]
-description = "查询演示日志, 可指定 a/b/c/fabric 和服务名"
-run = "python infra/workbench/demo.py logs"
+description = "查询演示日志, 可指定 a/b/c/fabric/agent 和服务名"
+run = "python infra/demo/demo.py logs"
+
+[tasks."demo:agent"]
+description = "挂载或更新独立 Agent 服务"
+run = "python infra/demo/demo.py agent"

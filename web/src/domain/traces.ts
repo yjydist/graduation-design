@@ -42,7 +42,7 @@ function classifyOutcome(trace: ToolTrace): ClassifiedToolTrace["outcome"] {
   return { kind: isError ? "failed" : "returned" };
 }
 
-/** Separates service step zero from model turns and extracts reconciliation IDs. */
+/** Separates standalone service events from numbered tool calls and extracts reconciliation IDs. */
 export function classifyToolTrace(trace: ToolTrace): ClassifiedToolTrace {
   const { output } = trace;
   const grant = output?.grant;

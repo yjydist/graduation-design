@@ -16,37 +16,37 @@ import (
 )
 
 type dynamicProtocolFixture struct {
-	ctx      context.Context
-	now      time.Time
-	nbf, exp int64
-	vf, vu   string
-	depID    string
-	dids     *testMemDIDResolver
-	docs     map[string][]byte
-	privT    *ecdsa.PrivateKey
-	pubT     string
-	privIA   *ecdsa.PrivateKey
-	pubIA    string
-	privIB   *ecdsa.PrivateKey
-	pubIB    string
-	privIB2  *ecdsa.PrivateKey
-	pubIB2   string
-	privU    *ecdsa.PrivateKey
-	pubU     string
-	privB1   *ecdsa.PrivateKey
-	pubB1    string
+	ctx       context.Context
+	now       time.Time
+	nbf, exp  int64
+	vf, vu    string
+	depID     string
+	dids      *testMemDIDResolver
+	docs      map[string][]byte
+	privT     *ecdsa.PrivateKey
+	pubT      string
+	privIA    *ecdsa.PrivateKey
+	pubIA     string
+	privIB    *ecdsa.PrivateKey
+	pubIB     string
+	privIB2   *ecdsa.PrivateKey
+	pubIB2    string
+	privU     *ecdsa.PrivateKey
+	pubU      string
+	privB1    *ecdsa.PrivateKey
+	pubB1     string
 	privB1Rot *ecdsa.PrivateKey
-	pubB1Rot string
-	privIC   *ecdsa.PrivateKey
-	pubIC    string
-	privC    *ecdsa.PrivateKey
-	pubC     string
-	snap     *SnapshotView
-	pkg      AccessEvidencePackage
-	sdB1Dept *SignedSDJWTCredential
-	certBJWS string
-	certBDig string
-	grantID  string
+	pubB1Rot  string
+	privIC    *ecdsa.PrivateKey
+	pubIC     string
+	privC     *ecdsa.PrivateKey
+	pubC      string
+	snap      *SnapshotView
+	pkg       AccessEvidencePackage
+	sdB1Dept  *SignedSDJWTCredential
+	certBJWS  string
+	certBDig  string
+	grantID   string
 }
 
 func strPtr(s string) *string { return &s }
@@ -76,7 +76,7 @@ func newDynamicProtocolFixture(t *testing.T, withDepartmentClaim bool) *dynamicP
 	didIB := "did:web:b.local:ib"
 	didB1 := "did:web:b.local:b1"
 	didIC := "did:web:c.local:ic"
-	didC := "did:web:c.local:supplier"
+	didC := "did:web:c.local:records"
 
 	docs := map[string][]byte{}
 	makeDoc := func(did, keyID string, pub *ecdsa.PublicKey, purposes ...string) string {
@@ -131,9 +131,9 @@ func newDynamicProtocolFixture(t *testing.T, withDepartmentClaim bool) *dynamicP
 		return jws, dig, dom, cert
 	}
 
-	certAJWS, _, domA, certA := issueCert("A", "did:web:a.local", didIA, "urn:grad:cert:A-v1", 1, []string{"domain", "role"})
-	certBJWS, certBDig, domB, certB := issueCert("B", "did:web:b.local", didIB, "urn:grad:cert:B-v1", 1, bClaims)
-	certCJWS, _, domC, certC := issueCert("C", "did:web:c.local", didIC, "urn:grad:cert:C-v1", 1, []string{"domain", "role"})
+	certAJWS, _, domA, certA := issueCert("A", "did:web:a.local", didIA, "urn:grad:cert:A-01", 1, []string{"domain", "role"})
+	certBJWS, certBDig, domB, certB := issueCert("B", "did:web:b.local", didIB, "urn:grad:cert:B-01", 1, bClaims)
+	certCJWS, _, domC, certC := issueCert("C", "did:web:c.local", didIC, "urn:grad:cert:C-01", 1, []string{"domain", "role"})
 
 	issueVC := func(priv *ecdsa.PrivateKey, issDID, subDID, dom, role, cid string, kv uint64, extra map[string]string, claims []string) (*SignedSDJWTCredential, registry.Credential) {
 		pub := &privB1.PublicKey
@@ -166,61 +166,62 @@ func newDynamicProtocolFixture(t *testing.T, withDepartmentClaim bool) *dynamicP
 	sdC, credC := issueVC(privIC, didIC, didC, "C", "SERVICE", "urn:cred:c", 1, nil, []string{"domain", "role"})
 	var extraB1 map[string]string
 	if withDepartmentClaim {
-		extraB1 = map[string]string{"department": "procurement"}
+		extraB1 = map[string]string{"department": "records"}
 	}
 	sdB1, credB1 := issueVC(privIB, didIB, didB1, "B", "AGENT", "urn:cred:b1", 1, extraB1, bClaims)
 
 	spec := TaskSpec{
-		SupplierID: "urn:grad:supplier:C", ProductID: "urn:grad:product:P1", MaxQuantity: 1, Currency: "CNY",
-		Resources: []string{ResourceQuotes}, Actions: []string{ActionQuoteRead}, Description: "quote-read-task",
+		Constraints: testDocumentConstraints(), Resources: []string{testDocumentResource}, Actions: []string{testReadAction}, Description: "document-read-task",
 	}
 	specDig, err := spec.Digest()
 	require.NoError(t, err)
 	taskID := "urn:grad:task:dynamic-1"
 	taskRec := registry.Task{
 		Bound: registry.Bound{DeploymentID: depID}, ID: taskID, Creator: didU, CreatorCredential: credU.ID,
-		CreatorKeyVersion: 1, Domain: "A", Mode: ModeResourcePreauthorized, Resource: ResourceQuotes,
+		CreatorKeyVersion: 1, Domain: "A", Mode: ModeResourcePreauth, Resource: testDocumentResource,
 		Digest: specDig, Interval: registry.Interval{NBF: nbf, EXP: exp}, Version: registry.Version{Status: registry.Active, Revision: 1},
 	}
 
 	g0JWS, g0Dig, err := SignGrant(privC, didC+"#key-1", &GrantClaims{
-		ID: "urn:grant:dynamic:g0", SchemaVersion: SchemaVersion, DeploymentID: depID,
-		RootID: "urn:grant:dynamic:g0", TaskID: taskID, AuthorizationMode: ModeResourcePreauthorized,
-		PrincipalDomain: "A", ResourceID: ResourceQuotes, Issuer: didC, Grantee: didU,
+		ID: "urn:grant:dynamic:g0", DeploymentID: depID,
+		RootID: "urn:grant:dynamic:g0", TaskID: taskID, TaskSpecDigest: specDig, AuthorizationMode: ModeResourcePreauth,
+		PrincipalDomain: "A", ResourceID: testDocumentResource, Issuer: didC, Grantee: didU,
 		IssuerKeyVersion: 1, GranteeKeyVersion: 1, IssuerCredentialID: credC.ID, GranteeCredentialID: credU.ID,
-		MaxAmountMinor: 100000, Resources: []string{ResourceQuotes}, Actions: []string{ActionQuoteRead},
-		Suppliers: []string{"urn:grad:supplier:C"}, Aud: "https://c.local", Currency: "CNY", RemainingDepth: 1,
+		Constraints: rowLimit("100000"), Resources: []string{testDocumentResource}, Actions: []string{testReadAction},
+		Audiences: []string{"https://c.local"}, RemainingDepth: 1,
 		NBF: nbf + 2, EXP: exp - 2,
 	})
 	require.NoError(t, err)
 	g1JWS, g1Dig, err := SignGrant(privU, didU+"#key-1", &GrantClaims{
-		ID: "urn:grant:dynamic:g1", SchemaVersion: SchemaVersion, DeploymentID: depID,
+		ID: "urn:grant:dynamic:g1", DeploymentID: depID,
 		ParentID: strPtr("urn:grant:dynamic:g0"), ParentDigest: strPtr(g0Dig),
-		RootID: "urn:grant:dynamic:g0", TaskID: taskID, AuthorizationMode: ModeResourcePreauthorized,
-		PrincipalDomain: "A", ResourceID: ResourceQuotes, Issuer: didU, Grantee: didB1,
+		RootID: "urn:grant:dynamic:g0", TaskID: taskID, TaskSpecDigest: specDig, AuthorizationMode: ModeResourcePreauth,
+		PrincipalDomain: "A", ResourceID: testDocumentResource, Issuer: didU, Grantee: didB1,
 		IssuerKeyVersion: 1, GranteeKeyVersion: 1, IssuerCredentialID: credU.ID, GranteeCredentialID: credB1.ID,
-		MaxAmountMinor: 100000, Resources: []string{ResourceQuotes}, Actions: []string{ActionQuoteRead},
-		Suppliers: []string{"urn:grad:supplier:C"}, Aud: "https://c.local", Currency: "CNY", RemainingDepth: 0,
+		Constraints: rowLimit("100000"), Resources: []string{testDocumentResource}, Actions: []string{testReadAction},
+		Audiences: []string{"https://c.local"}, RemainingDepth: 0,
 		NBF: nbf + 2, EXP: exp - 2,
 	})
 	require.NoError(t, err)
 
 	g0Rec := registry.Grant{
-		Bound: registry.Bound{DeploymentID: depID}, ID: "urn:grant:dynamic:g0", Schema: SchemaVersion,
-		Root: "urn:grant:dynamic:g0", Task: taskID, Mode: ModeResourcePreauthorized, Domain: "A", Resource: ResourceQuotes,
+		Bound: registry.Bound{DeploymentID: depID}, ID: "urn:grant:dynamic:g0",
+		Root: "urn:grant:dynamic:g0", Task: taskID, Mode: ModeResourcePreauth, Domain: "A", Resource: testDocumentResource,
 		Issuer: didC, Grantee: didU, IssuerKeyVersion: 1, GranteeKeyVersion: 1, IssuerCredential: credC.ID, GranteeCredential: credU.ID,
 		Depth: 1, Digest: g0Dig, Interval: registry.Interval{NBF: nbf + 2, EXP: exp - 2}, Version: registry.Version{Status: registry.Active, Revision: 1},
 	}
 	g1Rec := registry.Grant{
-		Bound: registry.Bound{DeploymentID: depID}, ID: "urn:grant:dynamic:g1", Schema: SchemaVersion,
-		Parent: "urn:grant:dynamic:g0", ParentDigest: g0Dig, Root: "urn:grant:dynamic:g0", Task: taskID, Mode: ModeResourcePreauthorized,
-		Domain: "A", Resource: ResourceQuotes, Issuer: didU, Grantee: didB1, IssuerKeyVersion: 1, GranteeKeyVersion: 1,
+		Bound: registry.Bound{DeploymentID: depID}, ID: "urn:grant:dynamic:g1",
+		Parent: "urn:grant:dynamic:g0", ParentDigest: g0Dig, Root: "urn:grant:dynamic:g0", Task: taskID, Mode: ModeResourcePreauth,
+		Domain: "A", Resource: testDocumentResource, Issuer: didU, Grantee: didB1, IssuerKeyVersion: 1, GranteeKeyVersion: 1,
 		IssuerCredential: credU.ID, GranteeCredential: credB1.ID, Depth: 0, Digest: g1Dig,
 		Interval: registry.Interval{NBF: nbf + 2, EXP: exp - 2}, Version: registry.Version{Status: registry.Active, Revision: 1},
 	}
 
 	snap := &SnapshotView{
-		Height: 10, Now: now, ClockError: registry.ClockError, DeploymentID: depID,
+		ResourceOwner: didC,
+		AuthModeRules: testModeRules(),
+		Height:        10, Now: now, ClockError: registry.ClockError, DeploymentID: depID,
 		Root:           registry.RootRecord{DID: didT, KeyID: didT + "#key-1", KeyVersion: 1, PublicKey: pubT, DocumentDigest: digT},
 		Domains:        map[string]registry.Domain{"A": domA, "B": domB, "C": domC},
 		Certifications: map[string]registry.Certification{certA.ID: certA, certB.ID: certB, certC.ID: certC},
@@ -238,10 +239,9 @@ func newDynamicProtocolFixture(t *testing.T, withDepartmentClaim bool) *dynamicP
 	}
 
 	req := AccessRequest{
-		SchemaVersion: SchemaVersion, DeploymentID: depID, Actor: didB1, PrincipalDomain: "A",
-		AuthorizationMode: ModeResourcePreauthorized, TaskID: taskID, Audience: "https://c.local",
-		Resource: ResourceQuotes, Action: ActionQuoteRead, SupplierID: "urn:grad:supplier:C",
-		ProductID: "urn:grad:product:P1", Quantity: 1, Currency: "CNY", AmountMinor: 0, IdempotencyKey: "dynamic-ik-1",
+		DeploymentID: depID, Actor: didB1, PrincipalDomain: "A",
+		AuthorizationMode: ModeResourcePreauth, TaskID: taskID, Audience: "https://c.local",
+		Resource: testDocumentResource, Action: testReadAction, Payload: testDocumentPayload("1"), IdempotencyKey: "dynamic-ik-1",
 	}
 	pkg := AccessEvidencePackage{
 		Request: req, TaskSpec: spec,
@@ -380,13 +380,13 @@ func TestSignatureCacheAndStaleKeyVersion(t *testing.T) {
 		Digest: sdB1IB2.AnchorDigest, Interval: registry.Interval{NBF: env.nbf, EXP: env.exp}, Version: registry.Version{Status: registry.Active, Revision: 1},
 	}
 	g1NewJWS, g1NewDig, err := SignGrant(env.privU, "did:web:a.local:u#key-1", &GrantClaims{
-		ID: "urn:grant:dynamic:g1", SchemaVersion: SchemaVersion, DeploymentID: env.depID,
+		ID: "urn:grant:dynamic:g1", DeploymentID: env.depID,
 		ParentID: strPtr("urn:grant:dynamic:g0"), ParentDigest: strPtr(env.snap.Grants["urn:grant:dynamic:g0"].Digest),
-		RootID: "urn:grant:dynamic:g0", TaskID: env.pkg.Request.TaskID, AuthorizationMode: ModeResourcePreauthorized,
-		PrincipalDomain: "A", ResourceID: ResourceQuotes, Issuer: "did:web:a.local:u", Grantee: "did:web:b.local:b1",
+		RootID: "urn:grant:dynamic:g0", TaskID: env.pkg.Request.TaskID, TaskSpecDigest: env.snap.Tasks[env.pkg.Request.TaskID].Digest, AuthorizationMode: ModeResourcePreauth,
+		PrincipalDomain: "A", ResourceID: testDocumentResource, Issuer: "did:web:a.local:u", Grantee: "did:web:b.local:b1",
 		IssuerKeyVersion: 1, GranteeKeyVersion: 1, IssuerCredentialID: "urn:cred:u", GranteeCredentialID: sdB1IB2.Claims.ID,
-		MaxAmountMinor: 100000, Resources: []string{ResourceQuotes}, Actions: []string{ActionQuoteRead},
-		Suppliers: []string{"urn:grad:supplier:C"}, Aud: "https://c.local", Currency: "CNY", RemainingDepth: 0,
+		Constraints: rowLimit("100000"), Resources: []string{testDocumentResource}, Actions: []string{testReadAction},
+		Audiences: []string{"https://c.local"}, RemainingDepth: 0,
 		NBF: env.nbf + 2, EXP: env.exp - 2,
 	})
 	require.NoError(t, err)
@@ -434,6 +434,11 @@ func TestSignatureCacheAndStaleKeyVersion(t *testing.T) {
 }
 
 func TestDepartmentScopeShrink(t *testing.T) {
+	assertDepartmentScopeShrink(t)
+}
+
+func assertDepartmentScopeShrink(t *testing.T) {
+	t.Helper()
 	env := newDynamicProtocolFixture(t, true)
 	cache := NewSignatureCache()
 
@@ -441,7 +446,7 @@ func TestDepartmentScopeShrink(t *testing.T) {
 	pkgFull1, chalFull1 := env.signPackage(t, "chal-shrink-before", env.sdB1Dept.PresentationPrefix)
 	resBefore, err := VerifyAccessEvidencePackageWithCache(env.ctx, &pkgFull1, env.snap, env.dids, chalFull1, cache)
 	require.NoError(t, err)
-	assert.Equal(t, "procurement", resBefore.LeafCredential.Disclosed["department"])
+	assert.Equal(t, "records", resBefore.LeafCredential.Disclosed["department"])
 
 	// 2. T same-key renews B certification removing "department" from ClaimNames (VC_B1 & G1 unchanged).
 	shrunkScopes := []IssuerScope{{ID: "did:web:b.local:ib", AppKeyVersion: 1, CredentialTypes: []string{CredentialTypeEnterpriseIdentity}, ClaimNames: []string{"domain", "role"}}}

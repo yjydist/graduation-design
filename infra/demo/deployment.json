@@ -1,0 +1,10 @@
+{
+  "resourceOwner": "did:web:c.local:supplier",
+  "taskCreators": [
+    {
+      "domainId": "A",
+      "subjectId": "did:web:a.local:u",
+      "role": "a:User5"
+    }
+  ]
+}

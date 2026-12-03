@@ -7,9 +7,9 @@ import (
 	"strings"
 )
 
-// Canonical machine-readable error codes shared across protocol, chaincode, and platform services.
+// Canonical machine-readable error codes shared across protocol, chaincode, and framework services.
 const (
-	// Protocol and gateway error codes (58).
+	// Protocol and gateway error codes.
 	ErrCodeInvalidSchema               = "INVALID_SCHEMA"
 	ErrCodeInvalidDisclosure           = "INVALID_DISCLOSURE"
 	ErrCodeSignatureInvalid            = "SIGNATURE_INVALID"
@@ -33,25 +33,18 @@ const (
 	ErrCodeStateStale                  = "STATE_STALE"
 	ErrCodeStateChanged                = "STATE_CHANGED"
 	ErrCodePolicyDenied                = "POLICY_DENIED"
-	ErrCodeSupplierPolicyDenied        = "SUPPLIER_POLICY_DENIED"
 	ErrCodeRootAuthorityInvalid        = "ROOT_AUTHORITY_INVALID"
 	ErrCodeIdempotencyConflict         = "IDEMPOTENCY_CONFLICT"
 	ErrCodeContextStale                = "CONTEXT_STALE"
-	ErrCodePriceUnavailable            = "PRICE_UNAVAILABLE"
 	ErrCodeTaskScopeMismatch           = "TASK_SCOPE_MISMATCH"
 	ErrCodeTaskInactive                = "TASK_INACTIVE"
 	ErrCodeGrantExpired                = "GRANT_EXPIRED"
 	ErrCodePayloadTooLarge             = "PAYLOAD_TOO_LARGE"
 	ErrCodeUnsupportedMediaType        = "UNSUPPORTED_MEDIA_TYPE"
-	ErrCodePurchasingAuthorityInvalid  = "PURCHASING_AUTHORITY_INVALID"
 	ErrCodeDelegationExpansion         = "DELEGATION_EXPANSION"
 	ErrCodePathInvalid                 = "PATH_INVALID"
 	ErrCodeAuthorizationModeMismatch   = "AUTHORIZATION_MODE_MISMATCH"
 	ErrCodeAncestorInactive            = "ANCESTOR_INACTIVE"
-	ErrCodeAmountLimitExceeded         = "AMOUNT_LIMIT_EXCEEDED"
-	ErrCodeQuoteScopeMismatch          = "QUOTE_SCOPE_MISMATCH"
-	ErrCodeQuoteExpired                = "QUOTE_EXPIRED"
-	ErrCodeAmountMismatch              = "AMOUNT_MISMATCH"
 	ErrCodeLinkProofInvalid            = "LINK_PROOF_INVALID"
 	ErrCodeLinkApprovalForbidden       = "LINK_APPROVAL_FORBIDDEN"
 	ErrCodeLinkProposalMismatch        = "LINK_PROPOSAL_MISMATCH"
@@ -110,25 +103,18 @@ var knownErrorCodes = map[string]struct{}{
 	ErrCodeStateStale:                  {},
 	ErrCodeStateChanged:                {},
 	ErrCodePolicyDenied:                {},
-	ErrCodeSupplierPolicyDenied:        {},
 	ErrCodeRootAuthorityInvalid:        {},
 	ErrCodeIdempotencyConflict:         {},
 	ErrCodeContextStale:                {},
-	ErrCodePriceUnavailable:            {},
 	ErrCodeTaskScopeMismatch:           {},
 	ErrCodeTaskInactive:                {},
 	ErrCodeGrantExpired:                {},
 	ErrCodePayloadTooLarge:             {},
 	ErrCodeUnsupportedMediaType:        {},
-	ErrCodePurchasingAuthorityInvalid:  {},
 	ErrCodeDelegationExpansion:         {},
 	ErrCodePathInvalid:                 {},
 	ErrCodeAuthorizationModeMismatch:   {},
 	ErrCodeAncestorInactive:            {},
-	ErrCodeAmountLimitExceeded:         {},
-	ErrCodeQuoteScopeMismatch:          {},
-	ErrCodeQuoteExpired:                {},
-	ErrCodeAmountMismatch:              {},
 	ErrCodeLinkProofInvalid:            {},
 	ErrCodeLinkApprovalForbidden:       {},
 	ErrCodeLinkProposalMismatch:        {},
@@ -153,7 +139,7 @@ var knownErrorCodes = map[string]struct{}{
 	ErrCodeAlreadyRevoked:              {},
 }
 
-// Error represents a deterministic grad-auth-v1 failure carrying a canonical machine-readable code.
+// Error represents a deterministic protocol failure carrying a canonical machine-readable code.
 // AliasCodes carries optional secondary canonical codes matched by HasCode without duplicating
 // message text in Error().
 type Error struct {
@@ -224,7 +210,7 @@ func IsProposalCode(code string) bool {
 	}
 }
 
-// IsKnownCode reports whether code is one of the canonical grad-auth-v1 error codes.
+// IsKnownCode reports whether code is one of the canonical protocol error codes.
 func IsKnownCode(code string) bool {
 	_, ok := knownErrorCodes[code]
 	return ok

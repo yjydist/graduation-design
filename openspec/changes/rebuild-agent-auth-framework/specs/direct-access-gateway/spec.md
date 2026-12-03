@@ -32,8 +32,14 @@
 #### Scenario: 拒绝未知, 替换绑定或已过期挑战
 
 - **WHEN** 客户端分别提交不存在的 `challengeId`, 替换了合法 `nonce` 或 `requestHash` 的绑定, 或在 `now >= expiresAt` 时使用未消费挑战
-- **THEN** 网关依次返回 `401 CHALLENGE_UNKNOWN`, `401 REQUEST_BINDING_MISMATCH` 或 `401 CHALLENGE_EXPIRED` 且 `decisionId` 为 `null`
+- **THEN** 网关依次返回 `401 CHALLENGE_UNKNOWN`, `401 CHALLENGE_MISMATCH` 或 `401 CHALLENGE_EXPIRED` 且 `decisionId` 为 `null`
 - **AND** 上述拒绝均不消费原未用挑战且不写入 `business_keys` 或业务表
+
+#### Scenario: 钱包在首次发送的挑战过期后复用原请求
+
+- **WHEN** 网关以无决策 ID 的 `CHALLENGE_EXPIRED` 明确拒绝首次发送
+- **THEN** 钱包 SHALL 保留原意图为 `PENDING`, 允许用原请求和业务键申请新挑战后重试
+- **AND** 若过期拒绝发生在已有不确定发送的重试中, 钱包 SHALL 保留原意图的 `OUTCOME_UNKNOWN` 状态
 
 ### Requirement: 策略包完整性校验与确定性 OPA 求值
 
@@ -58,13 +64,13 @@
 
 ### Requirement: 锁后状态复核与到期当秒拒绝
 
-通用资源网关执行 `POST /access/execute` (无 `/v1`) 时 SHALL 在 `READ COMMITTED` 事务中依次锁定 `challenges`, 协调 `business_keys` 占位, 共享锁定 `trusted_contexts` 与状态源检查点, 复核块高/版本, 原探针期限与全部业务截止并重跑 OPA 求值; 到达截止当秒 (`now == deadline`) SHALL 拒绝, 通过后在同一事务回调业务 `ActionHandler`.
+通用资源网关执行 `POST /access/execute` (无 `/v1`) 时 SHALL 在 `READ COMMITTED` 事务中依次锁定 `challenges`, 协调 `business_keys` 占位, 共享锁定 `trusted_contexts`, 由 `ActionHandler.Prepare` 读取所需业务事实, 再共享锁定状态源检查点并复核块高/版本, 原探针期限与全部业务截止, 重跑 OPA 求值. 准备阶段可锁定业务行, 仅执行本地读取. 到达截止当秒 (`now == deadline`) SHALL 拒绝. 最终允许且需执行新业务动作时, SHALL 在同一事务调用 `PreparedAction.Execute`.
 
 #### Scenario: 初验通过但锁后环境变为 BLOCKED 时拒绝且无业务效果
 
 - **WHEN** 请求在 `NORMAL` 状态下通过初验, 但在网关取得 `trusted_contexts` 共享锁前观测器已提交 `BLOCKED`
 - **THEN** 锁后最终 OPA 求值读取 `BLOCKED` 副本并拒绝放行, 返回 `403 POLICY_DENIED`
-- **AND** 网关撤销暂存的 `business_keys` 占位, 不调用业务 `ActionHandler`, 仅提交挑战消费及记录包含锁后 `contextVersion` 的拒绝 `decisions`
+- **AND** 网关撤销暂存的 `business_keys` 占位, 跳过 `PreparedAction.Execute`, 仅提交挑战消费及记录包含锁后 `contextVersion` 的拒绝 `decisions`, 业务表无新增或修改
 
 #### Scenario: 探针到期与业务期限到期当秒拒绝
 
@@ -90,6 +96,18 @@
 
 - **WHEN** 请求使用非规范资源短别名发起 `quote.read`
 - **THEN** 网关以统一结构化错误信封返回 `400 INVALID_SCHEMA` 且 `decisionId` 为 `null`, 原挑战未消费且无报价或业务键写入
+
+#### Scenario: 原报价响应丢失或已确认过期
+
+- **WHEN** 已提交报价的响应丢失, 或其有效期在任务继续执行前结束
+- **THEN** 钱包 SHALL 先以原动作键和原入参重新授权. 原报价仍有效时返回同一报价. 收到含决策 ID 的 `QUOTE_EXPIRED` 后, 使用下一尝试键申请新报价
+- **AND** 原请求与报价或订单响应一致时才完成意图. 无法确认的订单继续保留可核账状态
+
+#### Scenario: 订单被明确拒绝后换用新报价
+
+- **WHEN** C 已记录可重试的无副作用拒绝, B 在任务仍有效时提交新报价
+- **THEN** 钱包 SHALL 保留原请求及拒绝决定, 封存原动作键, 并使用新的持久化键发送新尝试
+- **AND** 响应丢失且业务结果未确认时, 钱包 SHALL 保留原请求, 原动作键及全部候选挑战用于核账
 
 ### Requirement: 模拟订单创建与双实例唯一订单约束
 

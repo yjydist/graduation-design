@@ -18,13 +18,13 @@ export function validateChatMessage(raw: string): TextValidation {
   const value = raw.trim();
   const count = countCodePoints(value);
   if (count === 0) {
-    return { ok: false, count, error: "请输入采购需求后再发送." };
+    return { ok: false, count, error: "请输入消息后再发送." };
   }
   if (count > MAX_CHAT_MESSAGE_CODEPOINTS) {
     return {
       ok: false,
       count,
-      error: `采购需求超出上限 (当前 ${formatInteger(count)} / ${formatInteger(MAX_CHAT_MESSAGE_CODEPOINTS)} 个字符).`,
+      error: `消息超出上限 (当前 ${formatInteger(count)} / ${formatInteger(MAX_CHAT_MESSAGE_CODEPOINTS)} 个字符).`,
     };
   }
   return { ok: true, value, count };
@@ -70,6 +70,7 @@ const MAX_DRAFT_LIFETIME_SECONDS = 24 * 60 * 60;
 export function validateDraft(
   input: DraftInput,
   now = Math.floor(Date.now() / 1000),
+  allowDefaultDelegate = false,
 ): DraftValidation {
   const errors: DraftFieldErrors = {};
   const description = validateDraftDescription(input.description);
@@ -93,9 +94,10 @@ export function validateDraft(
   }
   if (!validExpiry) errors.expiresAt = "委托截止时间须距当前时间超过 1 秒且不超过 24 小时.";
   if (
-    !DID_WEB.test(delegateDid) ||
-    /\s/u.test(delegateDid) ||
-    delegateDid.split(":").some((segment) => segment === "." || segment === "..")
+    !(allowDefaultDelegate && delegateDid === "") &&
+    (!DID_WEB.test(delegateDid) ||
+      /\s/u.test(delegateDid) ||
+      delegateDid.split(":").some((segment) => segment === "." || segment === ".."))
   ) {
     errors.delegateDid = "受托者 DID 须为有效且不含空格的 did:web: 标识.";
   }

@@ -128,12 +128,14 @@ flowchart TB
   - **跨域认证与授权**: 当 MCP 工具内部调用 `framework/wallet` 向他域发起请求时, 仍完全走 Fabric 信任锚 + DID/VC/SD-JWT + 委托链 + 挑战/KB-JWT + 资源方 `AuthGateway` 验权, 私钥与披露盐值永不出钱包边界.
   - **工作台便捷助手零特权**: 工作台浏览器向 `/api/assistant/chat` 发消息时, 后端仅验证当前登录会话, 签发一个极短命 (如 120s) 的 `USER` Scoped MCP Token 并薄代理转发给配置的外部助手服务 (`AGENT_ASSISTANT_URL`), 助手再拿着该临时 Token 回调本域 `/mcp` 执行操作. 未配置助手时接口返回明确未挂载状态, 工作台所有手动操作与 MCP 令牌管理 100% 可用.
 
+- 工作台助手在当前页面内保留对话, 每次追问经浏览器 REST 与助手回调转发最近四轮, 每条历史消息最多 4000 字符. 当前会话仍提供唯一工具权限.
+
 ### 6. 独立 Agent 配置与演示解耦
 
-- 统一配置格式 (`agent.example.yaml` -> 本地 `.local/agent.yaml`), 支持 `llm.default` 默认模型 + `llm.profiles.{a1,b1,assistant}` 按需覆盖, 支持 `api_key_env` (自动回退 `LLM_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`) 与 `api_key_file`, 内置 OpenAI BaseURL `/v1` 归一化, `max_tokens` 兼容开关与每步 HTTP 超时控制.
+- 统一配置格式 (`agent.example.yaml` -> 本地 `.local/agent.yaml`), 支持 `llm.default` 默认模型 + `llm.profiles.{a1,b1,b2,assistant}` 按需覆盖, 支持 `api_key_env` (自动回退 `LLM_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`) 与 `api_key_file`, 内置 OpenAI BaseURL `/v1` 归一化, `max_tokens` 兼容开关与每步 HTTP 超时控制.
 - `infra/demo/` 编排彻底将 LLM 配置移出 `material_digest`:
   - 无 `.local/agent.yaml` 时 `mise run demo:up` 正常启动 Fabric 与三域工作台, 支持全量手动管理, 表单发起采购, 审计与签发外部 MCP Token;
-  - 检测到 `.local/agent.yaml` 时自动挂载独立 `grad-agent` sidecar (配以自动签发的 `A1`/`B1` Actor Token); 更换模型或密钥仅需重启轻量 Agent 容器, 零重建链与数据库.
+  - 检测到 `.local/agent.yaml` 时自动挂载独立 `grad-agent` sidecar, 向 `A1`, `B1`, `B2` 注入各自的 Actor Token. 编排等待 worker 通过 MCP 鉴权并发现 `claim_task`. 就绪探针只读工具清单, 不认领任务或调用模型. 更换模型或密钥仅需重启受影响的 Agent 容器.
 
 ### 7. 全仓去版本号与零兼容清理规则
 
@@ -146,6 +148,15 @@ flowchart TB
 - **Exp-2 (安全性对抗回归)**: ~20 条代表性攻防用例完整覆盖 `SG1-SG6` (伪造身份/无资格域机构, 越界声明披露, 挑战重放/请求篡改, 约束扩张/深跳违规/路径拼接, 祖先撤销/域停用, 锁后风险升级, 并发重放与未知核账), 输出零副作用拦截总表.
 - **Exp-3 (动态调整与撤销窗口)**: 暂停/恢复, 祖先撤销, 原子改派 (`B1->B2` 且旧报价失效), 风险升级轨迹; 扫描 3 档 `deltaState` (`1s`/`5s`/`15s`, 每档 5-10 轮采样) 实测撤销后旧视图窗口与 `0` 违规放行.
 - **Exp-4 (轻量化性能与开销对比)**: 基于 C0 / B0 / B1 三组对照, 测单次请求分阶段延迟拆解, 委托深度 (`1/2/4/8` 跳) 扩展曲线, 以及低频链上登记与高频链下认证耗时/负载对比.
+
+- F07 的超额提交指令通过实验进程绑定至指定运行 ID.
+- 复算读取原始运行终态以涵盖驱动级失败. S91 保留固定编号, 按采购订单而非文档读取断言确认观测资格.
+
+### 9. 采购恢复与实验构建核验
+
+- 派单使用独立租约 ID 做完成比较, 以最近认领时间轮转. 暂停时延后执行, 到期或撤销后只保留已发出订单的核账. 协调器在截止期限后先核对发送侧意图, 再读取资源侧定案.
+- 报价恢复复用原不可变请求和业务键, 仅更新挑战. 网关确认该报价过期后, 后续询价使用下一尝试键. 采购响应通过原请求绑定校验后才完成钱包意图. 授权控制以原输入和 Fabric 交易为依据, 在同一采购库事务中保存授权投影和重试响应.
+- Exp-1 通过工作台和域间 mTLS 采集三域的运行中后端摘要, 同私有配置固定值核对. 失败汇总留存安全的阶段和原因字段.
 
 ## Risks / Trade-offs
 
@@ -167,5 +178,4 @@ flowchart TB
 
 ## Open Questions
 
-- 工作台便捷助手的多轮对话历史是否需要后端持久化入库, 还是保持浏览器会话内暂存 (首版倾向保持轻量前端会话内存暂存, 仅将实际触发的 MCP 工具调用审计落库为 `ToolTrace`, 不引入多余聊天记录表; 若演示需要刷新保留对话, 可在 M3/M5 实施时轻量化补充).
 - 第二业务验证 (`doc.read`) 是否需要在 `Exp-1` 报告中附带独立的一张对比小表展示代码行数与零框架修改证明 (建议附带, 在论文第 5 章极具说服力).

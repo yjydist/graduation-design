@@ -15,8 +15,8 @@ export interface DelegationHop extends DelegationParent {
   narrowing:
     | (DelegationParent & {
         amountNarrowed: boolean | undefined;
-        validityNarrowed: boolean;
-        depthNarrowed: boolean;
+        validityNarrowed: boolean | undefined;
+        depthNarrowed: boolean | undefined;
       })
     | undefined;
 }
@@ -30,9 +30,10 @@ const inactiveStatuses = new Set([
   "FAILED",
 ]);
 
-function resolveHopLevel(grant: DelegationEvidence): HopLevel {
+function resolveHopLevel(grant: DelegationEvidence, byId: ReadonlyMap<string, DelegationEvidence>): HopLevel {
   if (!grant.parentId) return "G0";
-  return grant.parentId === grant.rootId ? "G1" : "G2";
+  const parent = byId.get(grant.parentId);
+  return grant.parentId === grant.rootId || (parent && !parent.parentId) ? "G1" : "G2";
 }
 
 function isInactive(grant: DelegationEvidence): boolean {
@@ -83,7 +84,7 @@ export function analyzeDelegations(
         !invalidAncestor &&
         (isInactive(ancestor) || failedObjects.has(ancestor.grantId))
       ) {
-        invalidAncestor = { grant: ancestor, level: resolveHopLevel(ancestor) };
+        invalidAncestor = { grant: ancestor, level: resolveHopLevel(ancestor, byId) };
       }
       ancestor = ancestor.parentId ? byId.get(ancestor.parentId) : undefined;
     }
@@ -93,7 +94,7 @@ export function analyzeDelegations(
     const parentAmount = parent?.maxAmountMinor;
     return {
       grant,
-      level: resolveHopLevel(grant),
+      level: resolveHopLevel(grant, byId),
       cyclic,
       inactive: isInactive(grant),
       reportedFailure: failedObjects.has(grant.grantId),
@@ -101,15 +102,19 @@ export function analyzeDelegations(
       narrowing: parent && !cyclic
         ? {
             grant: parent,
-            level: resolveHopLevel(parent),
+            level: resolveHopLevel(parent, byId),
             amountNarrowed:
               isKnownCeiling(amount) && isKnownCeiling(parentAmount)
                 ? amount <= parentAmount
                 : undefined,
             validityNarrowed:
-              parent.nbf <= grant.nbf && grant.nbf < grant.exp && grant.exp <= parent.exp,
+              parent.nbf !== undefined && grant.nbf !== undefined && grant.exp !== undefined && parent.exp !== undefined
+                ? parent.nbf <= grant.nbf && grant.nbf < grant.exp && grant.exp <= parent.exp
+                : undefined,
             depthNarrowed:
-              grant.remainingDepth >= 0 && grant.remainingDepth < parent.remainingDepth,
+              grant.remainingDepth !== undefined && parent.remainingDepth !== undefined
+                ? grant.remainingDepth >= 0 && grant.remainingDepth < parent.remainingDepth
+                : undefined,
           }
         : undefined,
     };

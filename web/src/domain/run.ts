@@ -1,17 +1,20 @@
 import type { Run, RunAction, RunStep } from "@/api/types";
 
+type LedgerGrantAction = Exclude<RunAction, "reassign">;
+
 const GRANT_STAGES = {
   suspend: "SuspendGrant",
   resume: "ResumeGrant",
-} satisfies Record<RunAction, RunStep["stage"]>;
+  revoke: "RevokeGrant",
+} satisfies Record<LedgerGrantAction, RunStep["stage"]>;
 
 function isGrantControl(step: RunStep): boolean {
-  return step.stage === GRANT_STAGES.suspend || step.stage === GRANT_STAGES.resume;
+  return Object.values(GRANT_STAGES).includes(step.stage as (typeof GRANT_STAGES)[LedgerGrantAction]);
 }
 
 /** A completed run can still have a grant-control operation awaiting commit. */
 export function shouldPollRun(run: Pick<Run, "status" | "steps">): boolean {
-  if (run.status === "PENDING" || run.status === "OUTCOME_UNKNOWN") return true;
+  if (run.status === "PENDING" || run.status === "OUTCOME_UNKNOWN" || run.status === "WAITING_AGENT" || run.status === "PAUSED") return true;
 
   // Run steps are historical. A later status supersedes earlier entries for that operation.
   const latestControls = new Map<string, RunStep>();
@@ -24,7 +27,7 @@ export function shouldPollRun(run: Pick<Run, "status" | "steps">): boolean {
 }
 
 /** Associates an accepted mutation with its original ledger operation. */
-export function pendingGrantOperationId(run: Run, action: RunAction): string | undefined {
+export function pendingGrantOperationId(run: Run, action: LedgerGrantAction): string | undefined {
   const step = run.steps.slice().reverse().find(({ stage }) => stage === GRANT_STAGES[action]);
   return step?.status === "PENDING" ? step.operationId : undefined;
 }

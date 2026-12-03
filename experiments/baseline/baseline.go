@@ -15,17 +15,21 @@ import (
 	"time"
 
 	"grad/experiments/harness"
-	"grad/platform/bootstrap"
-	"grad/platform/core/dao"
-	domgw "grad/platform/core/domain/gateway"
-	"grad/platform/core/domain/policy"
-	domreg "grad/platform/core/domain/registry"
-	"grad/platform/core/domain/wallet"
-	"grad/platform/core/ledger"
-	"grad/platform/core/ledger/central"
-	"grad/platform/core/ledger/fabric"
-	platformseed "grad/platform/seed"
-	apigw "grad/platform/service/api/gateway"
+	"grad/framework/gateway"
+	"grad/framework/policy"
+	"grad/framework/storage/postgres"
+
+	"grad/framework/ledger"
+	"grad/framework/storage/central"
+	"grad/framework/storage/fabric"
+	"grad/framework/storage/fabric/provision"
+	"grad/framework/transport/gatewayhttp"
+	"grad/framework/transport/httpx"
+	"grad/framework/transport/mtls"
+	"grad/framework/wallet"
+	"grad/procurement/domain"
+	"grad/procurement/seed"
+	appdb "grad/procurement/storage/postgres"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
@@ -67,16 +71,24 @@ type baselineRun struct {
 	instance                        *fabric.Instance
 	dir                             string
 	deployment                      *fabric.Deployment
-	fixtures                        *platformseed.Fixtures
-	fabricDatabase, centralDatabase *dao.Database
+	fixtures                        *seed.Fixtures
+	paths                           map[string]pathMaterial
+	fabricDatabase, centralDatabase *postgres.Database
 	centralState                    *central.Source
 	resolver                        protocol.DIDResolver
 	readFabricRegistry              func(context.Context, []string) (*ledger.RegistryReadback, error)
 }
 
 var exportScan = harness.ScanProfile{PublicFiles: []string{
-	"manifest.json", "summary.json", "requests.csv", "order_checks.csv",
+	"manifest.json", "summary.json", "requests.csv", "order_checks.csv", "registry_writes.csv",
 }}
+
+func resolveRepoPath(repoRoot, p string) string {
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p)
+	}
+	return filepath.Clean(filepath.Join(repoRoot, p))
+}
 
 // Validate checks CLI-level baseline options before creating the output directory.
 func (o Options) Validate() error {
@@ -107,12 +119,19 @@ func Run(ctx context.Context, opts Options) (res *RunResult, err error) {
 	if err != nil {
 		return nil, err
 	}
-	e, err := NewEvidence(opts.OutDir, runID, in)
+	repoRoot, err := harness.RepoRoot()
 	if err != nil {
 		return nil, err
 	}
+	outDir := resolveRepoPath(repoRoot, opts.OutDir)
+	e, err := NewEvidence(outDir, runID, in)
+	if err != nil {
+		return nil, err
+	}
+	opts.OutDir = outDir
 	r := &baselineRun{
 		options:  opts,
+		repoRoot: repoRoot,
 		inputs:   in,
 		evidence: e,
 		runID:    runID,
@@ -137,11 +156,10 @@ func Run(ctx context.Context, opts Options) (res *RunResult, err error) {
 		return nil, err
 	}
 
-	didServer, resolver, err := bootstrap.StartRegistryDIDResolver(r.instance, r.deployment)
+	resolver, err := resolverFor(r.instance, r.deployment.Bootstrap.Root)
 	if err != nil {
 		return nil, err
 	}
-	defer didServer.Close()
 	r.resolver = resolver
 
 	for _, name := range in.Fixture.Configurations {
@@ -202,11 +220,12 @@ func (r *baselineRun) prepare(ctx context.Context) error {
 	e.Manifest["clock"] = "UTC wall clock and per-process monotonic nanoseconds"
 	e.Manifest["clock_resolution_ns"] = harness.MeasureClockResolutionNs(2000)
 
-	commit, _, err := harness.GitHeadRevision(repoRoot)
+	commit, dirty, err := harness.GitHeadRevision(repoRoot)
 	if err != nil {
 		return err
 	}
 	e.Manifest["source_commit"] = commit
+	e.Manifest["workspace_dirty"] = dirty
 
 	exe, err := os.Executable()
 	if err != nil {
@@ -226,8 +245,12 @@ func (r *baselineRun) prepare(ctx context.Context) error {
 		"protocol/go.sum",
 		"chaincode/go.mod",
 		"chaincode/go.sum",
-		"platform/go.mod",
-		"platform/go.sum",
+		"framework/go.mod",
+		"framework/go.sum",
+		"apps/procurement/go.mod",
+		"apps/procurement/go.sum",
+		"agent/go.mod",
+		"agent/go.sum",
 		"experiments/go.mod",
 		"experiments/go.sum",
 		"mise.toml",
@@ -238,6 +261,10 @@ func (r *baselineRun) prepare(ctx context.Context) error {
 		"experiments/baseline/baseline.json",
 	} {
 		digest, err := harness.SHA256File(filepath.Join(repoRoot, filepath.FromSlash(rel)))
+		if rel == "apps/procurement/go.sum" && errors.Is(err, os.ErrNotExist) {
+			// The workspace checksum file still pins all imports when this module has no standalone lock.
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -247,12 +274,12 @@ func (r *baselineRun) prepare(ctx context.Context) error {
 	for _, tree := range []string{
 		"protocol",
 		"chaincode",
-		"platform",
+		"framework",
+		"apps/procurement",
+		"agent",
 		"experiments/cmd",
 		"experiments/harness",
 		"experiments/baseline",
-		"experiments/e1",
-		"experiments/e6",
 		"experiments/runner",
 	} {
 		absTree := filepath.Join(repoRoot, filepath.FromSlash(tree))
@@ -269,7 +296,7 @@ func (r *baselineRun) prepare(ctx context.Context) error {
 				}
 				return nil
 			}
-			if strings.HasSuffix(path, ".go") || strings.HasSuffix(path, ".sql") {
+			if strings.HasSuffix(path, ".go") || strings.HasSuffix(path, ".sql") || strings.HasSuffix(path, ".rego") {
 				digest, err := harness.SHA256File(path)
 				if err != nil {
 					return err
@@ -306,7 +333,7 @@ func (r *baselineRun) prepare(ctx context.Context) error {
 		return err
 	}
 
-	d, err := platformseed.DeployInstance(ctx, i, false)
+	d, err := seed.DeployInstance(ctx, i, false)
 	if err != nil {
 		return err
 	}
@@ -332,20 +359,24 @@ func (r *baselineRun) prepare(ctx context.Context) error {
 		return fabric.ReadAppliedRegistry(call, db, d, keys)
 	}
 
-	setup := baselineProcurement(d.DeploymentID, r.inputs)
-	report, err := platformseed.SeedProcurement(ctx, i, db, d, setup)
+	fixtures, err := seed.Seed(ctx, i, db, d)
 	if err != nil {
 		return err
 	}
-	r.fixtures = report.Fixtures
-	centralInput, err := prepareRegistration(r.dir, d, report, setup)
+	r.fixtures = fixtures
+	centralInput, err := prepareRegistration(ctx, i, d, fabric.NewJournal(i, db, d.DeploymentID), fixtures, r.inputs)
 	if err != nil {
 		return err
 	}
+	r.paths = centralInput.Paths
+	if err := harness.WriteCSV(filepath.Join(e.Directory, "registry_writes.csv"), centralInput.Writes); err != nil {
+		return err
+	}
+
 	e.Manifest["material_digest"] = centralInput.MaterialDigest
 	e.Manifest["registry_input_digest"] = centralInput.InputDigest
 
-	c0db, err := dao.CreateDatabase(ctx, db, r.options.C0Database)
+	c0db, err := postgres.CreateDatabase(ctx, db, r.options.C0Database)
 	if err != nil {
 		return err
 	}
@@ -371,15 +402,15 @@ func (r *baselineRun) prepare(ctx context.Context) error {
 	}
 	r.stage = "preparation"
 
-	if err = bootstrap.PrepareGatewayDatabase(ctx, c0db, d.DeploymentID, r.inputs.Fixture.Supplier); err != nil {
-		return err
+	for _, database := range []*postgres.Database{db, c0db} {
+		if err := appdb.ApplySchema(ctx, database); err != nil {
+			return err
+		}
+		if err := appdb.NewActionStore(database, d.DeploymentID).SeedCatalog(ctx); err != nil {
+			return err
+		}
 	}
-	if err = bootstrap.PrepareGatewayDatabase(ctx, db, d.DeploymentID, r.inputs.Fixture.Supplier); err != nil {
-		return err
-	}
-	if err = platformseed.SyncSeedDeliveries(ctx, i, c0db, d, report); err != nil {
-		return err
-	}
+
 	e.Manifest["configurations"] = []any{}
 	return e.Save()
 }
@@ -401,7 +432,7 @@ func (r *baselineRun) claimInstance() error {
 	if err != nil {
 		return err
 	}
-	inst, err := platformseed.OpenInstance(dir)
+	inst, err := seed.OpenInstance(dir)
 	if err != nil {
 		return err
 	}
@@ -420,65 +451,93 @@ func (r *baselineRun) configuration(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
+	// B0 and B1 reuse the Fabric view but start independent probe sessions.
 	db := r.fabricDatabase
-	var src ledger.StateSource
+	var state ledger.StateSource
 	if name == "C0" {
 		db = r.centralDatabase
-		src = r.centralState
+		state = r.centralState
 	} else {
 		role := "probe1"
 		if name == "B1" {
 			role = "probe2"
 		}
-		provider, stop, err := r.instance.StartStateProvider(ctx, db, r.deployment, role, r.fixtures.BMG2.ID)
+		provider, stop, err := r.instance.StartStateProvider(ctx, db, r.deployment, role, "")
 		if err != nil {
 			return err
 		}
 		defer stop()
-		src = provider
+		state = provider
 	}
 
-	bundle, err := r.inputs.Policy(ctx, r.deployment.DeploymentID, r.fixtures.Identities["C"].ID, r.deployment.Bootstrap.Root, r.fixtures.RPTask.EXP, r.fixtures.BMTask.EXP)
+	deploymentID := r.deployment.DeploymentID
+	serviceDID := r.fixtures.Identities["C"].ID
+	expiry := min(r.paths[registry.ModeResourcePreauth].Task.EXP, r.paths[registry.ModeDomainAuthority].Task.EXP)
+	engine, err := r.inputs.Policy(ctx, deploymentID, serviceDID, r.deployment.Bootstrap.Root, expiry, expiry)
 	if err != nil {
 		return err
 	}
-	if old := r.evidence.Manifest["policy_digest"]; old != nil && old != bundle.Digest() {
+	if old := r.evidence.Manifest["policy_digest"]; old != nil && old != engine.Digest() {
 		return fmt.Errorf("policy digest differs across groups")
 	}
-	r.evidence.Manifest["policy_digest"] = bundle.Digest()
+	r.evidence.Manifest["policy_digest"] = engine.Digest()
 
 	cache := profile.NewSignatureCache()
-	repository := dao.NewGatewayRepository(db, r.deployment.DeploymentID)
-	gwSvc, err := domgw.NewService(domgw.Config{
-		Store:          repository,
-		ReceiptStore:   dao.NewGatewayReceipts(db),
-		State:          src,
-		CertChecker:    domreg.NewDeliveryService(dao.NewRegistryStore(db), r.deployment.DeploymentID),
-		DIDs:           r.resolver,
-		Policy:         bundle,
-		SignatureCache: cache,
-		DeploymentID:   r.deployment.DeploymentID,
-		ServiceDID:     r.fixtures.Identities["C"].ID,
-		Audience:       domgw.DefaultAudience,
-		SupplierID:     r.inputs.Fixture.Supplier,
-		VerifierID:     r.runID + "-" + name,
+	gatewayStore, err := postgres.NewGatewayStore(db, deploymentID)
+	if err != nil {
+		return err
+	}
+	actions := appdb.NewActionStore(db, deploymentID)
+	gw, err := gateway.New(gateway.Config{
+		Store: gatewayStore, State: state, DIDs: r.resolver, Policy: engine, SignatureCache: cache,
+		DeploymentID: deploymentID, ServiceDID: serviceDID, ServiceRole: r.inputs.Fixture.Identities["C"], Audience: baselineAudience,
+		Actions: domain.Actions(actions),
 	})
 	if err != nil {
 		return err
 	}
-	srv, err := apigw.NewServer(gwSvc)
+	if err := gw.CheckReady(ctx); err != nil {
+		return err
+	}
+	mux := http.NewServeMux()
+	gatewayhttp.Mount(mux, gw, gatewayhttp.Options{ActionErrorStatus: actionErrorStatus})
+
+	actor := r.fixtures.Identities["B1"]
+	enrollment := mtls.Identity{DID: actor.ID, Role: r.inputs.Fixture.Identities["B1"], MSPID: actor.Management.MSPID}
+	access := mtls.NewLocalClient(harness.GatewayObserver(httpx.JSONRoutes(mux)), enrollment)
+	client, err := gatewayhttp.NewClient(baselineAudience, access, nil, nil)
 	if err != nil {
 		return err
 	}
+	intents, err := postgres.NewWalletIntentStore(db, deploymentID)
+	if err != nil {
+		return err
+	}
+	w, err := wallet.New(wallet.Config{DeploymentID: deploymentID, Audience: baselineAudience, Store: intents, Gateway: client})
+	if err != nil {
+		return err
+	}
+	key, err := provision.LoadECPrivateKeyPEM(r.instance.PrivatePath("app", "B1.key.pem"))
+	if err != nil {
+		return err
+	}
+	holder := r.paths[registry.ModeResourcePreauth].Bundle.HolderPresentation
+	if err := w.RegisterSigner(wallet.Signer{
+		DID: actor.ID, KeyID: actor.KeyID, KeyVersion: actor.KeyVersion, CredentialID: r.fixtures.Credentials["B1"].ID,
+		PrivateKey: key, Presentation: holder,
+	}); err != nil {
+		return err
+	}
+	for _, path := range r.paths {
+		if err := w.AddGrant(path.Bundle); err != nil {
+			return err
+		}
+	}
 
 	meta := map[string]any{
-		"configuration":          name,
-		"state_source":           profile.StateSource,
-		"database":               db.Config().ConnConfig.Database,
-		"gateway_instance":       r.runID + "-" + name,
-		"signature_cache":        profile.SignatureCache,
-		"probe_interval_seconds": nil,
-		"probe_lifetime_seconds": nil,
+		"configuration": name, "state_source": profile.StateSource, "database": db.Config().ConnConfig.Database,
+		"gateway_instance": r.runID + "-" + name, "signature_cache": profile.SignatureCache,
+		"probe_interval_seconds": nil, "probe_lifetime_seconds": nil,
 	}
 	if name != "C0" {
 		meta["probe_interval_seconds"] = int64(registry.ProbeInterval.Seconds())
@@ -486,123 +545,92 @@ func (r *baselineRun) configuration(ctx context.Context, name string) error {
 	}
 	r.evidence.Manifest["configurations"] = append(r.evidence.Manifest["configurations"].([]any), meta)
 
-	// A fresh wallet keeps intents and quotes isolated while sharing the exact signed chain.
-	observer := gwSvc.Observations()
-	w, err := bootstrap.BuildWallet(ctx, r.instance, r.deployment, r.fixtures, db, harness.GatewayObserver(srv.Handler()))
-	if err != nil {
-		return err
-	}
-
-	for n, c := range r.inputs.Cases {
-		if c.Configuration != name {
+	observation := caseObserver{gateway: gw, store: gatewayStore, actions: actions}
+	for n, planned := range r.inputs.Cases {
+		if planned.Configuration != name {
 			continue
 		}
 		r.stage = "case-prepare"
-		task, leaf := r.fixtures.RPTask, r.fixtures.RPG2
-		if c.Mode == registry.BM {
-			task, leaf = r.fixtures.BMTask, r.fixtures.BMG2
-		}
-		qrow := &r.evidence.Requests[2*n]
-		orow := &r.evidence.Requests[2*n+1]
-		check := &r.evidence.Orders[n]
-		qkey := r.runID + "-" + name + "-" + c.CaseID + "-q"
-		okey := r.runID + "-" + name + "-" + c.CaseID + "-o"
-
-		qrow.TaskID = someString(task.ID)
-		qrow.Actor = someString(r.fixtures.Identities["B1"].ID)
-		qrow.IdempotencyKey = someString(qkey)
-
-		orow.TaskID = someString(task.ID)
-		orow.Actor = someString(r.fixtures.Identities["B1"].ID)
-		orow.IdempotencyKey = someString(okey)
-		orow.QuoteID = nullString{}
-
-		check.TaskID = someString(task.ID)
-		check.IdempotencyKey = someString(okey)
-
-		if time.Now().Unix() >= min(task.EXP, r.fixtures.Certifications["B"].Certification.EXP) {
-			return fmt.Errorf("baseline materials expired")
-		}
-		if err := domgw.SetCatalogPrice(ctx, repository, r.inputs.Fixture.Product, c.AmountMinor); err != nil {
+		if err := r.runCase(ctx, w, observation, actor.ID, cache, planned, n); err != nil {
 			return err
 		}
-		prices, err := observer.ListCatalogPrices(ctx)
-		if err != nil {
-			return fmt.Errorf("read back catalog price: %w", err)
-		}
-		if !slices.ContainsFunc(prices, func(price domgw.CatalogPrice) bool {
-			return price.ProductID == r.inputs.Fixture.Product && price.UnitPriceMinor == c.AmountMinor
-		}) {
-			return fmt.Errorf("catalog price readback did not match planned price %d", c.AmountMinor)
-		}
-		current, err := observer.GetTrustedContext(ctx, task.ID)
-		if err != nil {
-			return err
-		}
-		var contextVersion int64
-		if current != nil {
-			contextVersion = current.ContextVersion
-		}
-		if _, err = gwSvc.UpdateContext(ctx, task.ID, domgw.ContextUpdateRequest{
-			ExpectedContextVersion: contextVersion,
-			SourceID:               domgw.DefaultContextSourceID,
-			ObservedAt:             time.Now().UTC().Unix(),
-			RiskLevel:              policy.RiskNormal,
-			AccessDeadline:         min(r.fixtures.RPTask.EXP, r.fixtures.BMTask.EXP),
-		}); err != nil {
-			return err
-		}
-		orders, err := observer.ListOrders(ctx, task.ID)
-		if err != nil {
-			return err
-		}
-		before := int64(len(orders))
-		check.OrderRowsBefore = someInt64(before)
-
-		var quoted wallet.RequestQuoteOutput
-		r.action(ctx, qrow, cache, func(call context.Context) error {
-			var err error
-			quoted, err = w.RequestQuote(call, wallet.RequestQuoteInput{
-				Actor:             "B1",
-				GrantID:           leaf.ID,
-				TaskID:            task.ID,
-				AuthorizationMode: c.Mode,
-				ProductID:         r.inputs.Fixture.Product,
-				Quantity:          1,
-				IdempotencyKey:    qkey,
-			})
-			return err
-		})
-		quoteID := r.checkQuote(ctx, observer, qrow, orow, check)
-		if quoteID == "" {
-
-			continue
-		}
-
-		orow.QuoteID = someString(quoteID)
-		orow.AmountMinor = quoted.TotalAmountMinor
-		r.action(ctx, orow, cache, func(call context.Context) error {
-			_, err := w.CreateOrder(call, wallet.CreateOrderInput{
-				Actor:             "B1",
-				GrantID:           leaf.ID,
-				TaskID:            task.ID,
-				AuthorizationMode: c.Mode,
-				QuoteID:           quoteID,
-				ProductID:         r.inputs.Fixture.Product,
-				Quantity:          1,
-				AmountMinor:       quoted.TotalAmountMinor,
-				Currency:          r.inputs.Fixture.Currency,
-				IdempotencyKey:    okey,
-			})
-			return err
-		})
-		r.checkDecision(ctx, observer, orow, "order-decision")
-		r.checkOrder(ctx, observer, c, orow, check, before, quoteID)
-
-		if err = r.evidence.Save(); err != nil {
+		if err := r.evidence.Save(); err != nil {
 			return err
 		}
 	}
+	return nil
+}
+
+func (r *baselineRun) runCase(ctx context.Context, w *wallet.AgentWallet, observation caseObserver, actor string, cache *protocol.SignatureCache, planned Case, n int) error {
+	path := r.paths[planned.Mode]
+	task := path.Task
+	scope, err := w.Bind(wallet.ScopeBinding{
+		Actor: actor, GrantID: path.Leaf.ID, TaskID: task.ID, AuthorizationMode: planned.Mode,
+		IdempotencyPrefix: r.runID + "-" + planned.Configuration + "-" + planned.CaseID,
+	})
+	if err != nil {
+		return err
+	}
+	quoteRow, orderRow := &r.evidence.Requests[2*n], &r.evidence.Requests[2*n+1]
+	check := &r.evidence.Orders[n]
+	for _, row := range []*RequestRow{quoteRow, orderRow} {
+		row.TaskID, row.Actor = someString(task.ID), someString(actor)
+		row.IdempotencyKey = someString(scope.IdempotencyKey(row.Action))
+	}
+	check.TaskID, check.IdempotencyKey = orderRow.TaskID, orderRow.IdempotencyKey
+	if time.Now().Unix() >= task.EXP {
+		return fmt.Errorf("baseline materials expired")
+	}
+	if err := observation.actions.SetCatalogPrice(ctx, r.inputs.Fixture.Product, planned.AmountMinor); err != nil {
+		return err
+	}
+	current, err := observation.store.Context(ctx, task.ID, false)
+	if err != nil && !errors.Is(err, gateway.ErrNotFound) {
+		return err
+	}
+	if _, err := observation.gateway.UpdateContext(ctx, task.ID, gateway.ContextUpdateRequest{
+		ExpectedContextVersion: current.ContextVersion,
+		SourceID:               r.fixtures.Identities["C"].ID, ObservedAt: time.Now().UTC().Unix(),
+		RiskLevel: policy.RiskNormal, AccessDeadline: task.EXP,
+	}); err != nil {
+		return err
+	}
+	orders, err := observation.actions.Orders(ctx, task.ID)
+	if err != nil {
+		return err
+	}
+	before := int64(len(orders))
+	check.OrderRowsBefore = someInt64(before)
+
+	terms := domain.Terms{SupplierID: r.inputs.Fixture.Supplier, ProductID: r.inputs.Fixture.Product, Quantity: r.inputs.Fixture.Quantity, Currency: r.inputs.Fixture.Currency}
+	request, err := protocol.MarshalJCS(terms)
+	if err != nil {
+		return err
+	}
+	var quote domain.Quote
+	r.action(ctx, quoteRow, cache, func(call context.Context) error {
+		reply, err := scope.InvokeAction(call, wallet.ActionInput{Resource: domain.QuotesURI, Action: domain.QuoteRead, Payload: request})
+		if err != nil {
+			return err
+		}
+		return protocol.DecodeStrictJSON(reply.Result, &quote)
+	})
+	quoteID := r.checkQuote(ctx, observation, quoteRow, orderRow, check)
+	if quoteID == "" {
+		return nil
+	}
+	orderRow.QuoteID = someString(quoteID)
+	orderRow.AmountMinor = quote.TotalAmountMinor
+	orderRequest, err := protocol.MarshalJCS(domain.OrderInput{Terms: terms, QuoteID: quoteID, AmountMinor: quote.TotalAmountMinor})
+	if err != nil {
+		return err
+	}
+	r.action(ctx, orderRow, cache, func(call context.Context) error {
+		_, err := scope.InvokeAction(call, wallet.ActionInput{Resource: domain.OrdersURI, Action: domain.OrderCreate, Payload: orderRequest})
+		return err
+	})
+	r.checkDecision(ctx, observation, orderRow, "order-decision")
+	r.checkOrder(ctx, observation, planned, orderRow, check, before, quoteID)
 	return nil
 }
 
@@ -629,6 +657,9 @@ func (r *baselineRun) action(ctx context.Context, row *RequestRow, cache *protoc
 	if row.FailureStage.Valid {
 		stage = row.FailureStage.Value
 	}
+	if err != nil && row.Disposition == "denied" && stage == "" {
+		return
+	}
 	if err != nil {
 		if stage == "" {
 			stage = "wallet"
@@ -641,11 +672,17 @@ func (r *baselineRun) action(ctx context.Context, row *RequestRow, cache *protoc
 			code = row.Code.Value
 		}
 		r.failureRow(row, stage, registry.NewError(code, "gateway request failed"))
+	} else if row.observationError != nil && row.Disposition == "allowed" {
+		row.FailureStage = someString("response-observation")
+		r.failureRow(row, "response-observation", row.observationError)
 	}
 }
 
 // observeGateway attaches public gateway facts to one planned wallet action.
 func (row *RequestRow) observeGateway(exchange harness.GatewayExchange) {
+	if exchange.ObservationError != nil {
+		row.observationError = exchange.ObservationError
+	}
 	var stage string
 	duration := someInt64(exchange.Finished.Sub(exchange.Started).Nanoseconds())
 	switch exchange.Path {
@@ -660,6 +697,7 @@ func (row *RequestRow) observeGateway(exchange harness.GatewayExchange) {
 	case harness.ExecutePath:
 		stage = "execute"
 		row.ExecuteNs = duration
+		row.ExecuteRequestBytes = someInt64(int64(exchange.RequestBytes))
 		row.HTTPStatus = someInt64(int64(exchange.Status))
 		row.FailureStage = someString(stage)
 		switch exchange.Status {
@@ -740,7 +778,7 @@ func (r *baselineRun) failureRow(row *RequestRow, stage string, err error) {
 	entry.DecisionID = row.DecisionID.Pointer()
 }
 
-func (r *baselineRun) checkDecision(ctx context.Context, observer domgw.Observer, row *RequestRow, stage string) {
+func (r *baselineRun) checkDecision(ctx context.Context, observer caseObserver, row *RequestRow, stage string) {
 	if row.FailureStage.Valid && (row.FailureStage.Value == "challenge" || (row.FailureStage.Value == "execute" && !row.DecisionID.Valid)) {
 		return
 	}
@@ -752,7 +790,7 @@ func (r *baselineRun) checkDecision(ctx context.Context, observer domgw.Observer
 	}
 }
 
-func (r *baselineRun) checkQuote(ctx context.Context, observer domgw.Observer, quote, order *RequestRow, check *OrderCheckRow) string {
+func (r *baselineRun) checkQuote(ctx context.Context, observer caseObserver, quote, order *RequestRow, check *OrderCheckRow) string {
 	r.checkDecision(ctx, observer, quote, "quote-check")
 	if quote.Disposition == "allowed" && !quote.FailureStage.Valid && quote.QuoteID.Valid && quote.QuoteID.Value != "" {
 		return quote.QuoteID.Value
@@ -762,7 +800,7 @@ func (r *baselineRun) checkQuote(ctx context.Context, observer domgw.Observer, q
 	return ""
 }
 
-func (r *baselineRun) checkOrder(ctx context.Context, observer domgw.Observer, c Case, row *RequestRow, check *OrderCheckRow, before int64, quoteID string) {
+func (r *baselineRun) checkOrder(ctx context.Context, observer caseObserver, c Case, row *RequestRow, check *OrderCheckRow, before int64, quoteID string) {
 	if row.FailureStage.Valid && row.FailureStage.Value == "challenge" {
 		check.QuoteID = someString(quoteID)
 		check.FailureReason = someString("order challenge failed")

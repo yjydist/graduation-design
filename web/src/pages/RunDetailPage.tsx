@@ -90,6 +90,14 @@ function RunDetail({ runId }: { runId: string }) {
     if (confirmedRun) settledGrantOperationIds(confirmedRun).forEach(settleIdempotencyKey);
   }, [confirmedRun]);
 
+  const grantActions = {
+    suspend: backendApi.suspendRunGrant,
+    resume: backendApi.resumeRunGrant,
+    revoke: backendApi.revokeRunGrant,
+    reassign: backendApi.reassignRunGrant,
+  };
+  const grantActionLabels = { suspend: "暂停", resume: "恢复", revoke: "撤销", reassign: "改派" } as const;
+
   const handleGrantAction = async () => {
     if (!confirmedRun || !session || !pendingAction) return;
     if (!confirmedRun.allowedActions?.includes(pendingAction)) {
@@ -98,7 +106,7 @@ function RunDetail({ runId }: { runId: string }) {
     }
     const signal = request.begin();
     if (!signal) return;
-    const actionLabel = pendingAction === "suspend" ? "暂停" : "恢复";
+    const actionLabel = grantActionLabels[pendingAction];
     setActionLoading(true);
     try {
       const updated = await withIdempotencyKey(
@@ -107,12 +115,10 @@ function RunDetail({ runId }: { runId: string }) {
           subjectId: session.subjectId,
           action: pendingAction,
           targetId: confirmedRun.runId,
-          payload: confirmedRun.grantRevision ?? null,
+          payload: pendingAction === "reassign" ? null : confirmedRun.grantRevision ?? null,
         },
-        (key) => pendingAction === "suspend"
-          ? backendApi.suspendRunGrant(confirmedRun.runId, key, signal)
-          : backendApi.resumeRunGrant(confirmedRun.runId, key, signal),
-        (response) => pendingGrantOperationId(response, pendingAction),
+        (key) => grantActions[pendingAction](confirmedRun.runId, key, signal),
+        (response) => pendingAction === "reassign" ? undefined : pendingGrantOperationId(response, pendingAction),
       );
       if (signal.aborted) return;
       runResource.update((previous) => ({
@@ -121,10 +127,10 @@ function RunDetail({ runId }: { runId: string }) {
         evidenceError: previous?.evidenceError ?? null,
       }));
       setPendingAction(null);
-      notify.success(`已提交${actionLabel} G1 委托操作.`);
+      notify.success(pendingAction === "reassign" ? "已批准改派到 B2, 等待 A1 执行." : `已提交${actionLabel} G1 委托操作.`);
       runResource.refresh();
     } catch (error) {
-      if (!signal.aborted) notify.error(`${actionLabel} G1 失败`, error);
+      if (!signal.aborted) notify.error(pendingAction === "reassign" ? "改派到 B2 失败" : `${actionLabel} G1 失败`, error);
     } finally {
       request.finish(signal);
       if (!signal.aborted) setActionLoading(false);
@@ -132,8 +138,18 @@ function RunDetail({ runId }: { runId: string }) {
   };
 
   const run = confirmedRun;
+  const canReassign = run?.allowedActions?.includes("reassign");
+  const reassigning = pendingAction === "reassign";
   const canSuspend = run?.allowedActions?.includes("suspend");
   const canResume = run?.allowedActions?.includes("resume");
+  const canRevoke = run?.allowedActions?.includes("revoke");
+  const actionLabel = pendingAction ? grantActionLabels[pendingAction] : "";
+  const grantReference = `运行 "${run?.runId ?? ""}" 的 G1 委托 (登记版本 ${run?.grantRevision ?? EMPTY_PLACEHOLDER})`;
+  const consequence = pendingAction === "resume"
+    ? "恢复后保留原截止期限, 子委托随祖先恢复生效."
+    : pendingAction === "revoke"
+      ? "撤销后不可恢复. 网关采用该区块后将拒绝依赖此委托的新请求."
+      : "网关采用该区块后将拒绝依赖此委托的新请求.";
 
   return (
     <div className="space-y-6">
@@ -142,7 +158,7 @@ function RunDetail({ runId }: { runId: string }) {
         description={
           run
             ? `任务 ${truncateMiddle(run.taskId, 12, 8)} / ${resolveProductLabel(run.task.productId)} x ${run.task.quantity}`
-            : "核对运行状态、链上步骤、已脱敏工具轨迹与五类业务证据。"
+            : "核对运行状态, 链上步骤, 已脱敏工具轨迹与五类业务证据."
         }
         breadcrumbs={[
           { label: "采购运行", to: "/runs" },
@@ -165,6 +181,12 @@ function RunDetail({ runId }: { runId: string }) {
               />
               <span>{runResource.refreshing ? "正在刷新..." : "立即刷新"}</span>
             </Button>
+            {canReassign && (
+              <Button type="button" variant="outline" size="sm" onClick={() => setPendingAction("reassign")}
+                className="h-9 gap-1.5 rounded-lg">
+                改派到 B2
+              </Button>
+            )}
             {canSuspend && (
               <Button
                 type="button"
@@ -179,6 +201,12 @@ function RunDetail({ runId }: { runId: string }) {
                   aria-hidden="true"
                 />
                 <span>暂停 G1</span>
+              </Button>
+            )}
+            {canRevoke && (
+              <Button type="button" variant="outline" size="sm" onClick={() => setPendingAction("revoke")}
+                className="h-9 gap-1.5 rounded-lg text-destructive">
+                <span>撤销 G1</span>
               </Button>
             )}
             {canResume && (
@@ -225,6 +253,11 @@ function RunDetail({ runId }: { runId: string }) {
       )}
       {run && (
         <>
+          {run.status === "WAITING_AGENT" && (!run.grantStatus || run.grantStatus === "ACTIVE") && (
+            <div role="status" className="rounded-xl border border-warning bg-card p-4 text-sm">
+              等待外部 MCP 智能体认领. 请从 MCP 接入页连接本域客户端.
+            </div>
+          )}
           {run.status === "OUTCOME_UNKNOWN" && (
             <div
               role="alert"
@@ -237,10 +270,10 @@ function RunDetail({ runId }: { runId: string }) {
               />
               <div className="space-y-1">
                 <p className="font-semibold text-foreground">
-                  当前业务结果未知（OUTCOME_UNKNOWN）
+                  当前业务结果未知 (OUTCOME_UNKNOWN)
                 </p>
                 <p className="text-xs leading-5 text-muted-foreground">
-                  跨域请求在超时窗口内未取得终态响应。请结合下方工具轨迹中的原业务 ID（grantId、actionId、decisionId）与五类业务证据核对 C 网关实际定案。
+                  跨域请求在超时窗口内未取得终态响应.请结合下方工具轨迹中的原业务 ID (grantId, actionId, decisionId)与五类业务证据核对 C 网关实际定案.
                 </p>
               </div>
             </div>
@@ -253,10 +286,10 @@ function RunDetail({ runId }: { runId: string }) {
                 <TabsList className="flex h-auto w-full flex-wrap justify-start gap-1 sm:w-fit">
                   <TabsTrigger value="evidence">五类业务证据</TabsTrigger>
                   <TabsTrigger value="traces">
-                    工具轨迹（{run.traces?.length ?? 0}）
+                    工具轨迹 ({run.traces?.length ?? 0})
                   </TabsTrigger>
                   <TabsTrigger value="steps">
-                    链上步骤（{run.steps.length}）
+                    链上步骤 ({run.steps.length})
                   </TabsTrigger>
                 </TabsList>
 
@@ -279,11 +312,11 @@ function RunDetail({ runId }: { runId: string }) {
                         已脱敏工具与服务调用轨迹
                       </CardTitle>
                       <CardDescription className="text-sm text-muted-foreground">
-                        清晰区分 step 0（域间 HTTP、探针与后台核账服务调用）与 step ≥ 1（智能体模型推理轮次）。
+                        按记录顺序查看 MCP 工具调用及其结果.
                       </CardDescription>
                     </CardHeader>
                     <CardContent>
-                      <ToolTracesList traces={run.traces} />
+                      <ToolTracesList traces={run.traces ?? null} />
                     </CardContent>
                   </Card>
                 </TabsContent>
@@ -295,7 +328,7 @@ function RunDetail({ runId }: { runId: string }) {
                         链上登记与委托交付步骤
                       </CardTitle>
                       <CardDescription className="text-sm text-muted-foreground">
-                        追踪任务登记、G0 / G1 签发交付及暂停/恢复委托的 Fabric 交易确认记录。
+                        追踪任务登记, G0 / G1 签发交付及暂停/恢复委托的 Fabric 交易确认记录.
                       </CardDescription>
                     </CardHeader>
                     <CardContent>
@@ -414,18 +447,12 @@ function RunDetail({ runId }: { runId: string }) {
         onOpenChange={(open) => {
           if (!open) setPendingAction(null);
         }}
-        variant={pendingAction === "suspend" ? "destructive" : "default"}
-        title={
-          pendingAction === "suspend"
-            ? "暂停本次运行的 G1 委托?"
-            : "恢复本次运行的 G1 委托?"
-        }
-        description={
-          pendingAction === "suspend"
-            ? `将提交 Fabric 暂停操作以挂起运行"${run?.runId ?? ""}"的 G1 委托 (当前版本 ${run?.grantRevision ?? EMPTY_PLACEHOLDER}).C 网关采用该区块后, 所有基于该 G1 及其子委托 G2 的新请求均会被拒绝.`
-            : `将恢复运行"${run?.runId ?? ""}"的 G1 委托 (当前版本 ${run?.grantRevision ?? EMPTY_PLACEHOLDER}).恢复后原委托截止期限保持不变, 子委托 G2 随祖先恢复生效.`
-        }
-        confirmLabel={pendingAction === "suspend" ? "暂停 G1 委托" : "恢复 G1 委托"}
+        variant={pendingAction === "resume" || reassigning ? "default" : "destructive"}
+        title={reassigning ? "将本次运行改派到 B2?" : `${actionLabel}本次运行的 G1 委托?`}
+        description={reassigning
+          ? "批准 A1 用 B2 的委托替换 B1 的委托. 此运行只会生成一个订单."
+          : `将提交 Fabric 操作以${actionLabel}${grantReference}. ${consequence}`}
+        confirmLabel={reassigning ? "批准改派" : `${actionLabel} G1 委托`}
         cancelLabel="暂不变更"
         loading={actionLoading}
         onConfirm={handleGrantAction}

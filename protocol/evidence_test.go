@@ -30,7 +30,7 @@ func TestAccessEvidencePackageFullVerifyAndSingleFieldTampers(t *testing.T) {
 	didIB := "did:web:b.local:ib"
 	didB1 := "did:web:b.local:b1"
 	didIC := "did:web:c.local:ic"
-	didC := "did:web:c.local:supplier"
+	didC := "did:web:c.local:records"
 
 	docs := map[string][]byte{}
 	makeDoc := func(did, keyID string, pub *ecdsa.PublicKey, purposes ...string) string {
@@ -74,7 +74,7 @@ func TestAccessEvidencePackageFullVerifyAndSingleFieldTampers(t *testing.T) {
 	vu := time.Unix(exp, 0).UTC().Format(time.RFC3339)
 
 	issueCert := func(domID, domDID, issuerDID string) (string, string, registry.Domain, registry.Certification) {
-		certID := "urn:grad:domain-certification:" + domID + "-v1"
+		certID := "urn:grad:domain-certification:" + domID + "-01"
 		scopes := []IssuerScope{{
 			ID:              issuerDID,
 			AppKeyVersion:   1,
@@ -172,29 +172,27 @@ func TestAccessEvidencePackageFullVerifyAndSingleFieldTampers(t *testing.T) {
 		return signed, rec
 	}
 
-	sdU, credU := issueCred("urn:grad:credential:U-v1", didIA, didU, "A", "USER", &privU.PublicKey, privIA)
-	sdB1, credB1 := issueCred("urn:grad:credential:B1-v1", didIB, didB1, "B", "AGENT", &privB1.PublicKey, privIB)
-	sdC, credC := issueCred("urn:grad:credential:C-v1", didIC, didC, "C", "SERVICE", &privC.PublicKey, privIC)
+	sdU, credU := issueCred("urn:grad:credential:U-01", didIA, didU, "A", "USER", &privU.PublicKey, privIA)
+	sdB1, credB1 := issueCred("urn:grad:credential:B1-01", didIB, didB1, "B", "AGENT", &privB1.PublicKey, privIB)
+	sdC, credC := issueCred("urn:grad:credential:C-01", didIC, didC, "C", "SERVICE", &privC.PublicKey, privIC)
 
 	spec := TaskSpec{
-		SupplierID:  "urn:grad:supplier:C",
-		ProductID:   "urn:grad:product:P1",
-		MaxQuantity: 1,
-		Currency:    "CNY",
-		Resources:   []string{ResourceOrders, ResourceQuotes},
-		Actions:     []string{ActionOrderCreate, ActionQuoteRead},
-		Description: "P1 x 1",
+		Constraints: testDocumentConstraints(),
+		Resources:   []string{testArchiveResource, testDocumentResource},
+		Actions:     []string{testArchiveAction, testReadAction},
+		Description: "archive one document",
 	}
 	specDigest, err := spec.Digest()
 	require.NoError(t, err)
 
 	g0Claims := GrantClaims{
-		ID:                  g0ID,
-		SchemaVersion:       SchemaVersion,
+		ID: g0ID,
+
 		DeploymentID:        depID,
 		RootID:              g0ID,
 		TaskID:              taskID,
-		AuthorizationMode:   ModeResourcePreauthorized,
+		TaskSpecDigest:      specDigest,
+		AuthorizationMode:   ModeResourcePreauth,
 		PrincipalDomain:     "A",
 		ResourceID:          resID,
 		Issuer:              didC,
@@ -203,12 +201,10 @@ func TestAccessEvidencePackageFullVerifyAndSingleFieldTampers(t *testing.T) {
 		GranteeKeyVersion:   1,
 		IssuerCredentialID:  credC.ID,
 		GranteeCredentialID: credU.ID,
-		Resources:           []string{ResourceOrders, ResourceQuotes},
-		Actions:             []string{ActionOrderCreate, ActionQuoteRead},
-		Suppliers:           []string{"urn:grad:supplier:C"},
-		Aud:                 "https://c.local",
-		Currency:            "CNY",
-		MaxAmountMinor:      100000,
+		Resources:           []string{testArchiveResource, testDocumentResource},
+		Actions:             []string{testArchiveAction, testReadAction},
+		Audiences:           []string{"https://c.local"},
+		Constraints:         rowLimit("100000"),
 		NBF:                 nbf + 5,
 		EXP:                 exp - 5,
 		RemainingDepth:      2,
@@ -217,14 +213,15 @@ func TestAccessEvidencePackageFullVerifyAndSingleFieldTampers(t *testing.T) {
 	require.NoError(t, err)
 
 	g1Claims := GrantClaims{
-		ID:                  g1ID,
-		SchemaVersion:       SchemaVersion,
+		ID: g1ID,
+
 		DeploymentID:        depID,
 		ParentID:            &g0ID,
 		ParentDigest:        &g0Digest,
 		RootID:              g0ID,
 		TaskID:              taskID,
-		AuthorizationMode:   ModeResourcePreauthorized,
+		TaskSpecDigest:      specDigest,
+		AuthorizationMode:   ModeResourcePreauth,
 		PrincipalDomain:     "A",
 		ResourceID:          resID,
 		Issuer:              didU,
@@ -233,12 +230,10 @@ func TestAccessEvidencePackageFullVerifyAndSingleFieldTampers(t *testing.T) {
 		GranteeKeyVersion:   1,
 		IssuerCredentialID:  credU.ID,
 		GranteeCredentialID: credB1.ID,
-		Resources:           []string{ResourceOrders, ResourceQuotes},
-		Actions:             []string{ActionOrderCreate, ActionQuoteRead},
-		Suppliers:           []string{"urn:grad:supplier:C"},
-		Aud:                 "https://c.local",
-		Currency:            "CNY",
-		MaxAmountMinor:      90000,
+		Resources:           []string{testArchiveResource, testDocumentResource},
+		Actions:             []string{testArchiveAction, testReadAction},
+		Audiences:           []string{"https://c.local"},
+		Constraints:         rowLimit("90000"),
 		NBF:                 nbf + 10,
 		EXP:                 exp - 10,
 		RemainingDepth:      1,
@@ -247,10 +242,12 @@ func TestAccessEvidencePackageFullVerifyAndSingleFieldTampers(t *testing.T) {
 	require.NoError(t, err)
 
 	snap := &SnapshotView{
-		Height:       42,
-		Now:          now,
-		ClockError:   registry.ClockError,
-		DeploymentID: depID,
+		ResourceOwner: didC,
+		AuthModeRules: testModeRules(),
+		Height:        42,
+		Now:           now,
+		ClockError:    registry.ClockError,
+		DeploymentID:  depID,
 		Root: registry.RootRecord{
 			DID:            didT,
 			DocumentDigest: digT,
@@ -262,7 +259,7 @@ func TestAccessEvidencePackageFullVerifyAndSingleFieldTampers(t *testing.T) {
 		Certifications: map[string]registry.Certification{certA.ID: certA, certB.ID: certB, certC.ID: certC},
 		Identities: map[string]registry.Identity{
 			didIA: {Bound: registry.Bound{DeploymentID: depID}, ID: didIA, Domain: "A", DocumentDigest: digIA, KeyID: didIA + "#key-1", KeyVersion: 1, PublicKey: pubIA, Version: registry.Version{Status: registry.Active, Revision: 1}},
-			didU:  {Bound: registry.Bound{DeploymentID: depID}, ID: didU, Domain: "A", DocumentDigest: digU, KeyID: didU + "#key-1", KeyVersion: 1, PublicKey: pubU, Version: registry.Version{Status: registry.Active, Revision: 1}},
+			didU:  {Bound: registry.Bound{DeploymentID: depID}, ID: didU, Domain: "A", Kind: registry.EntityUser, DocumentDigest: digU, KeyID: didU + "#key-1", KeyVersion: 1, PublicKey: pubU, Version: registry.Version{Status: registry.Active, Revision: 1}},
 			didIB: {Bound: registry.Bound{DeploymentID: depID}, ID: didIB, Domain: "B", DocumentDigest: digIB, KeyID: didIB + "#key-1", KeyVersion: 1, PublicKey: pubIB, Version: registry.Version{Status: registry.Active, Revision: 1}},
 			didB1: {Bound: registry.Bound{DeploymentID: depID}, ID: didB1, Domain: "B", DocumentDigest: digB1, KeyID: didB1 + "#key-1", KeyVersion: 1, PublicKey: pubB1, Version: registry.Version{Status: registry.Active, Revision: 1}},
 			didIC: {Bound: registry.Bound{DeploymentID: depID}, ID: didIC, Domain: "C", DocumentDigest: digIC, KeyID: didIC + "#key-1", KeyVersion: 1, PublicKey: pubIC, Version: registry.Version{Status: registry.Active, Revision: 1}},
@@ -281,7 +278,7 @@ func TestAccessEvidencePackageFullVerifyAndSingleFieldTampers(t *testing.T) {
 				CreatorCredential: credU.ID,
 				CreatorKeyVersion: 1,
 				Domain:            "A",
-				Mode:              ModeResourcePreauthorized,
+				Mode:              ModeResourcePreauth,
 				Resource:          resID,
 				Digest:            specDigest,
 				Interval:          registry.Interval{NBF: nbf, EXP: exp},
@@ -290,12 +287,12 @@ func TestAccessEvidencePackageFullVerifyAndSingleFieldTampers(t *testing.T) {
 		},
 		Grants: map[string]registry.Grant{
 			g0ID: {
-				Bound:             registry.Bound{DeploymentID: depID},
-				ID:                g0ID,
-				Schema:            SchemaVersion,
+				Bound: registry.Bound{DeploymentID: depID},
+				ID:    g0ID,
+
 				Root:              g0ID,
 				Task:              taskID,
-				Mode:              ModeResourcePreauthorized,
+				Mode:              ModeResourcePreauth,
 				Domain:            "A",
 				Resource:          resID,
 				Issuer:            didC,
@@ -310,14 +307,14 @@ func TestAccessEvidencePackageFullVerifyAndSingleFieldTampers(t *testing.T) {
 				Version:           registry.Version{Status: registry.Active, Revision: 1},
 			},
 			g1ID: {
-				Bound:             registry.Bound{DeploymentID: depID},
-				ID:                g1ID,
-				Schema:            SchemaVersion,
+				Bound: registry.Bound{DeploymentID: depID},
+				ID:    g1ID,
+
 				Parent:            g0ID,
 				ParentDigest:      g0Digest,
 				Root:              g0ID,
 				Task:              taskID,
-				Mode:              ModeResourcePreauthorized,
+				Mode:              ModeResourcePreauth,
 				Domain:            "A",
 				Resource:          resID,
 				Issuer:            didU,
@@ -343,25 +340,18 @@ func TestAccessEvidencePackageFullVerifyAndSingleFieldTampers(t *testing.T) {
 		IssuedAt:    now.Add(-5 * time.Second).Unix(),
 		ExpiresAt:   now.Add(60 * time.Second).Unix(),
 	}
-	quoteID := "urn:grad:quote:Q800"
 	basePkg := AccessEvidencePackage{
 		Request: AccessRequest{
-			SchemaVersion:     SchemaVersion,
 			DeploymentID:      depID,
 			Actor:             didB1,
 			PrincipalDomain:   "A",
-			AuthorizationMode: ModeResourcePreauthorized,
+			AuthorizationMode: ModeResourcePreauth,
 			TaskID:            taskID,
 			Audience:          "https://c.local",
-			Resource:          ResourceOrders,
-			Action:            ActionOrderCreate,
-			SupplierID:        "urn:grad:supplier:C",
-			QuoteID:           &quoteID,
-			ProductID:         "urn:grad:product:P1",
-			Quantity:          1,
-			Currency:          "CNY",
-			AmountMinor:       80000,
-			IdempotencyKey:    "order-001",
+			Resource:          testArchiveResource,
+			Action:            testArchiveAction,
+			Payload:           testDocumentPayload("80000"),
+			IdempotencyKey:    "archive-001",
 		},
 		TaskSpec: spec,
 		AncestorCredentials: []AncestorCredential{
@@ -391,6 +381,22 @@ func TestAccessEvidencePackageFullVerifyAndSingleFieldTampers(t *testing.T) {
 	assert.Len(t, res.Grants, 2)
 	assert.Len(t, res.TrustPathCerts, 3)
 
+	t.Run("S07", func(t *testing.T) {
+		_, err := VerifyAccessEvidencePackage(ctx, &basePkg, snap, dids, challenge)
+		require.NoError(t, err)
+		// Keep the credential and bound claims identical. Only replace the
+		// holder signature with a signature made by an unrelated fixture key.
+		unrelated, _ := mustGenKeyPair(t)
+		parsed, err := ParseCompactJWS(kbJWT, TypeKBJWT)
+		require.NoError(t, err)
+		proof, err := SignCompactJWS(unrelated, TypeKBJWT, didB1+"#key-1", parsed.PayloadBytes)
+		require.NoError(t, err)
+		wrongHolder := basePkg
+		wrongHolder.LeafPresentation = sdB1.PresentationPrefix + proof
+		_, err = VerifyAccessEvidencePackage(ctx, &wrongHolder, snap, dids, challenge)
+		require.True(t, registry.HasCode(err, ErrCodeSignatureInvalid), "expected rejection of the holder signature, got %v", err)
+	})
+
 	// Round-trip through strict JSON parsing.
 	rawPkgBytes, err := MarshalJCS(&basePkg)
 	require.NoError(t, err)
@@ -406,16 +412,13 @@ func TestAccessEvidencePackageFullVerifyAndSingleFieldTampers(t *testing.T) {
 		p.TrustPaths = append([]TrustPathEntry(nil), basePkg.TrustPaths...)
 		p.TaskSpec.Resources = append([]string(nil), basePkg.TaskSpec.Resources...)
 		p.TaskSpec.Actions = append([]string(nil), basePkg.TaskSpec.Actions...)
-		if basePkg.Request.QuoteID != nil {
-			q := *basePkg.Request.QuoteID
-			p.Request.QuoteID = &q
-		}
+
 		return p
 	}
 
 	// 1. Tamper request.
 	tamperReq := clonePkg()
-	tamperReq.Request.AmountMinor = 80001
+	tamperReq.Request.Payload = testDocumentPayload("80001")
 	_, err = VerifyAccessEvidencePackage(ctx, &tamperReq, snap, dids, challenge)
 	assert.Error(t, err)
 
@@ -479,12 +482,12 @@ func toggleLastB64Char(s string) string {
 	return "A"
 }
 
-func TestTwoHopEvidenceVerificationRPAndBM(t *testing.T) {
+func TestTwoHopEvidenceVerificationByMode(t *testing.T) {
 	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Second)
 	nbf, exp := now.Add(-10*time.Minute).Unix(), now.Add(time.Hour).Unix()
 	depID := strings.Repeat("cc", 32)
-	resID := ResourceOrders
+	resID := testArchiveResource
 
 	privT, pubT := mustGenKeyPair(t)
 	privIA, pubIA := mustGenKeyPair(t)
@@ -500,7 +503,7 @@ func TestTwoHopEvidenceVerificationRPAndBM(t *testing.T) {
 	didT := "did:web:t.local"
 	didIA, didU, didPA, didA1 := "did:web:a.local:issuer", "did:web:a.local:u", "did:web:a.local:pa", "did:web:a.local:a1"
 	didIB, didB1, didUinB := "did:web:b.local:issuer", "did:web:b.local:b1", "did:web:b.local:u-in-b"
-	didIC, didC := "did:web:c.local:issuer", "did:web:c.local:supplier"
+	didIC, didC := "did:web:c.local:issuer", "did:web:c.local:records"
 
 	docs := map[string][]byte{}
 	makeDoc := func(did string, pub *ecdsa.PublicKey) string {
@@ -535,14 +538,14 @@ func TestTwoHopEvidenceVerificationRPAndBM(t *testing.T) {
 		require.NoError(t, err)
 		dom := registry.Domain{Bound: registry.Bound{DeploymentID: depID}, ID: domID, DID: domDID, Issuers: []string{issDID}, Certification: id, Version: registry.Version{Status: registry.Active, Revision: 2}}
 		if domID == "A" {
-			dom.PurchasingAuthority = didPA
+			dom.Authorities = map[string]string{"records": didPA}
 		}
 		cert := registry.Certification{Bound: registry.Bound{DeploymentID: depID}, ID: id, Domain: domID, RootKeyVersion: 1, Digest: dig, Scopes: scopes, Interval: registry.Interval{NBF: nbf, EXP: exp}, Version: registry.Version{Status: registry.Active, Revision: 1}}
 		return jws, dom, cert
 	}
-	certAJWS, domA, certA := issueCert("urn:grad:cert:A-v1", "A", "did:web:a.local", didIA)
-	certBJWS, domB, certB := issueCert("urn:grad:cert:B-v1", "B", "did:web:b.local", didIB)
-	certCJWS, domC, certC := issueCert("urn:grad:cert:C-v1", "C", "did:web:c.local", didIC)
+	certAJWS, domA, certA := issueCert("urn:grad:cert:A-01", "A", "did:web:a.local", didIA)
+	certBJWS, domB, certB := issueCert("urn:grad:cert:B-01", "B", "did:web:b.local", didIB)
+	certCJWS, domC, certC := issueCert("urn:grad:cert:C-01", "C", "did:web:c.local", didIC)
 
 	issueCred := func(id, issDID, subDID, domID, role string, subPub *ecdsa.PublicKey, issPriv *ecdsa.PrivateKey) (*SignedSDJWTCredential, registry.Credential) {
 		jwk, err := JWKFromPublicKey(subPub)
@@ -562,17 +565,17 @@ func TestTwoHopEvidenceVerificationRPAndBM(t *testing.T) {
 			Interval: registry.Interval{NBF: nbf, EXP: exp}, Version: registry.Version{Status: registry.Active, Revision: 1},
 		}
 	}
-	sdPA, credPA := issueCred("urn:grad:credential:PA-v1", didIA, didPA, "A", "procurement-authority", &privPA.PublicKey, privIA)
-	sdU, credU := issueCred("urn:grad:credential:U-v1", didIA, didU, "A", "USER", &privU.PublicKey, privIA)
-	sdA1, credA1 := issueCred("urn:grad:credential:A1-v1", didIA, didA1, "A", "AGENT", &privA1.PublicKey, privIA)
-	sdB1, credB1 := issueCred("urn:grad:credential:B1-v1", didIB, didB1, "B", "AGENT", &privB1.PublicKey, privIB)
-	_, credUinB := issueCred("urn:grad:credential:UinB-v1", didIB, didUinB, "B", "USER", &privUinB.PublicKey, privIB)
-	sdC, credC := issueCred("urn:grad:credential:C-v1", didIC, didC, "C", "supplier-service", &privC.PublicKey, privIC)
+	sdPA, credPA := issueCred("urn:grad:credential:PA-01", didIA, didPA, "A", "records-authority", &privPA.PublicKey, privIA)
+	sdU, credU := issueCred("urn:grad:credential:U-01", didIA, didU, "A", "USER", &privU.PublicKey, privIA)
+	sdA1, credA1 := issueCred("urn:grad:credential:A1-01", didIA, didA1, "A", "AGENT", &privA1.PublicKey, privIA)
+	sdB1, credB1 := issueCred("urn:grad:credential:B1-01", didIB, didB1, "B", "AGENT", &privB1.PublicKey, privIB)
+	_, credUinB := issueCred("urn:grad:credential:UinB-01", didIB, didUinB, "B", "USER", &privUinB.PublicKey, privIB)
+	sdC, credC := issueCred("urn:grad:credential:C-01", didIC, didC, "C", "records-service", &privC.PublicKey, privIC)
 
 	spec := TaskSpec{
-		SupplierID: "urn:grad:supplier:C", ProductID: "urn:grad:product:P1", MaxQuantity: 1, Currency: "CNY",
-		Resources: []string{ResourceOrders, ResourceQuotes},
-		Actions:   []string{ActionOrderCreate, ActionQuoteRead}, Description: "Dual-root verification",
+		Constraints: testDocumentConstraints(),
+		Resources:   []string{testArchiveResource, testDocumentResource},
+		Actions:     []string{testArchiveAction, testReadAction}, Description: "Dual-root verification",
 	}
 	specDig, err := spec.Digest()
 	require.NoError(t, err)
@@ -583,53 +586,55 @@ func TestTwoHopEvidenceVerificationRPAndBM(t *testing.T) {
 			Domain: "A", Mode: mode, Resource: resID, Digest: specDig, Interval: registry.Interval{NBF: nbf, EXP: exp}, Version: registry.Version{Status: registry.Active, Revision: 1},
 		}
 		g0C := GrantClaims{
-			ID: g0ID, SchemaVersion: SchemaVersion, DeploymentID: depID, RootID: g0ID, TaskID: taskID, AuthorizationMode: mode,
+			ID: g0ID, DeploymentID: depID, RootID: g0ID, TaskID: taskID, TaskSpecDigest: specDig, AuthorizationMode: mode,
 			PrincipalDomain: "A", ResourceID: resID, Issuer: rootDID, Grantee: didU, IssuerKeyVersion: 1, GranteeKeyVersion: 1,
 			IssuerCredentialID: rootCredID, GranteeCredentialID: credU.ID, Resources: spec.Resources, Actions: spec.Actions,
-			Suppliers: []string{spec.SupplierID}, Aud: "https://c.local", Currency: "CNY", MaxAmountMinor: 500000, NBF: nbf, EXP: exp, RemainingDepth: 2,
+			Audiences: []string{"https://c.local"}, Constraints: rowLimit("500000"), NBF: nbf, EXP: exp, RemainingDepth: 2,
 		}
 		g0JWS, g0Dig, err := SignGrant(rootPriv, rootDID+"#key-1", &g0C)
 		require.NoError(t, err)
 		g1C := GrantClaims{
-			ID: g1ID, SchemaVersion: SchemaVersion, DeploymentID: depID, ParentID: &g0ID, ParentDigest: &g0Dig, RootID: g0ID,
-			TaskID: taskID, AuthorizationMode: mode, PrincipalDomain: "A", ResourceID: resID, Issuer: didU, Grantee: didA1,
+			ID: g1ID, DeploymentID: depID, ParentID: &g0ID, ParentDigest: &g0Dig, RootID: g0ID,
+			TaskID: taskID, TaskSpecDigest: specDig, AuthorizationMode: mode, PrincipalDomain: "A", ResourceID: resID, Issuer: didU, Grantee: didA1,
 			IssuerKeyVersion: 1, GranteeKeyVersion: 1, IssuerCredentialID: credU.ID, GranteeCredentialID: credA1.ID,
-			Resources: spec.Resources, Actions: spec.Actions, Suppliers: []string{spec.SupplierID}, Aud: "https://c.local",
-			Currency: "CNY", MaxAmountMinor: 500000, NBF: nbf, EXP: exp, RemainingDepth: 1,
+			Resources: spec.Resources, Actions: spec.Actions, Audiences: []string{"https://c.local"},
+			Constraints: rowLimit("500000"), NBF: nbf, EXP: exp, RemainingDepth: 1,
 		}
 		g1JWS, g1Dig, err := SignGrant(privU, didU+"#key-1", &g1C)
 		require.NoError(t, err)
 		g2C := GrantClaims{
-			ID: g2ID, SchemaVersion: SchemaVersion, DeploymentID: depID, ParentID: &g1ID, ParentDigest: &g1Dig, RootID: g0ID,
-			TaskID: taskID, AuthorizationMode: mode, PrincipalDomain: "A", ResourceID: resID, Issuer: didA1, Grantee: didB1,
+			ID: g2ID, DeploymentID: depID, ParentID: &g1ID, ParentDigest: &g1Dig, RootID: g0ID,
+			TaskID: taskID, TaskSpecDigest: specDig, AuthorizationMode: mode, PrincipalDomain: "A", ResourceID: resID, Issuer: didA1, Grantee: didB1,
 			IssuerKeyVersion: 1, GranteeKeyVersion: 1, IssuerCredentialID: credA1.ID, GranteeCredentialID: credB1.ID,
-			Resources: spec.Resources, Actions: spec.Actions, Suppliers: []string{spec.SupplierID}, Aud: "https://c.local",
-			Currency: "CNY", MaxAmountMinor: 100000, NBF: nbf, EXP: exp, RemainingDepth: 0,
+			Resources: spec.Resources, Actions: spec.Actions, Audiences: []string{"https://c.local"},
+			Constraints: rowLimit("100000"), NBF: nbf, EXP: exp, RemainingDepth: 0,
 		}
 		g2JWS, g2Dig, err := SignGrant(privA1, didA1+"#key-1", &g2C)
 		require.NoError(t, err)
 		grants := map[string]registry.Grant{
-			g0ID: {Bound: registry.Bound{DeploymentID: depID}, ID: g0ID, Schema: SchemaVersion, Root: g0ID, Task: taskID, Mode: mode, Domain: "A", Resource: resID, Issuer: rootDID, Grantee: didU, IssuerKeyVersion: 1, GranteeKeyVersion: 1, IssuerCredential: rootCredID, GranteeCredential: credU.ID, Depth: 2, Digest: g0Dig, Interval: registry.Interval{NBF: nbf, EXP: exp}, Version: registry.Version{Status: registry.Active, Revision: 1}},
-			g1ID: {Bound: registry.Bound{DeploymentID: depID}, ID: g1ID, Schema: SchemaVersion, Parent: g0ID, ParentDigest: g0Dig, Root: g0ID, Task: taskID, Mode: mode, Domain: "A", Resource: resID, Issuer: didU, Grantee: didA1, IssuerKeyVersion: 1, GranteeKeyVersion: 1, IssuerCredential: credU.ID, GranteeCredential: credA1.ID, Depth: 1, Digest: g1Dig, Interval: registry.Interval{NBF: nbf, EXP: exp}, Version: registry.Version{Status: registry.Active, Revision: 1}},
-			g2ID: {Bound: registry.Bound{DeploymentID: depID}, ID: g2ID, Schema: SchemaVersion, Parent: g1ID, ParentDigest: g1Dig, Root: g0ID, Task: taskID, Mode: mode, Domain: "A", Resource: resID, Issuer: didA1, Grantee: didB1, IssuerKeyVersion: 1, GranteeKeyVersion: 1, IssuerCredential: credA1.ID, GranteeCredential: credB1.ID, Depth: 0, Digest: g2Dig, Interval: registry.Interval{NBF: nbf, EXP: exp}, Version: registry.Version{Status: registry.Active, Revision: 1}},
+			g0ID: {Bound: registry.Bound{DeploymentID: depID}, ID: g0ID, Root: g0ID, Task: taskID, Mode: mode, Domain: "A", Resource: resID, Issuer: rootDID, Grantee: didU, IssuerKeyVersion: 1, GranteeKeyVersion: 1, IssuerCredential: rootCredID, GranteeCredential: credU.ID, Depth: 2, Digest: g0Dig, Interval: registry.Interval{NBF: nbf, EXP: exp}, Version: registry.Version{Status: registry.Active, Revision: 1}},
+			g1ID: {Bound: registry.Bound{DeploymentID: depID}, ID: g1ID, Parent: g0ID, ParentDigest: g0Dig, Root: g0ID, Task: taskID, Mode: mode, Domain: "A", Resource: resID, Issuer: didU, Grantee: didA1, IssuerKeyVersion: 1, GranteeKeyVersion: 1, IssuerCredential: credU.ID, GranteeCredential: credA1.ID, Depth: 1, Digest: g1Dig, Interval: registry.Interval{NBF: nbf, EXP: exp}, Version: registry.Version{Status: registry.Active, Revision: 1}},
+			g2ID: {Bound: registry.Bound{DeploymentID: depID}, ID: g2ID, Parent: g1ID, ParentDigest: g1Dig, Root: g0ID, Task: taskID, Mode: mode, Domain: "A", Resource: resID, Issuer: didA1, Grantee: didB1, IssuerKeyVersion: 1, GranteeKeyVersion: 1, IssuerCredential: credA1.ID, GranteeCredential: credB1.ID, Depth: 0, Digest: g2Dig, Interval: registry.Interval{NBF: nbf, EXP: exp}, Version: registry.Version{Status: registry.Active, Revision: 1}},
 		}
 		return tRec, grants, []string{g0JWS, g1JWS, g2JWS}
 	}
 
-	rpTaskID, rpG0, rpG1, rpG2 := strings.Repeat("11", 32), strings.Repeat("21", 32), strings.Repeat("22", 32), strings.Repeat("23", 32)
-	bmTaskID, bmG0, bmG1, bmG2 := strings.Repeat("31", 32), strings.Repeat("41", 32), strings.Repeat("42", 32), strings.Repeat("43", 32)
-	rpTask, rpGrants, rpJWS := makeChain(ModeResourcePreauthorized, rpTaskID, rpG0, rpG1, rpG2, didC, credC.ID, privC)
-	bmTask, bmGrants, bmJWS := makeChain(ModeBuyerMandate, bmTaskID, bmG0, bmG1, bmG2, didPA, credPA.ID, privPA)
+	preauthTaskID, preauthG0, preauthG1, preauthG2 := strings.Repeat("11", 32), strings.Repeat("21", 32), strings.Repeat("22", 32), strings.Repeat("23", 32)
+	authorityTaskID, authorityG0, authorityG1, authorityG2 := strings.Repeat("31", 32), strings.Repeat("41", 32), strings.Repeat("42", 32), strings.Repeat("43", 32)
+	preauthTask, preauthGrants, preauthJWS := makeChain(ModeResourcePreauth, preauthTaskID, preauthG0, preauthG1, preauthG2, didC, credC.ID, privC)
+	authorityTask, authorityGrants, authorityJWS := makeChain(ModeDomainAuthority, authorityTaskID, authorityG0, authorityG1, authorityG2, didPA, credPA.ID, privPA)
 
 	allGrants := map[string]registry.Grant{}
-	for k, v := range rpGrants {
+	for k, v := range preauthGrants {
 		allGrants[k] = v
 	}
-	for k, v := range bmGrants {
+	for k, v := range authorityGrants {
 		allGrants[k] = v
 	}
 	snap := &SnapshotView{
-		Height: 100, Now: now, ClockError: registry.ClockError, DeploymentID: depID,
+		ResourceOwner: didC,
+		AuthModeRules: testModeRules(),
+		Height:        100, Now: now, ClockError: registry.ClockError, DeploymentID: depID,
 		Root:           registry.RootRecord{DID: didT, DocumentDigest: digT, KeyID: didT + "#key-1", KeyVersion: 1, PublicKey: pubT},
 		Domains:        map[string]registry.Domain{"A": domA, "B": domB, "C": domC},
 		Certifications: map[string]registry.Certification{certA.ID: certA, certB.ID: certB, certC.ID: certC},
@@ -647,22 +652,20 @@ func TestTwoHopEvidenceVerificationRPAndBM(t *testing.T) {
 		Credentials: map[string]registry.Credential{
 			credPA.ID: credPA, credU.ID: credU, credA1.ID: credA1, credB1.ID: credB1, credUinB.ID: credUinB, credC.ID: credC,
 		},
-		Tasks:  map[string]registry.Task{rpTaskID: rpTask, bmTaskID: bmTask},
+		Tasks:  map[string]registry.Task{preauthTaskID: preauthTask, authorityTaskID: authorityTask},
 		Grants: allGrants,
 	}
 
 	nonce, err := GenerateNonce()
 	require.NoError(t, err)
 	chal := ChallengeContext{ChallengeID: "dual-root-ch-1", Nonce: nonce, Audience: "https://c.local", IssuedAt: now.Unix(), ExpiresAt: exp}
-	qID := "urn:grad:quote:Q800"
 
-	// 1. RP 2-hop C -> U -> A1 -> B1 succeeds.
-	rpPkg := AccessEvidencePackage{
+	// 1. Resource preauthorization through C -> U -> A1 -> B1 succeeds.
+	preauthPkg := AccessEvidencePackage{
 		Request: AccessRequest{
-			SchemaVersion: SchemaVersion, DeploymentID: depID, Actor: didB1, PrincipalDomain: "A",
-			AuthorizationMode: ModeResourcePreauthorized, TaskID: rpTaskID, Audience: "https://c.local",
-			Resource: resID, Action: ActionOrderCreate, SupplierID: spec.SupplierID, QuoteID: &qID,
-			ProductID: spec.ProductID, Quantity: 1, Currency: "CNY", AmountMinor: 80000, IdempotencyKey: "dual-root-rp-001",
+			DeploymentID: depID, Actor: didB1, PrincipalDomain: "A",
+			AuthorizationMode: ModeResourcePreauth, TaskID: preauthTaskID, Audience: "https://c.local",
+			Resource: resID, Action: testArchiveAction, Payload: testDocumentPayload("80000"), IdempotencyKey: "preauth-001",
 		},
 		TaskSpec: spec,
 		AncestorCredentials: []AncestorCredential{
@@ -670,27 +673,38 @@ func TestTwoHopEvidenceVerificationRPAndBM(t *testing.T) {
 			{CredentialID: credC.ID, Presentation: sdC.PresentationPrefix},
 			{CredentialID: credU.ID, Presentation: sdU.PresentationPrefix},
 		},
-		Grants: rpJWS,
+		Grants: preauthJWS,
 		TrustPaths: []TrustPathEntry{
 			{Issuer: didIA, DomainCertification: certAJWS},
 			{Issuer: didIB, DomainCertification: certBJWS},
 			{Issuer: didIC, DomainCertification: certCJWS},
 		},
 	}
-	_, _, err = AssembleAccessEvidencePackage(&rpPkg, sdB1.PresentationPrefix, didB1+"#key-1", privB1, chal, now.Unix(), false)
+	_, _, err = AssembleAccessEvidencePackage(&preauthPkg, sdB1.PresentationPrefix, didB1+"#key-1", privB1, chal, now.Unix(), false)
 	require.NoError(t, err)
-	rpRes, err := VerifyAccessEvidencePackage(ctx, &rpPkg, snap, dids, chal)
+	preauthRes, err := VerifyAccessEvidencePackage(ctx, &preauthPkg, snap, dids, chal)
 	require.NoError(t, err)
-	assert.Equal(t, int64(100000), rpRes.MinMaxAmountMinor)
-	assert.Equal(t, "supplier-service", rpRes.RootAuthorityRole)
+	assert.Equal(t, rowLimit("100000"), preauthRes.EffectiveConstraints)
+	assert.Equal(t, "records-service", preauthRes.RootAuthorityRole)
 
-	// 2. BM 2-hop PA -> U -> A1 -> B1 succeeds with deduplicated TrustPaths (didIA, didIB only).
-	bmPkg := AccessEvidencePackage{
+	noRule := *snap
+	noRule.AuthModeRules = nil
+	_, err = VerifyAccessEvidencePackage(ctx, &preauthPkg, &noRule, dids, chal)
+	assert.Equal(t, ErrCodeAuthorizationModeMismatch, registry.CodeOf(err))
+
+	differentDocument := preauthPkg
+	differentDocument.Request.Payload = []byte(`{"documentId":"minutes","maxRows":10}`)
+	_, _, err = AssembleAccessEvidencePackage(&differentDocument, sdB1.PresentationPrefix, didB1+"#key-1", privB1, chal, now.Unix(), false)
+	require.NoError(t, err)
+	_, err = VerifyAccessEvidencePackage(ctx, &differentDocument, snap, dids, chal)
+	assert.Equal(t, ErrCodeBindingMismatch, registry.CodeOf(err))
+
+	// 2. Domain authority through PA -> U -> A1 -> B1 succeeds with deduplicated TrustPaths (didIA, didIB only).
+	authorityPkg := AccessEvidencePackage{
 		Request: AccessRequest{
-			SchemaVersion: SchemaVersion, DeploymentID: depID, Actor: didB1, PrincipalDomain: "A",
-			AuthorizationMode: ModeBuyerMandate, TaskID: bmTaskID, Audience: "https://c.local",
-			Resource: resID, Action: ActionOrderCreate, SupplierID: spec.SupplierID, QuoteID: &qID,
-			ProductID: spec.ProductID, Quantity: 1, Currency: "CNY", AmountMinor: 80000, IdempotencyKey: "dual-root-bm-001",
+			DeploymentID: depID, Actor: didB1, PrincipalDomain: "A",
+			AuthorizationMode: ModeDomainAuthority, TaskID: authorityTaskID, Audience: "https://c.local",
+			Resource: resID, Action: testArchiveAction, Payload: testDocumentPayload("80000"), IdempotencyKey: "authority-001",
 		},
 		TaskSpec: spec,
 		AncestorCredentials: []AncestorCredential{
@@ -698,27 +712,26 @@ func TestTwoHopEvidenceVerificationRPAndBM(t *testing.T) {
 			{CredentialID: credPA.ID, Presentation: sdPA.PresentationPrefix},
 			{CredentialID: credU.ID, Presentation: sdU.PresentationPrefix},
 		},
-		Grants: bmJWS,
+		Grants: authorityJWS,
 		TrustPaths: []TrustPathEntry{
 			{Issuer: didIA, DomainCertification: certAJWS},
 			{Issuer: didIB, DomainCertification: certBJWS},
 		},
 	}
-	_, _, err = AssembleAccessEvidencePackage(&bmPkg, sdB1.PresentationPrefix, didB1+"#key-1", privB1, chal, now.Unix(), false)
+	_, _, err = AssembleAccessEvidencePackage(&authorityPkg, sdB1.PresentationPrefix, didB1+"#key-1", privB1, chal, now.Unix(), false)
 	require.NoError(t, err)
-	bmRes, err := VerifyAccessEvidencePackage(ctx, &bmPkg, snap, dids, chal)
+	authorityRes, err := VerifyAccessEvidencePackage(ctx, &authorityPkg, snap, dids, chal)
 	require.NoError(t, err)
-	assert.Equal(t, int64(100000), bmRes.MinMaxAmountMinor)
-	assert.Equal(t, "procurement-authority", bmRes.RootAuthorityRole)
+	assert.Equal(t, rowLimit("100000"), authorityRes.EffectiveConstraints)
+	assert.Equal(t, "records-authority", authorityRes.RootAuthorityRole)
 
-	// 3. Clearing Domain A PurchasingAuthority rejects BM with PURCHASING_AUTHORITY_INVALID (and single-layer message).
+	// 3. Clearing the scoped domain authority invalidates that root grant.
 	noPASnap := *snap
 	domANoPA := domA
-	domANoPA.PurchasingAuthority = ""
+	domANoPA.Authorities = nil
 	noPASnap.Domains = map[string]registry.Domain{"A": domANoPA, "B": domB, "C": domC}
-	_, err = VerifyAccessEvidencePackage(ctx, &bmPkg, &noPASnap, dids, chal)
-	assert.True(t, registry.HasCode(err, ErrCodePurchasingAuthorityInvalid) && registry.HasCode(err, ErrCodeRootAuthorityInvalid), "got %v", err)
-	assert.NotContains(t, err.Error(), ErrCodeRootAuthorityInvalid)
+	_, err = VerifyAccessEvidencePackage(ctx, &authorityPkg, &noPASnap, dids, chal)
+	assert.True(t, registry.HasCode(err, ErrCodeRootAuthorityInvalid), "got %v", err)
 
 	// 4. Suspended ancestor grant G1 rejects with ANCESTOR_INACTIVE (and single-layer message).
 	suspSnap := *snap
@@ -726,36 +739,36 @@ func TestTwoHopEvidenceVerificationRPAndBM(t *testing.T) {
 	for k, v := range allGrants {
 		suspGrants[k] = v
 	}
-	g1Susp := suspGrants[bmG1]
+	g1Susp := suspGrants[authorityG1]
 	g1Susp.Status = registry.Suspended
-	suspGrants[bmG1] = g1Susp
+	suspGrants[authorityG1] = g1Susp
 	suspSnap.Grants = suspGrants
-	_, err = VerifyAccessEvidencePackage(ctx, &bmPkg, &suspSnap, dids, chal)
+	_, err = VerifyAccessEvidencePackage(ctx, &authorityPkg, &suspSnap, dids, chal)
 	assert.True(t, registry.HasCode(err, ErrCodeAncestorInactive) && registry.HasCode(err, ErrCodeGrantChainInvalid), "got %v", err)
 	assert.NotContains(t, err.Error(), ErrCodeGrantChainInvalid)
 
-	// 5. order.create at 120000 (> G2 100000) defers amount check from VerifyAccessEvidencePackage to gateway executeInTx.
-	overPkg := bmPkg
-	overPkg.Request.AmountMinor = 120000
+	// 5. A payload requesting too many rows still has valid evidence. The gateway checks trusted action values.
+	overPkg := authorityPkg
+	overPkg.Request.Payload = testDocumentPayload("120000")
 	_, _, err = AssembleAccessEvidencePackage(&overPkg, sdB1.PresentationPrefix, didB1+"#key-1", privB1, chal, now.Unix(), false)
 	require.NoError(t, err)
 	_, err = VerifyAccessEvidencePackage(ctx, &overPkg, snap, dids, chal)
 	require.NoError(t, err)
 
-	// 6. SnapshotView.ResourceOwner mismatch rejects RP mode with ROOT_AUTHORITY_INVALID without hardcoding domain "C".
+	// 6. SnapshotView.ResourceOwner mismatch rejects resource preauthorization with ROOT_AUTHORITY_INVALID without hardcoding domain "C".
 	wrongOwnerSnap := *snap
-	wrongOwnerSnap.ResourceOwner = "did:web:other.local:supplier"
-	_, err = VerifyAccessEvidencePackage(ctx, &rpPkg, &wrongOwnerSnap, dids, chal)
+	wrongOwnerSnap.ResourceOwner = "did:web:other.local:records"
+	_, err = VerifyAccessEvidencePackage(ctx, &preauthPkg, &wrongOwnerSnap, dids, chal)
 	assert.True(t, registry.HasCode(err, ErrCodeRootAuthorityInvalid), "got %v", err)
 
-	// Matching ResourceOwner succeeds; non-"C" supplier domain "S" also passes without domain hardcoding.
+	// Matching ResourceOwner succeeds; non-"C" resource domain "S" also passes without domain hardcoding.
 	rightOwnerSnap := *snap
 	rightOwnerSnap.ResourceOwner = didC
-	_, err = VerifyAccessEvidencePackage(ctx, &rpPkg, &rightOwnerSnap, dids, chal)
+	_, err = VerifyAccessEvidencePackage(ctx, &preauthPkg, &rightOwnerSnap, dids, chal)
 	require.NoError(t, err)
 
 	certSJWS, domS, certS := issueCert("urn:cert:S", "S", "did:web:c.local", didIC)
-	sdCS, credCS := issueCred("urn:grad:credential:C-v1", didIC, didC, "S", "supplier-service", &privC.PublicKey, privIC)
+	sdCS, credCS := issueCred("urn:grad:credential:C-01", didIC, didC, "S", "records-service", &privC.PublicKey, privIC)
 	sSnap := *snap
 	sSnap.Domains = map[string]registry.Domain{"A": domA, "B": domB, "S": domS}
 	sSnap.Certifications = map[string]registry.Certification{certA.ID: certA, certB.ID: certB, certS.ID: certS}
@@ -769,7 +782,7 @@ func TestTwoHopEvidenceVerificationRPAndBM(t *testing.T) {
 	sSnap.Credentials = map[string]registry.Credential{
 		credU.ID: credU, credPA.ID: credPA, credA1.ID: credA1, credB1.ID: credB1, credCS.ID: credCS,
 	}
-	sPkg := rpPkg
+	sPkg := preauthPkg
 	sPkg.AncestorCredentials = []AncestorCredential{
 		{CredentialID: credA1.ID, Presentation: sdA1.PresentationPrefix},
 		{CredentialID: credCS.ID, Presentation: sdCS.PresentationPrefix},
@@ -784,4 +797,97 @@ func TestTwoHopEvidenceVerificationRPAndBM(t *testing.T) {
 	require.NoError(t, err)
 	_, err = VerifyAccessEvidencePackage(ctx, &sPkg, &sSnap, dids, chal)
 	require.NoError(t, err)
+
+	// 7. Task mode vs root grant mode mismatch returns AUTHORIZATION_MODE_MISMATCH (not ROOT_AUTHORITY_INVALID).
+	mismatchSnap := *snap
+	mismatchTasks := map[string]registry.Task{}
+	for k, v := range snap.Tasks {
+		mismatchTasks[k] = v
+	}
+	wrongModeTask := preauthTask
+	wrongModeTask.Mode = ModeDomainAuthority
+	mismatchTasks[preauthTaskID] = wrongModeTask
+	mismatchSnap.Tasks = mismatchTasks
+	_, err = VerifyAccessEvidencePackage(ctx, &preauthPkg, &mismatchSnap, dids, chal)
+	assert.Equal(t, ErrCodeAuthorizationModeMismatch, registry.CodeOf(err), "got %v", err)
+
+	// 8. A third registered custom mode (SELF_DELEGATION: task creator directly delegates to domain agent) passes end-to-end.
+	const modeSelfDelegation = "SELF_DELEGATION"
+	selfTaskID := strings.Repeat("51", 32)
+	selfG0ID, selfG1ID := strings.Repeat("61", 32), strings.Repeat("62", 32)
+	selfTask := registry.Task{
+		Bound: registry.Bound{DeploymentID: depID}, ID: selfTaskID, Creator: didU, CreatorCredential: credU.ID, CreatorKeyVersion: 1,
+		Domain: "A", Mode: modeSelfDelegation, Resource: resID, Digest: specDig,
+		Interval: registry.Interval{NBF: nbf, EXP: exp}, Version: registry.Version{Status: registry.Active, Revision: 1},
+	}
+	selfG0C := GrantClaims{
+		ID: selfG0ID, DeploymentID: depID, RootID: selfG0ID, TaskID: selfTaskID, TaskSpecDigest: specDig, AuthorizationMode: modeSelfDelegation,
+		PrincipalDomain: "A", ResourceID: resID, Issuer: didU, Grantee: didA1, IssuerKeyVersion: 1, GranteeKeyVersion: 1,
+		IssuerCredentialID: credU.ID, GranteeCredentialID: credA1.ID, Resources: spec.Resources, Actions: spec.Actions,
+		Audiences: []string{"https://c.local"}, Constraints: rowLimit("200000"), NBF: nbf, EXP: exp, RemainingDepth: 1,
+	}
+	selfG0JWS, selfG0Dig, err := SignGrant(privU, didU+"#key-1", &selfG0C)
+	require.NoError(t, err)
+	selfG1C := GrantClaims{
+		ID: selfG1ID, DeploymentID: depID, ParentID: &selfG0ID, ParentDigest: &selfG0Dig, RootID: selfG0ID,
+		TaskID: selfTaskID, TaskSpecDigest: specDig, AuthorizationMode: modeSelfDelegation, PrincipalDomain: "A", ResourceID: resID,
+		Issuer: didA1, Grantee: didB1, IssuerKeyVersion: 1, GranteeKeyVersion: 1,
+		IssuerCredentialID: credA1.ID, GranteeCredentialID: credB1.ID, Resources: spec.Resources, Actions: spec.Actions,
+		Audiences: []string{"https://c.local"}, Constraints: rowLimit("100000"), NBF: nbf, EXP: exp, RemainingDepth: 0,
+	}
+	selfG1JWS, selfG1Dig, err := SignGrant(privA1, didA1+"#key-1", &selfG1C)
+	require.NoError(t, err)
+	selfSnap := *snap
+	selfRules := map[string]registry.AuthModeRule{}
+	for k, v := range snap.AuthModeRules {
+		selfRules[k] = v
+	}
+	selfRules[modeSelfDelegation] = registry.AuthModeRule{
+		ModeID: modeSelfDelegation, IssuerRule: registry.IssuerTaskCreator, AllowedIssuerKinds: []string{registry.EntityUser}, RequireSameDomain: true,
+	}
+	selfSnap.AuthModeRules = selfRules
+	selfTasks := map[string]registry.Task{}
+	for k, v := range snap.Tasks {
+		selfTasks[k] = v
+	}
+	selfTasks[selfTaskID] = selfTask
+	selfSnap.Tasks = selfTasks
+	selfGrants := map[string]registry.Grant{}
+	for k, v := range allGrants {
+		selfGrants[k] = v
+	}
+	selfGrants[selfG0ID] = registry.Grant{
+		Bound: registry.Bound{DeploymentID: depID}, ID: selfG0ID, Root: selfG0ID, Task: selfTaskID, Mode: modeSelfDelegation,
+		Domain: "A", Resource: resID, Issuer: didU, Grantee: didA1, IssuerKeyVersion: 1, GranteeKeyVersion: 1,
+		IssuerCredential: credU.ID, GranteeCredential: credA1.ID, Depth: 1, Digest: selfG0Dig,
+		Interval: registry.Interval{NBF: nbf, EXP: exp}, Version: registry.Version{Status: registry.Active, Revision: 1},
+	}
+	selfGrants[selfG1ID] = registry.Grant{
+		Bound: registry.Bound{DeploymentID: depID}, ID: selfG1ID, Parent: selfG0ID, ParentDigest: selfG0Dig, Root: selfG0ID,
+		Task: selfTaskID, Mode: modeSelfDelegation, Domain: "A", Resource: resID, Issuer: didA1, Grantee: didB1,
+		IssuerKeyVersion: 1, GranteeKeyVersion: 1, IssuerCredential: credA1.ID, GranteeCredential: credB1.ID, Depth: 0, Digest: selfG1Dig,
+		Interval: registry.Interval{NBF: nbf, EXP: exp}, Version: registry.Version{Status: registry.Active, Revision: 1},
+	}
+	selfSnap.Grants = selfGrants
+	selfReq := preauthPkg.Request
+	selfReq.TaskID = selfTaskID
+	selfReq.AuthorizationMode = modeSelfDelegation
+	selfPkg := AccessEvidencePackage{
+		Request: selfReq, TaskSpec: spec,
+		AncestorCredentials: []AncestorCredential{
+			{CredentialID: credA1.ID, Presentation: sdA1.PresentationPrefix},
+			{CredentialID: credU.ID, Presentation: sdU.PresentationPrefix},
+		},
+		Grants: []string{selfG0JWS, selfG1JWS},
+		TrustPaths: []TrustPathEntry{
+			{Issuer: didIA, DomainCertification: certAJWS},
+			{Issuer: didIB, DomainCertification: certBJWS},
+		},
+	}
+	_, _, err = AssembleAccessEvidencePackage(&selfPkg, sdB1.PresentationPrefix, didB1+"#key-1", privB1, chal, now.Unix(), false)
+	require.NoError(t, err)
+	selfRes, err := VerifyAccessEvidencePackage(ctx, &selfPkg, &selfSnap, dids, chal)
+	require.NoError(t, err)
+	assert.Equal(t, "USER", selfRes.RootAuthorityRole)
+	assert.Equal(t, rowLimit("100000"), selfRes.EffectiveConstraints)
 }

@@ -48,7 +48,7 @@ describe("Pattern state matrix rendering", () => {
         rows={[]}
         rowKey={(r) => r.id}
         loading
-        emptyState={<EmptyState icon={<span>i</span>} title="无记录" description="请先创建一条记录。" />}
+        emptyState={<EmptyState icon={<span>i</span>} title="无记录" description="请先创建一条记录." />}
       />,
     );
     expect(loadingHtml).toContain("animate-pulse");
@@ -61,12 +61,12 @@ describe("Pattern state matrix rendering", () => {
         rows={[]}
         rowKey={(r) => r.id}
         loading={false}
-        emptyState={<EmptyState icon={<span>i</span>} title="还没有记录" description="点击新建开始操作。" />}
+        emptyState={<EmptyState icon={<span>i</span>} title="还没有记录" description="点击新建开始操作." />}
       />,
     );
     expect(emptyHtml).toContain("<thead");
     expect(emptyHtml).toContain("还没有记录");
-    expect(emptyHtml).toContain("点击新建开始操作。");
+    expect(emptyHtml).toContain("点击新建开始操作.");
 
     const errorHtml = renderToStaticMarkup(
       <DataTable
@@ -74,7 +74,7 @@ describe("Pattern state matrix rendering", () => {
         columns={sampleColumns}
         rows={[]}
         rowKey={(r) => r.id}
-        error={{ message: "后端连接中断。", code: "STATE_UNAVAILABLE", requestId: "req-42" }}
+        error={{ message: "后端连接中断.", code: "STATE_UNAVAILABLE", requestId: "req-42" }}
         onRetry={() => undefined}
         emptyState={<div />}
       />,
@@ -135,7 +135,7 @@ describe("Pattern state matrix rendering", () => {
 
   it("renders EmptyState with configurable heading level (h2 default, h1 for full-page states)", () => {
     const defaultHtml = renderToStaticMarkup(
-      <EmptyState icon={<span>i</span>} title="默认标题" description="说明文案。" />,
+      <EmptyState icon={<span>i</span>} title="默认标题" description="说明文案." />,
     );
     expect(defaultHtml).toContain("<h2");
     expect(defaultHtml).not.toContain("<h1");
@@ -145,7 +145,7 @@ describe("Pattern state matrix rendering", () => {
         icon={<span>i</span>}
         headingAs="h1"
         title="无权访问"
-        description="说明文案。"
+        description="说明文案."
       />,
     );
     expect(h1Html).toContain("<h1");

@@ -11,6 +11,7 @@
 - **WHEN** 维护者在根目录运行 `mise tasks` 并对照各模块公开入口
 - **THEN** `fwctl` 五个运维子命令 (`deploy`, `check`, `inspect`, `invoke`, `operation`) 均有对应任务且不再包含 `ledger:mcp`, Fabric 动作全部有 `fabric:*` 入口
 - **AND** 提供 `procurement:*`, `agent:*`, 零 LLM 可启的 `demo:*` 及 `spec` 规范维护入口
+- **AND** `procurement:issue-actor-token` 接收本域配置, 主体及私有输出文件路径, `web:api:generate` 从采购 OpenAPI 生成前端契约
 
 #### Scenario: 调用方得到底层命令的真实结果
 
@@ -26,6 +27,12 @@
 - **WHEN** 开发者在无 Docker 与无模型凭据的根目录运行 `mise run build` 和 `mise run test`
 - **THEN** 生成 `build/authregistry`, `build/fwctl`, `build/procurement-node`, `build/grad-agent`, `build/exp` 和 `web/dist/`, 六模块离线单测, `test:arch`, 前端单测及演示编排离线测试全部通过
 - **AND** 数据库集成, Fabric 实机验收与浏览器回归各有显式独立入口
+
+#### Scenario: 数据库与 Fabric 验收准确反映实际执行范围
+
+- **WHEN** 开发者运行 `test:db` 或 `fabric:verify`
+- **THEN** `test:db` SHALL 覆盖框架, 采购和实验基线的 PostgreSQL 测试, 并为测试使用独立数据库
+- **AND** `fabric:verify` SHALL 要求两个实机验收实例路径均已设置, 缺少任一路径时以非零状态退出
 
 ### Requirement: 实验参数和证据位置以仓库根为准
 

@@ -73,7 +73,7 @@ export function RunEvidencePanel({
           <EmptyState
             icon={<Scale className="size-5" strokeWidth={2} />}
             title="等待业务证据投影"
-            description="任务完成链上登记并进入跨域执行阶段后，将自动汇聚五类业务证据。"
+            description="任务完成链上登记并进入跨域执行阶段后, 将自动汇聚五类业务证据."
           />
         </CardContent>
       </Card>
@@ -93,7 +93,7 @@ export function RunEvidencePanel({
           五类角色可见业务证据
         </CardTitle>
         <CardDescription className="text-sm text-muted-foreground">
-          依据链上真实登记、委托交付与 C 网关结果实时投影，与服务端权限边界严格一致。
+          依据链上真实登记, 委托交付与 C 网关结果实时投影, 与服务端权限边界严格一致.
         </CardDescription>
       </CardHeader>
 
@@ -102,20 +102,20 @@ export function RunEvidencePanel({
         <Tabs defaultValue="purchase" className="space-y-4">
           <TabsList className="flex h-auto w-full flex-wrap justify-start gap-1">
             <TabsTrigger value="purchase">
-              报价与订单（{evidence.purchase.quotes.length}/
-              {evidence.purchase.orders.length}）
+              报价与订单 ({evidence.purchase.quotes.length}/
+              {evidence.purchase.orders.length})
             </TabsTrigger>
             <TabsTrigger value="delegations">
-              委托树（{evidence.delegations.length}）
+              委托树 ({evidence.delegations.length})
             </TabsTrigger>
             <TabsTrigger value="decisions">
-              决策时间线（{evidence.decisions.length}）
+              决策时间线 ({evidence.decisions.length})
             </TabsTrigger>
             <TabsTrigger value="identity">
-              身份与信任（{evidence.identity.length}）
+              身份与信任 ({evidence.identity.length})
             </TabsTrigger>
             <TabsTrigger value="disclosures">
-              凭证披露（{evidence.disclosures.length}）
+              凭证披露 ({evidence.disclosures.length})
             </TabsTrigger>
           </TabsList>
 

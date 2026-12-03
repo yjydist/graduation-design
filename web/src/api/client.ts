@@ -30,6 +30,7 @@ export class ApiError extends Error {
 
 interface RequestOptions {
   path?: Record<string, string>;
+  query?: Record<string, string | undefined>;
   body?: unknown;
   idempotencyKey?: string;
   signal?: AbortSignal;
@@ -52,7 +53,7 @@ export class ApiClient {
 
   async request<K extends keyof WorkbenchOperations>(
     operationId: K,
-    { path, body, idempotencyKey, signal }: RequestOptions & WorkbenchOperations[K]["input"],
+    { path, query, body, idempotencyKey, signal }: RequestOptions & WorkbenchOperations[K]["input"],
   ): Promise<WorkbenchOperations[K]["output"]> {
     const operation = WORKBENCH_OPERATIONS[operationId];
     const url = API_BASE + operation.path.replace(/\{(\w+)\}/g, (_, name: string) => {
@@ -60,6 +61,10 @@ export class ApiClient {
       if (value === undefined) throw new Error(`Missing path parameter: ${name}`);
       return encodeURIComponent(value);
     });
+    const search = new URLSearchParams();
+    for (const [key, value] of Object.entries(query ?? {})) {
+      if (value !== undefined && value !== "") search.set(key, value);
+    }
     const headers: Record<string, string> = { Accept: "application/json" };
     const serialized = body === undefined ? undefined : JSON.stringify(body);
     if (serialized !== undefined) headers["Content-Type"] = "application/json";
@@ -68,7 +73,7 @@ export class ApiClient {
 
     let response: Response;
     try {
-      response = await fetch(url, {
+      response = await fetch(search.size ? `${url}?${search}` : url, {
         method: operation.method,
         headers,
         body: serialized,

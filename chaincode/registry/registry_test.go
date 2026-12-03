@@ -24,6 +24,19 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
+const (
+	testChannel        = "test-authorization"
+	testAuthorityScope = "delegation"
+	testSelfMode       = "SELF_DELEGATION"
+)
+
+func testModes() []api.AuthModeRule {
+	return append(api.StandardAuthModeRules(testAuthorityScope), api.AuthModeRule{
+		ModeID: testSelfMode, IssuerRule: api.IssuerTaskCreator,
+		AllowedIssuerKinds: []string{api.EntityUser}, RequireSameDomain: true,
+	})
+}
+
 type memStub struct {
 	shim.ChaincodeStubInterface
 	channel     string
@@ -146,8 +159,8 @@ func newRegistryHarness(t *testing.T) *registryHarness {
 	now := time.Now().UTC().Truncate(time.Second)
 	initCreator, initMgmt := makeSerializedCaller(t, "AMsp", "init")
 	tCreator, tMgmt := makeSerializedCaller(t, "TMsp", "t-root")
-	p1Caller, p1Mgmt := makeSerializedCaller(t, "CMsp", "probe-1")
-	p2Caller, p2Mgmt := makeSerializedCaller(t, "CMsp", "probe-2")
+	p1Caller, p1Mgmt := makeSerializedCaller(t, "ResourceOrganization", "probe-1")
+	p2Caller, p2Mgmt := makeSerializedCaller(t, "ResourceOrganization", "probe-2")
 
 	aAdmin, aAdminMgmt := makeSerializedCaller(t, "AMsp", "admin-a")
 	aReg, aRegMgmt := makeSerializedCaller(t, "AMsp", "reg-a")
@@ -162,19 +175,18 @@ func newRegistryHarness(t *testing.T) *registryHarness {
 	bB1, bB1Mgmt := makeSerializedCaller(t, "BMsp", "b1")
 	bUinB, bUinBMgmt := makeSerializedCaller(t, "BMsp", "u-in-b")
 
-	cAdmin, cAdminMgmt := makeSerializedCaller(t, "CMsp", "admin-c")
-	cReg, cRegMgmt := makeSerializedCaller(t, "CMsp", "reg-c")
-	cIC, cICMgmt := makeSerializedCaller(t, "CMsp", "ic")
-	cSvc, cSvcMgmt := makeSerializedCaller(t, "CMsp", "c-svc")
+	cAdmin, cAdminMgmt := makeSerializedCaller(t, "ResourceOrganization", "admin-c")
+	cReg, cRegMgmt := makeSerializedCaller(t, "ResourceOrganization", "reg-c")
+	cIC, cICMgmt := makeSerializedCaller(t, "ResourceOrganization", "ic")
+	cSvc, cSvcMgmt := makeSerializedCaller(t, "ResourceOrganization", "c-svc")
 
 	tKeyID, tPub := makeAppKey(t, "did:web:t.local")
 	boot := api.Bootstrap{
 		DeploymentFields: api.DeploymentFields{
-			ChannelID:     api.Channel,
-			GenesisHash:   api.Digest([]byte("genesis-test")),
-			InstanceID:    api.Digest([]byte("instance-test")),
-			RegistryName:  api.Registry,
-			SchemaVersion: api.Schema,
+			ChannelID:    testChannel,
+			GenesisHash:  api.Digest([]byte("genesis-test")),
+			InstanceID:   api.Digest([]byte("instance-test")),
+			RegistryName: api.Registry,
 		},
 		Root: api.RootRecord{
 			DID:            "did:web:t.local",
@@ -185,25 +197,26 @@ func newRegistryHarness(t *testing.T) *registryHarness {
 			PublicKey:      tPub,
 		},
 		Initializer: initMgmt,
-		TaskCreator: api.TaskAuthority{
-			Domain:     "A",
-			Subject:    "did:web:a.local:u",
-			Management: aUMgmt,
+		TaskCreators: []api.TaskAuthority{
+			{Domain: "A", Subject: "did:web:a.local:u", Management: aUMgmt},
+			{Domain: "B", Subject: "did:web:b.local:u-in-b", Management: bUinBMgmt},
 		},
+		AuthModeRules:      testModes(),
 		ResourceID:         api.Digest([]byte("resource:c")),
-		ResourceOwner:      "did:web:c.local:supplier",
+		ResourceOwner:      "did:web:c.local:resource",
 		ResourceManagement: cSvcMgmt,
 	}
 	bootRaw := mustJSON(t, boot)
 
 	// Bind package globals injected by approved chaincode build ldflags.
+	channelID = testChannel
 	bootstrapDigest = api.Digest(bootRaw)
 	initializer = initMgmt.String()
 	probeOne = p1Mgmt.String()
 	probeTwo = p2Mgmt.String()
 
 	stub := &memStub{
-		channel: api.Channel,
+		channel: testChannel,
 		txID:    "tx-init",
 		txAt:    now,
 		creator: initCreator,
@@ -241,7 +254,7 @@ func newRegistryHarness(t *testing.T) *registryHarness {
 	}{
 		{"A", "did:web:a.local", "did:web:a.local:ia", aAdmin, aReg, aAdminMgmt, aRegMgmt, aIAMgmt},
 		{"B", "did:web:b.local", "did:web:b.local:ib", bAdmin, bReg, bAdminMgmt, bRegMgmt, bIBMgmt},
-		{"C", "did:web:c.local", "did:web:c.local:ic", cAdmin, cReg, cAdminMgmt, cRegMgmt, cICMgmt},
+		{"ResourceZone", "did:web:c.local", "did:web:c.local:ic", cAdmin, cReg, cAdminMgmt, cRegMgmt, cICMgmt},
 	} {
 		domBoot := api.DomainBootstrap{
 			Domain: api.Domain{
@@ -285,7 +298,7 @@ func newRegistryHarness(t *testing.T) *registryHarness {
 	paID := mkID("did:web:a.local:pa", "A", "SERVICE", aPAMgmt)
 	a1ID := mkID("did:web:a.local:a1", "A", "AGENT", aA1Mgmt)
 	b1ID := mkID("did:web:b.local:b1", "B", "AGENT", bB1Mgmt)
-	cSvcID := mkID("did:web:c.local:supplier", "C", "SERVICE", cSvcMgmt)
+	cSvcID := mkID("did:web:c.local:resource", "ResourceZone", "SERVICE", cSvcMgmt)
 
 	regEntity := func(regCaller, issCaller []byte, id api.Identity, issuerDID, credID string) {
 		stub.creator = regCaller
@@ -354,18 +367,17 @@ func TestInitializeProbeReadAndInvokeEnvelope(t *testing.T) {
 	tCaller, tMgmt := makeSerializedCaller(t, "TMsp", "t-root")
 	otherCaller, _ := makeSerializedCaller(t, "AMsp", "non-initializer")
 	_, uMgmt := makeSerializedCaller(t, "AMsp", "u")
-	_, cSvcMgmt := makeSerializedCaller(t, "CMsp", "c-svc")
-	p1Caller, p1Mgmt := makeSerializedCaller(t, "CMsp", "probe-1")
-	_, p2Mgmt := makeSerializedCaller(t, "CMsp", "probe-2")
+	_, cSvcMgmt := makeSerializedCaller(t, "ResourceOrganization", "c-svc")
+	p1Caller, p1Mgmt := makeSerializedCaller(t, "ResourceOrganization", "probe-1")
+	_, p2Mgmt := makeSerializedCaller(t, "ResourceOrganization", "probe-2")
 
 	tKeyID, tPub := makeAppKey(t, "did:web:t.local")
 	validBoot := api.Bootstrap{
 		DeploymentFields: api.DeploymentFields{
-			ChannelID:     api.Channel,
-			GenesisHash:   api.Digest([]byte("genesis-init")),
-			InstanceID:    api.Digest([]byte("instance-init")),
-			RegistryName:  api.Registry,
-			SchemaVersion: api.Schema,
+			ChannelID:    testChannel,
+			GenesisHash:  api.Digest([]byte("genesis-init")),
+			InstanceID:   api.Digest([]byte("instance-init")),
+			RegistryName: api.Registry,
 		},
 		Root: api.RootRecord{
 			DID:            "did:web:t.local",
@@ -376,24 +388,26 @@ func TestInitializeProbeReadAndInvokeEnvelope(t *testing.T) {
 			PublicKey:      tPub,
 		},
 		Initializer: initMgmt,
-		TaskCreator: api.TaskAuthority{
+		TaskCreators: []api.TaskAuthority{{
 			Domain:     "A",
 			Subject:    "did:web:a.local:u",
 			Management: uMgmt,
-		},
+		}},
+		AuthModeRules:      testModes(),
 		ResourceID:         api.Digest([]byte("resource:c")),
-		ResourceOwner:      "did:web:c.local:supplier",
+		ResourceOwner:      "did:web:c.local:resource",
 		ResourceManagement: cSvcMgmt,
 	}
 	validRaw := mustJSON(t, validBoot)
 
+	channelID = testChannel
 	bootstrapDigest = api.Digest(validRaw)
 	initializer = initMgmt.String()
 	probeOne = p1Mgmt.String()
 	probeTwo = p2Mgmt.String()
 
 	stub := &memStub{
-		channel: api.Channel,
+		channel: testChannel,
 		txID:    "tx-env",
 		txAt:    now,
 		creator: initCaller,
@@ -417,7 +431,7 @@ func TestInitializeProbeReadAndInvokeEnvelope(t *testing.T) {
 	stub.channel = "wrong-channel"
 	_, err := invoke(stub, "Initialize", validRaw)
 	requireCode(t, err, api.ErrCodeInvalidStructure)
-	stub.channel = api.Channel
+	stub.channel = testChannel
 
 	// Non-initializer caller (even T root or other MSP) rejected with UNAUTHORIZED.
 	for _, caller := range [][]byte{otherCaller, tCaller} {
@@ -437,15 +451,24 @@ func TestInitializeProbeReadAndInvokeEnvelope(t *testing.T) {
 	_, err = invoke(stub, "Initialize", unknownFieldRaw)
 	requireCode(t, err, api.ErrCodeInvalidStructure)
 
-	// Semantically invalid bootstrap (Root MSP != TMsp) rejected with INVALID_STRUCTURE.
+	// Semantically invalid bootstrap with a role collision is rejected.
 	badRoot := validBoot
-	badRoot.Root.Management.MSPID = "AMsp"
+	badRoot.Root.Management = validBoot.Initializer
 	badRootRaw := mustJSON(t, badRoot)
 	bootstrapDigest = api.Digest(badRootRaw)
 	_, err = invoke(stub, "Initialize", badRootRaw)
 	requireCode(t, err, api.ErrCodeInvalidStructure)
 
+	badModes := validBoot
+	badModes.AuthModeRules = append(testModes(), testModes()[0])
+	badModesRaw := mustJSON(t, badModes)
+	bootstrapDigest = api.Digest(badModesRaw)
+	_, err = invoke(stub, "Initialize", badModesRaw)
+	requireCode(t, err, api.ErrCodeInvalidStructure)
+	require.Empty(t, stub.state, "invalid manifest wrote state")
+
 	// Valid Initialize via Invoke() envelope succeeds once; repeat Initialize fails with ID_ALREADY_USED.
+	channelID = testChannel
 	bootstrapDigest = api.Digest(validRaw)
 	stub.fn = "Initialize"
 	stub.args = []string{string(validRaw)}
@@ -463,6 +486,12 @@ func TestInitializeProbeReadAndInvokeEnvelope(t *testing.T) {
 	resp = cc.Invoke(stub)
 	require.Equal(t, int32(shim.OK), resp.Status)
 	assert.NotEmpty(t, resp.Payload)
+
+	modeRaw, err := invoke(stub, "Read", []byte(api.Key(api.KeyKindMode, testSelfMode)))
+	require.NoError(t, err)
+	var selfRule api.AuthModeRule
+	require.NoError(t, api.DecodeStrictJSON(modeRaw, &selfRule))
+	require.Equal(t, testModes()[2], selfRule)
 
 	_, err = invoke(stub, "Read", []byte(api.Key(api.KeyKindDomain, "missing-domain")))
 	requireCode(t, err, api.ErrCodeMissingDependency)
@@ -496,38 +525,38 @@ func TestInitializeProbeReadAndInvokeEnvelope(t *testing.T) {
 	assert.Equal(t, p1Mgmt, probeRec.Identity)
 }
 
-func TestSetPurchasingAuthorityAndBuyerMandateRoot(t *testing.T) {
+func TestSetDomainAuthorityAndScopedRoot(t *testing.T) {
 	h := newRegistryHarness(t)
 	nbf := h.now.Add(-time.Hour).Unix()
 	exp := h.now.Add(24 * time.Hour).Unix()
 
-	// Create BM task by U.
-	taskBM := api.Task{
+	// Create Scoped task by U.
+	taskScoped := api.Task{
 		Bound:             api.Bound{DeploymentID: h.depID},
-		ID:                api.Digest([]byte("task-bm")),
+		ID:                api.Digest([]byte("task-scoped")),
 		Creator:           "did:web:a.local:u",
 		CreatorCredential: "cred-U",
 		CreatorKeyVersion: 1,
 		Domain:            "A",
-		Mode:              api.BM,
+		Mode:              api.ModeDomainAuthority,
 		Resource:          api.Digest([]byte("resource:c")),
-		Digest:            api.Digest([]byte("task-bm-spec")),
+		Digest:            api.Digest([]byte("task-scoped-spec")),
 		Interval:          api.Interval{NBF: nbf, EXP: exp},
 	}
 	h.stub.creator = h.aU
-	_, err := invoke(h.stub, "RegisterTask", mustJSON(t, taskBM))
+	_, err := invoke(h.stub, "RegisterTask", mustJSON(t, taskScoped))
 	require.NoError(t, err)
 
-	// Before PA is configured, PA cannot issue BM root G0.
-	g0BM := api.Grant{
-		Bound:             api.Bound{DeploymentID: h.depID},
-		ID:                api.Digest([]byte("g0-bm")),
-		Schema:            api.Schema,
-		Root:              api.Digest([]byte("g0-bm")),
-		Task:              taskBM.ID,
-		Mode:              api.BM,
+	// Before PA is configured, PA cannot issue Scoped root G0.
+	g0Scoped := api.Grant{
+		Bound: api.Bound{DeploymentID: h.depID},
+		ID:    api.Digest([]byte("g0-scoped")),
+
+		Root:              api.Digest([]byte("g0-scoped")),
+		Task:              taskScoped.ID,
+		Mode:              api.ModeDomainAuthority,
 		Domain:            "A",
-		Resource:          taskBM.Resource,
+		Resource:          taskScoped.Resource,
 		Issuer:            "did:web:a.local:pa",
 		Grantee:           "did:web:a.local:u",
 		IssuerKeyVersion:  1,
@@ -535,54 +564,58 @@ func TestSetPurchasingAuthorityAndBuyerMandateRoot(t *testing.T) {
 		IssuerCredential:  "cred-PA",
 		GranteeCredential: "cred-U",
 		Depth:             2,
-		Digest:            api.Digest([]byte("g0-bm-jws")),
+		Digest:            api.Digest([]byte("g0-scoped-jws")),
 		Interval:          api.Interval{NBF: nbf, EXP: exp},
 	}
 	h.stub.creator = h.aPA
-	_, err = invoke(h.stub, "RegisterGrant", mustJSON(t, g0BM))
-	requireCode(t, err, api.ErrCodePurchasingAuthorityInvalid)
+	_, err = invoke(h.stub, "RegisterGrant", mustJSON(t, g0Scoped))
+	requireCode(t, err, api.ErrCodeRootAuthorityInvalid)
 
-	// SetPurchasingAuthority negatives:
+	// SetDomainAuthority negatives:
 	// 1. Non-admin (registrarA) rejected.
 	h.stub.creator = h.aReg
-	_, err = invoke(h.stub, "SetPurchasingAuthority", mustJSON(t, api.PurchasingAuthorityUpdate{
-		Bound:               api.Bound{DeploymentID: h.depID},
-		DomainID:            "A",
-		PurchasingAuthority: "did:web:a.local:pa",
-		ExpectedRevision:    2,
+	_, err = invoke(h.stub, "SetDomainAuthority", mustJSON(t, api.DomainAuthorityUpdate{
+		Bound:            api.Bound{DeploymentID: h.depID},
+		DomainID:         "A",
+		Scope:            testAuthorityScope,
+		Subject:          "did:web:a.local:pa",
+		ExpectedRevision: 2,
 	}))
 	requireCode(t, err, api.ErrCodeUnauthorized)
 
-	// 2. Non-SERVICE identity (U) rejected.
+	// 2. Agent identity rejected.
 	h.stub.creator = h.aAdmin
-	_, err = invoke(h.stub, "SetPurchasingAuthority", mustJSON(t, api.PurchasingAuthorityUpdate{
-		Bound:               api.Bound{DeploymentID: h.depID},
-		DomainID:            "A",
-		PurchasingAuthority: "did:web:a.local:u",
-		ExpectedRevision:    2,
+	_, err = invoke(h.stub, "SetDomainAuthority", mustJSON(t, api.DomainAuthorityUpdate{
+		Bound:            api.Bound{DeploymentID: h.depID},
+		DomainID:         "A",
+		Scope:            testAuthorityScope,
+		Subject:          "did:web:a.local:a1",
+		ExpectedRevision: 2,
 	}))
-	requireCode(t, err, api.ErrCodePurchasingAuthorityInvalid)
+	requireCode(t, err, api.ErrCodeRootAuthorityInvalid)
 
 	// 3. Cross-domain SERVICE identity (C) rejected.
-	_, err = invoke(h.stub, "SetPurchasingAuthority", mustJSON(t, api.PurchasingAuthorityUpdate{
-		Bound:               api.Bound{DeploymentID: h.depID},
-		DomainID:            "A",
-		PurchasingAuthority: "did:web:c.local:supplier",
-		ExpectedRevision:    2,
+	_, err = invoke(h.stub, "SetDomainAuthority", mustJSON(t, api.DomainAuthorityUpdate{
+		Bound:            api.Bound{DeploymentID: h.depID},
+		DomainID:         "A",
+		Scope:            testAuthorityScope,
+		Subject:          "did:web:c.local:resource",
+		ExpectedRevision: 2,
 	}))
-	requireCode(t, err, api.ErrCodePurchasingAuthorityInvalid)
+	requireCode(t, err, api.ErrCodeRootAuthorityInvalid)
 
-	// 4. Positive SetPurchasingAuthority by domainA admin -> revision 3.
-	_, err = invoke(h.stub, "SetPurchasingAuthority", mustJSON(t, api.PurchasingAuthorityUpdate{
-		Bound:               api.Bound{DeploymentID: h.depID},
-		DomainID:            "A",
-		PurchasingAuthority: "did:web:a.local:pa",
-		ExpectedRevision:    2,
+	// 4. Positive SetDomainAuthority by domainA admin -> revision 3.
+	_, err = invoke(h.stub, "SetDomainAuthority", mustJSON(t, api.DomainAuthorityUpdate{
+		Bound:            api.Bound{DeploymentID: h.depID},
+		DomainID:         "A",
+		Scope:            testAuthorityScope,
+		Subject:          "did:web:a.local:pa",
+		ExpectedRevision: 2,
 	}))
 	require.NoError(t, err)
 
-	// Reject IA / T signing BM root G0, and reject PA signing RP root G0.
-	g0IA := g0BM
+	// Reject IA / T signing Scoped root G0, and reject PA signing Preauth root G0.
+	g0IA := g0Scoped
 	g0IA.ID = api.Digest([]byte("g0-ia"))
 	g0IA.Root = g0IA.ID
 	g0IA.Issuer = "did:web:a.local:ia"
@@ -591,41 +624,41 @@ func TestSetPurchasingAuthorityAndBuyerMandateRoot(t *testing.T) {
 	requireCode(t, err, api.ErrCodeInvalidStructure)
 
 	h.stub.creator = h.tCreator
-	_, err = invoke(h.stub, "RegisterGrant", mustJSON(t, g0BM))
+	_, err = invoke(h.stub, "RegisterGrant", mustJSON(t, g0Scoped))
 	requireCode(t, err, api.ErrCodeUnauthorized)
 
-	taskRP := taskBM
-	taskRP.ID = api.Digest([]byte("task-rp"))
-	taskRP.Mode = api.RP
+	taskPreauth := taskScoped
+	taskPreauth.ID = api.Digest([]byte("task-preauth"))
+	taskPreauth.Mode = api.ModeResourcePreauth
 	h.stub.creator = h.aU
-	_, err = invoke(h.stub, "RegisterTask", mustJSON(t, taskRP))
+	_, err = invoke(h.stub, "RegisterTask", mustJSON(t, taskPreauth))
 	require.NoError(t, err)
 
-	g0PAonRP := g0BM
-	g0PAonRP.ID = api.Digest([]byte("g0-pa-on-rp"))
-	g0PAonRP.Root = g0PAonRP.ID
-	g0PAonRP.Task = taskRP.ID
-	g0PAonRP.Mode = api.RP
+	g0AuthorityOnPreauth := g0Scoped
+	g0AuthorityOnPreauth.ID = api.Digest([]byte("g0-pa-on-preauth"))
+	g0AuthorityOnPreauth.Root = g0AuthorityOnPreauth.ID
+	g0AuthorityOnPreauth.Task = taskPreauth.ID
+	g0AuthorityOnPreauth.Mode = api.ModeResourcePreauth
 	h.stub.creator = h.aPA
-	_, err = invoke(h.stub, "RegisterGrant", mustJSON(t, g0PAonRP))
-	requireCode(t, err, api.ErrCodeInvalidStructure)
+	_, err = invoke(h.stub, "RegisterGrant", mustJSON(t, g0AuthorityOnPreauth))
+	requireCode(t, err, api.ErrCodeRootAuthorityInvalid)
 
-	// Positive BM 2-hop chain: PA -> U -> A1 -> B1 (depth 2 -> 1 -> 0).
+	// Positive Scoped 2-hop chain: PA -> U -> A1 -> B1 (depth 2 -> 1 -> 0).
 	h.stub.creator = h.aPA
-	_, err = invoke(h.stub, "RegisterGrant", mustJSON(t, g0BM))
+	_, err = invoke(h.stub, "RegisterGrant", mustJSON(t, g0Scoped))
 	require.NoError(t, err)
 
-	g1BM := api.Grant{
-		Bound:             api.Bound{DeploymentID: h.depID},
-		ID:                api.Digest([]byte("g1-bm")),
-		Schema:            api.Schema,
-		Parent:            g0BM.ID,
-		ParentDigest:      g0BM.Digest,
-		Root:              g0BM.ID,
-		Task:              taskBM.ID,
-		Mode:              api.BM,
+	g1Scoped := api.Grant{
+		Bound: api.Bound{DeploymentID: h.depID},
+		ID:    api.Digest([]byte("g1-scoped")),
+
+		Parent:            g0Scoped.ID,
+		ParentDigest:      g0Scoped.Digest,
+		Root:              g0Scoped.ID,
+		Task:              taskScoped.ID,
+		Mode:              api.ModeDomainAuthority,
 		Domain:            "A",
-		Resource:          taskBM.Resource,
+		Resource:          taskScoped.Resource,
 		Issuer:            "did:web:a.local:u",
 		Grantee:           "did:web:a.local:a1",
 		IssuerKeyVersion:  1,
@@ -633,24 +666,24 @@ func TestSetPurchasingAuthorityAndBuyerMandateRoot(t *testing.T) {
 		IssuerCredential:  "cred-U",
 		GranteeCredential: "cred-A1",
 		Depth:             1,
-		Digest:            api.Digest([]byte("g1-bm-jws")),
+		Digest:            api.Digest([]byte("g1-scoped-jws")),
 		Interval:          api.Interval{NBF: nbf + 1, EXP: exp - 1},
 	}
 	h.stub.creator = h.aU
-	_, err = invoke(h.stub, "RegisterGrant", mustJSON(t, g1BM))
+	_, err = invoke(h.stub, "RegisterGrant", mustJSON(t, g1Scoped))
 	require.NoError(t, err)
 
-	g2BM := api.Grant{
-		Bound:             api.Bound{DeploymentID: h.depID},
-		ID:                api.Digest([]byte("g2-bm")),
-		Schema:            api.Schema,
-		Parent:            g1BM.ID,
-		ParentDigest:      g1BM.Digest,
-		Root:              g0BM.ID,
-		Task:              taskBM.ID,
-		Mode:              api.BM,
+	g2Scoped := api.Grant{
+		Bound: api.Bound{DeploymentID: h.depID},
+		ID:    api.Digest([]byte("g2-scoped")),
+
+		Parent:            g1Scoped.ID,
+		ParentDigest:      g1Scoped.Digest,
+		Root:              g0Scoped.ID,
+		Task:              taskScoped.ID,
+		Mode:              api.ModeDomainAuthority,
 		Domain:            "A",
-		Resource:          taskBM.Resource,
+		Resource:          taskScoped.Resource,
 		Issuer:            "did:web:a.local:a1",
 		Grantee:           "did:web:b.local:b1",
 		IssuerKeyVersion:  1,
@@ -658,12 +691,91 @@ func TestSetPurchasingAuthorityAndBuyerMandateRoot(t *testing.T) {
 		IssuerCredential:  "cred-A1",
 		GranteeCredential: "cred-B1",
 		Depth:             0,
-		Digest:            api.Digest([]byte("g2-bm-jws")),
+		Digest:            api.Digest([]byte("g2-scoped-jws")),
 		Interval:          api.Interval{NBF: nbf + 2, EXP: exp - 2},
 	}
 	h.stub.creator = h.aA1
-	_, err = invoke(h.stub, "RegisterGrant", mustJSON(t, g2BM))
+	_, err = invoke(h.stub, "RegisterGrant", mustJSON(t, g2Scoped))
 	require.NoError(t, err)
+
+	h.stub.creator = h.aAdmin
+	update := api.DomainAuthorityUpdate{
+		Bound: taskScoped.Bound, DomainID: taskScoped.Domain, Scope: "audit",
+		Subject: g0Scoped.Issuer, ExpectedRevision: 3,
+	}
+	_, err = invoke(h.stub, "SetDomainAuthority", mustJSON(t, update))
+	require.NoError(t, err)
+	update.Scope, update.Subject, update.ExpectedRevision = testAuthorityScope, "", 4
+	_, err = invoke(h.stub, "SetDomainAuthority", mustJSON(t, update))
+	require.NoError(t, err)
+	domain, err := get[api.Domain](h.stub, api.Key(api.KeyKindDomain, taskScoped.Domain))
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"audit": g0Scoped.Issuer}, domain.Authorities)
+
+	h.stub.creator = h.aPA
+	g0Scoped.ID = api.Digest([]byte("root-with-cleared-scope"))
+	g0Scoped.Root = g0Scoped.ID
+	_, err = invoke(h.stub, "RegisterGrant", mustJSON(t, g0Scoped))
+	requireCode(t, err, api.ErrCodeRootAuthorityInvalid)
+	require.NotContains(t, h.stub.state, api.Key(api.KeyKindGrant, g0Scoped.ID))
+}
+
+func TestTaskCreatorModeAndEnrollmentPermissions(t *testing.T) {
+	h := newRegistryHarness(t)
+	task := api.Task{
+		Bound: api.Bound{DeploymentID: h.depID}, ID: api.Digest([]byte("task-self")),
+		Creator: "did:web:a.local:u", CreatorCredential: "cred-U", CreatorKeyVersion: 1,
+		Domain: "A", Mode: testSelfMode, Resource: api.Digest([]byte("resource:c")),
+		Digest:   api.Digest([]byte("task-self-spec")),
+		Interval: api.Interval{NBF: h.now.Add(-time.Hour).Unix(), EXP: h.now.Add(time.Hour).Unix()},
+	}
+	h.stub.creator = h.aU
+	unknown := task
+	unknown.Mode = "UNREGISTERED"
+	_, err := invoke(h.stub, "RegisterTask", mustJSON(t, unknown))
+	requireCode(t, err, api.ErrCodeAuthorizationModeMismatch)
+	_, err = invoke(h.stub, "RegisterTask", mustJSON(t, task))
+	require.NoError(t, err)
+
+	second := task
+	second.ID = api.Digest([]byte("task-second-creator"))
+	second.Creator = "did:web:b.local:u-in-b"
+	second.CreatorCredential = "cred-U-in-B"
+	second.Domain = "B"
+	_, err = invoke(h.stub, "RegisterTask", mustJSON(t, second))
+	requireCode(t, err, api.ErrCodeUnauthorized)
+	h.stub.creator = h.bUinB
+	_, err = invoke(h.stub, "RegisterTask", mustJSON(t, second))
+	require.NoError(t, err)
+
+	grantID := api.Digest([]byte("self-root"))
+	grant := api.Grant{
+		Bound: task.Bound, ID: grantID, Root: grantID, Task: task.ID, Mode: task.Mode,
+		Domain: task.Domain, Resource: task.Resource, Interval: task.Interval,
+		Issuer: task.Creator, IssuerCredential: task.CreatorCredential, IssuerKeyVersion: 1,
+		Grantee: "did:web:a.local:a1", GranteeCredential: "cred-A1", GranteeKeyVersion: 1,
+		Digest: api.Digest([]byte("self-root-token")), Depth: 1,
+	}
+	h.stub.creator = h.aPA
+	wrongIssuer := grant
+	wrongIssuer.Issuer = "did:web:a.local:pa"
+	wrongIssuer.IssuerCredential = "cred-PA"
+	_, err = invoke(h.stub, "RegisterGrant", mustJSON(t, wrongIssuer))
+	requireCode(t, err, api.ErrCodeRootAuthorityInvalid)
+
+	h.stub.creator = h.aU
+	wrongGrantee := grant
+	wrongGrantee.Grantee = "did:web:b.local:b1"
+	wrongGrantee.GranteeCredential = "cred-B1"
+	_, err = invoke(h.stub, "RegisterGrant", mustJSON(t, wrongGrantee))
+	requireCode(t, err, api.ErrCodeRootAuthorityInvalid)
+	grantKey := api.Key(api.KeyKindGrant, grant.ID)
+	require.NotContains(t, h.stub.state, grantKey)
+	_, err = invoke(h.stub, "RegisterGrant", mustJSON(t, grant))
+	require.NoError(t, err)
+	record, err := get[api.Grant](h.stub, grantKey)
+	require.NoError(t, err)
+	require.Equal(t, api.Active, record.Status)
 }
 
 func TestIdentityLinkDualDomainStateMachine(t *testing.T) {
@@ -740,6 +852,25 @@ func TestIdentityLinkDualDomainStateMachine(t *testing.T) {
 	assert.Equal(t, uint64(2), stored.Revision)
 	assert.Equal(t, "did:web:b.local", stored.ApprovedBy)
 
+	duplicate := link
+	duplicate.ID += ":duplicate"
+	reversed := link
+	reversed.ID += ":reversed"
+	reversed.SourceSubject, reversed.TargetSubject = link.TargetSubject, link.SourceSubject
+	reversed.SourceDomain, reversed.TargetDomain = link.TargetDomain, link.SourceDomain
+	reversed.SourceAccountCommitment, reversed.TargetAccountCommitment = link.TargetAccountCommitment, link.SourceAccountCommitment
+	_, err = invoke(h.stub, "ProposeIdentityLink", mustJSON(t, reversed))
+	requireCode(t, err, api.ErrCodeLinkProofInvalid)
+	h.stub.creator = h.aReg
+	_, err = invoke(h.stub, "ProposeIdentityLink", mustJSON(t, duplicate))
+	require.NoError(t, err)
+	h.stub.creator = h.bReg
+	duplicateApproval := api.IdentityLinkApproval{
+		Bound: link.Bound, ID: duplicate.ID, ProposalDigest: duplicate.ProposalDigest, ExpectedRevision: 1, ApprovedAt: h.now.Unix(),
+	}
+	_, err = invoke(h.stub, "ApproveIdentityLink", mustJSON(t, duplicateApproval))
+	requireCode(t, err, api.ErrCodeLinkStateConflict)
+
 	// Unrelated registrar (registrarC) cannot revoke A<->B link.
 	h.stub.creator = h.cReg
 	_, err = invoke(h.stub, "RevokeIdentityLink", mustJSON(t, api.Mutation{
@@ -765,6 +896,10 @@ func TestIdentityLinkDualDomainStateMachine(t *testing.T) {
 	assert.Equal(t, api.Revoked, stored.Status)
 	assert.False(t, stored.EffectiveActive)
 	assert.Equal(t, uint64(3), stored.Revision)
+
+	h.stub.creator = h.bReg
+	_, err = invoke(h.stub, "ApproveIdentityLink", mustJSON(t, duplicateApproval))
+	require.NoError(t, err)
 
 	// Re-approving revoked link fails with LINK_STATE_CONFLICT.
 	h.stub.creator = h.bReg
@@ -835,6 +970,10 @@ func TestDomainCertRenewalRevocationAndAuthorityUpdate(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, uint64(3), domB.Revision)
 	assert.Equal(t, "urn:grad:cert:B:v2", domB.Certification)
+	previous, err := get[api.Certification](h.stub, api.Key(api.KeyKindCertification, certB2.ExpectedCertification))
+	require.NoError(t, err)
+	require.Equal(t, api.Revoked, previous.Status)
+	require.EqualValues(t, 2, previous.Revision)
 	assert.Equal(t, api.Active, domB.Status)
 
 	// After scope shrink, issuing a credential with removed claim "role" fails; "domain" alone succeeds.
@@ -1097,6 +1236,7 @@ func TestIdentityLifecycleRotateAndRecover(t *testing.T) {
 
 	// Registrar must resume B1 -> ACTIVE before B1 can rotate/operate again.
 	h.stub.creator = b1NewCreator
+	_, b1Pub3 := makeAppKey(t, "did:web:b.local:b1")
 	_, err = invoke(h.stub, "RotateIdentity", mustJSON(t, api.RotateIdentityInput{
 		Bound:              api.Bound{DeploymentID: h.depID},
 		ID:                 "did:web:b.local:b1",
@@ -1104,7 +1244,7 @@ func TestIdentityLifecycleRotateAndRecover(t *testing.T) {
 		ExpectedKeyVersion: b1After.KeyVersion,
 		DocumentDigest:     api.Digest([]byte("doc:b1:v3")),
 		KeyID:              "did:web:b.local:b1#key-3",
-		PublicKey:          b1Pub2,
+		PublicKey:          b1Pub3,
 	}))
 	requireCode(t, err, api.ErrCodeIdentityStateConflict)
 
@@ -1156,32 +1296,32 @@ func TestCredentialTaskAndGrantLifecycle(t *testing.T) {
 	nbf := h.now.Add(-time.Hour).Unix()
 	exp := h.now.Add(24 * time.Hour).Unix()
 
-	taskRP := api.Task{
+	taskPreauth := api.Task{
 		Bound:             api.Bound{DeploymentID: h.depID},
-		ID:                api.Digest([]byte("lifecycle-task-rp")),
+		ID:                api.Digest([]byte("lifecycle-task-preauth")),
 		Creator:           "did:web:a.local:u",
 		CreatorCredential: "cred-U",
 		CreatorKeyVersion: 1,
 		Domain:            "A",
-		Mode:              api.RP,
+		Mode:              api.ModeResourcePreauth,
 		Resource:          api.Digest([]byte("resource:c")),
-		Digest:            api.Digest([]byte("lifecycle-task-rp-spec")),
+		Digest:            api.Digest([]byte("lifecycle-task-preauth-spec")),
 		Interval:          api.Interval{NBF: nbf, EXP: exp},
 	}
 	h.stub.creator = h.aU
-	_, err := invoke(h.stub, "RegisterTask", mustJSON(t, taskRP))
+	_, err := invoke(h.stub, "RegisterTask", mustJSON(t, taskPreauth))
 	require.NoError(t, err)
 
 	g0 := api.Grant{
-		Bound:             api.Bound{DeploymentID: h.depID},
-		ID:                api.Digest([]byte("lifecycle-g0-rp")),
-		Schema:            api.Schema,
-		Root:              api.Digest([]byte("lifecycle-g0-rp")),
-		Task:              taskRP.ID,
-		Mode:              api.RP,
+		Bound: api.Bound{DeploymentID: h.depID},
+		ID:    api.Digest([]byte("lifecycle-g0-preauth")),
+
+		Root:              api.Digest([]byte("lifecycle-g0-preauth")),
+		Task:              taskPreauth.ID,
+		Mode:              api.ModeResourcePreauth,
 		Domain:            "A",
-		Resource:          taskRP.Resource,
-		Issuer:            "did:web:c.local:supplier",
+		Resource:          taskPreauth.Resource,
+		Issuer:            "did:web:c.local:resource",
 		Grantee:           "did:web:a.local:u",
 		IssuerKeyVersion:  1,
 		GranteeKeyVersion: 1,
@@ -1232,7 +1372,7 @@ func TestCredentialTaskAndGrantLifecycle(t *testing.T) {
 
 	// Atomic ReplaceGrant: only issuer may replace; old becomes REVOKED and new becomes ACTIVE atomically.
 	g0Next := g0
-	g0Next.ID = api.Digest([]byte("lifecycle-g0-rp-v2"))
+	g0Next.ID = api.Digest([]byte("lifecycle-g0-preauth-v2"))
 	g0Next.Root = g0Next.ID
 	g0Next.Digest = api.Digest([]byte("lifecycle-g0-jws-v2"))
 	g0Next.Interval = api.Interval{NBF: nbf + 1, EXP: exp - 1}
@@ -1322,17 +1462,17 @@ func TestCredentialTaskAndGrantLifecycle(t *testing.T) {
 	h.stub.creator = h.aU
 	_, err = invoke(h.stub, "CancelTask", mustJSON(t, api.Mutation{
 		Bound:            api.Bound{DeploymentID: h.depID},
-		ID:               taskRP.ID,
+		ID:               taskPreauth.ID,
 		ExpectedRevision: 1,
-		ExpectedDigest:   taskRP.Digest,
+		ExpectedDigest:   taskPreauth.Digest,
 	}))
 	require.NoError(t, err)
 
 	_, err = invoke(h.stub, "CancelTask", mustJSON(t, api.Mutation{
 		Bound:            api.Bound{DeploymentID: h.depID},
-		ID:               taskRP.ID,
+		ID:               taskPreauth.ID,
 		ExpectedRevision: 2,
-		ExpectedDigest:   taskRP.Digest,
+		ExpectedDigest:   taskPreauth.Digest,
 	}))
 	requireCode(t, err, api.ErrCodeTaskStateConflict)
 
@@ -1456,7 +1596,7 @@ func TestUnifiedTrustManagementForbiddenSuspendedGrantRevokeAndStorageErrors(t *
 	}))
 	requireCode(t, err, api.ErrCodeTrustManagementForbidden)
 
-	// 2. Register RP task + grant, suspend it, verify SUSPENDED grant can be revoked with optional empty ExpectedDigest,
+	// 2. Register Preauth task + grant, suspend it, verify SUSPENDED grant can be revoked with optional empty ExpectedDigest,
 	//    wrong ExpectedDigest returns STATE_CHANGED, and repeat revoke returns ALREADY_REVOKED.
 	task := api.Task{
 		Bound:             api.Bound{DeploymentID: h.depID},
@@ -1465,7 +1605,7 @@ func TestUnifiedTrustManagementForbiddenSuspendedGrantRevokeAndStorageErrors(t *
 		CreatorCredential: "cred-U",
 		CreatorKeyVersion: 1,
 		Domain:            "A",
-		Mode:              api.RP,
+		Mode:              api.ModeResourcePreauth,
 		Resource:          api.Digest([]byte("resource:c")),
 		Digest:            api.Digest([]byte("susp-revoke-task-spec")),
 		Interval:          api.Interval{NBF: nbf, EXP: exp},
@@ -1475,15 +1615,15 @@ func TestUnifiedTrustManagementForbiddenSuspendedGrantRevokeAndStorageErrors(t *
 	require.NoError(t, err)
 
 	g0 := api.Grant{
-		Bound:             api.Bound{DeploymentID: h.depID},
-		ID:                api.Digest([]byte("susp-revoke-g0")),
-		Schema:            api.Schema,
+		Bound: api.Bound{DeploymentID: h.depID},
+		ID:    api.Digest([]byte("susp-revoke-g0")),
+
 		Root:              api.Digest([]byte("susp-revoke-g0")),
 		Task:              task.ID,
-		Mode:              api.RP,
+		Mode:              api.ModeResourcePreauth,
 		Domain:            "A",
 		Resource:          api.Digest([]byte("resource:c")),
-		Issuer:            "did:web:c.local:supplier",
+		Issuer:            "did:web:c.local:resource",
 		Grantee:           "did:web:a.local:u",
 		IssuerKeyVersion:  1,
 		GranteeKeyVersion: 1,
@@ -1564,50 +1704,51 @@ func TestGrantRevocationAuthoritiesReplacementAtomicityAndCorruptState(t *testin
 	nbf := h.now.Add(-time.Hour).Unix()
 	exp := h.now.Add(24 * time.Hour).Unix()
 
-	// Configure PA in domain A so we can test BM grants as well as RP child grants.
+	// Configure PA in domain A so we can test Scoped grants as well as Preauth child grants.
 	h.stub.creator = h.aAdmin
-	_, err := invoke(h.stub, "SetPurchasingAuthority", mustJSON(t, api.PurchasingAuthorityUpdate{
-		Bound:               api.Bound{DeploymentID: h.depID},
-		DomainID:            "A",
-		PurchasingAuthority: "did:web:a.local:pa",
-		ExpectedRevision:    2,
+	_, err := invoke(h.stub, "SetDomainAuthority", mustJSON(t, api.DomainAuthorityUpdate{
+		Bound:            api.Bound{DeploymentID: h.depID},
+		DomainID:         "A",
+		Scope:            testAuthorityScope,
+		Subject:          "did:web:a.local:pa",
+		ExpectedRevision: 2,
 	}))
 	require.NoError(t, err)
 
-	// 1. Register RP task -> G0 (C->U) -> G1 (U->A1).
-	taskRP := api.Task{
+	// 1. Register Preauth task -> G0 (C->U) -> G1 (U->A1).
+	taskPreauth := api.Task{
 		Bound:             api.Bound{DeploymentID: h.depID},
-		ID:                api.Digest([]byte("auth-task-rp")),
+		ID:                api.Digest([]byte("auth-task-preauth")),
 		Creator:           "did:web:a.local:u",
 		CreatorCredential: "cred-U",
 		CreatorKeyVersion: 1,
 		Domain:            "A",
-		Mode:              api.RP,
+		Mode:              api.ModeResourcePreauth,
 		Resource:          api.Digest([]byte("resource:c")),
-		Digest:            api.Digest([]byte("auth-task-rp-spec")),
+		Digest:            api.Digest([]byte("auth-task-preauth-spec")),
 		Interval:          api.Interval{NBF: nbf, EXP: exp},
 	}
 	h.stub.creator = h.aU
-	_, err = invoke(h.stub, "RegisterTask", mustJSON(t, taskRP))
+	_, err = invoke(h.stub, "RegisterTask", mustJSON(t, taskPreauth))
 	require.NoError(t, err)
 
 	g0 := api.Grant{
-		Bound:             api.Bound{DeploymentID: h.depID},
-		ID:                api.Digest([]byte("auth-g0-rp")),
-		Schema:            api.Schema,
-		Root:              api.Digest([]byte("auth-g0-rp")),
-		Task:              taskRP.ID,
-		Mode:              api.RP,
+		Bound: api.Bound{DeploymentID: h.depID},
+		ID:    api.Digest([]byte("auth-g0-preauth")),
+
+		Root:              api.Digest([]byte("auth-g0-preauth")),
+		Task:              taskPreauth.ID,
+		Mode:              api.ModeResourcePreauth,
 		Domain:            "A",
 		Resource:          api.Digest([]byte("resource:c")),
-		Issuer:            "did:web:c.local:supplier",
+		Issuer:            "did:web:c.local:resource",
 		Grantee:           "did:web:a.local:u",
 		IssuerKeyVersion:  1,
 		GranteeKeyVersion: 1,
 		IssuerCredential:  "cred-C",
 		GranteeCredential: "cred-U",
 		Depth:             2,
-		Digest:            api.Digest([]byte("auth-g0-rp-jws")),
+		Digest:            api.Digest([]byte("auth-g0-preauth-jws")),
 		Interval:          api.Interval{NBF: nbf, EXP: exp},
 	}
 	h.stub.creator = h.cSvc
@@ -1615,14 +1756,14 @@ func TestGrantRevocationAuthoritiesReplacementAtomicityAndCorruptState(t *testin
 	require.NoError(t, err)
 
 	g1 := api.Grant{
-		Bound:             api.Bound{DeploymentID: h.depID},
-		ID:                api.Digest([]byte("auth-g1-rp")),
-		Schema:            api.Schema,
+		Bound: api.Bound{DeploymentID: h.depID},
+		ID:    api.Digest([]byte("auth-g1-preauth")),
+
 		Parent:            g0.ID,
 		ParentDigest:      g0.Digest,
 		Root:              g0.ID,
-		Task:              taskRP.ID,
-		Mode:              api.RP,
+		Task:              taskPreauth.ID,
+		Mode:              api.ModeResourcePreauth,
 		Domain:            "A",
 		Resource:          api.Digest([]byte("resource:c")),
 		Issuer:            "did:web:a.local:u",
@@ -1632,7 +1773,7 @@ func TestGrantRevocationAuthoritiesReplacementAtomicityAndCorruptState(t *testin
 		IssuerCredential:  "cred-U",
 		GranteeCredential: "cred-A1",
 		Depth:             1,
-		Digest:            api.Digest([]byte("auth-g1-rp-jws")),
+		Digest:            api.Digest([]byte("auth-g1-preauth-jws")),
 		Interval:          api.Interval{NBF: nbf, EXP: exp},
 	}
 	h.stub.creator = h.aU
@@ -1691,22 +1832,22 @@ func TestGrantRevocationAuthoritiesReplacementAtomicityAndCorruptState(t *testin
 	}))
 	requireCode(t, err, api.ErrCodeAlreadyRevoked)
 
-	// 5. BM mode: resource owner (C) is also permitted to revoke a BM grant per spec.
-	taskBM := taskRP
-	taskBM.ID = api.Digest([]byte("auth-task-bm"))
-	taskBM.Mode = api.BM
-	taskBM.Digest = api.Digest([]byte("auth-task-bm-spec"))
+	// 5. Scoped mode: resource owner (C) is also permitted to revoke a Scoped grant per spec.
+	taskScoped := taskPreauth
+	taskScoped.ID = api.Digest([]byte("auth-task-scoped"))
+	taskScoped.Mode = api.ModeDomainAuthority
+	taskScoped.Digest = api.Digest([]byte("auth-task-scoped-spec"))
 	h.stub.creator = h.aU
-	_, err = invoke(h.stub, "RegisterTask", mustJSON(t, taskBM))
+	_, err = invoke(h.stub, "RegisterTask", mustJSON(t, taskScoped))
 	require.NoError(t, err)
 
-	g0BM := api.Grant{
-		Bound:             api.Bound{DeploymentID: h.depID},
-		ID:                api.Digest([]byte("auth-g0-bm")),
-		Schema:            api.Schema,
-		Root:              api.Digest([]byte("auth-g0-bm")),
-		Task:              taskBM.ID,
-		Mode:              api.BM,
+	g0Scoped := api.Grant{
+		Bound: api.Bound{DeploymentID: h.depID},
+		ID:    api.Digest([]byte("auth-g0-scoped")),
+
+		Root:              api.Digest([]byte("auth-g0-scoped")),
+		Task:              taskScoped.ID,
+		Mode:              api.ModeDomainAuthority,
 		Domain:            "A",
 		Resource:          api.Digest([]byte("resource:c")),
 		Issuer:            "did:web:a.local:pa",
@@ -1716,24 +1857,24 @@ func TestGrantRevocationAuthoritiesReplacementAtomicityAndCorruptState(t *testin
 		IssuerCredential:  "cred-PA",
 		GranteeCredential: "cred-U",
 		Depth:             1,
-		Digest:            api.Digest([]byte("auth-g0-bm-jws")),
+		Digest:            api.Digest([]byte("auth-g0-scoped-jws")),
 		Interval:          api.Interval{NBF: nbf, EXP: exp},
 	}
 	h.stub.creator = h.aPA
-	_, err = invoke(h.stub, "RegisterGrant", mustJSON(t, g0BM))
+	_, err = invoke(h.stub, "RegisterGrant", mustJSON(t, g0Scoped))
 	require.NoError(t, err)
 
 	h.stub.creator = h.cSvc
 	_, err = invoke(h.stub, "RevokeGrant", mustJSON(t, api.Mutation{
 		Bound:            api.Bound{DeploymentID: h.depID},
-		ID:               g0BM.ID,
+		ID:               g0Scoped.ID,
 		ExpectedRevision: 1,
-		ExpectedDigest:   g0BM.Digest,
+		ExpectedDigest:   g0Scoped.Digest,
 	}))
 	require.NoError(t, err)
-	g0BMRevoked, err := get[api.Grant](h.stub, api.Key(api.KeyKindGrant, g0BM.ID))
+	g0ScopedRevoked, err := get[api.Grant](h.stub, api.Key(api.KeyKindGrant, g0Scoped.ID))
 	require.NoError(t, err)
-	assert.Equal(t, api.Revoked, g0BMRevoked.Status)
+	assert.Equal(t, api.Revoked, g0ScopedRevoked.Status)
 
 	// 6. Corrupt JSON in world state (binding/ and grant/) returns STATE_UNAVAILABLE instead of UNAUTHORIZED.
 	bindingKey := api.Key(api.KeyKindBinding, h.uMgmt.String())
@@ -1756,4 +1897,54 @@ func TestGrantRevocationAuthoritiesReplacementAtomicityAndCorruptState(t *testin
 		ExpectedRevision: 1,
 	}))
 	requireCode(t, err, api.ErrCodeStateUnavailable)
+}
+
+func TestAuthorityIdentityResumeRequiresCurrentDomainQualification(t *testing.T) {
+	h := newRegistryHarness(t)
+	h.stub.creator = h.tCreator
+	bound := api.Bound{DeploymentID: h.depID}
+	const issuer = "did:web:b.local:ib"
+	setStatus := func(id, status string, revision uint64) error {
+		_, err := invoke(h.stub, "SetIdentityStatus", mustJSON(t, api.IdentityStatusInput{
+			Bound: bound, ID: id, Status: status, ExpectedRevision: revision,
+		}))
+		return err
+	}
+	require.NoError(t, setStatus(issuer, api.Suspended, 1))
+	identity, err := get[api.Identity](h.stub, api.Key(api.KeyKindIdentity, issuer))
+	require.NoError(t, err)
+	_, public := makeAppKey(t, issuer)
+	_, err = invoke(h.stub, "UpdateAuthorityIdentity", mustJSON(t, api.AuthorityIdentityUpdateInput{
+		Bound: bound, ID: issuer, ExpectedRevision: 2, ExpectedKeyVersion: 1,
+		Management: identity.Management, DocumentDigest: api.Digest([]byte("rotated issuer doc")),
+		KeyID: issuer + "#key-2", PublicKey: public,
+	}))
+	require.NoError(t, err)
+	requireCode(t, setStatus(issuer, api.Active, 3), api.ErrCodeInvalidState)
+	const prior = "urn:grad:cert:B"
+	cert, err := get[api.Certification](h.stub, api.Key(api.KeyKindCertification, prior))
+	require.NoError(t, err)
+	cert.ID = "urn:grad:cert:B:issuer-v2"
+	cert.Digest = api.Digest([]byte("rotated issuer certification"))
+	cert.Scopes[0].AppKeyVersion = 2
+	_, err = invoke(h.stub, "CertifyDomain", mustJSON(t, api.Certify{
+		Certification: cert, ExpectedRevision: 2, ExpectedCertification: prior,
+	}))
+	require.NoError(t, err)
+	identity, err = get[api.Identity](h.stub, api.Key(api.KeyKindIdentity, issuer))
+	require.NoError(t, err)
+	require.Equal(t, api.Suspended, identity.Status)
+	require.NoError(t, setStatus(issuer, api.Active, 3))
+
+	const domain = "did:web:b.local"
+	require.NoError(t, setStatus(domain, api.Suspended, 1))
+	require.NoError(t, setStatus(issuer, api.Suspended, 4))
+	requireCode(t, setStatus(issuer, api.Active, 5), api.ErrCodeInvalidState)
+	require.NoError(t, setStatus(domain, api.Active, 2))
+	require.NoError(t, setStatus(issuer, api.Active, 5))
+
+	require.NoError(t, setStatus(domain, api.Suspended, 3))
+	_, err = invoke(h.stub, "RevokeCertification", mustJSON(t, api.Mutation{Bound: bound, ID: cert.ID, ExpectedRevision: 1}))
+	require.NoError(t, err)
+	requireCode(t, setStatus(domain, api.Active, 4), api.ErrCodeInvalidState)
 }

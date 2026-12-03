@@ -6,9 +6,12 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"math/big"
 	"slices"
 	"strings"
 
@@ -33,7 +36,7 @@ const (
 	// ChallengeNonceLen is the exact canonical unpadded base64url length (43) of 32 bytes.
 	ChallengeNonceLen = 43
 
-	// Standard grad-auth-v1 JOSE typ header values.
+	// Standard JOSE typ header values.
 	TypeDomainAuthorityJWS = "vc+jwt"
 	TypeSDJWT              = "vc+sd-jwt"
 	TypeGrantJWS           = "grad-delegation+jwt"
@@ -58,7 +61,7 @@ type VerificationMethod struct {
 	PublicKeyJWK PublicKeyJWK `json:"publicKeyJwk"`
 }
 
-// DIDDocument models a strict application/did+json document under grad-auth-v1.
+// DIDDocument models a strict application/did+json document.
 type DIDDocument struct {
 	ID                 string               `json:"id"`
 	VerificationMethod []VerificationMethod `json:"verificationMethod"`
@@ -66,7 +69,7 @@ type DIDDocument struct {
 	AssertionMethod    []string             `json:"assertionMethod,omitempty"`
 }
 
-// JWSHeader represents the strict grad-auth-v1 compact ES256 protected header.
+// JWSHeader represents the strict compact ES256 protected header.
 type JWSHeader struct {
 	Alg string `json:"alg"`
 	Kid string `json:"kid"`
@@ -213,7 +216,7 @@ func JWKThumbprint(jwk PublicKeyJWK) (string, error) {
 	return base64.RawURLEncoding.EncodeToString(sum), nil
 }
 
-// NewDIDDocument builds a validated single-key grad-auth-v1 DID Document.
+// NewDIDDocument builds a validated single-key DID Document.
 // When purposes is omitted, both authentication and assertionMethod are enabled.
 func NewDIDDocument(did, keyID string, pub *ecdsa.PublicKey, purposes ...string) (*DIDDocument, error) {
 	jwk, err := JWKFromPublicKey(pub)
@@ -413,6 +416,10 @@ func SignCompactJWS(key *ecdsa.PrivateKey, typ, kid string, payload []byte) (str
 	if len(payload) == 0 {
 		return "", registry.NewError(ErrCodeInvalidSchema, "JWS payload must not be empty")
 	}
+	return signCompactJWS(key, typ, kid, payload)
+}
+
+func signCompactJWS(key any, typ, kid string, payload []byte) (string, error) {
 	opts := (&jose.SignerOptions{}).
 		WithType(jose.ContentType(typ)).
 		WithHeader(jose.HeaderKey("kid"), kid)
@@ -429,6 +436,39 @@ func SignCompactJWS(key *ecdsa.PrivateKey, typ, kid string, payload []byte) (str
 		return "", registry.WrapError(ErrCodeInvalidSchema, "serialize compact JWS", err)
 	}
 	return compact, nil
+}
+
+// stableES256 retains RFC 6979 determinism for a journaled material retry
+// while reusing the same JOSE compact serializer as randomized signing.
+type stableES256 struct{ key *ecdsa.PrivateKey }
+
+func (s stableES256) Public() *jose.JSONWebKey {
+	return &jose.JSONWebKey{Key: &s.key.PublicKey}
+}
+
+func (stableES256) Algs() []jose.SignatureAlgorithm {
+	return []jose.SignatureAlgorithm{jose.ES256}
+}
+
+func (s stableES256) SignPayload(payload []byte, alg jose.SignatureAlgorithm) ([]byte, error) {
+	if alg != jose.ES256 {
+		return nil, registry.NewError(ErrCodeInvalidSchema, "unsupported deterministic JWS algorithm")
+	}
+	digest := sha256.Sum256(payload)
+	der, err := s.key.Sign(nil, digest[:], crypto.SHA256)
+	if err != nil {
+		return nil, err
+	}
+	var signature struct{ R, S *big.Int }
+	rest, err := asn1.Unmarshal(der, &signature)
+	if err != nil || len(rest) != 0 || signature.R == nil || signature.S == nil ||
+		signature.R.BitLen() > 256 || signature.S.BitLen() > 256 {
+		return nil, registry.NewError(ErrCodeSignatureInvalid, "invalid deterministic ES256 signature")
+	}
+	raw := make([]byte, 64)
+	signature.R.FillBytes(raw[:32])
+	signature.S.FillBytes(raw[32:])
+	return raw, nil
 }
 
 // ParseCompactJWS strictly validates and parses an ASCII compact ES256 JWS without verifying the signature.

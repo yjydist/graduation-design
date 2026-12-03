@@ -38,12 +38,14 @@ type baselineRegistryReadback struct {
 
 func baselineRegistryRecords(snap *protocol.SnapshotView) map[string]any {
 	records := make(map[string]any)
+	addBaselineRecords(records, registry.KeyKindMode, snap.AuthModeRules)
 	addBaselineRecords(records, "domain", snap.Domains)
 	addBaselineRecords(records, "certification", snap.Certifications)
 	addBaselineRecords(records, "identity", snap.Identities)
 	addBaselineRecords(records, "credential", snap.Credentials)
 	addBaselineRecords(records, "task", snap.Tasks)
 	addBaselineRecords(records, "grant", snap.Grants)
+	addBaselineRecords(records, "link", snap.Links)
 	return records
 }
 
@@ -66,6 +68,9 @@ func baselineAnchorFingerprint(root registry.RootRecord, records map[string]any)
 	}
 	revisions := make(map[string]uint64, len(anchors))
 	for key, fields := range anchors {
+		if strings.HasPrefix(key, registry.KeyKindMode+"/") {
+			continue
+		}
 		var revision uint64
 		if err := json.Unmarshal(fields["revision"], &revision); err != nil || revision == 0 {
 			return evidence, fmt.Errorf("missing or invalid registry revision for %s", key)

@@ -8,7 +8,8 @@ import (
 	"slices"
 	"strings"
 
-	"grad/platform/core/domain/policy"
+	"grad/framework/policy"
+	"grad/procurement/domain"
 	"grad/protocol"
 	"grad/protocol/registry"
 )
@@ -44,27 +45,25 @@ type TimeRules struct {
 
 // Fixture captures the frozen paired baseline experiment specification.
 type Fixture struct {
-	Seeds               []int                  `json:"seeds"`
-	Root                string                 `json:"root"`
-	Domains             map[string]string      `json:"domains"`
-	Identities          map[string]string      `json:"identities"`
-	Disclosures         []string               `json:"disclosures"`
-	Roots               []Root                 `json:"roots"`
-	Path                []Hop                  `json:"path"`
-	Supplier            string                 `json:"supplier"`
-	Product             string                 `json:"product"`
-	Quantity            int64                  `json:"quantity"`
-	Currency            string                 `json:"currency"`
-	PricesMinor         []int64                `json:"prices_minor"`
-	ExpectedOrderStatus []int                  `json:"expected_order_status"`
-	ExpectedOrderCode   []string               `json:"expected_order_code"`
-	Configurations      []string               `json:"configuration_order"`
-	Actions             []string               `json:"actions"`
-	PolicyVersion       string                 `json:"policy_version"`
-	Roles               policy.RolesConfig     `json:"roles"`
-	Resources           policy.ResourcesConfig `json:"resources"`
-	TimeRules           TimeRules              `json:"time_rules"`
-	Randomness          string                 `json:"randomness"`
+	Seeds               []int             `json:"seeds"`
+	Root                string            `json:"root"`
+	Domains             map[string]string `json:"domains"`
+	Identities          map[string]string `json:"identities"`
+	Disclosures         []string          `json:"disclosures"`
+	Roots               []Root            `json:"roots"`
+	Path                []Hop             `json:"path"`
+	Supplier            string            `json:"supplier"`
+	Product             string            `json:"product"`
+	Quantity            int64             `json:"quantity"`
+	Currency            string            `json:"currency"`
+	PricesMinor         []int64           `json:"prices_minor"`
+	ExpectedOrderStatus []int             `json:"expected_order_status"`
+	ExpectedOrderCode   []string          `json:"expected_order_code"`
+	Configurations      []string          `json:"configuration_order"`
+	Actions             []string          `json:"actions"`
+	PolicyVersion       string            `json:"policy_version"`
+	TimeRules           TimeRules         `json:"time_rules"`
+	Randomness          string            `json:"randomness"`
 }
 
 // Case describes a single planned quote+order baseline case.
@@ -79,10 +78,9 @@ type Case struct {
 
 // Inputs holds the seed-bound logical fixture and 12 planned paired cases.
 type Inputs struct {
-	Seed               int     `json:"seed"`
-	Fixture            Fixture `json:"fixture"`
-	PolicySourceDigest string  `json:"policy_source_digest"`
-	Cases              []Case  `json:"planned_cases"`
+	Seed    int     `json:"seed"`
+	Fixture Fixture `json:"fixture"`
+	Cases   []Case  `json:"planned_cases"`
 }
 
 // Baseline returns a fresh copy of the frozen specification and a seed-specific plan.
@@ -94,18 +92,14 @@ func Baseline(seed int) (*Inputs, error) {
 	if !slices.Contains(f.Seeds, seed) {
 		return nil, fmt.Errorf("baseline seed must be one of %v", f.Seeds)
 	}
-	if f.PolicyVersion != policy.DefaultPolicyVersion {
-		return nil, fmt.Errorf("baseline policy version differs from pinned source")
-	}
 	in := &Inputs{
-		Seed:               seed,
-		Fixture:            f,
-		PolicySourceDigest: registry.Digest([]byte(policy.DefaultProcurementRego)),
+		Seed:    seed,
+		Fixture: f,
 	}
 	for _, config := range f.Configurations {
 		for _, root := range f.Roots {
 			short := "rp"
-			if root.Mode == registry.BM {
+			if root.Mode == registry.ModeDomainAuthority {
 				short = "bm"
 			}
 			for n, amount := range f.PricesMinor {
@@ -137,14 +131,14 @@ func (in *Inputs) LogicalID(mode, label string) string {
 	return fmt.Sprintf("%d/%s/%s", in.Seed, strings.ToLower(mode), label)
 }
 
-// Policy binds the pinned policy source and configuration to this round's root and deadlines.
-func (in *Inputs) Policy(ctx context.Context, deploymentID, serviceDID string, root registry.RootRecord, rpExpiry, bmExpiry int64) (*policy.VerifiedBundle, error) {
-	deadline := min(rpExpiry, bmExpiry)
-	resources := in.Fixture.Resources
-	resources.PolicyDeadline = &deadline
-	files, digest, err := policy.BuildCustomBundle(deploymentID, serviceDID, in.Fixture.PolicyVersion, root, in.Fixture.Roles, resources)
+// Policy binds the application policy to the same deployment and deadlines in every group.
+func (in *Inputs) Policy(ctx context.Context, deploymentID, serviceDID string, root registry.RootRecord, preauthExpiry, authorityExpiry int64) (*policy.Engine, error) {
+	files, digest, err := domain.PolicyBundle(policy.Manifest{
+		DeploymentID: deploymentID, ServiceDID: serviceDID, PolicyID: "baseline",
+		PolicyVersion: in.Fixture.PolicyVersion, Deadline: min(preauthExpiry, authorityExpiry),
+	}, root, nil)
 	if err != nil {
 		return nil, err
 	}
-	return policy.VerifyAndLoadBundle(ctx, files, deploymentID, serviceDID, root, digest)
+	return policy.Load(ctx, files, digest, deploymentID, serviceDID, root)
 }

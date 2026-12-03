@@ -86,7 +86,7 @@ YAML
     done
     cat <<YAML
 Profiles:
-  Procurement:
+  Authorization:
     Capabilities: {V3_0: true}
     Policies:
       Readers: {Type: Signature, Rule: "$readers"}

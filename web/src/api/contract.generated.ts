@@ -7,7 +7,7 @@ export type ErrorEnvelope = {
   message: string;
 };
 
-export type ErrorCode = "ALREADY_REVOKED" | "AMOUNT_LIMIT_EXCEEDED" | "AMOUNT_MISMATCH" | "ANCESTOR_INACTIVE" | "AUDIT_FORBIDDEN" | "AUTHORIZATION_MODE_MISMATCH" | "BINDING_MISMATCH" | "CHALLENGE_EXPIRED" | "CHALLENGE_MISMATCH" | "CHALLENGE_REPLAY" | "CHALLENGE_UNKNOWN" | "COMMIT_INVALID" | "CONTEXT_STALE" | "CREDENTIAL_STATUS_INVALID" | "CSRF_INVALID" | "DELEGATION_EXPANSION" | "DELIVERY_CONFLICT" | "DID_DOCUMENT_MISMATCH" | "DID_KEY_PURPOSE_INVALID" | "DOMAIN_CERTIFICATION_INVALID" | "DOMAIN_INACTIVE" | "DRAFT_VERSION_CONFLICT" | "ENDORSEMENT_REJECTED" | "GRANT_CHAIN_INVALID" | "GRANT_EXPIRED" | "GRANT_INACTIVE" | "GRANT_STATE_CONFLICT" | "HOLDER_MISMATCH" | "IDEMPOTENCY_CONFLICT" | "IDENTITY_INACTIVE" | "IDENTITY_MANAGEMENT_FORBIDDEN" | "IDENTITY_RECOVERY_FORBIDDEN" | "IDENTITY_STATE_CONFLICT" | "ID_ALREADY_USED" | "INTERNAL_ERROR" | "INVALID_DISCLOSURE" | "INVALID_SCHEMA" | "INVALID_STATE" | "INVALID_STRUCTURE" | "ISSUER_SCOPE_INVALID" | "KEY_VERSION_STALE" | "LINK_APPROVAL_FORBIDDEN" | "LINK_PROOF_INVALID" | "LINK_PROPOSAL_MISMATCH" | "LINK_STATE_CONFLICT" | "LOGIN_FAILED" | "MATERIAL_INVALID" | "MATERIAL_NOT_SYNCED" | "METHOD_NOT_ALLOWED" | "MISSING_DEPENDENCY" | "NOT_FOUND" | "OPERATION_UNKNOWN" | "PATH_INVALID" | "PAYLOAD_TOO_LARGE" | "POLICY_DENIED" | "PRICE_UNAVAILABLE" | "PURCHASING_AUTHORITY_INVALID" | "QUOTE_EXPIRED" | "QUOTE_SCOPE_MISMATCH" | "RECOVERY_PROOF_INVALID" | "REGISTRATION_PROOF_INVALID" | "ROOT_AUTHORITY_INVALID" | "SESSION_REQUIRED" | "SIGNATURE_INVALID" | "STATE_CHANGED" | "STATE_STALE" | "STATE_UNAVAILABLE" | "SUPPLIER_POLICY_DENIED" | "TASK_INACTIVE" | "TASK_SCOPE_MISMATCH" | "TASK_STATE_CONFLICT" | "TRUST_MANAGEMENT_FORBIDDEN" | "UNAUTHORIZED" | "UNSUPPORTED_MEDIA_TYPE";
+export type ErrorCode = "ALREADY_REVOKED" | "AMOUNT_LIMIT_EXCEEDED" | "AMOUNT_MISMATCH" | "ANCESTOR_INACTIVE" | "ASSISTANT_NOT_CONFIGURED" | "ASSISTANT_TIMEOUT" | "ASSISTANT_UPSTREAM_FAILED" | "AUDIT_FORBIDDEN" | "AUTHORIZATION_MODE_MISMATCH" | "BINDING_MISMATCH" | "CHALLENGE_EXPIRED" | "CHALLENGE_MISMATCH" | "CHALLENGE_REPLAY" | "CHALLENGE_UNKNOWN" | "COMMIT_INVALID" | "CONTEXT_STALE" | "CREDENTIAL_STATUS_INVALID" | "CSRF_INVALID" | "DELEGATION_EXPANSION" | "DELIVERY_CONFLICT" | "DID_DOCUMENT_MISMATCH" | "DID_KEY_PURPOSE_INVALID" | "DOMAIN_CERTIFICATION_INVALID" | "DOMAIN_INACTIVE" | "DRAFT_VERSION_CONFLICT" | "ENDORSEMENT_REJECTED" | "GRANT_CHAIN_INVALID" | "GRANT_EXPIRED" | "GRANT_INACTIVE" | "GRANT_STATE_CONFLICT" | "HOLDER_MISMATCH" | "IDEMPOTENCY_CONFLICT" | "IDENTITY_INACTIVE" | "IDENTITY_MANAGEMENT_FORBIDDEN" | "IDENTITY_RECOVERY_FORBIDDEN" | "IDENTITY_STATE_CONFLICT" | "ID_ALREADY_USED" | "INTERNAL_ERROR" | "INVALID_DISCLOSURE" | "INVALID_MCP_TOKEN" | "INVALID_SCHEMA" | "INVALID_STATE" | "INVALID_STRUCTURE" | "ISSUER_SCOPE_INVALID" | "KEY_VERSION_STALE" | "LINK_APPROVAL_FORBIDDEN" | "LINK_PROOF_INVALID" | "LINK_PROPOSAL_MISMATCH" | "LINK_STATE_CONFLICT" | "LOGIN_FAILED" | "MATERIAL_INVALID" | "MATERIAL_NOT_SYNCED" | "MCP_BEARER_REQUIRED" | "MCP_SCOPE_FORBIDDEN" | "METHOD_NOT_ALLOWED" | "MISSING_DEPENDENCY" | "NOT_FOUND" | "OPERATION_UNKNOWN" | "PATH_INVALID" | "PAYLOAD_TOO_LARGE" | "POLICY_DENIED" | "PRICE_UNAVAILABLE" | "QUOTE_EXPIRED" | "QUOTE_SCOPE_MISMATCH" | "RECOVERY_PROOF_INVALID" | "REGISTRATION_PROOF_INVALID" | "ROOT_AUTHORITY_INVALID" | "SESSION_REQUIRED" | "SIGNATURE_INVALID" | "STATE_CHANGED" | "STATE_STALE" | "STATE_UNAVAILABLE" | "TASK_INACTIVE" | "TASK_SCOPE_MISMATCH" | "TASK_STATE_CONFLICT" | "TRUST_MANAGEMENT_FORBIDDEN" | "UNAUTHORIZED" | "UNSUPPORTED_MEDIA_TYPE";
 
 export type Ready = {
   domainId: "A" | "B" | "C";
@@ -57,15 +57,19 @@ export type Operation = {
 
 export type ChatInput = {
   message: string;
-  draftId?: string;
+  history?: Array<ChatHistoryMessage>;
+};
+
+export type ChatHistoryMessage = {
+  role: "user" | "assistant";
+  content: string;
 };
 
 export type ChatResult = {
   reply: string;
-  draft: Draft;
 };
 
-export type AuthorizationMode = "RESOURCE_PREAUTHORIZED" | "BUYER_MANDATE";
+export type AuthorizationMode = "RESOURCE_PREAUTH" | "DOMAIN_AUTHORITY";
 
 export type ProductId = "urn:grad:product:P1" | "urn:grad:product:P2";
 
@@ -92,9 +96,18 @@ export type DraftVersion = {
   version: number;
 };
 
+export type BuildIdentity = {
+  deploymentId: string;
+  backends: {
+  A: string;
+  B: string;
+  C: string;
+};
+};
+
 export type RunStep = {
-  stage: "REGISTER_TASK" | "DELIVER_G0" | "DELIVER_G1" | "EXECUTE" | "SuspendGrant" | "ResumeGrant";
-  status: "PENDING" | "CONFIRMED" | "DELIVERED" | "FAILED" | "MODEL_STOPPED" | "GATEWAY_DENIED" | "OUTCOME_UNKNOWN" | "DECIDED";
+  stage: "REGISTER_TASK" | "DELIVER_G0" | "DELIVER_G1" | "EXECUTE" | "SuspendGrant" | "ResumeGrant" | "CONFIRMED" | "RevokeGrant";
+  status: "PENDING" | "CONFIRMED" | "DELIVERED" | "FAILED" | "MODEL_STOPPED" | "GATEWAY_DENIED" | "EXPIRED" | "OUTCOME_UNKNOWN" | "DECIDED";
   operationId?: string;
   txId?: string;
   validationCode?: string;
@@ -104,6 +117,8 @@ export type RunStep = {
 };
 
 export type ToolTrace = {
+  domainId?: string;
+  subjectDid?: string;
   step: number;
   toolName: string;
   arguments?: Record<string, unknown>;
@@ -117,17 +132,18 @@ export type Run = {
   taskId: string;
   draftId: string;
   stage: "REGISTER_TASK" | "DELIVER_G0" | "DELIVER_G1" | "EXECUTE";
-  status: "PENDING" | "FAILED" | "MODEL_STOPPED" | "GATEWAY_DENIED" | "OUTCOME_UNKNOWN" | "DECIDED";
+  status: "PENDING" | "FAILED" | "MODEL_STOPPED" | "GATEWAY_DENIED" | "EXPIRED" | "OUTCOME_UNKNOWN" | "DECIDED" | "WAITING_AGENT" | "PAUSED";
   confirmedAt: number;
   task: Draft;
   steps: Array<RunStep>;
-  traces: Array<ToolTrace> | null;
+  traces?: Array<ToolTrace> | null;
   grantRevision?: number;
-  grantStatus?: "ACTIVE" | "SUSPENDED";
-  allowedActions?: Array<"suspend" | "resume">;
+  grantStatus?: "ACTIVE" | "SUSPENDED" | "REVOKED";
+  allowedActions?: Array<"suspend" | "resume" | "revoke" | "reassign">;
 };
 
 export type RunList = {
+  next?: string;
   runs: Array<Run> | null;
 };
 
@@ -144,40 +160,40 @@ export type IdentityEvidence = {
   domainId?: "A" | "B" | "C";
   issuerDid?: string;
   kind: string;
-  status: "ACTIVE" | "SUSPENDED" | "REVOKED";
-  keyVersion: number;
+  status?: "ACTIVE" | "SUSPENDED" | "REVOKED";
+  keyVersion?: number;
   certificationId?: string;
   certificationDigest?: string;
-  decisionId: string;
+  decisionId?: string;
 };
 
 export type DisclosureEvidence = {
   subjectDid: string;
-  issuerDid: string;
-  credentialId: string;
-  subjectKeyVersion: number;
-  issuerKeyVersion: number;
+  issuerDid?: string;
+  credentialId?: string;
+  subjectKeyVersion?: number;
+  issuerKeyVersion?: number;
   disclosed: {
   domain?: string;
   role?: string;
 };
-  status: "ACTIVE" | "REVOKED";
-  decisionId: string;
+  status?: "ACTIVE" | "REVOKED";
+  decisionId?: string;
 };
 
 export type DelegationEvidence = {
   grantId: string;
   parentId?: string;
-  rootId: string;
+  rootId?: string;
   mode: AuthorizationMode;
   issuerDid: string;
   granteeDid: string;
   status: "ACTIVE" | "SUSPENDED" | "REVOKED";
-  revision: number;
+  revision?: number;
   maxAmountMinor?: number;
-  remainingDepth: number;
-  nbf: number;
-  exp: number;
+  remainingDepth?: number;
+  nbf?: number;
+  exp?: number;
   decisionId?: string;
 };
 
@@ -218,21 +234,38 @@ export type Order = {
   createdAt: number;
 };
 
+export type AuditReconciliationInput = {
+  caseId: string;
+};
+
+export type AuditReconciliationResult = {
+  caseId: string;
+  checkNo: number;
+  outcome: "CREATED" | "NOT_CREATED" | "UNKNOWN";
+  resultId: string | null;
+  creationDecisionId: string | null;
+  historicalStatus: "MATCHED" | "INCOMPLETE" | "MISMATCH" | "NO_DECISION";
+  historicalReason?: string;
+  decisionBlock: number | null;
+  revocationBlock: number | null;
+  auditAt: number;
+};
+
 export type DecisionSummary = {
   decisionId?: string;
   requestId?: string;
-  probeTxId?: string;
+  probeTxId?: string | null;
   action: string;
   outcome: "ALLOW" | "DENY" | "REJECTED";
   code: string;
   quoteId?: string;
   orderId?: string;
   failedObjectId?: string;
-  blockNumber: number;
-  blockHash: string;
+  blockNumber: number | null;
+  blockHash: string | null;
   policyDigest: string;
   contextVersion: number;
-  probeDeadline: number;
+  probeDeadline: number | null;
   decisionAt: number;
 };
 
@@ -240,7 +273,7 @@ export type Decision = {
   stateSource: string;
   revision: number | null;
   stateReadAt: string | null;
-  stateRechecks: number;
+  stateRechecks?: number;
   deploymentId: string;
   decisionId: string;
   requestId: string;
@@ -256,7 +289,7 @@ export type Decision = {
   orderId?: string;
   blockNumber: number | null;
   blockHash: string | null;
-  revocationEpoch: number | null;
+  revocationEpoch?: number | null;
   probeTxId: string | null;
   probeBlock: number | null;
   probeSentAt: number | null;
@@ -268,24 +301,90 @@ export type Decision = {
   probeCheckedMonoNs?: number | null;
   decisionAt: number;
   decisionAtNs?: number;
-  rootDid: string;
-  rootKeyVersion: number;
+  rootDid?: string;
+  rootKeyVersion?: number;
   domainId?: string;
   certificationId?: string;
   certificationDigest?: string;
-  domainRevision: number;
+  domainRevision?: number;
   identityIssuer?: string;
   policyDigest: string;
   contextVersion: number;
   contextRiskLevel: string;
   contextObservedAt: number;
   contextAccessDeadline: number;
-  effectiveDeadline: number;
+  effectiveDeadline?: number;
   grantPath: Array<string> | null;
   failedObjectId?: string;
 };
 
-export const API_BASE = "/api/v1";
+export type DraftCreate = {
+  productId: ProductId;
+  quantity: number;
+  mode: AuthorizationMode;
+  maxAmountMinor: number;
+  expiresAt: number;
+  delegateDid?: string;
+  description: string;
+};
+
+export type Dispatch = {
+  runId: string;
+  taskId: string;
+  grantId: string;
+  actor: string;
+  phase: string;
+  status: string;
+  steps: Array<RunStep>;
+  traces?: Array<ToolTrace>;
+  leaseUntil?: number;
+  reconcileOnly?: boolean;
+};
+
+export type DispatchList = {
+  dispatches: Array<Dispatch>;
+};
+
+export type McpTokenKind = "USER" | "ACTOR";
+
+export type McpActor = {
+  subjectDid: string;
+  scopes: Array<string>;
+};
+
+export type McpInfo = {
+  endpoint: string;
+  userScopes: Array<string>;
+  actors: Array<McpActor>;
+  assistantConfigured?: boolean;
+};
+
+export type McpToken = {
+  id: string;
+  kind: McpTokenKind;
+  subjectDid: string;
+  scopes: Array<string>;
+  createdAt: string;
+  expiresAt: string;
+  revokedAt?: string;
+};
+
+export type McpTokenList = {
+  tokens: Array<McpToken>;
+};
+
+export type McpTokenCreate = {
+  kind: McpTokenKind;
+  subjectDid?: string;
+  scopes: Array<string>;
+  lifetimeSeconds: number;
+};
+
+export type IssuedMcpToken = McpToken & {
+  token: string;
+};
+
+export const API_BASE = "/api";
 
 export const PRODUCT_CATALOG = [
   {
@@ -303,56 +402,38 @@ export const PRODUCT_CATALOG = [
 ] as const;
 
 export const WORKBENCH_OPERATIONS = {
-  "getOpenAPI": {
-    "path": "/openapi.json",
-    "method": "GET",
-    "csrf": false,
-    "authenticated": false
-  },
-  "checkReadiness": {
-    "path": "/health/ready",
-    "method": "GET",
-    "csrf": false,
-    "authenticated": false
-  },
-  "login": {
-    "path": "/session/login",
-    "method": "POST",
-    "csrf": false,
-    "authenticated": false
-  },
-  "getSession": {
-    "path": "/session",
-    "method": "GET",
-    "csrf": false,
-    "authenticated": true
-  },
-  "logout": {
-    "path": "/session/logout",
-    "method": "POST",
-    "csrf": true,
-    "authenticated": true
-  },
-  "getPurchasingAuthority": {
-    "path": "/management/purchasing-authority",
-    "method": "GET",
-    "csrf": false,
-    "authenticated": true
-  },
-  "setPurchasingAuthority": {
-    "path": "/management/purchasing-authority",
-    "method": "POST",
-    "csrf": true,
-    "authenticated": true
-  },
-  "getOperation": {
-    "path": "/operations/{operationId}",
+  "buildIdentity": {
+    "path": "/build-identity",
     "method": "GET",
     "csrf": false,
     "authenticated": true
   },
   "chat": {
-    "path": "/chat",
+    "path": "/assistant/chat",
+    "method": "POST",
+    "csrf": true,
+    "authenticated": true
+  },
+  "auditReconciliation": {
+    "path": "/audit/reconciliations",
+    "method": "POST",
+    "csrf": true,
+    "authenticated": true
+  },
+  "getDecision": {
+    "path": "/decisions/{decisionId}",
+    "method": "GET",
+    "csrf": false,
+    "authenticated": true
+  },
+  "listDispatches": {
+    "path": "/dispatches",
+    "method": "GET",
+    "csrf": false,
+    "authenticated": true
+  },
+  "createDraft": {
+    "path": "/drafts",
     "method": "POST",
     "csrf": true,
     "authenticated": true
@@ -375,6 +456,60 @@ export const WORKBENCH_OPERATIONS = {
     "csrf": true,
     "authenticated": true
   },
+  "checkReadiness": {
+    "path": "/health/ready",
+    "method": "GET",
+    "csrf": false,
+    "authenticated": false
+  },
+  "getPurchasingAuthority": {
+    "path": "/management/purchasing-authority",
+    "method": "GET",
+    "csrf": false,
+    "authenticated": true
+  },
+  "setPurchasingAuthority": {
+    "path": "/management/purchasing-authority",
+    "method": "POST",
+    "csrf": true,
+    "authenticated": true
+  },
+  "mcpInfo": {
+    "path": "/mcp",
+    "method": "GET",
+    "csrf": false,
+    "authenticated": true
+  },
+  "listMcpTokens": {
+    "path": "/mcp/tokens",
+    "method": "GET",
+    "csrf": false,
+    "authenticated": true
+  },
+  "createMcpToken": {
+    "path": "/mcp/tokens",
+    "method": "POST",
+    "csrf": true,
+    "authenticated": true
+  },
+  "revokeMcpToken": {
+    "path": "/mcp/tokens/{id}",
+    "method": "DELETE",
+    "csrf": true,
+    "authenticated": true
+  },
+  "getOpenAPI": {
+    "path": "/openapi.json",
+    "method": "GET",
+    "csrf": false,
+    "authenticated": false
+  },
+  "getOperation": {
+    "path": "/operations/{operationId}",
+    "method": "GET",
+    "csrf": false,
+    "authenticated": true
+  },
   "listRuns": {
     "path": "/runs",
     "method": "GET",
@@ -387,10 +522,10 @@ export const WORKBENCH_OPERATIONS = {
     "csrf": false,
     "authenticated": true
   },
-  "suspendRunGrant": {
-    "path": "/runs/{runId}/suspend",
-    "method": "POST",
-    "csrf": true,
+  "getRunEvidence": {
+    "path": "/runs/{runId}/evidence",
+    "method": "GET",
+    "csrf": false,
     "authenticated": true
   },
   "resumeRunGrant": {
@@ -399,37 +534,71 @@ export const WORKBENCH_OPERATIONS = {
     "csrf": true,
     "authenticated": true
   },
-  "getRunEvidence": {
-    "path": "/runs/{runId}/evidence",
+  "reassignRunGrant": {
+    "path": "/runs/{runId}/reassign",
+    "method": "POST",
+    "csrf": true,
+    "authenticated": true
+  },
+  "revokeRunGrant": {
+    "path": "/runs/{runId}/revoke",
+    "method": "POST",
+    "csrf": true,
+    "authenticated": true
+  },
+  "suspendRunGrant": {
+    "path": "/runs/{runId}/suspend",
+    "method": "POST",
+    "csrf": true,
+    "authenticated": true
+  },
+  "getSession": {
+    "path": "/session",
     "method": "GET",
     "csrf": false,
     "authenticated": true
   },
-  "getDecision": {
-    "path": "/decisions/{decisionId}",
-    "method": "GET",
+  "login": {
+    "path": "/session/login",
+    "method": "POST",
     "csrf": false,
+    "authenticated": false
+  },
+  "logout": {
+    "path": "/session/logout",
+    "method": "POST",
+    "csrf": true,
     "authenticated": true
   }
 } as const;
 
 export interface WorkbenchOperations {
-  getOpenAPI: { input: unknown; output: Record<string, unknown> };
-  checkReadiness: { input: unknown; output: Ready };
-  login: { input: { body: Login }; output: Session };
-  getSession: { input: unknown; output: Session };
-  logout: { input: unknown; output: null };
-  getPurchasingAuthority: { input: unknown; output: PurchasingAuthority };
-  setPurchasingAuthority: { input: { body: SetPurchasingAuthority; idempotencyKey: string }; output: Operation };
-  getOperation: { input: { path: { operationId: string } }; output: Operation };
+  buildIdentity: { input: unknown; output: BuildIdentity };
   chat: { input: { body: ChatInput }; output: ChatResult };
+  auditReconciliation: { input: { body: AuditReconciliationInput }; output: AuditReconciliationResult };
+  getDecision: { input: { path: { decisionId: string } }; output: Decision };
+  listDispatches: { input: unknown; output: DispatchList };
+  createDraft: { input: { body: DraftCreate }; output: Draft };
   getDraft: { input: { path: { draftId: string } }; output: Draft };
   updateDraft: { input: { path: { draftId: string }; body: DraftEdit }; output: Draft };
   confirmDraft: { input: { path: { draftId: string }; body: DraftVersion }; output: Run };
-  listRuns: { input: unknown; output: RunList };
+  checkReadiness: { input: unknown; output: Ready };
+  getPurchasingAuthority: { input: unknown; output: PurchasingAuthority };
+  setPurchasingAuthority: { input: { body: SetPurchasingAuthority; idempotencyKey: string }; output: Operation };
+  mcpInfo: { input: unknown; output: McpInfo };
+  listMcpTokens: { input: unknown; output: McpTokenList };
+  createMcpToken: { input: { body: McpTokenCreate }; output: IssuedMcpToken };
+  revokeMcpToken: { input: { path: { id: string } }; output: null };
+  getOpenAPI: { input: unknown; output: Record<string, unknown> };
+  getOperation: { input: { path: { operationId: string } }; output: Operation };
+  listRuns: { input: { query?: { before?: string; search?: string; status?: string; mode?: string } }; output: RunList };
   getRun: { input: { path: { runId: string } }; output: Run };
-  suspendRunGrant: { input: { path: { runId: string }; idempotencyKey: string }; output: Run };
-  resumeRunGrant: { input: { path: { runId: string }; idempotencyKey: string }; output: Run };
   getRunEvidence: { input: { path: { runId: string } }; output: RunEvidence };
-  getDecision: { input: { path: { decisionId: string } }; output: Decision };
+  resumeRunGrant: { input: { path: { runId: string }; idempotencyKey: string }; output: Run };
+  reassignRunGrant: { input: { path: { runId: string }; idempotencyKey: string }; output: Run };
+  revokeRunGrant: { input: { path: { runId: string }; idempotencyKey: string }; output: Run };
+  suspendRunGrant: { input: { path: { runId: string }; idempotencyKey: string }; output: Run };
+  getSession: { input: unknown; output: Session };
+  login: { input: { body: Login }; output: Session };
+  logout: { input: unknown; output: null };
 }

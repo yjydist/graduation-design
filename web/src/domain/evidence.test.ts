@@ -9,7 +9,7 @@ function grant(
   return {
     grantId,
     rootId: "g0",
-    mode: "RESOURCE_PREAUTHORIZED",
+    mode: "RESOURCE_PREAUTH",
     issuerDid: "did:web:c.example:org",
     granteeDid: "did:web:a.example:user:u",
     status: "ACTIVE",
@@ -50,7 +50,7 @@ describe("procurement delegation evidence", () => {
       ...leaf,
       maxAmountMinor: 150000,
       remainingDepth: 1,
-      nbf: delegate.nbf - 1,
+      nbf: delegate.nbf! - 1,
     };
     const { hops, effectiveCeilingMinor } = analyzeDelegations([root, delegate, expanded], []);
     expect(hops[1]?.narrowing).toMatchObject({
@@ -64,6 +64,13 @@ describe("procurement delegation evidence", () => {
       depthNarrowed: false,
     });
     expect(effectiveCeilingMinor).toBe(100000);
+  });
+
+  it("retains hop order and reports unknown comparisons when historical fields are missing", () => {
+    const partial = { ...delegate, rootId: undefined, remainingDepth: undefined, nbf: undefined };
+    const { hops } = analyzeDelegations([partial, root], []);
+    expect(hops[1]?.level).toBe("G1");
+    expect(hops[1]?.narrowing).toMatchObject({ depthNarrowed: undefined, validityNarrowed: undefined });
   });
 
   it("reports the nearest inactive or decision-rejected ancestor", () => {

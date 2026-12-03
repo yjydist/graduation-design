@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"math/big"
 	"reflect"
 	"slices"
 	"strconv"
@@ -26,7 +27,7 @@ type StrictJSONOptions struct {
 	AllowNullSlice bool
 }
 
-// ValidateStrictJSON enforces grad-auth-v1 strict JSON rules using Go standard library jsontext:
+// ValidateStrictJSON enforces protocol strict JSON rules using Go standard library jsontext:
 //   - payload size <= MaxJSONBytes (ErrCodePayloadTooLarge)
 //   - valid UTF-8 and valid paired UTF-16 surrogates (RFC 7493)
 //   - no duplicate object keys at any nesting level
@@ -139,17 +140,24 @@ func validateNumberToken(raw string) error {
 	if err != nil || math.IsNaN(fv) || math.IsInf(fv, 0) {
 		return NewError(ErrCodeInvalidSchema, fmt.Sprintf("number %q is non-finite or overflows float64", raw))
 	}
-	if math.Abs(fv) > float64(MaxSafeInt) {
+	if math.Abs(fv) > float64(MaxSafeInt) || (math.Abs(fv) == float64(MaxSafeInt) && exceedsExactSafeMagnitude(raw)) {
 		return NewError(ErrCodeInvalidSchema, fmt.Sprintf("number %q exceeds safe magnitude 2^53-1", raw))
 	}
 	return nil
+}
+
+// Above the safe boundary, a fractional literal can round down to
+// MaxSafeInt. Compare the original decimal only at that boundary.
+func exceedsExactSafeMagnitude(raw string) bool {
+	value, ok := new(big.Rat).SetString(strings.TrimPrefix(raw, "-"))
+	return !ok || value.Cmp(big.NewRat(MaxSafeInt, 1)) > 0
 }
 
 func isIntegerLiteral(raw string) bool {
 	return !strings.ContainsAny(raw, ".eE")
 }
 
-// DecodeStrictJSON validates raw JSON under grad-auth-v1 rules and decodes it strictly into dst.
+// DecodeStrictJSON validates raw JSON under protocol rules and decodes it strictly into dst.
 // It rejects oversized inputs (>256 KiB), duplicate keys, unknown or case-mismatched fields,
 // type mismatches, float literals for integer fields, null for non-pointer fields, and missing
 // required fields (non-optional struct fields without "omitempty" or "optional" json tag options).
@@ -157,7 +165,7 @@ func DecodeStrictJSON(raw []byte, dst any) error {
 	return DecodeStrictJSONWithOptions(raw, dst, StrictJSONOptions{})
 }
 
-// DecodeStrictJSONWithOptions validates raw JSON under grad-auth-v1 rules and decodes it into dst
+// DecodeStrictJSONWithOptions validates raw JSON under protocol rules and decodes it into dst
 // using the given options.
 func DecodeStrictJSONWithOptions(raw []byte, dst any, opts StrictJSONOptions) error {
 	if err := ValidateStrictJSON(raw); err != nil {
@@ -272,11 +280,11 @@ func decodeInto(dec *jsontext.Decoder, rv reflect.Value, path string, opts Stric
 		if !isIntegerLiteral(raw) {
 			return NewError(ErrCodeInvalidSchema, fmt.Sprintf("field %s expected integer literal, got %q", pathOrRoot(path), raw))
 		}
-		iv, err := strconv.ParseInt(raw, 10, 64)
-		if err != nil || iv < 0 || iv > MaxSafeInt || rv.OverflowUint(uint64(iv)) {
+		iv, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil || iv > uint64(MaxSafeInt) || rv.OverflowUint(iv) {
 			return NewError(ErrCodeInvalidSchema, fmt.Sprintf("field %s unsigned integer %q out of range", pathOrRoot(path), raw))
 		}
-		rv.SetUint(uint64(iv))
+		rv.SetUint(iv)
 		return nil
 
 	case reflect.Float64:

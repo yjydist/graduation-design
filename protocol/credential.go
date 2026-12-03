@@ -20,7 +20,7 @@ import (
 const (
 	// VCv2ContextURL is the normative W3C VC v2 base context URI.
 	VCv2ContextURL = "https://www.w3.org/ns/credentials/v2"
-	// GradAuthVocabURI is the inline extension vocabulary namespace for grad-auth-v1 credentials.
+	// GradAuthVocabURI is the inline extension vocabulary namespace for credentials.
 	GradAuthVocabURI = "https://grad-auth.example.test/vocab#"
 	// PinnedVCv2ContextSHA256 pins the exact SHA-256 hex digest of the bundled local vc-v2.json copy.
 	PinnedVCv2ContextSHA256 = "59955ced6697d61e03f2b2556febe5308ab16842846f5b586d7f1f7adec92734"
@@ -110,7 +110,7 @@ func verifyBundledContext(raw []byte, expectedSHA string) ([]byte, ContextManife
 	return bytes.Clone(raw), entry, nil
 }
 
-// DefaultCredentialContext returns a fresh copy of the canonical grad-auth-v1 @context array:
+// DefaultCredentialContext returns a fresh copy of the canonical @context array:
 // ["https://www.w3.org/ns/credentials/v2", {"@vocab": "https://grad-auth.example.test/vocab#"}].
 func DefaultCredentialContext() []any {
 	return []any{
@@ -212,11 +212,12 @@ func SignDomainAuthorityCredential(priv *ecdsa.PrivateKey, rootKeyID string, cre
 	if err != nil {
 		return "", "", err
 	}
-	cred.Context = ctxRaw
-	if err := cred.ValidateStructure(); err != nil {
+	copyCred := *cred
+	copyCred.Context = ctxRaw
+	if err := copyCred.ValidateStructure(); err != nil {
 		return "", "", err
 	}
-	payload, err := MarshalJCS(cred)
+	payload, err := MarshalJCS(&copyCred)
 	if err != nil {
 		return "", "", err
 	}
@@ -224,11 +225,12 @@ func SignDomainAuthorityCredential(priv *ecdsa.PrivateKey, rootKeyID string, cre
 	if err != nil {
 		return "", "", err
 	}
+	cred.Context = ctxRaw
 	return compact, DigestBytes([]byte(compact)), nil
 }
 
 // ParseAndVerifyDomainAuthorityCredential parses a compact JWS (typ="vc+jwt"), verifies its ES256 signature
-// against T's root public key, and validates all grad-auth-v1 schema and identityIssuers constraints.
+// against T's root public key, and validates all schema and identityIssuers constraints.
 func ParseAndVerifyDomainAuthorityCredential(compact string, rootPub *ecdsa.PublicKey, wantRootKeyID string) (*DomainAuthorityCredential, string, error) {
 	parsed, err := ParseCompactJWS(compact, TypeDomainAuthorityJWS)
 	if err != nil {
@@ -778,6 +780,7 @@ func validateTimestampPair(validFrom, validUntil string, nbf, exp int64) error {
 
 // DomainAnchorState summarizes on-chain RootRecord/Domain/Certification fields checked against DomainAuthorityCredential.
 type DomainAnchorState struct {
+	DeploymentID       string
 	RootDID            string
 	RootKeyVersion     uint64
 	DomainID           string
@@ -798,8 +801,8 @@ func (c *DomainAuthorityCredential) VerifyAgainstChain(digest string, state Doma
 	if digest == "" || digest != state.CertificationDig {
 		return registry.NewError(ErrCodeDomainCertificationInvalid, "domain certification digest mismatches on-chain Certification.digest")
 	}
-	if c.DeploymentID == "" {
-		return registry.NewError(ErrCodeInvalidSchema, "missing deploymentId")
+	if c.DeploymentID != state.DeploymentID {
+		return registry.NewError(ErrCodeDomainCertificationInvalid, "certification deployment does not match the ledger")
 	}
 	if c.ID != state.CertificationID {
 		return registry.NewError(ErrCodeDomainCertificationInvalid, fmt.Sprintf("certificationId %q != %q", c.ID, state.CertificationID))
@@ -816,15 +819,9 @@ func (c *DomainAuthorityCredential) VerifyAgainstChain(digest string, state Doma
 	if !issuerScopesEqual(c.CredentialSubject.IdentityIssuers, state.CertificationScope) {
 		return registry.NewError(ErrCodeIssuerScopeInvalid, "domain certification identityIssuers mismatch on-chain Certification scopes")
 	}
-	if len(state.DomainIssuers) > 0 {
-		domainSet := make(map[string]struct{}, len(state.DomainIssuers))
-		for _, id := range state.DomainIssuers {
-			domainSet[id] = struct{}{}
-		}
-		for _, sc := range c.CredentialSubject.IdentityIssuers {
-			if _, ok := domainSet[sc.ID]; !ok {
-				return registry.NewError(ErrCodeIssuerScopeInvalid, fmt.Sprintf("certified issuer %q not registered on DomainRecord.identityIssuers", sc.ID))
-			}
+	for _, scope := range c.CredentialSubject.IdentityIssuers {
+		if !slices.Contains(state.DomainIssuers, scope.ID) {
+			return registry.NewError(ErrCodeIssuerScopeInvalid, fmt.Sprintf("certified issuer %q not registered on DomainRecord.identityIssuers", scope.ID))
 		}
 	}
 	return nil

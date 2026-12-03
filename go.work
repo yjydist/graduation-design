@@ -1,8 +1,10 @@
-go 1.27
+go 1.27.3
 
 use (
+	./agent
+	./apps/procurement
 	./chaincode
 	./experiments
-	./platform
+	./framework
 	./protocol
 )

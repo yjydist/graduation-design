@@ -138,7 +138,7 @@ export function ManagementPage() {
     if (authority.purchasingAuthority) {
       options.push({
         value: CLEAR_SENTINEL,
-        label: "清除当前采购权威（置空）",
+        label: "清除当前采购权威 (置空)",
         mono: false,
       });
     }
@@ -161,7 +161,7 @@ export function ManagementPage() {
     <div className="space-y-6">
       <PageHeader
         title="本域管理"
-        description="配置本域采购权威（PA）资格，并核对链上原操作 ID、交易 txId 与入块确认结果。"
+        description="配置本域采购权威 (PA)资格, 并核对链上原操作 ID, 交易 txId 与入块确认结果."
         actions={
           <Button
             type="button"
@@ -219,7 +219,7 @@ export function ManagementPage() {
             icon={<Building2 className="size-4" strokeWidth={2} />}
           />
           <StatCard
-            label="当前采购权威（PA）"
+            label="当前采购权威 (PA)"
             value={authority.purchasingAuthority ?? EMPTY_PLACEHOLDER}
             hint={
               authority.purchasingAuthority
@@ -253,7 +253,7 @@ export function ManagementPage() {
                 PA 资格配置
               </CardTitle>
               <CardDescription className="text-sm text-muted-foreground">
-                仅可指定本域处于有效登记状态的服务作为采购权威，或清除当前指定。
+                仅可指定本域处于有效登记状态的服务作为采购权威, 或清除当前指定.
               </CardDescription>
             </CardHeader>
             <CardContent>
@@ -266,7 +266,7 @@ export function ManagementPage() {
                 <EmptyState
                   icon={<Server className="size-5" strokeWidth={2} />}
                   title="暂无可指定的本域服务"
-                  description="当前链上登记中没有合资格的本域服务，请先完成服务身份登记后再配置 PA。"
+                  description="当前链上登记中没有合资格的本域服务, 请先完成服务身份登记后再配置 PA."
                 />
               ) : (
                 <form
@@ -283,7 +283,7 @@ export function ManagementPage() {
                         copyText: authority.purchasingAuthority ?? undefined,
                       },
                       {
-                        label: "期望登记版本（expectedRevision）",
+                        label: "期望登记版本 (expectedRevision)",
                         value: formatInteger(authority.expectedRevision),
                       },
                     ]}
@@ -330,7 +330,7 @@ export function ManagementPage() {
                       </SelectContent>
                     </Select>
                     <p className="text-xs text-muted-foreground">
-                      变更提交后生成幂等原操作 ID，经 Hyperledger Fabric 通道背书并入块后生效。
+                      变更提交后生成幂等原操作 ID, 经 Hyperledger Fabric 通道背书并入块后生效.
                     </p>
                   </div>
 

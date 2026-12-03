@@ -24,15 +24,17 @@ func (tx transaction) registerIdentity(i api.Identity) error {
 	if err := tx.requireBinding(d.Registrar, binding{Domain: d.ID, Role: api.RoleRegistrar}, api.ErrCodeUnauthorized); err != nil {
 		return err
 	}
-	if i.KeyVersion != 1 || (i.ID == tx.boot.TaskCreator.Subject && i.Management != tx.boot.TaskCreator.Management) ||
-		(i.ID == tx.boot.ResourceOwner && i.Management != tx.boot.ResourceManagement) {
+	if i.KeyVersion != 1 {
 		return api.Reject(api.ErrCodeInvalidStructure)
 	}
-	return tx.storeIdentity(i)
+	return tx.storeIdentity(i, d.Admin.MSPID)
 }
 
-func (tx transaction) storeIdentity(i api.Identity) error {
-	if !tx.bound(i.Bound) || i.ID == tx.boot.Root.DID || i.Management.MSPID != i.Domain+"Msp" ||
+func (tx transaction) storeIdentity(i api.Identity, domainMSP string) error {
+	creator, approvedCreator := tx.boot.TaskAuthority(i.ID)
+	if !tx.bound(i.Bound) || i.ID == tx.boot.Root.DID || i.Management.MSPID != domainMSP ||
+		(approvedCreator && (i.Management != creator.Management || i.Domain != creator.Domain || i.Kind != api.EntityUser)) ||
+		(i.ID == tx.boot.ResourceOwner && i.Management != tx.boot.ResourceManagement) ||
 		!i.Management.Valid() || !api.ValidAppKey(i.ID, i.KeyID, i.PublicKey, i.KeyVersion) ||
 		!api.IsDigest(i.DocumentDigest) || !api.IsDigest(i.AccountCommitment) {
 		return api.Reject(api.ErrCodeInvalidStructure)
@@ -108,14 +110,40 @@ func (tx transaction) setIdentityStatus(in api.IdentityStatusInput) error {
 	if i.Revision != in.ExpectedRevision {
 		return api.Reject(api.ErrCodeStateChanged)
 	}
-	if in.Status == api.Active && api.IsOrdinaryEntityKind(i.Kind) {
-		if _, _, err := tx.activeDomain(i.Domain); err != nil {
+	if in.Status == api.Active {
+		if err := tx.checkIdentityResume(i); err != nil {
 			return err
 		}
 	}
 	i.Status = in.Status
 	i.Revision++
 	return tx.put(key, i)
+}
+
+// checkIdentityResume requires a current domain qualification and, for an
+// issuer, an explicit certification scope for its current key version.
+func (tx transaction) checkIdentityResume(i api.Identity) error {
+	if i.Kind == api.EntityDomain {
+		d, err := get[api.Domain](tx.stub, api.Key(api.KeyKindDomain, i.Domain))
+		if err != nil {
+			return err
+		}
+		if d.Status != api.Active {
+			return api.Reject(api.ErrCodeInvalidState)
+		}
+		_, err = tx.qualificationFor(d, i)
+		return err
+	}
+	_, cert, err := tx.activeDomain(i.Domain)
+	if err != nil {
+		return err
+	}
+	if i.Kind == api.EntityIssuer && !slices.ContainsFunc(cert.Scopes, func(scope api.IssuerScope) bool {
+		return scope.ID == i.ID && scope.AppKeyVersion == i.KeyVersion
+	}) {
+		return api.Reject(api.ErrCodeInvalidState)
+	}
+	return nil
 }
 
 func (tx transaction) rotateIdentity(in api.RotateIdentityInput) error {
@@ -142,7 +170,7 @@ func (tx transaction) rotateIdentity(in api.RotateIdentityInput) error {
 	if i.Revision != in.ExpectedRevision || i.KeyVersion != in.ExpectedKeyVersion {
 		return api.Reject(api.ErrCodeStateChanged)
 	}
-	if !api.IsDigest(in.DocumentDigest) || !api.ValidAppKey(i.ID, in.KeyID, in.PublicKey, i.KeyVersion+1) {
+	if !api.IsDigest(in.DocumentDigest) || !i.ValidNextAppKey(in.KeyID, in.PublicKey) {
 		return api.Reject(api.ErrCodeInvalidStructure)
 	}
 	i.DocumentDigest = in.DocumentDigest
@@ -182,9 +210,9 @@ func (tx transaction) recoverIdentity(in api.RecoverIdentityInput) error {
 		return api.Reject(api.ErrCodeStateChanged)
 	}
 	if in.AccountCommitment != i.AccountCommitment || in.OldManagement != i.Management ||
-		!in.NewManagement.Valid() || in.NewManagement.MSPID != i.Domain+"Msp" ||
+		!in.NewManagement.Valid() || in.NewManagement.MSPID != d.Admin.MSPID ||
 		in.NewManagement == in.OldManagement || !api.IsDigest(in.DocumentDigest) ||
-		!api.ValidAppKey(i.ID, in.KeyID, in.PublicKey, i.KeyVersion+1) {
+		!i.ValidNextAppKey(in.KeyID, in.PublicKey) {
 		return api.Reject(api.ErrCodeRecoveryProofInvalid)
 	}
 	if err := tx.bind(in.NewManagement, binding{Domain: i.Domain, Subject: i.ID, Role: i.Kind}); err != nil {
@@ -205,7 +233,7 @@ func (tx transaction) recoverIdentity(in api.RecoverIdentityInput) error {
 func (tx transaction) proposeIdentityLink(l api.IdentityLink) error {
 	if !tx.bound(l.Bound) || l.ID == "" || l.SourceDomain == "" || l.TargetDomain == "" ||
 		l.SourceDomain == l.TargetDomain || l.SourceSubject == "" || l.TargetSubject == "" ||
-		l.SourceSubject == l.TargetSubject || !api.IsDigest(l.ProposalDigest) ||
+		api.CompareUTF16(l.SourceSubject, l.TargetSubject) >= 0 || !api.IsDigest(l.ProposalDigest) ||
 		l.ProposedAt <= 0 || l.ExpiresAt <= l.ProposedAt {
 		return api.Reject(api.ErrCodeLinkProofInvalid)
 	}
@@ -304,6 +332,27 @@ func (tx transaction) approveIdentityLink(input api.IdentityLinkApproval) error 
 	}
 	if dstID.Status != api.Active || dstID.KeyVersion != l.TargetKeyVersion || dstID.AccountCommitment != l.TargetAccountCommitment {
 		return api.Reject(api.ErrCodeLinkStateConflict)
+	}
+	// Fabric checks the pair index read at commit, including a missing key.
+	// Competing approvals therefore cannot both activate the same pair.
+	pair, _ := json.Marshal([2]string{l.SourceSubject, l.TargetSubject})
+	pairKey := api.Key(api.KeyKindLinkPair, api.Digest(pair))
+	previousID, err := get[string](tx.stub, pairKey)
+	if err != nil && !api.HasCode(err, api.ErrCodeMissingDependency) {
+		return err
+	}
+	if err == nil {
+		previous, err := get[api.IdentityLink](tx.stub, api.Key(api.KeyKindLink, previousID))
+		if err != nil {
+			return err
+		}
+		if previous.Status == api.Active && tx.at.Unix() < previous.ExpiresAt &&
+			previous.SourceKeyVersion == srcID.KeyVersion && previous.TargetKeyVersion == dstID.KeyVersion {
+			return api.Reject(api.ErrCodeLinkStateConflict)
+		}
+	}
+	if err := tx.put(pairKey, l.ID); err != nil {
+		return err
 	}
 	l.Status = api.Active
 	l.EffectiveActive = true

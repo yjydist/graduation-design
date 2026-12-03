@@ -1,5 +1,6 @@
 import type { AuthorizationMode, Draft } from "@/api/types";
 import type { DraftFieldErrors } from "@/domain/validation";
+import { PRODUCT_CATALOG } from "@/domain/catalog";
 import type { FormattedApiError } from "@/lib/api-error";
 import { toDatetimeLocalValue } from "@/lib/format";
 
@@ -41,8 +42,8 @@ type DraftFormAction =
   | { kind: "saved"; draft: Draft };
 
 /** Establishes the revision snapshot used to identify unsaved changes. */
-export function createDraftForm(draft: Draft): DraftFormState {
-  const initial = {
+export function createDraftForm(draft?: Draft): DraftFormState {
+  const initial: DraftFormFields = draft ? {
     productId: draft.productId,
     quantity: String(draft.quantity),
     mode: draft.mode,
@@ -50,6 +51,14 @@ export function createDraftForm(draft: Draft): DraftFormState {
     expiresAtLocal: toDatetimeLocalValue(draft.expiresAt),
     delegateDid: draft.delegateDid,
     description: draft.description,
+  } : {
+    productId: PRODUCT_CATALOG[0]?.productId ?? "",
+    quantity: "1",
+    mode: "RESOURCE_PREAUTH",
+    maxAmountMinor: "100000",
+    expiresAtLocal: toDatetimeLocalValue(Math.floor(Date.now() / 1000) + 3600),
+    delegateDid: "",
+    description: "",
   };
   return {
     initial,

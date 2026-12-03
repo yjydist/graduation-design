@@ -33,7 +33,7 @@ export function LoginPage() {
     event.preventDefault();
     const trimmedUser = username.trim();
     if (!trimmedUser || !password) {
-      setFieldError("请输入本域账号与密码。");
+      setFieldError("请输入本域账号与密码.");
       setRequestMeta(null);
       return;
     }
@@ -61,7 +61,7 @@ export function LoginPage() {
       domainId={domainId}
       ready={ready}
       title="登录本域工作台"
-      description="浏览器仅与当前域后端通信，身份角色与操作权限由服务端会话与链上登记决定。"
+      description="浏览器仅与当前域后端通信, 身份角色与操作权限由服务端会话与链上登记决定."
     >
       {ready === false && (
         <div
@@ -77,7 +77,7 @@ export function LoginPage() {
             <div className="min-w-0 space-y-0.5">
               <p className="font-medium text-foreground">本域后端尚未就绪</p>
               <p className="text-xs leading-5 text-muted-foreground">
-                {readinessError || "请确认本域后端容器与数据库健康状态后重试。"}
+                {readinessError || "请确认本域后端容器与数据库健康状态后重试."}
               </p>
             </div>
           </div>
@@ -128,11 +128,11 @@ export function LoginPage() {
             value={username}
             onChange={(e) => setUsername(e.target.value)}
             disabled={submitting}
-            placeholder="例如 admin、u 或 auditor"
+            placeholder="例如 admin, u 或 auditor"
             className="h-9 rounded-lg"
           />
           <p id="login-username-hint" className="text-xs text-muted-foreground">
-            输入本域配置的管理员、采购员或审计员账号。
+            输入本域配置的管理员, 采购员或审计员账号.
           </p>
         </div>
 

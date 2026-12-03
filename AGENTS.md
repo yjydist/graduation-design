@@ -1,45 +1,41 @@
 # AGENTS.md
 
-## 仓库结构与五层架构
+## 仓库结构与六模块架构
 
 | 路径 | 说明 |
 | --- | --- |
-| `README.md` | 仓库总入口, 指向毕设项目和论文实验. |
-| `毕设要求.md` | 毕设任务要求, 需求编号与项目边界. |
-| `TODO.md` | 项目进度, 交付与论文写作清单. |
-| `go.work`, `go.work.sum` | Go 1.27 四模块工作区与校验和锁定. |
-| `mise.toml` | 工具链版本和项目构建, 测试与部署命令. |
-| `protocol/` | 独立 Go 模块 `grad/protocol`: 协议编解码, 密码学原语, 凭证/委托/证据包校验与链上登记共享类型. |
-| `chaincode/` | 独立 Go 模块 `grad/chaincode`: Fabric 登记链码 `authregistry`. |
-| `platform/` | 独立 Go 模块 `grad/platform`: 按五层架构组织的 `core/` (`ledger/`, `dao/`, `domain/`), `service/` (`api/`, `mcp/`), `agent/` (`llm/`, `orchestrator/`), `bootstrap/`, `cmd/` 与架构守卫 `arch_test.go`. |
-| `web/` | A/B/C 共用的工作台前端与同源 HTTPS 代理镜像. |
-| `experiments/` | 独立 Go 模块 `grad/experiments`: 论文实验方法, 统一 `exp` CLI, 底座, 驱动, 进度和证据. |
-| `infra/` | 基础设施配置, Fabric 与工作台部署脚本及集成验收记录. |
-| `docs/` | 项目设计书 (`DESIGN.md`, 含 R1-R5 需求追踪总表) 与实现契约 (`IMPLEMENTATION.md`). |
-| `openspec/` | 工作流配置 (`config.yaml`), 已接受的能力规范 (`specs/`) 与变更制品及历史归档 (`changes/`). |
-| `paper/` | 毕设论文 Markdown 单文件写作工作区 (`thesis.md`, `references.md`, `README.md`). |
+| `README.md`, `TODO.md`, `毕设要求.md` | 项目入口, 进度清单及需求边界. |
+| `go.work`, `go.work.sum`, `mise.toml` | Go 1.27 六模块工作区, 校验和及公开任务. |
+| `protocol/` | `grad/protocol`, 通用编解码, 密码学, 凭证与委托验证. |
+| `chaincode/` | `grad/chaincode`, Fabric 登记链码 `authregistry`. |
+| `framework/` | `grad/framework`, 通用跨域认证与委托, 固定高度状态, 网关, 钱包及 `fwctl`. |
+| `apps/procurement/` | `grad/procurement`, 三域采购示范, REST, MCP, 业务存储与 `procurement-node`. |
+| `agent/` | `grad/agent`, 独立 MCP 客户端, 模型调用与 `grad-agent`. |
+| `experiments/` | `grad/experiments`, 对照基线, 四组核心实验与 `exp`. |
+| `web/`, `infra/` | 共用工作台及同源代理, Fabric 和演示编排及验收记录. |
+| `docs/`, `openspec/`, `paper/` | 设计与契约, 规范与变更, 论文写作工作区. |
 
-目录结构只列直属文件和目录. 下一级细节由顶层模块的 `AGENTS.md` 维护 (`protocol/`, `chaincode/`, `platform/`, `web/`, `experiments/`, `infra/`), 其余子目录继承最近的父级指引.
+各模块的 `AGENTS.md` 说明内部边界, 子目录继承最近的父级指引. 本仓 Go 模块依赖如下.
 
-平台系统遵循严格自顶向下的五层单向依赖架构 (各业务层并行共享零反向依赖的纯协议核 `grad/protocol`, 由 `platform/arch_test.go` 在测试期静态强制校验, 顶层装配统一收口于 `platform/bootstrap/`):
+```mermaid
+flowchart TB
+    Chaincode["grad/chaincode"] --> Registry["grad/protocol/registry"]
+    Framework["grad/framework"] --> Protocol["grad/protocol"]
+    Procurement["grad/procurement"] --> Framework
+    Procurement --> Protocol
+    Experiments["grad/experiments"] --> Protocol
+    Experiments --> Framework
+    Experiments --> Procurement
+    Experiments --> Agent["grad/agent"]
+    Agent -. "MCP" .-> Procurement
+```
 
-- **L5 应用层**: `web/` 工作台前端与极薄进程/CLI 入口 (`platform/cmd/workbench/`, `platform/cmd/ledgerctl/`).
-- **L4 Agent 层**: `platform/agent/` (`llm/`, `orchestrator/`) 中的 LLM 客户端与任务编排智能体, 严格通过标准 MCP 协议调用 L3 工具, 严禁直接导入 L2 领域层, 私钥钱包, PostgreSQL 或 Fabric SDK.
-- **L3 服务层**: `platform/service/` (`api/`, `mcp/`) 中的入站 REST/mTLS HTTP API 与标准 MCP 工具服务, 仅做编解码, 认证鉴权并调用 L2 领域逻辑, 不直连基础设施或反向导入 L4.
-- **L2 逻辑封装层**: `platform/core/` (`ledger/`, `dao/`, `domain/`) 中的账本封装, 数据持久化访问与无 HTTP 耦合的深模块领域逻辑 (策略, 登记, 网关执行与核账, 隔离钱包, 采购编排状态与证据投影).
-- **L1 基础设施层**: Hyperledger Fabric 通道网络 (Peer, SmartBFT Orderer, CCaaS `authregistry`) 与 PostgreSQL 17.9.
+- `grad/protocol/registry` 仅依赖 Go 标准库. 协议, 链码和框架保持业务无关, 禁止导入 MCP 或 LLM SDK.
+- 框架领域模块定义类型与端口. 存储与传输适配器向内依赖领域, 在进程入口装配.
+- 采购应用通过框架公开接口注册动作与业务策略, 自行提供 REST 和 MCP. 只有独立 Agent 负责模型推理, 通过标准 MCP 访问业务工具, 零本仓 Go 模块依赖.
+- 实验仅调用公开 API, CLI 或网络契约. 项目侧维护通用观测接口, 实验侧维护场景, 配置, 采样, 分析与原始证据. 禁止直接导入链码, 其他模块的内部包, PostgreSQL 或 Fabric Protobuf 驱动.
 
-## 模块边界与常用命令
-
-- 同仓四模块工作区采用严格单向依赖: `grad/protocol` 为纯协议基础模块 (子包 `grad/protocol/registry` 零第三方依赖), `grad/chaincode` 仅依赖 `grad/protocol/registry` 与 Fabric 链码运行时, `grad/platform` 单向依赖 `grad/protocol`, `grad/experiments` 仅调用 `grad/protocol` 与 `grad/platform` 的公开 API, 严禁导入 `grad/platform/internal/...` 或让项目模块反向依赖 `grad/experiments`.
-- 项目维护协议与业务语义, 部署入口, 通用观测接口和行为回归. 实验侧维护实验场景, 比较配置, 编排, 采样, 分析, 实验配置及证据. 实验需要新增能力时, 先定义和独立验证可复用的项目接口, 再在实验侧接入.
-- 项目任务从[仓库入口](README.md)进入相关设计, 实现契约和模块手册; 实验任务从[实验索引](experiments/README.md)定位方法, 用例和运行入口. 常用验证命令:
-  - `mise run ledger:build`: 构建 `build/ledgerctl` 可执行文件.
-  - `mise run test:unit`: 运行 `protocol`, `chaincode`, `platform` 三模块离线单元测试.
-  - `mise run test:db`: 运行 `platform` PostgreSQL 集成测试 (`//go:build db`, 自动通过 `testcontainers-go` 启动 `postgres:17-alpine` 或读取 `TEST_POSTGRES_DSN`).
-  - `mise run ledger:verify`: 在已启动的隔离实例 (`FABRIC_INSTANCE`) 上运行 Fabric 实机集成验收 (`//go:build fabriclive`).
-  - `mise run experiment:test`: 在仓库根目录运行实验模块测试.
-  - `mise run test:arch` 运行两套架构守卫并核对 Go 模块依赖方向及登记包的标准库边界.
+常用入口见 [仓库首页](README.md) 和 [实验索引](experiments/README.md). `mise run test:arch` 检查模块依赖与领域边界. `mise run test` 执行离线验证. PostgreSQL 与 Fabric 集成测试使用各自独立入口和隔离实例.
 
 ## 软件设计与工程准则
 
@@ -51,8 +47,8 @@
 
 ### 宏观架构与依赖规则
 
-- **单向内向依赖原则 (The Dependency Rule)**: 结合本仓五层单向依赖架构与同心圆整洁架构边界 (Entities -> Use Cases -> Interface Adapters -> Frameworks & Drivers), 源代码依赖必须严格单向指向更内层, 更稳定的抽象; 内核绝不能提及外层的概念, 传输细节或具体实现类名.
-- **业务与机制彻底解耦 (Independence of Mechanism)**: 核心业务逻辑 (协议核 `grad/protocol`, 实体规则与 L2 业务用例) 严禁直接依赖 UI 框架, 持久层数据库实现, RPC/HTTP 通信协议或第三方库. 所有底层机制必须作为外围插件 (Plugins), 通过接口依赖反转 (DIP) 被内核调用.
+- **单向内向依赖原则 (The Dependency Rule)**: 结合本仓模块依赖规则与同心圆整洁架构边界 (Entities -> Use Cases -> Interface Adapters -> Frameworks & Drivers), 源代码依赖必须严格单向指向更内层, 更稳定的抽象; 内核绝不能提及外层的概念, 传输细节或具体实现类名.
+- **业务与机制彻底解耦 (Independence of Mechanism)**: 核心业务逻辑 (协议核 `grad/protocol`, 实体规则与领域用例) 严禁直接依赖 UI 框架, 持久层数据库实现, RPC/HTTP 通信协议或第三方库. 所有底层机制必须作为外围插件 (Plugins), 通过接口依赖反转 (DIP) 被内核调用.
 - **组件内聚与闭包原则 (Common Closure Principle - CCP)**: 将由于相同原因, 在相同时间发生变化的代码归入同一模块; 将因不同原因发生变动的逻辑彻底物理隔离.
 - **稳定依赖与稳定抽象原则 (SDP & SAP)**: 依赖流向必须朝向更稳定的方向; 越是处于架构核心, 被大量依赖的组件, 其抽象程度应当越高 (通过纯抽象接口表达), 确保核心稳定且具备多态可扩展性.
 
@@ -91,7 +87,7 @@
 ### 代码修改, 重构与演进
 
 - **拒绝最小补丁心态**: 在既有代码库中新增功能或修复缺陷时, 不要只寻找成本最低的补丁方案. 必须思考 "如果系统最初就包含该需求, 其优雅架构应该长成什么样", 并主动将代码重构至该理想形态.
-- **v1.0.0 前允许破坏性重构**: 在打上 `git tag v1.0.0` 之前, 允许破坏性重构, 不考虑任何历史兼容性, 一切选择最优设计. 涉及目录组织, 模块边界, 公开 API, 协议字节格式, REST 接口, 链码接口, 数据库表结构与 CLI 时, 优先追求高内聚, 低耦合, 深模块与严格五层单向依赖, 直接移除过时字段, 历史前缀, 上帝包与过渡适配层, 并同步更新契约与规范.
+- **v1.0.0 前允许破坏性重构**: 在打上 `git tag v1.0.0` 之前, 允许破坏性重构, 不考虑任何历史兼容性, 一切选择最优设计. 涉及目录组织, 模块边界, 公开 API, 协议字节格式, REST 接口, 链码接口, 数据库表结构与 CLI 时, 优先追求高内聚, 低耦合, 深模块与严格单向依赖, 直接移除过时字段, 历史前缀, 上帝包与过渡适配层, 并同步更新契约与规范.
 - **架构红旗自查清单 (Red Flags)**: 设计评审与代码变更前逐项核查, 命中即重构:
   - 浅模块 (Shallow Module): 接口复杂但内部功能微薄.
   - 信息泄漏 (Information Leakage): 同一设计决策或协议细节在多处重复出现.

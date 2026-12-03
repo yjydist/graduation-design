@@ -150,6 +150,12 @@ func TestParseDIDWebURLMapping(t *testing.T) {
 		"did:web:a.local:..",
 		"did:web:a.local:u?foo=bar",
 		"did:web:a.local:u#key-1",
+		"did:web:a.local:..:u",
+		"did:web:a.local:%2E%2E",
+		"did:web:a.local:bad%2Fpath",
+		"did:web:a.local:bad user",
+		"did:web:bad_host",
+		"did:web:a.local%3A65536",
 	}
 	for _, did := range badDIDs {
 		_, err := ParseDIDWebURL(did)

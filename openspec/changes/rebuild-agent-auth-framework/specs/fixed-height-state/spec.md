@@ -18,6 +18,6 @@
 
 #### Scenario: 意图锁发送前不跨网络持有数据库行锁且双后端行为等价
 
-- **WHEN** 框架钱包意图存储执行通用动作派发 (`DispatchClientAction`) 与停发核账 (`LockForReconcile`)
+- **WHEN** 框架钱包意图存储 (`wallet.IntentStore`) 配合 `ExecutionScope.InvokeAction` 与 `ReconcileAction` 执行通用动作派发与停发核账
 - **THEN** 派发前通过短事务校验 `sendRevision` 后释放数据库连接再发起网络请求, 不在 `FOR UPDATE` 事务内等待远程响应
 - **AND** PostgreSQL 与内存两种存储实现行为完全一致, 且内存实现不返回 `pgx.ErrNoRows` 等数据库驱动哨兵错误

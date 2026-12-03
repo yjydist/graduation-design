@@ -17,8 +17,9 @@ import (
 	pb "github.com/hyperledger/fabric-protos-go-apiv2/peer"
 )
 
-// These values are bound into the build approved by all three business MSPs.
+// These values are bound into the build approved by the channel members.
 var (
+	channelID       string
 	bootstrapDigest string
 	initializer     string
 	probeOne        string
@@ -57,7 +58,7 @@ func (registry) Invoke(stub shim.ChaincodeStubInterface) *pb.Response {
 }
 
 func invoke(stub shim.ChaincodeStubInterface, method string, arg []byte) ([]byte, error) {
-	if stub.GetChannelID() != api.Channel {
+	if channelID == "" || stub.GetChannelID() != channelID {
 		return nil, api.Reject(api.ErrCodeInvalidStructure)
 	}
 	if len(arg) > api.MaxJSONBytes {
@@ -127,8 +128,8 @@ func invoke(stub shim.ChaincodeStubInterface, method string, arg []byte) ([]byte
 		err = dispatch(arg, tx.setDomainStatus)
 	case "UpdateAuthorityIdentity":
 		err = dispatch(arg, tx.updateAuthorityIdentity)
-	case "SetPurchasingAuthority":
-		err = dispatch(arg, tx.setPurchasingAuthority)
+	case "SetDomainAuthority":
+		err = dispatch(arg, tx.setDomainAuthority)
 	case "RegisterIdentity":
 		err = dispatch(arg, tx.registerIdentity)
 	case "SetIdentityStatus":
@@ -245,6 +246,16 @@ func (tx transaction) bind(m api.Management, b binding) error {
 	if m == tx.boot.Initializer || m == tx.boot.Root.Management || m.String() == probeOne || m.String() == probeTwo {
 		return api.Reject(api.ErrCodeUnauthorized)
 	}
+	// Bootstrap-approved enrollments belong exclusively to their named
+	// subjects, even before those subjects are registered.
+	if m == tx.boot.ResourceManagement && (b.Subject != tx.boot.ResourceOwner || b.Role != api.EntityService) {
+		return api.Reject(api.ErrCodeUnauthorized)
+	}
+	for _, creator := range tx.boot.TaskCreators {
+		if m == creator.Management && (b.Subject != creator.Subject || b.Domain != creator.Domain || b.Role != api.EntityUser) {
+			return api.Reject(api.ErrCodeUnauthorized)
+		}
+	}
 	key := api.Key(api.KeyKindBinding, m.String())
 	if err := tx.vacant(key); err != nil {
 		return err
@@ -293,13 +304,14 @@ func (tx transaction) initialize(arg []byte) error {
 		return err
 	}
 	return dispatch(arg, func(b api.Bootstrap) error {
-		if !b.DeploymentFields.Valid() || b.Initializer != tx.caller || b.Root.Management.MSPID != "TMsp" ||
-			!b.Root.Management.Valid() || !api.IsDigest(b.Root.DocumentDigest) ||
-			!api.ValidAppKey(b.Root.DID, b.Root.KeyID, b.Root.PublicKey, b.Root.KeyVersion) ||
-			b.TaskCreator.Domain != "A" || b.TaskCreator.Subject == "" || b.TaskCreator.Management.MSPID != "AMsp" ||
-			!b.TaskCreator.Management.Valid() || !api.IsDigest(b.ResourceID) || b.ResourceOwner == "" ||
-			b.ResourceManagement.MSPID != "CMsp" || !b.ResourceManagement.Valid() {
+		if !b.Valid() || b.ChannelID != channelID || b.Initializer != tx.caller {
 			return api.Reject(api.ErrCodeInvalidStructure)
+		}
+		for _, rule := range b.AuthModeRules {
+			key := api.Key(api.KeyKindMode, rule.ModeID)
+			if err := tx.put(key, rule); err != nil {
+				return err
+			}
 		}
 		return tx.put(api.BootstrapKey, b)
 	})
@@ -318,7 +330,7 @@ func main() {
 		}
 		return b
 	}
-	if !api.IsDigest(bootstrapDigest) || initializer == "" || probeOne == "" || probeTwo == "" {
+	if channelID == "" || !api.IsDigest(bootstrapDigest) || initializer == "" || probeOne == "" || probeTwo == "" {
 		log.Fatal("missing approved chaincode build bindings")
 	}
 	server := shim.ChaincodeServer{

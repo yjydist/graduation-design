@@ -1,0 +1,3314 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "三域采购工作台浏览器 API",
+    "version": "1",
+    "description": "浏览器只访问本域工作台. 签名主体, 部署和角色由服务端会话与固定配置绑定. JSON 请求体必须为 application/json, 上限 256 KiB. 所有响应回传 X-Request-Id, 未知路由和非法方法使用相同的 JSON 错误信封."
+  },
+  "servers": [
+    {
+      "url": "/api"
+    }
+  ],
+  "security": [
+    {
+      "sessionA": []
+    },
+    {
+      "sessionB": []
+    },
+    {
+      "sessionC": []
+    }
+  ],
+  "x-workbench-catalog": {
+    "description": "演示目录的默认单价, 真实成交金额以供应商报价为准.",
+    "products": [
+      {
+        "productId": "urn:grad:product:P1",
+        "name": "P1 标准采购品",
+        "unitPriceMinor": 80000,
+        "currency": "CNY"
+      },
+      {
+        "productId": "urn:grad:product:P2",
+        "name": "P2 越额对照品",
+        "unitPriceMinor": 120000,
+        "currency": "CNY"
+      }
+    ]
+  },
+  "paths": {
+    "/build-identity": {
+      "get": {
+        "operationId": "buildIdentity",
+        "summary": "读取 A, B, C 三域当前后端的部署及可执行文件摘要",
+        "security": [
+          {
+            "sessionA": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "当前三域后端身份.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BuildIdentity"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/assistant/chat": {
+      "post": {
+        "operationId": "chat",
+        "summary": "调用本域配置的助手",
+        "responses": {
+          "200": {
+            "description": "成功.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ChatResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "502": {
+            "$ref": "#/components/responses/Error"
+          },
+          "504": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CsrfToken"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChatInput"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/audit/reconciliations": {
+      "post": {
+        "operationId": "auditReconciliation",
+        "summary": "由 C 域审计员复核已登记的核账案",
+        "security": [
+          {
+            "sessionC": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CsrfToken"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AuditReconciliationInput"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "返回本次复核结果. 结果未知时可按原核账案复核.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditReconciliationResult"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/decisions/{decisionId}": {
+      "get": {
+        "operationId": "getDecision",
+        "summary": "查询有权访问的完整决策记录",
+        "parameters": [
+          {
+            "name": "decisionId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Decision"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/dispatches": {
+      "get": {
+        "operationId": "listDispatches",
+        "summary": "读取 B 域派单",
+        "responses": {
+          "200": {
+            "description": "成功.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DispatchList"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/drafts": {
+      "post": {
+        "operationId": "createDraft",
+        "summary": "提交结构化采购草稿",
+        "responses": {
+          "201": {
+            "description": "成功.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Draft"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CsrfToken"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DraftCreate"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/drafts/{draftId}": {
+      "get": {
+        "operationId": "getDraft",
+        "summary": "读取自己的采购草稿",
+        "parameters": [
+          {
+            "name": "draftId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Draft"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "put": {
+        "operationId": "updateDraft",
+        "summary": "修改未确认草稿的当前版本",
+        "parameters": [
+          {
+            "name": "draftId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "$ref": "#/components/parameters/CsrfToken"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DraftEdit"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Draft"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/drafts/{draftId}/confirm": {
+      "post": {
+        "operationId": "confirmDraft",
+        "summary": "确认草稿版本并取得同一次运行和任务记录",
+        "parameters": [
+          {
+            "name": "draftId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "$ref": "#/components/parameters/CsrfToken"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DraftVersion"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "已受理.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/health/ready": {
+      "get": {
+        "operationId": "checkReadiness",
+        "summary": "检查本域就绪状态",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "成功.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Ready"
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/management/purchasing-authority": {
+      "get": {
+        "operationId": "getPurchasingAuthority",
+        "summary": "查询本域 PA 资格及当前登记版本",
+        "responses": {
+          "200": {
+            "description": "成功.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PurchasingAuthority"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "operationId": "setPurchasingAuthority",
+        "summary": "提交本域 PA 资格操作",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CsrfToken"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetPurchasingAuthority"
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "已受理.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/mcp": {
+      "get": {
+        "operationId": "mcpInfo",
+        "summary": "读取本域 MCP 接入信息",
+        "responses": {
+          "200": {
+            "description": "成功.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpInfo"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/mcp/tokens": {
+      "get": {
+        "operationId": "listMcpTokens",
+        "summary": "读取调用者签发的令牌",
+        "responses": {
+          "200": {
+            "description": "成功.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpTokenList"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      },
+      "post": {
+        "operationId": "createMcpToken",
+        "summary": "签发令牌",
+        "responses": {
+          "201": {
+            "description": "成功.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssuedMcpToken"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CsrfToken"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/McpTokenCreate"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/mcp/tokens/{id}": {
+      "delete": {
+        "operationId": "revokeMcpToken",
+        "summary": "撤销调用者签发的令牌",
+        "responses": {
+          "204": {
+            "description": "成功."
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/CsrfToken"
+          }
+        ]
+      }
+    },
+    "/openapi.json": {
+      "get": {
+        "operationId": "getOpenAPI",
+        "summary": "读取浏览器 API 契约",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "OpenAPI 契约.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/operations/{operationId}": {
+      "get": {
+        "operationId": "getOperation",
+        "summary": "查询有权查看的原交易状态",
+        "parameters": [
+          {
+            "name": "operationId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/runs": {
+      "get": {
+        "operationId": "listRuns",
+        "summary": "列出当前采购员自己的已确认运行",
+        "description": "按确认时间及运行 ID 倒序列出每页最多 100 条匹配运行.",
+        "parameters": [
+          {
+            "name": "before",
+            "in": "query",
+            "description": "上一页返回的 next 游标. 首次查询时省略.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "description": "按运行 ID, 任务 ID, 商品或描述做大小写无关的子串匹配.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "description": "按运行状态筛选.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "mode",
+            "in": "query",
+            "description": "按授权模式筛选.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunList"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/runs/{runId}": {
+      "get": {
+        "operationId": "getRun",
+        "summary": "读取自己的运行进度和已脱敏工具轨迹",
+        "parameters": [
+          {
+            "name": "runId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/runs/{runId}/evidence": {
+      "get": {
+        "operationId": "getRunEvidence",
+        "summary": "查询自己运行的可分享证据摘要",
+        "parameters": [
+          {
+            "name": "runId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "成功.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunEvidence"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/runs/{runId}/resume": {
+      "post": {
+        "operationId": "resumeRunGrant",
+        "summary": "提交恢复本运行 G1 的操作",
+        "description": "运行租约正被占用时返回 409 STATE_CHANGED, 可使用相同 Idempotency-Key 重试.",
+        "parameters": [
+          {
+            "name": "runId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "$ref": "#/components/parameters/CsrfToken"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "已受理.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/runs/{runId}/reassign": {
+      "post": {
+        "operationId": "reassignRunGrant",
+        "summary": "批准 A1 将本运行的 B1 子委托替换为 B2",
+        "description": "使用相同 Idempotency-Key 重试时返回已经受理的运行. 运行租约被占用时返回 409 STATE_CHANGED, 可使用相同幂等键重试.",
+        "parameters": [
+          {
+            "name": "runId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "$ref": "#/components/parameters/CsrfToken"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "已受理.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/runs/{runId}/revoke": {
+      "post": {
+        "operationId": "revokeRunGrant",
+        "summary": "提交撤销本运行 G1 的操作",
+        "description": "运行租约正被占用时返回 409 STATE_CHANGED, 可使用相同 Idempotency-Key 重试.",
+        "parameters": [
+          {
+            "name": "runId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "$ref": "#/components/parameters/CsrfToken"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "已受理.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/runs/{runId}/suspend": {
+      "post": {
+        "operationId": "suspendRunGrant",
+        "summary": "提交暂停本运行 G1 的操作",
+        "description": "运行租约正被占用时返回 409 STATE_CHANGED, 可使用相同 Idempotency-Key 重试.",
+        "parameters": [
+          {
+            "name": "runId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          {
+            "$ref": "#/components/parameters/CsrfToken"
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "已受理.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/session": {
+      "get": {
+        "operationId": "getSession",
+        "summary": "读取当前已验证角色和允许的操作",
+        "responses": {
+          "200": {
+            "description": "成功.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/session/login": {
+      "post": {
+        "operationId": "login",
+        "summary": "登录本域工作台",
+        "security": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Login"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "成功.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Session"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Error"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "413": {
+            "$ref": "#/components/responses/Error"
+          },
+          "415": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/session/logout": {
+      "post": {
+        "operationId": "logout",
+        "summary": "撤销当前会话",
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/CsrfToken"
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "会话已撤销."
+          },
+          "401": {
+            "$ref": "#/components/responses/Error"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "sessionA": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "__Host-grad-workbench-a",
+        "description": "A 域会话 Cookie."
+      },
+      "sessionB": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "__Host-grad-workbench-b",
+        "description": "B 域会话 Cookie."
+      },
+      "sessionC": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "__Host-grad-workbench-c",
+        "description": "C 域会话 Cookie."
+      }
+    },
+    "parameters": {
+      "CsrfToken": {
+        "name": "X-CSRF-Token",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{43}$"
+        },
+        "description": "使用本次会话返回的 csrfToken."
+      },
+      "IdempotencyKey": {
+        "name": "Idempotency-Key",
+        "in": "header",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$"
+        },
+        "description": "重试同一操作时保留原键和输入."
+      }
+    },
+    "responses": {
+      "Error": {
+        "description": "结构化错误.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorEnvelope"
+            }
+          }
+        },
+        "headers": {
+          "X-Request-Id": {
+            "schema": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "ErrorEnvelope": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "requestId",
+          "code",
+          "decisionId",
+          "message"
+        ],
+        "properties": {
+          "requestId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "code": {
+            "$ref": "#/components/schemas/ErrorCode"
+          },
+          "decisionId": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "message": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "ErrorCode": {
+        "type": "string",
+        "enum": [
+          "ALREADY_REVOKED",
+          "AMOUNT_LIMIT_EXCEEDED",
+          "AMOUNT_MISMATCH",
+          "ANCESTOR_INACTIVE",
+          "ASSISTANT_NOT_CONFIGURED",
+          "ASSISTANT_TIMEOUT",
+          "ASSISTANT_UPSTREAM_FAILED",
+          "AUDIT_FORBIDDEN",
+          "AUTHORIZATION_MODE_MISMATCH",
+          "BINDING_MISMATCH",
+          "CHALLENGE_EXPIRED",
+          "CHALLENGE_MISMATCH",
+          "CHALLENGE_REPLAY",
+          "CHALLENGE_UNKNOWN",
+          "COMMIT_INVALID",
+          "CONTEXT_STALE",
+          "CREDENTIAL_STATUS_INVALID",
+          "CSRF_INVALID",
+          "DELEGATION_EXPANSION",
+          "DELIVERY_CONFLICT",
+          "DID_DOCUMENT_MISMATCH",
+          "DID_KEY_PURPOSE_INVALID",
+          "DOMAIN_CERTIFICATION_INVALID",
+          "DOMAIN_INACTIVE",
+          "DRAFT_VERSION_CONFLICT",
+          "ENDORSEMENT_REJECTED",
+          "GRANT_CHAIN_INVALID",
+          "GRANT_EXPIRED",
+          "GRANT_INACTIVE",
+          "GRANT_STATE_CONFLICT",
+          "HOLDER_MISMATCH",
+          "IDEMPOTENCY_CONFLICT",
+          "IDENTITY_INACTIVE",
+          "IDENTITY_MANAGEMENT_FORBIDDEN",
+          "IDENTITY_RECOVERY_FORBIDDEN",
+          "IDENTITY_STATE_CONFLICT",
+          "ID_ALREADY_USED",
+          "INTERNAL_ERROR",
+          "INVALID_DISCLOSURE",
+          "INVALID_MCP_TOKEN",
+          "INVALID_SCHEMA",
+          "INVALID_STATE",
+          "INVALID_STRUCTURE",
+          "ISSUER_SCOPE_INVALID",
+          "KEY_VERSION_STALE",
+          "LINK_APPROVAL_FORBIDDEN",
+          "LINK_PROOF_INVALID",
+          "LINK_PROPOSAL_MISMATCH",
+          "LINK_STATE_CONFLICT",
+          "LOGIN_FAILED",
+          "MATERIAL_INVALID",
+          "MATERIAL_NOT_SYNCED",
+          "MCP_BEARER_REQUIRED",
+          "MCP_SCOPE_FORBIDDEN",
+          "METHOD_NOT_ALLOWED",
+          "MISSING_DEPENDENCY",
+          "NOT_FOUND",
+          "OPERATION_UNKNOWN",
+          "PATH_INVALID",
+          "PAYLOAD_TOO_LARGE",
+          "POLICY_DENIED",
+          "PRICE_UNAVAILABLE",
+          "QUOTE_EXPIRED",
+          "QUOTE_SCOPE_MISMATCH",
+          "RECOVERY_PROOF_INVALID",
+          "REGISTRATION_PROOF_INVALID",
+          "ROOT_AUTHORITY_INVALID",
+          "SESSION_REQUIRED",
+          "SIGNATURE_INVALID",
+          "STATE_CHANGED",
+          "STATE_STALE",
+          "STATE_UNAVAILABLE",
+          "TASK_INACTIVE",
+          "TASK_SCOPE_MISMATCH",
+          "TASK_STATE_CONFLICT",
+          "TRUST_MANAGEMENT_FORBIDDEN",
+          "UNAUTHORIZED",
+          "UNSUPPORTED_MEDIA_TYPE"
+        ]
+      },
+      "Ready": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "domainId",
+          "ready"
+        ],
+        "properties": {
+          "domainId": {
+            "type": "string",
+            "enum": [
+              "A",
+              "B",
+              "C"
+            ]
+          },
+          "ready": {
+            "type": "boolean",
+            "const": true
+          }
+        }
+      },
+      "Login": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "username",
+          "password"
+        ],
+        "properties": {
+          "username": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.-]{1,64}$"
+          },
+          "password": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 72,
+            "writeOnly": true
+          }
+        }
+      },
+      "Session": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "domainId",
+          "subjectId",
+          "role",
+          "actions",
+          "csrfToken"
+        ],
+        "properties": {
+          "domainId": {
+            "type": "string",
+            "enum": [
+              "A",
+              "B",
+              "C"
+            ]
+          },
+          "subjectId": {
+            "type": "string",
+            "pattern": "^did:web:.+$"
+          },
+          "role": {
+            "type": "string",
+            "enum": [
+              "ADMIN",
+              "BUYER",
+              "AUDITOR"
+            ]
+          },
+          "actions": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "managePurchasingAuthority",
+                "procure",
+                "auditDecisions"
+              ]
+            }
+          },
+          "csrfToken": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "PurchasingAuthority": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "domainId",
+          "expectedRevision",
+          "purchasingAuthority",
+          "eligibleServiceIds"
+        ],
+        "properties": {
+          "domainId": {
+            "type": "string",
+            "enum": [
+              "A",
+              "B",
+              "C"
+            ]
+          },
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "purchasingAuthority": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^did:web:.+$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "eligibleServiceIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^did:web:.+$"
+            }
+          }
+        }
+      },
+      "SetPurchasingAuthority": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "expectedRevision",
+          "purchasingAuthority"
+        ],
+        "properties": {
+          "expectedRevision": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "purchasingAuthority": {
+            "anyOf": [
+              {
+                "type": "string",
+                "pattern": "^did:web:.+$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "Operation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "operationId",
+          "operationKey",
+          "method",
+          "status",
+          "stage",
+          "txId",
+          "validationCode",
+          "failureCode",
+          "blockNumber",
+          "transactionIndex",
+          "observedPeer",
+          "delivered"
+        ],
+        "properties": {
+          "operationId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "operationKey": {
+            "type": "string",
+            "minLength": 1
+          },
+          "method": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "PENDING",
+              "CONFIRMED",
+              "FAILED"
+            ]
+          },
+          "stage": {
+            "type": "string",
+            "minLength": 1
+          },
+          "txId": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "validationCode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "failureCode": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "blockNumber": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "blockHash": {
+            "type": "string",
+            "minLength": 1
+          },
+          "transactionIndex": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "observedPeer": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "delivered": {
+            "type": "boolean"
+          }
+        }
+      },
+      "ChatInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "message"
+        ],
+        "properties": {
+          "message": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000
+          },
+          "history": {
+            "type": "array",
+            "maxItems": 8,
+            "items": {
+              "$ref": "#/components/schemas/ChatHistoryMessage"
+            }
+          }
+        }
+      },
+      "ChatHistoryMessage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "role",
+          "content"
+        ],
+        "properties": {
+          "role": {
+            "type": "string",
+            "enum": ["user", "assistant"]
+          },
+          "content": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4000
+          }
+        }
+      },
+      "ChatResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "reply"
+        ],
+        "properties": {
+          "reply": {
+            "type": "string"
+          }
+        }
+      },
+      "AuthorizationMode": {
+        "type": "string",
+        "enum": [
+          "RESOURCE_PREAUTH",
+          "DOMAIN_AUTHORITY"
+        ]
+      },
+      "ProductId": {
+        "type": "string",
+        "enum": [
+          "urn:grad:product:P1",
+          "urn:grad:product:P2"
+        ]
+      },
+      "DraftFields": {
+        "type": "object",
+        "required": [
+          "version",
+          "productId",
+          "quantity",
+          "mode",
+          "maxAmountMinor",
+          "expiresAt",
+          "delegateDid",
+          "description"
+        ],
+        "properties": {
+          "version": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "productId": {
+            "$ref": "#/components/schemas/ProductId"
+          },
+          "quantity": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "mode": {
+            "$ref": "#/components/schemas/AuthorizationMode"
+          },
+          "maxAmountMinor": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "expiresAt": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp in seconds."
+          },
+          "delegateDid": {
+            "type": "string",
+            "pattern": "^did:web:\\S+$"
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "长度按 Unicode 码点计数."
+          }
+        }
+      },
+      "Draft": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/DraftFields"
+          },
+          {
+            "type": "object",
+            "required": [
+              "draftId"
+            ],
+            "properties": {
+              "draftId": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        ],
+        "unevaluatedProperties": false
+      },
+      "DraftEdit": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/DraftFields"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "draftId": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        ],
+        "unevaluatedProperties": false
+      },
+      "DraftVersion": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "version"
+        ],
+        "properties": {
+          "version": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          }
+        }
+      },
+      "BuildIdentity": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["deploymentId", "backends"],
+        "properties": {
+          "deploymentId": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          },
+          "backends": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["A", "B", "C"],
+            "properties": {
+              "A": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+              "B": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+              "C": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+            }
+          }
+        }
+      },
+      "RunStep": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "stage",
+          "status",
+          "at"
+        ],
+        "properties": {
+          "stage": {
+            "type": "string",
+            "enum": [
+              "REGISTER_TASK",
+              "DELIVER_G0",
+              "DELIVER_G1",
+              "EXECUTE",
+              "SuspendGrant",
+              "ResumeGrant",
+              "CONFIRMED",
+              "RevokeGrant"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "PENDING",
+              "CONFIRMED",
+              "DELIVERED",
+              "FAILED",
+              "MODEL_STOPPED",
+              "GATEWAY_DENIED",
+              "EXPIRED",
+              "OUTCOME_UNKNOWN",
+              "DECIDED"
+            ]
+          },
+          "operationId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "txId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "validationCode": {
+            "type": "string",
+            "minLength": 1
+          },
+          "code": {
+            "type": "string",
+            "minLength": 1
+          },
+          "grantId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp in seconds."
+          }
+        }
+      },
+      "ToolTrace": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "step",
+          "toolName",
+          "isError",
+          "durationMs"
+        ],
+        "properties": {
+          "domainId": {
+            "type": "string"
+          },
+          "subjectDid": {
+            "type": "string"
+          },
+          "step": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991,
+            "description": "MCP 工具调用按开始时间从 1 编号. 0 保留给独立后台服务事件."
+          },
+          "toolName": {
+            "type": "string",
+            "minLength": 1
+          },
+          "arguments": {
+            "type": "object"
+          },
+          "output": {
+            "type": "object"
+          },
+          "isError": {
+            "type": "boolean"
+          },
+          "durationMs": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "Run": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "runId",
+          "taskId",
+          "draftId",
+          "stage",
+          "status",
+          "confirmedAt",
+          "task",
+          "steps"
+        ],
+        "properties": {
+          "runId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "taskId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "draftId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "stage": {
+            "type": "string",
+            "enum": [
+              "REGISTER_TASK",
+              "DELIVER_G0",
+              "DELIVER_G1",
+              "EXECUTE"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "PENDING",
+              "FAILED",
+              "MODEL_STOPPED",
+              "GATEWAY_DENIED",
+              "EXPIRED",
+              "OUTCOME_UNKNOWN",
+              "DECIDED",
+              "WAITING_AGENT",
+              "PAUSED"
+            ]
+          },
+          "confirmedAt": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp in seconds."
+          },
+          "task": {
+            "$ref": "#/components/schemas/Draft"
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RunStep"
+            }
+          },
+          "traces": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ToolTrace"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "grantRevision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "grantStatus": {
+            "type": "string",
+            "enum": [
+              "ACTIVE",
+              "SUSPENDED",
+              "REVOKED"
+            ]
+          },
+          "allowedActions": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "suspend",
+                "resume",
+                "revoke",
+                "reassign"
+              ]
+            }
+          }
+        }
+      },
+      "RunList": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "runs"
+        ],
+        "properties": {
+          "next": {
+            "type": "string",
+            "description": "下一页游标. 最后一页省略."
+          },
+          "runs": {
+            "anyOf": [
+              {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "RunEvidence": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "由当前任务的实际登记, 交付和网关结果投影.",
+        "required": [
+          "identity",
+          "disclosures",
+          "delegations",
+          "purchase",
+          "decisions"
+        ],
+        "properties": {
+          "identity": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IdentityEvidence"
+            }
+          },
+          "disclosures": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DisclosureEvidence"
+            }
+          },
+          "delegations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DelegationEvidence"
+            }
+          },
+          "purchase": {
+            "$ref": "#/components/schemas/PurchaseEvidence"
+          },
+          "decisions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DecisionSummary"
+            }
+          }
+        }
+      },
+      "IdentityEvidence": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "did",
+          "kind"
+        ],
+        "properties": {
+          "did": {
+            "type": "string"
+          },
+          "domainId": {
+            "type": "string",
+            "enum": [
+              "A",
+              "B",
+              "C"
+            ]
+          },
+          "issuerDid": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ACTIVE",
+              "SUSPENDED",
+              "REVOKED"
+            ]
+          },
+          "keyVersion": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "certificationId": {
+            "type": "string"
+          },
+          "certificationDigest": {
+            "type": "string"
+          },
+          "decisionId": {
+            "type": "string"
+          }
+        }
+      },
+      "DisclosureEvidence": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "subjectDid",
+          "disclosed"
+        ],
+        "properties": {
+          "subjectDid": {
+            "type": "string"
+          },
+          "issuerDid": {
+            "type": "string"
+          },
+          "credentialId": {
+            "type": "string"
+          },
+          "subjectKeyVersion": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "issuerKeyVersion": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "disclosed": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "domain": {
+                "type": "string"
+              },
+              "role": {
+                "type": "string"
+              }
+            }
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ACTIVE",
+              "REVOKED"
+            ]
+          },
+          "decisionId": {
+            "type": "string"
+          }
+        }
+      },
+      "DelegationEvidence": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "grantId",
+          "mode",
+          "issuerDid",
+          "granteeDid",
+          "status"
+        ],
+        "properties": {
+          "grantId": {
+            "type": "string"
+          },
+          "parentId": {
+            "type": "string"
+          },
+          "rootId": {
+            "type": "string"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/AuthorizationMode"
+          },
+          "issuerDid": {
+            "type": "string"
+          },
+          "granteeDid": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "ACTIVE",
+              "SUSPENDED",
+              "REVOKED"
+            ]
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "maxAmountMinor": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "remainingDepth": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "nbf": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "exp": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "decisionId": {
+            "type": "string"
+          }
+        }
+      },
+      "PurchaseEvidence": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "taskId",
+          "productId",
+          "quantity",
+          "quotes",
+          "orders"
+        ],
+        "properties": {
+          "taskId": {
+            "type": "string"
+          },
+          "productId": {
+            "type": "string"
+          },
+          "quantity": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "quotes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Quote"
+            }
+          },
+          "orders": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Order"
+            }
+          }
+        }
+      },
+      "Quote": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "quoteId",
+          "taskId",
+          "actor",
+          "supplierId",
+          "productId",
+          "quantity",
+          "currency",
+          "unitPriceMinor",
+          "totalAmountMinor",
+          "issuedAt",
+          "validUntil"
+        ],
+        "properties": {
+          "quoteId": {
+            "type": "string"
+          },
+          "taskId": {
+            "type": "string"
+          },
+          "actor": {
+            "type": "string"
+          },
+          "supplierId": {
+            "type": "string"
+          },
+          "productId": {
+            "type": "string"
+          },
+          "quantity": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "currency": {
+            "type": "string"
+          },
+          "unitPriceMinor": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "totalAmountMinor": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "issuedAt": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "validUntil": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "Order": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "orderId",
+          "quoteId",
+          "taskId",
+          "actor",
+          "supplierId",
+          "productId",
+          "quantity",
+          "currency",
+          "totalAmountMinor",
+          "idempotencyKey",
+          "status",
+          "createdAt"
+        ],
+        "properties": {
+          "orderId": {
+            "type": "string"
+          },
+          "quoteId": {
+            "type": "string"
+          },
+          "taskId": {
+            "type": "string"
+          },
+          "actor": {
+            "type": "string"
+          },
+          "supplierId": {
+            "type": "string"
+          },
+          "productId": {
+            "type": "string"
+          },
+          "quantity": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "currency": {
+            "type": "string"
+          },
+          "totalAmountMinor": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "idempotencyKey": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "CREATED"
+            ]
+          },
+          "createdAt": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "AuditReconciliationInput": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["caseId"],
+        "properties": {
+          "caseId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        }
+      },
+      "AuditReconciliationResult": {
+        "type": "object",
+        "required": [
+          "caseId",
+          "checkNo",
+          "outcome",
+          "resultId",
+          "creationDecisionId",
+          "historicalStatus",
+          "decisionBlock",
+          "revocationBlock",
+          "auditAt"
+        ],
+        "properties": {
+          "caseId": { "type": "string" },
+          "checkNo": { "type": "integer", "minimum": 1 },
+          "outcome": { "type": "string", "enum": ["CREATED", "NOT_CREATED", "UNKNOWN"] },
+          "resultId": { "type": ["string", "null"] },
+          "creationDecisionId": { "type": ["string", "null"] },
+          "historicalStatus": { "type": "string", "enum": ["MATCHED", "INCOMPLETE", "MISMATCH", "NO_DECISION"] },
+          "historicalReason": { "type": "string" },
+          "decisionBlock": { "type": ["integer", "null"], "minimum": 0 },
+          "revocationBlock": { "type": ["integer", "null"], "minimum": 0 },
+          "auditAt": { "type": "integer" }
+        }
+      },
+      "DecisionSummary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "action",
+          "outcome",
+          "code",
+          "blockNumber",
+          "blockHash",
+          "policyDigest",
+          "contextVersion",
+          "probeDeadline",
+          "decisionAt"
+        ],
+        "properties": {
+          "decisionId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "probeTxId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "action": {
+            "type": "string"
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "ALLOW",
+              "DENY",
+              "REJECTED"
+            ]
+          },
+          "code": {
+            "type": "string"
+          },
+          "quoteId": {
+            "type": "string"
+          },
+          "orderId": {
+            "type": "string"
+          },
+          "failedObjectId": {
+            "type": "string"
+          },
+          "blockNumber": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "blockHash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "policyDigest": {
+            "type": "string"
+          },
+          "contextVersion": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "probeDeadline": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "decisionAt": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "Decision": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "已授权主体或 C 审计者可访问的完整决策记录.",
+        "required": [
+          "stateSource",
+          "revision",
+          "stateReadAt",
+          "deploymentId",
+          "decisionId",
+          "requestId",
+          "challengeId",
+          "actor",
+          "taskId",
+          "action",
+          "idempotencyKey",
+          "outcome",
+          "code",
+          "blockNumber",
+          "blockHash",
+          "probeTxId",
+          "probeBlock",
+          "probeSentAt",
+          "probeDeadline",
+          "probeSentMonoNs",
+          "probeDeadlineMonoNs",
+          "decisionAt",
+          "policyDigest",
+          "contextVersion",
+          "contextRiskLevel",
+          "contextObservedAt",
+          "contextAccessDeadline",
+          "grantPath"
+        ],
+        "properties": {
+          "stateSource": {
+            "type": "string"
+          },
+          "revision": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "stateReadAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "stateRechecks": {
+            "type": "integer"
+          },
+          "deploymentId": {
+            "type": "string"
+          },
+          "decisionId": {
+            "type": "string"
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "challengeId": {
+            "type": "string"
+          },
+          "actor": {
+            "type": "string"
+          },
+          "taskId": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string"
+          },
+          "idempotencyKey": {
+            "type": "string"
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "ALLOW",
+              "DENY"
+            ]
+          },
+          "code": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "quoteId": {
+            "type": "string"
+          },
+          "orderId": {
+            "type": "string"
+          },
+          "blockNumber": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "blockHash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revocationEpoch": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "probeTxId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "probeBlock": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "probeSentAt": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "probeDeadline": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "probeSentAtNs": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "probeDeadlineNs": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "probeSentMonoNs": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "probeDeadlineMonoNs": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "probeCheckedMonoNs": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "decisionAt": {
+            "type": "integer"
+          },
+          "decisionAtNs": {
+            "type": "integer"
+          },
+          "rootDid": {
+            "type": "string"
+          },
+          "rootKeyVersion": {
+            "type": "integer"
+          },
+          "domainId": {
+            "type": "string"
+          },
+          "certificationId": {
+            "type": "string"
+          },
+          "certificationDigest": {
+            "type": "string"
+          },
+          "domainRevision": {
+            "type": "integer"
+          },
+          "identityIssuer": {
+            "type": "string"
+          },
+          "policyDigest": {
+            "type": "string"
+          },
+          "contextVersion": {
+            "type": "integer"
+          },
+          "contextRiskLevel": {
+            "type": "string"
+          },
+          "contextObservedAt": {
+            "type": "integer"
+          },
+          "contextAccessDeadline": {
+            "type": "integer"
+          },
+          "effectiveDeadline": {
+            "type": "integer"
+          },
+          "grantPath": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "failedObjectId": {
+            "type": "string"
+          }
+        }
+      },
+      "DraftCreate": {
+        "type": "object",
+        "required": [
+          "productId",
+          "quantity",
+          "mode",
+          "maxAmountMinor",
+          "expiresAt",
+          "description"
+        ],
+        "properties": {
+          "productId": {
+            "$ref": "#/components/schemas/ProductId"
+          },
+          "quantity": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "mode": {
+            "$ref": "#/components/schemas/AuthorizationMode"
+          },
+          "maxAmountMinor": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "expiresAt": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp in seconds."
+          },
+          "delegateDid": {
+            "type": "string",
+            "pattern": "^did:web:\\S+$"
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "长度按 Unicode 码点计数."
+          }
+        }
+      },
+      "Dispatch": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "runId",
+          "taskId",
+          "grantId",
+          "actor",
+          "phase",
+          "status",
+          "steps"
+        ],
+        "properties": {
+          "runId": {
+            "type": "string"
+          },
+          "taskId": {
+            "type": "string"
+          },
+          "grantId": {
+            "type": "string"
+          },
+          "actor": {
+            "type": "string"
+          },
+          "phase": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RunStep"
+            }
+          },
+          "traces": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ToolTrace"
+            }
+          },
+          "leaseUntil": {
+            "type": "integer"
+          },
+          "reconcileOnly": {
+            "type": "boolean",
+            "description": "原派单已改派, 只允许核账已有的订单请求."
+          }
+        }
+      },
+      "DispatchList": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "dispatches"
+        ],
+        "properties": {
+          "dispatches": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Dispatch"
+            }
+          }
+        }
+      },
+      "McpTokenKind": {
+        "type": "string",
+        "enum": [
+          "USER",
+          "ACTOR"
+        ]
+      },
+      "McpActor": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "subjectDid",
+          "scopes"
+        ],
+        "properties": {
+          "subjectDid": {
+            "type": "string"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "McpInfo": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "endpoint",
+          "userScopes",
+          "actors"
+        ],
+        "properties": {
+          "endpoint": {
+            "type": "string"
+          },
+          "userScopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "actors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpActor"
+            }
+          },
+          "assistantConfigured": {
+            "type": "boolean"
+          }
+        }
+      },
+      "McpToken": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "kind",
+          "subjectDid",
+          "scopes",
+          "createdAt",
+          "expiresAt"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/McpTokenKind"
+          },
+          "subjectDid": {
+            "type": "string"
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "expiresAt": {
+            "type": "string"
+          },
+          "revokedAt": {
+            "type": "string"
+          }
+        }
+      },
+      "McpTokenList": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "tokens"
+        ],
+        "properties": {
+          "tokens": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/McpToken"
+            }
+          }
+        }
+      },
+      "McpTokenCreate": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "scopes",
+          "lifetimeSeconds"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/McpTokenKind"
+          },
+          "subjectDid": {
+            "type": "string"
+          },
+          "scopes": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string"
+            }
+          },
+          "lifetimeSeconds": {
+            "type": "integer"
+          }
+        }
+      },
+      "IssuedMcpToken": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/McpToken"
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "token"
+            ],
+            "properties": {
+              "token": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

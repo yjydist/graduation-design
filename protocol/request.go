@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strings"
 
@@ -17,9 +18,9 @@ import (
 
 const (
 	// RegistrationChallengePurpose is the fixed purpose for registration challenges.
-	RegistrationChallengePurpose = "grad-identity-registration-v1"
+	RegistrationChallengePurpose = "identity-registration"
 	// RecoveryChallengePurpose is the fixed purpose for ordinary management account recovery challenges.
-	RecoveryChallengePurpose = "grad-identity-recovery-v1"
+	RecoveryChallengePurpose = "identity-recovery"
 	// MaxDualProofChallengeTTLSeconds caps the challenge validity window for both registration and recovery dual proofs.
 	MaxDualProofChallengeTTLSeconds = int64(300)
 )
@@ -27,7 +28,7 @@ const (
 // ManagementIdentity aliases registry.Management (MSPID + DER certificate SHA-256).
 type ManagementIdentity = registry.Management
 
-// DeploymentBinding aliases registry.DeploymentFields (6 canonical deployment fields).
+// DeploymentBinding aliases registry.DeploymentFields (canonical deployment fields).
 type DeploymentBinding = registry.DeploymentFields
 
 // ComputeDeploymentID validates b and computes deploymentId = SHA256(JCS(DeploymentBinding)).
@@ -35,24 +36,19 @@ func ComputeDeploymentID(b DeploymentBinding) (string, error) {
 	if b.Purpose != "" && b.Purpose != DeploymentPurpose {
 		return "", registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("deployment purpose must be %q", DeploymentPurpose))
 	}
-	if b.SchemaVersion != SchemaVersion {
-		return "", registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("deployment schemaVersion must be %q", SchemaVersion))
-	}
-	if b.ChannelID == "" || b.RegistryName == "" || !IsHexDigest(b.GenesisHash, false) || !IsHexDigest(b.InstanceID, false) {
+	if !b.Valid() {
 		return "", registry.NewError(ErrCodeInvalidSchema, "invalid deployment binding fields")
 	}
 	return b.DeploymentID(), nil
 }
 
-// TaskSpec is the 7-field canonical task specification committed via taskSpecDigest.
+// TaskSpec is the canonical task scope committed via taskSpecDigest.
+// Each constraint must be present in every request payload authorized by the task.
 type TaskSpec struct {
-	SupplierID  string   `json:"supplierId"`
-	ProductID   string   `json:"productId"`
-	MaxQuantity int64    `json:"maxQuantity"`
-	Currency    string   `json:"currency"`
-	Resources   []string `json:"resources"`
-	Actions     []string `json:"actions"`
-	Description string   `json:"description"`
+	Resources   []string    `json:"resources"`
+	Actions     []string    `json:"actions"`
+	Description string      `json:"description"`
+	Constraints Constraints `json:"constraints"`
 }
 
 // ParseTaskSpec strictly decodes and validates a TaskSpec JSON payload.
@@ -71,16 +67,18 @@ func ParseTaskSpec(raw []byte) (*TaskSpec, string, error) {
 	return &spec, digest, nil
 }
 
-// Validate enforces grad-auth-v1 TaskSpec schema, positive quantity, canonical resource URIs, and sorted non-wildcard sets.
+// Validate checks task scope, canonical resource URIs, and sorted non-wildcard sets.
 func (s *TaskSpec) Validate() error {
 	if s == nil {
 		return registry.NewError(ErrCodeInvalidSchema, "nil TaskSpec")
 	}
-	if s.SupplierID == "" || s.ProductID == "" || s.Currency == "" || s.Description == "" {
-		return registry.NewError(ErrCodeInvalidSchema, "TaskSpec string fields must be non-empty")
+	if s.Description == "" || s.Constraints == nil {
+		return registry.NewError(ErrCodeInvalidSchema, "TaskSpec description and constraints object required")
 	}
-	if s.MaxQuantity <= 0 || s.MaxQuantity > MaxSafeInt {
-		return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("TaskSpec maxQuantity %d out of range", s.MaxQuantity))
+	for _, key := range sortedConstraintKeys(s.Constraints) {
+		if _, err := canonicalConstraint(key, s.Constraints[key]); err != nil {
+			return err
+		}
 	}
 	if err := ValidateStringSet(s.Resources, MaxGrantSetSize); err != nil {
 		return err
@@ -104,24 +102,18 @@ func (s *TaskSpec) Digest() (string, error) {
 	return DigestValueJCS(s)
 }
 
-// AccessRequest is the 16-field canonical request covered by requestHash.
+// AccessRequest is the canonical access envelope covered by requestHash.
 type AccessRequest struct {
-	SchemaVersion     string  `json:"schemaVersion"`
-	DeploymentID      string  `json:"deploymentId"`
-	Actor             string  `json:"actor"`
-	PrincipalDomain   string  `json:"principalDomain"`
-	AuthorizationMode string  `json:"authorizationMode"`
-	TaskID            string  `json:"taskId"`
-	Audience          string  `json:"audience"`
-	Resource          string  `json:"resource"`
-	Action            string  `json:"action"`
-	SupplierID        string  `json:"supplierId"`
-	QuoteID           *string `json:"quoteId"`
-	ProductID         string  `json:"productId"`
-	Quantity          int64   `json:"quantity"`
-	Currency          string  `json:"currency"`
-	AmountMinor       int64   `json:"amountMinor"`
-	IdempotencyKey    string  `json:"idempotencyKey"`
+	DeploymentID      string          `json:"deploymentId"`
+	Actor             string          `json:"actor"`
+	PrincipalDomain   string          `json:"principalDomain"`
+	AuthorizationMode string          `json:"authorizationMode"`
+	TaskID            string          `json:"taskId"`
+	Audience          string          `json:"audience"`
+	Resource          string          `json:"resource"`
+	Action            string          `json:"action"`
+	IdempotencyKey    string          `json:"idempotencyKey"`
+	Payload           json.RawMessage `json:"payload"`
 }
 
 // ParseAccessRequest strictly decodes and validates an AccessRequest JSON payload.
@@ -140,19 +132,16 @@ func ParseAccessRequest(raw []byte, allowZeroDeploymentID bool) (*AccessRequest,
 	return &req, digest, nil
 }
 
-// Validate enforces strict schema, canonical action-to-resource URI mapping,
-// and action-specific quoteId/amountMinor invariants on AccessRequest.
+// Validate checks the strict envelope and payload encoding. Action handlers
+// validate the contents of their specific payloads.
 func (r *AccessRequest) Validate(allowZeroDeploymentID bool) error {
 	if r == nil {
 		return registry.NewError(ErrCodeInvalidSchema, "nil AccessRequest")
 	}
-	if r.SchemaVersion != SchemaVersion {
-		return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("unexpected schemaVersion %q", r.SchemaVersion))
-	}
 	if !IsHexDigest(r.DeploymentID, allowZeroDeploymentID) {
 		return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("invalid deploymentId %q", r.DeploymentID))
 	}
-	if r.AuthorizationMode != ModeResourcePreauthorized && r.AuthorizationMode != ModeBuyerMandate {
+	if !registry.ValidModeID(r.AuthorizationMode) {
 		return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("invalid authorizationMode %q", r.AuthorizationMode))
 	}
 	requiredStrings := []struct {
@@ -165,9 +154,6 @@ func (r *AccessRequest) Validate(allowZeroDeploymentID bool) error {
 		{"audience", r.Audience},
 		{"resource", r.Resource},
 		{"action", r.Action},
-		{"supplierId", r.SupplierID},
-		{"productId", r.ProductID},
-		{"currency", r.Currency},
 		{"idempotencyKey", r.IdempotencyKey},
 	}
 	for _, f := range requiredStrings {
@@ -175,32 +161,14 @@ func (r *AccessRequest) Validate(allowZeroDeploymentID bool) error {
 			return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("AccessRequest.%s invalid or empty", f.name))
 		}
 	}
-	if err := ValidateCanonicalResource(r.Action, r.Resource); err != nil {
-		return err
+	if !IsCanonicalResource(r.Resource) {
+		return registry.NewError(ErrCodeInvalidSchema, "AccessRequest.resource must be a canonical resource URI")
 	}
-	if r.Quantity <= 0 || r.Quantity > MaxSafeInt {
-		return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("AccessRequest.quantity %d out of range", r.Quantity))
+	payload := bytes.TrimSpace(r.Payload)
+	if len(payload) == 0 || payload[0] != '{' {
+		return registry.NewError(ErrCodeInvalidSchema, "AccessRequest.payload must be a JSON object")
 	}
-	if r.AmountMinor < 0 || r.AmountMinor > MaxSafeInt {
-		return registry.NewError(ErrCodeInvalidSchema, fmt.Sprintf("AccessRequest.amountMinor %d out of range", r.AmountMinor))
-	}
-	switch r.Action {
-	case ActionQuoteRead:
-		if r.QuoteID != nil {
-			return registry.NewError(ErrCodeInvalidSchema, "quote.read request must set quoteId to null")
-		}
-		if r.AmountMinor != 0 {
-			return registry.NewError(ErrCodeInvalidSchema, "quote.read request must set amountMinor to 0")
-		}
-	case ActionOrderCreate:
-		if r.QuoteID == nil || *r.QuoteID == "" {
-			return registry.NewError(ErrCodeInvalidSchema, "order.create request requires non-empty quoteId")
-		}
-		if r.AmountMinor <= 0 {
-			return registry.NewError(ErrCodeInvalidSchema, "order.create request requires positive amountMinor")
-		}
-	}
-	return nil
+	return registry.ValidateStrictJSON(r.Payload)
 }
 
 // Hash computes requestHash = H(J(AccessRequest)).
@@ -498,7 +466,7 @@ type RecoveryChallenge struct {
 	AccountCommitment     string             `json:"accountCommitment"`
 	ChallengeID           string             `json:"challengeId"`
 	DeploymentID          string             `json:"deploymentId"`
-	DIDDocumentDigest     string             `json:"didDocumentDigest"`
+	DIDDocumentDigest     string             `json:"newDidDocumentDigest"`
 	DomainID              string             `json:"domainId"`
 	ExpectedKeyVersion    uint64             `json:"expectedKeyVersion"`
 	ExpectedRevision      uint64             `json:"expectedRevision"`
@@ -631,7 +599,7 @@ type IdentityLinkProposal struct {
 // Digest returns SHA-256(JCS(p)) as 64-char lowercase hex and its canonical bytes.
 func (p IdentityLinkProposal) Digest() ([]byte, string, error) {
 	if p.ID == "" || p.SourceDomain == "" || p.TargetDomain == "" || p.SourceDomain == p.TargetDomain ||
-		p.SourceSubject == "" || p.TargetSubject == "" || p.SourceSubject == p.TargetSubject ||
+		p.SourceSubject == "" || p.TargetSubject == "" || registry.CompareUTF16(p.SourceSubject, p.TargetSubject) >= 0 ||
 		!IsHexDigest(p.DeploymentID, false) || !IsHexDigest(p.SourceAccountCommitment, false) ||
 		!IsHexDigest(p.TargetAccountCommitment, false) || p.SourceKeyVersion == 0 || p.TargetKeyVersion == 0 ||
 		p.ProposedAt <= 0 || p.ExpiresAt <= p.ProposedAt {

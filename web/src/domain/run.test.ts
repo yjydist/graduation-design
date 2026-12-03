@@ -14,6 +14,9 @@ it("polls only unresolved runs and in-flight grant operations", () => {
   expect(shouldPollRun(run)).toBe(false);
   expect(shouldPollRun({ ...run, status: "PENDING" })).toBe(true);
   expect(shouldPollRun({ ...run, status: "OUTCOME_UNKNOWN" })).toBe(true);
+  expect(shouldPollRun({ ...run, status: "WAITING_AGENT" })).toBe(true);
+  expect(shouldPollRun({ ...run, status: "PAUSED" })).toBe(true);
+  expect(shouldPollRun({ ...run, status: "EXPIRED" })).toBe(false);
   expect(shouldPollRun({ ...run, status: "GATEWAY_DENIED" })).toBe(false);
   const pending = {
     ...run,

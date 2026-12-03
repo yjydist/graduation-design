@@ -33,7 +33,7 @@ export function ToolTracesList({ traces }: { traces: ToolTrace[] | null }) {
       {traces.map((trace, index) => {
         const { origin, outcome, facts } = classifyToolTrace(trace);
         const service = origin === "service";
-        const originLabel = service ? "服务调用 (step 0)" : `模型轮次 #${trace.step}`;
+        const originLabel = service ? "服务调用 (step 0)" : `工具调用 #${trace.step}`;
         const toolName = trace.toolName === "model_result" ? "模型运行结果" : trace.toolName;
         return (
           <li

@@ -223,6 +223,7 @@ type SnapshotView struct {
 	ExactIntervalBounds bool
 	DeploymentID        string
 	ResourceOwner       string
+	AuthModeRules       map[string]registry.AuthModeRule
 	Root                registry.RootRecord
 	Domains             map[string]registry.Domain
 	Certifications      map[string]registry.Certification
@@ -267,16 +268,16 @@ func (s *SnapshotView) IsIdentityLinkEffective(linkID string) bool {
 
 // VerifiedEvidenceResult summarizes verified cryptographic bindings recovered from an AccessEvidencePackage.
 type VerifiedEvidenceResult struct {
-	DIDDocuments      map[string]json.RawMessage
-	Bindings          PackageBindings
-	LeafCredential    *VerifiedIdentityCredential
-	AncestorCreds     map[string]*VerifiedIdentityCredential
-	Grants            []*ParsedGrant
-	TrustPathCerts    map[string]*DomainAuthorityCredential
-	KBClaims          KBJWTClaims
-	TaskSpecDigest    string
-	MinMaxAmountMinor int64
-	RootAuthorityRole string
+	DIDDocuments         map[string]json.RawMessage
+	Bindings             PackageBindings
+	LeafCredential       *VerifiedIdentityCredential
+	AncestorCreds        map[string]*VerifiedIdentityCredential
+	Grants               []*ParsedGrant
+	TrustPathCerts       map[string]*DomainAuthorityCredential
+	KBClaims             KBJWTClaims
+	TaskSpecDigest       string
+	EffectiveConstraints Constraints
+	RootAuthorityRole    string
 }
 
 type evidenceAncEntry struct {
@@ -516,30 +517,53 @@ type evidenceVerifySession struct {
 	dids           DIDResolver
 	challenge      ChallengeContext
 	cache          *SignatureCache
+	operators      *OperatorRegistry
 	now            time.Time
 	margin         time.Duration
 	intervalMargin time.Duration
 
-	documents         map[string]json.RawMessage
-	bindings          *PackageBindings
-	rootPub           *ecdsa.PublicKey
-	task              registry.Task
-	taskDigest        string
-	parsedGrants      []*ParsedGrant
-	minMaxAmountMinor int64
-	leafVerCred       *VerifiedIdentityCredential
-	leafHolderID      *registry.Identity
-	ancestorVerCreds  map[string]*VerifiedIdentityCredential
-	credByID          map[string]*VerifiedIdentityCredential
-	credIssuerMap     map[string]*registry.Identity
-	credHolderMap     map[string]*registry.Identity
-	trustByIssuer     map[string]*DomainAuthorityCredential
-	kbClaims          KBJWTClaims
+	documents        map[string]json.RawMessage
+	bindings         *PackageBindings
+	rootPub          *ecdsa.PublicKey
+	task             registry.Task
+	taskSpec         *TaskSpec
+	taskDigest       string
+	parsedGrants     []*ParsedGrant
+	leafVerCred      *VerifiedIdentityCredential
+	leafHolderID     *registry.Identity
+	ancestorVerCreds map[string]*VerifiedIdentityCredential
+	credByID         map[string]*VerifiedIdentityCredential
+	credIssuerMap    map[string]*registry.Identity
+	credHolderMap    map[string]*registry.Identity
+	trustByIssuer    map[string]*DomainAuthorityCredential
+	kbClaims         KBJWTClaims
 }
+
+// InactiveGrantError identifies the anchored grant that failed the state check.
+type InactiveGrantError struct {
+	GrantID string
+	cause   error
+}
+
+func (e *InactiveGrantError) Error() string { return e.cause.Error() }
+func (e *InactiveGrantError) Unwrap() error { return e.cause }
 
 // VerifyAccessEvidencePackageWithCache verifies pkg end-to-end against an immutable fixed-height Ledger SnapshotView,
 // using cache solely to avoid repeated static ECDSA JWS math while always enforcing dynamic ledger state.
 func VerifyAccessEvidencePackageWithCache(
+	ctx context.Context,
+	pkg *AccessEvidencePackage,
+	snap *SnapshotView,
+	dids DIDResolver,
+	challenge ChallengeContext,
+	cache *SignatureCache,
+) (*VerifiedEvidenceResult, error) {
+	return (*OperatorRegistry)(nil).VerifyAccessEvidencePackage(ctx, pkg, snap, dids, challenge, cache)
+}
+
+// VerifyAccessEvidencePackage verifies access evidence using the standard and
+// registered custom operators. The optional cache only skips static signature math.
+func (r *OperatorRegistry) VerifyAccessEvidencePackage(
 	ctx context.Context,
 	pkg *AccessEvidencePackage,
 	snap *SnapshotView,
@@ -560,42 +584,22 @@ func VerifyAccessEvidencePackageWithCache(
 		return nil, registry.NewError(ErrCodeChallengeMismatch, fmt.Sprintf("package challengeId %q != %q", pkg.ChallengeID, challenge.ChallengeID))
 	}
 
-	margin := snap.ClockError
-	if margin <= 0 {
-		margin = registry.ClockError
-	}
-	intervalMargin := margin
-	if snap.ExactIntervalBounds {
-		intervalMargin = 0
-	}
-	now := snap.Now
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-
-	sess := &evidenceVerifySession{
-		ctx:            ctx,
-		pkg:            pkg,
-		snap:           snap,
-		dids:           dids,
-		challenge:      challenge,
-		cache:          cache,
-		now:            now,
-		margin:         margin,
-		intervalMargin: intervalMargin,
-		documents:      make(map[string]json.RawMessage),
-	}
+	sess := r.newEvidenceSession(ctx, snap, dids, cache)
+	sess.pkg, sess.challenge = pkg, challenge
 
 	if err := sess.verifyRequestAndChallengeBinding(); err != nil {
 		return nil, err
 	}
-	if err := sess.verifyGrantChainAndRoot(); err != nil {
+	if err := sess.verifyGrantChainAndRoot(pkg.Grants); err != nil {
 		return nil, err
 	}
-	if err := sess.verifyCredentialAndDisclosures(); err != nil {
+	if err := checkRequestInGrant(&pkg.Request, &sess.parsedGrants[len(sess.parsedGrants)-1].Claims); err != nil {
 		return nil, err
 	}
-	if err := sess.verifyTrustPaths(); err != nil {
+	if err := sess.verifyCredentialAndDisclosures(pkg.Request.Actor, pkg.LeafPresentation, pkg.AncestorCredentials, true); err != nil {
+		return nil, err
+	}
+	if err := sess.verifyTrustPaths(pkg.TrustPaths); err != nil {
 		return nil, err
 	}
 	if err := sess.verifyKBJWTBinding(); err != nil {
@@ -608,17 +612,71 @@ func VerifyAccessEvidencePackageWithCache(
 	}
 
 	return &VerifiedEvidenceResult{
-		DIDDocuments:      sess.documents,
-		Bindings:          *sess.bindings,
-		LeafCredential:    sess.leafVerCred,
-		AncestorCreds:     sess.ancestorVerCreds,
-		Grants:            sess.parsedGrants,
-		TrustPathCerts:    sess.trustByIssuer,
-		KBClaims:          sess.kbClaims,
-		TaskSpecDigest:    sess.taskDigest,
-		MinMaxAmountMinor: sess.minMaxAmountMinor,
-		RootAuthorityRole: rootAuthorityRole,
+		DIDDocuments:         sess.documents,
+		Bindings:             *sess.bindings,
+		LeafCredential:       sess.leafVerCred,
+		AncestorCreds:        sess.ancestorVerCreds,
+		Grants:               sess.parsedGrants,
+		TrustPathCerts:       sess.trustByIssuer,
+		KBClaims:             sess.kbClaims,
+		TaskSpecDigest:       sess.taskDigest,
+		EffectiveConstraints: cloneConstraints(sess.parsedGrants[len(sess.parsedGrants)-1].Claims.Constraints),
+		RootAuthorityRole:    rootAuthorityRole,
 	}, nil
+}
+
+func (r *OperatorRegistry) newEvidenceSession(ctx context.Context, snap *SnapshotView, dids DIDResolver, cache *SignatureCache) *evidenceVerifySession {
+	margin := snap.ClockError
+	if margin <= 0 {
+		margin = registry.ClockError
+	}
+	intervalMargin := margin
+	if snap.ExactIntervalBounds {
+		intervalMargin = 0
+	}
+	now := snap.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	return &evidenceVerifySession{
+		ctx: ctx, snap: snap, dids: dids, cache: cache, operators: r,
+		now: now, margin: margin, intervalMargin: intervalMargin,
+		documents: make(map[string]json.RawMessage),
+	}
+}
+
+// DelegationEvidence carries material for the recipient of an anchored grant.
+type DelegationEvidence struct {
+	TaskID              string               `json:"taskId"`
+	TaskSpec            TaskSpec             `json:"taskSpec"`
+	Holder              string               `json:"holder"`
+	HolderPresentation  string               `json:"holderPresentation"`
+	AncestorCredentials []AncestorCredential `json:"ancestorCredentials"`
+	Grants              []string             `json:"grants"`
+	TrustPaths          []TrustPathEntry     `json:"trustPaths"`
+}
+
+// VerifyDelegation verifies received delegation material at the supplied fixed
+// height. The caller authenticates the recipient through a controlled delivery
+// channel. Proof of possession remains required for a subsequent access request.
+func (r *OperatorRegistry) VerifyDelegation(ctx context.Context, evidence DelegationEvidence, snap *SnapshotView, dids DIDResolver) ([]*ParsedGrant, error) {
+	if snap == nil || dids == nil || !IsHexDigest(snap.DeploymentID, false) {
+		return nil, registry.NewError(ErrCodeInvalidSchema, "snapshot and DID resolver are required")
+	}
+	session := r.newEvidenceSession(ctx, snap, dids, nil)
+	if err := session.verifyTask(evidence.TaskID, &evidence.TaskSpec); err != nil {
+		return nil, err
+	}
+	if err := session.verifyGrantChainAndRoot(evidence.Grants); err != nil {
+		return nil, err
+	}
+	if err := session.verifyCredentialAndDisclosures(evidence.Holder, evidence.HolderPresentation, evidence.AncestorCredentials, false); err != nil {
+		return nil, err
+	}
+	if err := session.verifyTrustPaths(evidence.TrustPaths); err != nil {
+		return nil, err
+	}
+	return session.parsedGrants, nil
 }
 
 // Stage 1: Recompute package bindings, verify offline T root, and check Task/TaskSpec containment.
@@ -632,6 +690,25 @@ func (v *evidenceVerifySession) verifyRequestAndChallengeBinding() error {
 	}
 	v.bindings = bindings
 
+	if err := v.verifyTask(v.pkg.Request.TaskID, &v.pkg.TaskSpec); err != nil {
+		return err
+	}
+
+	if v.task.Mode != v.pkg.Request.AuthorizationMode {
+		msg := fmt.Sprintf("request authorizationMode %q mismatches anchored task mode %q", v.pkg.Request.AuthorizationMode, v.task.Mode)
+		return registry.NewErrorWithAliases(ErrCodeAuthorizationModeMismatch, msg, ErrCodeGrantChainInvalid)
+	}
+	if v.task.Domain != v.pkg.Request.PrincipalDomain {
+		return registry.NewError(ErrCodeGrantChainInvalid, "request principalDomain mismatches anchored task")
+	}
+	if err := v.checkRequestInTaskSpec(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (v *evidenceVerifySession) verifyTask(taskID string, spec *TaskSpec) error {
+
 	rootDoc, rootPub, err := v.dids.ResolvePreseededKey(v.snap.Root.DID, v.snap.Root.KeyID, v.snap.Root.KeyVersion, KeyPurposeAssertionMethod, v.snap.Root.PublicKey)
 	if err != nil {
 		return err
@@ -639,9 +716,9 @@ func (v *evidenceVerifySession) verifyRequestAndChallengeBinding() error {
 	v.rootPub = rootPub
 	v.documents[v.snap.Root.DID], _ = json.Marshal(rootDoc)
 
-	task, ok := v.snap.Tasks[v.pkg.Request.TaskID]
+	task, ok := v.snap.Tasks[taskID]
 	if !ok {
-		return registry.NewError(ErrCodeGrantChainInvalid, fmt.Sprintf("task %q not found at snapshot height %d", v.pkg.Request.TaskID, v.snap.Height))
+		return registry.NewError(ErrCodeGrantChainInvalid, fmt.Sprintf("task %q not found at snapshot height %d", taskID, v.snap.Height))
 	}
 	if task.Status != registry.Active {
 		msg := fmt.Sprintf("task %q status %q != ACTIVE at height %d", task.ID, task.Status, v.snap.Height)
@@ -650,38 +727,36 @@ func (v *evidenceVerifySession) verifyRequestAndChallengeBinding() error {
 	if task.DeploymentID != v.snap.DeploymentID || !task.Interval.Current(v.now, v.intervalMargin) {
 		return registry.NewError(ErrCodeGrantChainInvalid, fmt.Sprintf("task %q inactive or expired at height %d", task.ID, v.snap.Height))
 	}
-	taskDigest, err := v.pkg.TaskSpec.Digest()
+	taskDigest, err := spec.Digest()
 	if err != nil {
 		return err
 	}
 	if task.Digest != taskDigest {
 		return registry.NewError(ErrCodeBindingMismatch, fmt.Sprintf("taskSpecDigest %s mismatches anchored %s", taskDigest, task.Digest))
 	}
-	if task.Mode != v.pkg.Request.AuthorizationMode {
-		msg := fmt.Sprintf("request authorizationMode %q mismatches anchored task mode %q", v.pkg.Request.AuthorizationMode, task.Mode)
-		return registry.NewErrorWithAliases(ErrCodeAuthorizationModeMismatch, msg, ErrCodeGrantChainInvalid)
-	}
-	if task.Domain != v.pkg.Request.PrincipalDomain {
-		return registry.NewError(ErrCodeGrantChainInvalid, "request principalDomain mismatches anchored task")
-	}
-	if err := checkRequestInTaskSpec(&v.pkg.Request, &v.pkg.TaskSpec); err != nil {
-		return err
+	creator, registered := v.snap.Identities[task.Creator]
+	if !registered || creator.KeyVersion != task.CreatorKeyVersion {
+		return registry.NewError(ErrCodeGrantChainInvalid, "task creator key version is no longer current")
 	}
 	if creatorCred, ok := v.snap.Credentials[task.CreatorCredential]; !ok ||
+		creatorCred.DeploymentID != v.snap.DeploymentID || creatorCred.Type != CredentialTypeEnterpriseIdentity ||
 		creatorCred.Status != registry.Active || !creatorCred.Interval.Current(v.now, v.intervalMargin) ||
 		creatorCred.Subject != task.Creator || creatorCred.SubjectKeyVersion != task.CreatorKeyVersion {
 		return registry.NewError(ErrCodeGrantChainInvalid, fmt.Sprintf("task creator credential %q invalid or inactive", task.CreatorCredential))
 	}
 
-	v.task = task
+	v.task, v.taskSpec = task, spec
 	v.taskDigest = taskDigest
 	return nil
 }
 
 // Stage 2: Verify grant JWS signatures, on-chain anchors, monotonic chain attenuation, and root authority.
-func (v *evidenceVerifySession) verifyGrantChainAndRoot() error {
-	parsedGrants := make([]*ParsedGrant, len(v.pkg.Grants))
-	for i, gRaw := range v.pkg.Grants {
+func (v *evidenceVerifySession) verifyGrantChainAndRoot(grants []string) error {
+	if len(grants) == 0 || len(grants) > MaxGrantDepth+1 {
+		return registry.NewError(ErrCodeGrantChainInvalid, "invalid delegation path length")
+	}
+	parsedGrants := make([]*ParsedGrant, len(grants))
+	for i, gRaw := range grants {
 		prelim, err := ParseCompactJWS(gRaw, TypeGrantJWS)
 		if err != nil {
 			return err
@@ -737,7 +812,7 @@ func (v *evidenceVerifySession) verifyGrantChainAndRoot() error {
 				return err
 			}
 		}
-		if err := claims.ValidateStructure(); err != nil {
+		if err := v.operators.ValidateGrant(&claims); err != nil {
 			return err
 		}
 		if !strings.HasPrefix(prelim.Header.Kid, claims.Issuer+"#") {
@@ -754,84 +829,53 @@ func (v *evidenceVerifySession) verifyGrantChainAndRoot() error {
 			return registry.NewError(ErrCodeGrantChainInvalid, fmt.Sprintf("grant %q missing or expired at snapshot height %d", pg.Claims.ID, v.snap.Height))
 		}
 		if onChainGrant.Status != registry.Active {
-			if i < len(v.pkg.Grants)-1 {
+			if i < len(grants)-1 {
 				msg := fmt.Sprintf("ancestor grant %q status %q != ACTIVE at snapshot height %d", pg.Claims.ID, onChainGrant.Status, v.snap.Height)
-				return registry.NewErrorWithAliases(ErrCodeAncestorInactive, msg, ErrCodeGrantChainInvalid)
+				return &InactiveGrantError{pg.Claims.ID, registry.NewErrorWithAliases(ErrCodeAncestorInactive, msg, ErrCodeGrantChainInvalid)}
 			}
 			msg := fmt.Sprintf("grant %q status %q != ACTIVE at snapshot height %d", pg.Claims.ID, onChainGrant.Status, v.snap.Height)
-			return registry.NewErrorWithAliases(ErrCodeGrantInactive, msg, ErrCodeGrantChainInvalid)
+			return &InactiveGrantError{pg.Claims.ID, registry.NewErrorWithAliases(ErrCodeGrantInactive, msg, ErrCodeGrantChainInvalid)}
 		}
 		if err := matchGrantAnchor(&pg.Claims, pg.Digest, onChainGrant); err != nil {
 			return err
 		}
 		parsedGrants[i] = pg
 	}
-	if err := VerifyGrantChain(parsedGrants); err != nil {
+	if err := v.operators.VerifyGrantChain(parsedGrants); err != nil {
 		return err
 	}
 
 	rootGrant := parsedGrants[0]
-	leafGrant := parsedGrants[len(parsedGrants)-1]
-	rootIssuerID, ok := v.snap.Identities[rootGrant.Claims.Issuer]
-	if !ok {
-		return registry.NewError(ErrCodeRootAuthorityInvalid, fmt.Sprintf("root grant issuer %q missing at snapshot height %d", rootGrant.Claims.Issuer, v.snap.Height))
-	}
-	switch rootGrant.Claims.AuthorizationMode {
-	case ModeBuyerMandate:
-		rootDom, ok := v.snap.Domains[rootGrant.Claims.PrincipalDomain]
-		if !ok || rootDom.Status != registry.Active ||
-			rootDom.PurchasingAuthority == "" ||
-			rootDom.PurchasingAuthority != rootGrant.Claims.Issuer ||
-			rootIssuerID.Domain != rootGrant.Claims.PrincipalDomain ||
-			rootIssuerID.Kind != registry.EntityService {
-			msg := fmt.Sprintf("BM root issuer %q is not active purchasingAuthority for domain %q", rootGrant.Claims.Issuer, rootGrant.Claims.PrincipalDomain)
-			return registry.NewErrorWithAliases(ErrCodePurchasingAuthorityInvalid, msg, ErrCodeRootAuthorityInvalid)
-		}
-	case ModeResourcePreauthorized:
-		if rootIssuerID.Kind != registry.EntityService {
-			return registry.NewError(ErrCodeRootAuthorityInvalid, fmt.Sprintf("RP root issuer %q must be a SERVICE identity", rootGrant.Claims.Issuer))
-		}
-		if v.snap.ResourceOwner != "" && rootGrant.Claims.Issuer != v.snap.ResourceOwner {
-			return registry.NewError(ErrCodeRootAuthorityInvalid, fmt.Sprintf("RP root issuer %q mismatches registered resourceOwner %q", rootGrant.Claims.Issuer, v.snap.ResourceOwner))
-		}
-		rootIssuerDom, ok := v.snap.Domains[rootIssuerID.Domain]
-		if !ok || rootIssuerDom.Status != registry.Active {
-			return registry.NewError(ErrCodeRootAuthorityInvalid, fmt.Sprintf("RP root issuer %q domain %q missing or inactive", rootGrant.Claims.Issuer, rootIssuerID.Domain))
-		}
-		if v.snap.ResourceOwner == "" && rootIssuerID.Domain == rootGrant.Claims.PrincipalDomain {
-			return registry.NewError(ErrCodeRootAuthorityInvalid, fmt.Sprintf("RP root issuer %q cannot belong to principalDomain %q", rootGrant.Claims.Issuer, rootGrant.Claims.PrincipalDomain))
-		}
-	default:
-		return registry.NewError(ErrCodeAuthorizationModeMismatch, fmt.Sprintf("unsupported authorizationMode %q", rootGrant.Claims.AuthorizationMode))
+	rule, registered := v.snap.AuthModeRules[rootGrant.Claims.AuthorizationMode]
+	if !registered || rule.ModeID != rootGrant.Claims.AuthorizationMode {
+		return registry.NewError(ErrCodeAuthorizationModeMismatch, "root authorization mode is not registered")
 	}
 	if rootGrant.Claims.TaskID != v.task.ID || rootGrant.Claims.ResourceID != v.task.Resource ||
-		rootGrant.Claims.PrincipalDomain != v.task.Domain {
-		return registry.NewError(ErrCodeGrantChainInvalid, "root grant task/resource/domain mismatches anchored task")
+		rootGrant.Claims.PrincipalDomain != v.task.Domain || rootGrant.Claims.TaskSpecDigest != v.task.Digest {
+		return registry.NewError(ErrCodeGrantChainInvalid, "root grant task, task digest, resource or domain mismatches anchored task")
 	}
 	if rootGrant.Claims.AuthorizationMode != v.task.Mode {
 		msg := fmt.Sprintf("root grant authorizationMode %q mismatches anchored task mode %q", rootGrant.Claims.AuthorizationMode, v.task.Mode)
 		return registry.NewErrorWithAliases(ErrCodeAuthorizationModeMismatch, msg, ErrCodeGrantChainInvalid)
 	}
+	issuer := v.snap.Identities[rootGrant.Claims.Issuer]
+	grantee := v.snap.Identities[rootGrant.Claims.Grantee]
+	principal := v.snap.Domains[rootGrant.Claims.PrincipalDomain]
+	if !rule.AllowsRoot(v.task, issuer, grantee, principal, v.snap.ResourceOwner) {
+		return registry.NewError(ErrCodeRootAuthorityInvalid, "root grant issuer or grantee is not eligible under the registered rule")
+	}
+	if !isSubset(rootGrant.Claims.Resources, v.taskSpec.Resources) || !isSubset(rootGrant.Claims.Actions, v.taskSpec.Actions) {
+		return registry.NewError(ErrCodeGrantChainInvalid, "root grant resources or actions exceed the task spec")
+	}
 	if !rootGrant.Claims.NBFWithin(v.task.Interval) {
 		return registry.NewError(ErrCodeGrantChainInvalid, "root grant validity window exceeds anchored task interval")
 	}
-	minMaxAmountMinor := parsedGrants[0].Claims.MaxAmountMinor
-	for _, g := range parsedGrants[1:] {
-		if g.Claims.MaxAmountMinor < minMaxAmountMinor {
-			minMaxAmountMinor = g.Claims.MaxAmountMinor
-		}
-	}
-	if err := checkRequestInGrant(&v.pkg.Request, &leafGrant.Claims); err != nil {
-		return err
-	}
-
 	v.parsedGrants = parsedGrants
-	v.minMaxAmountMinor = minMaxAmountMinor
 	return nil
 }
 
 // Stage 3: Verify exact referenced SD-JWT credentials, disclosures, ledger anchors, and grant bindings.
-func (v *evidenceVerifySession) verifyCredentialAndDisclosures() error {
+func (v *evidenceVerifySession) verifyCredentialAndDisclosures(holder, leaf string, ancestors []AncestorCredential, requireKB bool) error {
 	leafGrant := v.parsedGrants[len(v.parsedGrants)-1]
 	leafCredID := leafGrant.Claims.GranteeCredentialID
 	expectedAncSet := make(map[string]struct{})
@@ -849,28 +893,28 @@ func (v *evidenceVerifySession) verifyCredentialAndDisclosures() error {
 	}
 	slices.SortFunc(expectedAncIDs, CompareUTF16)
 
-	actualAncIDs := make([]string, len(v.pkg.AncestorCredentials))
-	for i, anc := range v.pkg.AncestorCredentials {
+	actualAncIDs := make([]string, len(ancestors))
+	for i, anc := range ancestors {
 		actualAncIDs[i] = anc.CredentialID
 	}
 	if !slices.Equal(actualAncIDs, expectedAncIDs) {
 		return registry.NewError(ErrCodeGrantChainInvalid, fmt.Sprintf("ancestorCredentials %v mismatch required referenced set %v", actualAncIDs, expectedAncIDs))
 	}
 
-	leafVerCred, leafIssuerID, leafHolderID, err := v.verifyOneSDJWT(v.pkg.LeafPresentation, true)
+	leafVerCred, leafIssuerID, leafHolderID, err := v.verifyOneSDJWT(leaf, requireKB)
 	if err != nil {
 		return err
 	}
-	if leafVerCred.Claims.ID != leafCredID || leafVerCred.Claims.Sub != v.pkg.Request.Actor || leafVerCred.Claims.AppKeyVersion != leafGrant.Claims.GranteeKeyVersion {
+	if leafVerCred.Claims.ID != leafCredID || leafVerCred.Claims.Sub != holder || leafVerCred.Claims.AppKeyVersion != leafGrant.Claims.GranteeKeyVersion {
 		return registry.NewError(ErrCodeHolderMismatch, "leafPresentation subject/credentialId mismatches actor or leaf grant grantee")
 	}
 
 	credByID := map[string]*VerifiedIdentityCredential{leafVerCred.Claims.ID: leafVerCred}
 	credIssuerMap := map[string]*registry.Identity{leafVerCred.Claims.ID: leafIssuerID}
 	credHolderMap := map[string]*registry.Identity{leafVerCred.Claims.ID: leafHolderID}
-	ancestorVerCreds := make(map[string]*VerifiedIdentityCredential, len(v.pkg.AncestorCredentials))
+	ancestorVerCreds := make(map[string]*VerifiedIdentityCredential, len(ancestors))
 
-	for _, anc := range v.pkg.AncestorCredentials {
+	for _, anc := range ancestors {
 		vc, issID, holdID, err := v.verifyOneSDJWT(anc.Presentation, false)
 		if err != nil {
 			return err
@@ -979,7 +1023,8 @@ func (v *evidenceVerifySession) verifyOneSDJWT(sdJWT string, requireKB bool) (*V
 		return nil, nil, nil, err
 	}
 	chainCred, ok := v.snap.Credentials[verCred.Claims.ID]
-	if !ok || chainCred.DeploymentID != v.snap.DeploymentID || chainCred.Status != registry.Active || !chainCred.Interval.Current(v.now, v.intervalMargin) {
+	if !ok || verCred.Claims.DeploymentID != v.snap.DeploymentID || chainCred.DeploymentID != v.snap.DeploymentID ||
+		chainCred.Type != CredentialTypeEnterpriseIdentity || chainCred.Status != registry.Active || !chainCred.Interval.Current(v.now, v.intervalMargin) {
 		return nil, nil, nil, registry.NewError(ErrCodeCredentialStatusInvalid, fmt.Sprintf("credential %q missing, inactive, or expired on ledger", verCred.Claims.ID))
 	}
 	if chainCred.Digest != verCred.AnchorDigest {
@@ -1002,7 +1047,7 @@ func (v *evidenceVerifySession) verifyOneSDJWT(sdJWT string, requireKB bool) (*V
 }
 
 // Stage 4: Verify TrustPaths cover the exact set of distinct issuers and their active domain certifications.
-func (v *evidenceVerifySession) verifyTrustPaths() error {
+func (v *evidenceVerifySession) verifyTrustPaths(paths []TrustPathEntry) error {
 	distinctIssuersSet := make(map[string]struct{})
 	for _, vc := range v.credByID {
 		distinctIssuersSet[vc.Claims.Issuer] = struct{}{}
@@ -1013,18 +1058,18 @@ func (v *evidenceVerifySession) verifyTrustPaths() error {
 	}
 	slices.SortFunc(wantIssuers, CompareUTF16)
 
-	gotIssuers := make([]string, len(v.pkg.TrustPaths))
-	for i, tp := range v.pkg.TrustPaths {
+	gotIssuers := make([]string, len(paths))
+	for i, tp := range paths {
 		gotIssuers[i] = tp.Issuer
 	}
 	if !slices.Equal(gotIssuers, wantIssuers) {
 		return registry.NewError(ErrCodeIssuerScopeInvalid, fmt.Sprintf("trustPaths issuers %v mismatch credential issuers %v", gotIssuers, wantIssuers))
 	}
 
-	trustByIssuer := make(map[string]*DomainAuthorityCredential, len(v.pkg.TrustPaths))
+	trustByIssuer := make(map[string]*DomainAuthorityCredential, len(paths))
 	certDigestCache := make(map[string]string)
 
-	for _, tp := range v.pkg.TrustPaths {
+	for _, tp := range paths {
 		prelimCert, err := ParseCompactJWS(tp.DomainCertification, TypeDomainAuthorityJWS)
 		if err != nil {
 			return err
@@ -1076,6 +1121,7 @@ func (v *evidenceVerifySession) verifyTrustPaths() error {
 			return registry.NewError(ErrCodeDomainCertificationInvalid, fmt.Sprintf("on-chain certification %q missing, inactive, or expired", parsedCert.ID))
 		}
 		if err := parsedCert.VerifyAgainstChain(certDigest, DomainAnchorState{
+			DeploymentID:       v.snap.DeploymentID,
 			RootDID:            v.snap.Root.DID,
 			RootKeyVersion:     v.snap.Root.KeyVersion,
 			DomainID:           dom.ID,
@@ -1154,11 +1200,12 @@ func (v *evidenceVerifySession) verifyKBJWTBinding() error {
 	}
 	marginSec := int64(v.margin / time.Second)
 	nowSec := v.now.Unix()
-	if kbClaims.IAT < v.challenge.IssuedAt-marginSec || kbClaims.IAT > nowSec+marginSec || kbClaims.IAT >= v.challenge.ExpiresAt {
+	if v.challenge.IssuedAt <= 0 || v.challenge.ExpiresAt <= v.challenge.IssuedAt ||
+		kbClaims.IAT < v.challenge.IssuedAt-marginSec || kbClaims.IAT > nowSec+marginSec || kbClaims.IAT >= v.challenge.ExpiresAt {
 		return registry.NewError(ErrCodeChallengeMismatch, fmt.Sprintf("KB-JWT iat %d outside challenge window [%d, %d)", kbClaims.IAT, v.challenge.IssuedAt, v.challenge.ExpiresAt))
 	}
 	if !v.now.Before(time.Unix(v.challenge.ExpiresAt, 0)) {
-		return registry.NewError(ErrCodeChallengeMismatch, "challenge expired at verification time")
+		return registry.NewErrorWithAliases(ErrCodeChallengeExpired, "challenge expired at verification time", ErrCodeChallengeMismatch)
 	}
 	if kbClaims.SDHash != v.bindings.SDHash {
 		return registry.NewError(ErrCodeBindingMismatch, fmt.Sprintf("KB-JWT sd_hash %q mismatches recomputed %q", kbClaims.SDHash, v.bindings.SDHash))
@@ -1176,17 +1223,19 @@ func (v *evidenceVerifySession) verifyKBJWTBinding() error {
 	return nil
 }
 
-func checkRequestInTaskSpec(req *AccessRequest, spec *TaskSpec) error {
-	if req.SupplierID != spec.SupplierID || req.ProductID != spec.ProductID || req.Currency != spec.Currency {
-		return registry.NewError(ErrCodeBindingMismatch, "request supplier/product/currency mismatches taskSpec")
-	}
-	if req.Quantity > spec.MaxQuantity {
-		return registry.NewError(ErrCodeBindingMismatch, fmt.Sprintf("request quantity %d exceeds taskSpec maxQuantity %d", req.Quantity, spec.MaxQuantity))
-	}
+func (v *evidenceVerifySession) checkRequestInTaskSpec() error {
+	req, spec := &v.pkg.Request, &v.pkg.TaskSpec
 	if !slices.Contains(spec.Resources, req.Resource) || !slices.Contains(spec.Actions, req.Action) {
 		return registry.NewError(ErrCodeBindingMismatch, "request resource/action outside taskSpec")
 	}
-	return nil
+	if len(spec.Constraints) == 0 {
+		return nil
+	}
+	var values map[string]json.RawMessage
+	if err := DecodeStrictJSON(req.Payload, &values); err != nil {
+		return registry.WrapError(ErrCodeBindingMismatch, "request payload must provide task constraint values", err)
+	}
+	return v.operators.VerifyValues(spec.Constraints, values)
 }
 
 func checkRequestInGrant(req *AccessRequest, g *GrantClaims) error {
@@ -1197,15 +1246,11 @@ func checkRequestInGrant(req *AccessRequest, g *GrantClaims) error {
 	if req.Actor != g.Grantee {
 		return registry.NewError(ErrCodeHolderMismatch, fmt.Sprintf("request actor %q != leaf grant grantee %q", req.Actor, g.Grantee))
 	}
-	if req.Audience != g.Aud || req.Currency != g.Currency {
-		return registry.NewError(ErrCodeBindingMismatch, "request audience/currency mismatches leaf grant")
+	if !slices.Contains(g.Audiences, req.Audience) {
+		return registry.NewError(ErrCodeBindingMismatch, "request audience outside leaf grant scope")
 	}
-	if req.Action != ActionOrderCreate && req.AmountMinor > g.MaxAmountMinor {
-		msg := fmt.Sprintf("request amountMinor %d exceeds grant maxAmountMinor %d", req.AmountMinor, g.MaxAmountMinor)
-		return registry.NewErrorWithAliases(ErrCodeAmountLimitExceeded, msg, ErrCodeBindingMismatch)
-	}
-	if !slices.Contains(g.Resources, req.Resource) || !slices.Contains(g.Actions, req.Action) || !slices.Contains(g.Suppliers, req.SupplierID) {
-		return registry.NewError(ErrCodeGrantChainInvalid, "request resource/action/supplier outside leaf grant scope")
+	if !slices.Contains(g.Resources, req.Resource) || !slices.Contains(g.Actions, req.Action) {
+		return registry.NewError(ErrCodeGrantChainInvalid, "request resource/action outside leaf grant scope")
 	}
 	return nil
 }
@@ -1223,7 +1268,7 @@ func matchGrantAnchor(c *GrantClaims, digest string, onChain registry.Grant) err
 			return registry.NewError(ErrCodeBindingMismatch, "child grant parentId/parentDigest mismatch on-chain grant")
 		}
 	}
-	if onChain.Schema != c.SchemaVersion || onChain.Root != c.RootID || onChain.Task != c.TaskID ||
+	if onChain.Root != c.RootID || onChain.Task != c.TaskID ||
 		onChain.Mode != c.AuthorizationMode || onChain.Domain != c.PrincipalDomain || onChain.Resource != c.ResourceID ||
 		onChain.Issuer != c.Issuer || onChain.Grantee != c.Grantee ||
 		onChain.IssuerKeyVersion != c.IssuerKeyVersion || onChain.GranteeKeyVersion != c.GranteeKeyVersion ||

@@ -56,7 +56,7 @@ describe("HTTP client, CSRF propagation, and ErrorEnvelope decoding", () => {
     expect(op.operationId).toBe("op-1");
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [url, init] = fetchMock.mock.calls[0]!;
-    expect(url).toBe("/api/v1/management/purchasing-authority");
+    expect(url).toBe("/api/management/purchasing-authority");
     expect(init?.method).toBe("POST");
     const headers = init?.headers as Record<string, string>;
     expect(headers["X-CSRF-Token"]).toBe(
@@ -100,36 +100,30 @@ describe("HTTP client, CSRF propagation, and ErrorEnvelope decoding", () => {
     expect(loginHeaders["X-CSRF-Token"]).toBeUndefined();
   });
 
-  it("propagates X-CSRF-Token on L4 agent chat, draft edit, and confirm endpoints", async () => {
-    fetchMock.mockResolvedValueOnce(
-      new Response(
-        JSON.stringify({
-          reply: "已整理草稿",
-          draft: {
-            draftId: "draft-1",
-            version: 1,
-            productId: "urn:grad:product:P1",
-            quantity: 1,
-            mode: "RESOURCE_PREAUTHORIZED",
-            maxAmountMinor: 100000,
-            expiresAt: 1790000000,
-            delegateDid: "did:web:a.example:agent:a1",
-            description: "采购一件 P1",
-          },
-        }),
-        { status: 200, headers: { "Content-Type": "application/json" } },
-      ),
-    );
+  it("sends direct draft creation and assistant requests to separate CSRF-protected endpoints", async () => {
+    const fields = {
+      productId: "urn:grad:product:P1",
+      quantity: 1,
+      mode: "RESOURCE_PREAUTH",
+      maxAmountMinor: 100000,
+      expiresAt: 1790000000,
+      description: "采购一件 P1",
+    } as const;
+    const draft = { ...fields, draftId: "draft-1", version: 1, delegateDid: "did:web:a.example:agent:a1" };
+    fetchMock
+      .mockResolvedValueOnce(new Response(JSON.stringify(draft), { status: 201 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ reply: "当前账号可查看采购运行." }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
 
-    const res = await agentApi.sendChat({ message: "采购一件 P1" });
-    expect(res.draft.draftId).toBe("draft-1");
-    const headers = fetchMock.mock.calls[0]![1]?.headers as Record<
-      string,
-      string
-    >;
-    expect(headers["X-CSRF-Token"]).toBe(
-      "csrf_token_example_43_chars_0123456789abcde",
-    );
+    expect((await backendApi.createDraft(fields)).draftId).toBe("draft-1");
+    expect((await agentApi.sendChat({ message: "如何查看进度?" })).reply).toContain("采购运行");
+    expect(await backendApi.revokeMcpToken("id with space")).toBeNull();
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(["/api/drafts", "/api/assistant/chat", "/api/mcp/tokens/id%20with%20space"]);
+
+    for (const [, init] of fetchMock.mock.calls) {
+      const headers = init?.headers as Record<string, string>;
+      expect(headers["X-CSRF-Token"]).toBe("csrf_token_example_43_chars_0123456789abcde");
+    }
   });
 
   it("decodes ErrorEnvelope with X-Request-Id fallback and invokes unauthorized handler on 401", async () => {
@@ -151,7 +145,7 @@ describe("HTTP client, CSRF propagation, and ErrorEnvelope decoding", () => {
       ),
     );
 
-    await expect(agentApi.confirmDraft("draft-1", 1)).rejects.toMatchObject({
+    await expect(backendApi.confirmDraft("draft-1", 1)).rejects.toMatchObject({
       name: "ApiError",
       status: 409,
       code: "DRAFT_VERSION_CONFLICT",

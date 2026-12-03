@@ -67,7 +67,7 @@ export function ConfirmDialog({
             {loading && (
               <Loader2 className="size-4 animate-spin" aria-hidden="true" />
             )}
-            <span>{loading ? "正在提交…" : confirmLabel}</span>
+            <span>{loading ? "正在提交..." : confirmLabel}</span>
           </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>

@@ -122,8 +122,8 @@ func TestPublishedFabricBindings(t *testing.T) {
 }
 
 func TestErrorCodesAndHelpers(t *testing.T) {
-	if len(knownErrorCodes) != 67 {
-		t.Fatalf("expected 67 canonical error codes (58 protocol + 6 registry + 3 management), got %d", len(knownErrorCodes))
+	if len(knownErrorCodes) != 60 {
+		t.Fatalf("expected 60 canonical error codes, got %d", len(knownErrorCodes))
 	}
 	for code := range knownErrorCodes {
 		if strings.HasPrefix(code, "D0:") {
@@ -324,7 +324,7 @@ func TestIntervalIssuerScopeBoundAndKeys(t *testing.T) {
 
 	// IssuerScope validation and JSON tag verification.
 	scope := IssuerScope{
-		ID:              "did:web:buyer-a.example.test:issuers:IA",
+		ID:              "did:web:zone-a.example.test:issuers:IA",
 		AppKeyVersion:   1,
 		CredentialTypes: []string{"EnterpriseIdentityCredential"},
 		ClaimNames:      []string{"domain", "role"},
@@ -336,7 +336,7 @@ func TestIntervalIssuerScopeBoundAndKeys(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const wantScopeJSON = `{"id":"did:web:buyer-a.example.test:issuers:IA","appKeyVersion":1,"credentialTypes":["EnterpriseIdentityCredential"],"claimNames":["domain","role"]}`
+	const wantScopeJSON = `{"id":"did:web:zone-a.example.test:issuers:IA","appKeyVersion":1,"credentialTypes":["EnterpriseIdentityCredential"],"claimNames":["domain","role"]}`
 	if string(rawScope) != wantScopeJSON {
 		t.Fatalf("IssuerScope JSON = %s, want %s", rawScope, wantScopeJSON)
 	}
@@ -365,13 +365,6 @@ func TestIntervalIssuerScopeBoundAndKeys(t *testing.T) {
 		t.Fatalf("ProbeKey = %q, want %q", got, want)
 	}
 
-	// Canonical resource & action constants.
-	if ResourceQuotes != "urn:grad:resource:C:quotes" ||
-		ResourceOrders != "urn:grad:resource:C:orders" ||
-		ActionQuoteRead != "quote.read" ||
-		ActionOrderCreate != "order.create" {
-		t.Fatal("canonical resource or action constants mismatch")
-	}
 }
 
 func TestErrorAliasCodesAndSingleMessage(t *testing.T) {
@@ -409,7 +402,7 @@ func TestEntityKindsAndPublicReadKeys(t *testing.T) {
 		t.Fatalf("RoleRegistrar = %q", RoleRegistrar)
 	}
 
-	if !IsPublicReadKey(BootstrapKey) {
+	if !IsPublicReadKey(BootstrapKey) || !IsPublicReadKey(Key(KeyKindMode, ModeResourcePreauth)) {
 		t.Fatal("bootstrap key must be public")
 	}
 	for _, kind := range []string{
@@ -426,12 +419,47 @@ func TestEntityKindsAndPublicReadKeys(t *testing.T) {
 		Key(KeyKindBinding, "AMsp/"+strings.Repeat("a", 64)),
 		"binding/" + strings.Repeat("a", 64),
 		"domain/not-a-digest",
+		"mode/RESOURCE/PREAUTH",
+		"mode/lowercase",
+		"mode/",
 		"domain/" + strings.Repeat("0", 64),
 		"unknown/" + strings.Repeat("a", 64),
 	} {
 		if IsPublicReadKey(bad) {
 			t.Fatalf("IsPublicReadKey(%q) = true, want false", bad)
 		}
+	}
+}
+
+func TestAuthModeRuleScopesAndRegisteredIssuer(t *testing.T) {
+	scoped := StandardAuthModeRules("delegation")[1]
+	task := Task{Mode: ModeDomainAuthority, Creator: "creator", Domain: "zone"}
+	issuer := Identity{ID: "did:web:example.net:issuer", Kind: EntityService, Domain: task.Domain, Version: Version{Status: Active}}
+	grantee := Identity{ID: task.Creator, Kind: EntityUser, Domain: task.Domain, Version: Version{Status: Active}}
+	domain := Domain{ID: task.Domain, Authorities: map[string]string{"other": issuer.ID}, Version: Version{Status: Active}}
+	if scoped.AllowsRoot(task, issuer, grantee, domain, "") {
+		t.Fatal("unrelated authority scope authorized an issuer")
+	}
+	domain.Authorities["delegation"] = issuer.ID
+	if !scoped.AllowsRoot(task, issuer, grantee, domain, "") {
+		t.Fatal("required authority scope failed to authorize its issuer")
+	}
+
+	task.Mode = "PINNED_ISSUER"
+	pinned := AuthModeRule{
+		ModeID: task.Mode, IssuerRule: IssuerRegisteredIssuer, IssuerSubject: issuer.ID,
+		AllowedIssuerKinds: []string{EntityService}, RequireSameDomain: true,
+	}
+	if !pinned.AllowsRoot(task, issuer, grantee, domain, "") {
+		t.Fatal("approved registered issuer failed authorization")
+	}
+	issuer.Domain = "external"
+	if pinned.AllowsRoot(task, issuer, grantee, domain, "") {
+		t.Fatal("same-domain issuer requirement was not enforced")
+	}
+	pinned.AllowedIssuerKinds = []string{EntityAgent}
+	if pinned.Valid() {
+		t.Fatal("an agent must never be allowed to issue a root grant")
 	}
 }
 
@@ -465,6 +493,7 @@ func TestStrictJSONDecoderRejectsDuplicateCaseMismatchAndUnsafeInts(t *testing.T
 		{"unknown field", fmt.Sprintf(`{"deploymentId":%q,"domainId":"A","expectedRevision":1,"items":[],"extra":true}`, depID)},
 		{"exceeds max safe int", fmt.Sprintf(`{"deploymentId":%q,"domainId":"A","expectedRevision":9007199254740992,"items":[]}`, depID)},
 		{"below min safe int", fmt.Sprintf(`{"deploymentId":%q,"domainId":"A","expectedRevision":-9007199254740992,"items":[]}`, depID)},
+		{"signed zero for uint", fmt.Sprintf(`{"deploymentId":%q,"domainId":"A","expectedRevision":-0,"items":[]}`, depID)},
 		{"float literal for uint", fmt.Sprintf(`{"deploymentId":%q,"domainId":"A","expectedRevision":1.0,"items":[]}`, depID)},
 		{"null string", fmt.Sprintf(`{"deploymentId":%q,"domainId":null,"expectedRevision":1,"items":[]}`, depID)},
 		{"trailing garbage", fmt.Sprintf(`{"deploymentId":%q,"domainId":"A","expectedRevision":1,"items":[]}{}`, depID)},
@@ -507,5 +536,18 @@ func TestStrictJSONDecoderRejectsDuplicateCaseMismatchAndUnsafeInts(t *testing.T
 	}
 	if partial.Items != nil || partial.DomainID != "A" {
 		t.Fatalf("unexpected partial result: %+v", partial)
+	}
+}
+
+func TestStrictJSONChecksExactSafeMagnitude(t *testing.T) {
+	for _, raw := range []string{"9007199254740991.4", "-9.0071992547409914e15"} {
+		if err := ValidateStrictJSON([]byte(raw)); !HasCode(err, ErrCodeInvalidSchema) {
+			t.Fatalf("unsafe number %s produced %v", raw, err)
+		}
+	}
+	for _, raw := range []string{"9007199254740991.0", "9.0071992547409909e15"} {
+		if err := ValidateStrictJSON([]byte(raw)); err != nil {
+			t.Fatalf("safe number %s produced %v", raw, err)
+		}
 	}
 }

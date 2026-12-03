@@ -63,8 +63,14 @@ describe("draft validation", () => {
     expiresAt: now + 2,
     delegateDid: "did:web:a.example%3A443:agent:a1",
     description: " 采购标准商品 ",
-    mode: "RESOURCE_PREAUTHORIZED",
+    mode: "RESOURCE_PREAUTH",
   };
+
+  it("allows a server-selected delegate only on initial draft creation", () => {
+    expect(validateDraft({ ...draft, delegateDid: "" }, now, true).ok).toBe(true);
+    expect(validateDraft({ ...draft, delegateDid: "" }, now).ok).toBe(false);
+    expect(validateDraft({ ...draft, delegateDid: "invalid" }, now, true).ok).toBe(false);
+  });
 
   it("returns normalized values for a draft with a future deadline", () => {
     expect(validateDraft(draft, now)).toEqual({

@@ -7,12 +7,12 @@ import (
 	"time"
 
 	"grad/experiments/harness"
-	"grad/protocol"
+	"grad/procurement/domain"
 )
 
 const (
 	// RequestColumns defines the exact public whitelist header for requests.csv.
-	RequestColumns = "run_id,configuration,case_id,mode,action,actor,task_id,amount_minor,idempotency_key,planned_at,started_at,finished_at,challenge_ns,execute_ns,request_id,request_hash,challenge_id,decision_id,quote_id,order_id,http_status,code,disposition,failure_stage,state_source,revision,state_read_at,block_number,block_hash,probe_tx_id,probe_block,probe_sent_at,probe_deadline,probe_sent_mono_ns,probe_deadline_mono_ns,probe_checked_mono_ns,context_version,context_observed_at,context_access_deadline,decision_at,effective_deadline,state_rechecks,signature_cache_hits,signature_cache_misses"
+	RequestColumns = "run_id,configuration,case_id,mode,action,actor,task_id,amount_minor,idempotency_key,planned_at,started_at,finished_at,challenge_ns,execute_ns,execute_request_bytes,request_id,request_hash,challenge_id,decision_id,quote_id,order_id,http_status,code,disposition,failure_stage,state_source,revision,state_read_at,block_number,block_hash,probe_tx_id,probe_block,probe_sent_at,probe_deadline,probe_sent_mono_ns,probe_deadline_mono_ns,probe_checked_mono_ns,context_version,context_observed_at,context_access_deadline,decision_at,effective_deadline,state_rechecks,signature_cache_hits,signature_cache_misses"
 	// OrderColumns defines the exact public whitelist header for order_checks.csv.
 	OrderColumns = "run_id,configuration,case_id,task_id,quote_id,idempotency_key,challenge_id,challenge_consumed,decision_id,decision_outcome,decision_code,quote_amount_minor,order_rows_before,order_rows_after,order_key_rows,order_key_status,order_id,creation_decision_id,order_status,verdict,failure_reason"
 )
@@ -62,6 +62,7 @@ type RequestRow struct {
 	FinishedAt            nullTime   `csv:"finished_at"`
 	ChallengeNs           nullInt64  `csv:"challenge_ns"`
 	ExecuteNs             nullInt64  `csv:"execute_ns"`
+	ExecuteRequestBytes   nullInt64  `csv:"execute_request_bytes"`
 	RequestID             nullString `csv:"request_id"`
 	RequestHash           nullString `csv:"request_hash"`
 	ChallengeID           nullString `csv:"challenge_id"`
@@ -96,6 +97,7 @@ type RequestRow struct {
 	// Internal HTTP order response observations used for primary-DB consistency verification; never written to CSV.
 	httpOrderStatus      nullString `csv:"-"`
 	httpOrderAmountMinor nullInt64  `csv:"-"`
+	observationError     error      `csv:"-"`
 }
 
 // OrderCheckRow encodes one whitelisted public row in order_checks.csv.
@@ -241,7 +243,6 @@ func NewEvidence(dir, runID string, in *Inputs) (*Evidence, error) {
 	e.Manifest["seed"] = in.Seed
 	e.Manifest["started_at"] = started
 	e.Manifest["fixture_digest"] = digest
-	e.Manifest["policy_source_digest"] = in.PolicySourceDigest
 	e.Manifest["planned_cases"] = in.Cases
 	e.Manifest["driver"] = "deterministic wallet tools"
 
@@ -250,7 +251,7 @@ func NewEvidence(dir, runID string, in *Inputs) (*Evidence, error) {
 	for _, c := range in.Cases {
 		for _, action := range in.Fixture.Actions {
 			amount := c.AmountMinor
-			if action == protocol.ActionQuoteRead {
+			if action == domain.QuoteRead {
 				amount = 0
 			}
 			e.Requests = append(e.Requests, RequestRow{

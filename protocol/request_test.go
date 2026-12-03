@@ -23,77 +23,81 @@ import (
 )
 
 const vectorTaskSpecJSON = `{
-  "supplierId": "urn:grad:supplier:C",
-  "productId": "urn:grad:product:P1",
-  "maxQuantity": 1,
-  "currency": "CNY",
-  "resources": ["urn:grad:resource:C:orders", "urn:grad:resource:C:quotes"],
-  "actions": ["order.create", "quote.read"],
-  "description": "P1 x 1"
+  "resources": [
+    "urn:grad:resource:records:archive",
+    "urn:grad:resource:records:documents"
+  ],
+  "actions": [
+    "doc.archive",
+    "doc.read"
+  ],
+  "description": "Read or archive the specification",
+  "constraints": {
+    "documentId": {
+      "op": "in",
+      "value": [
+        "spec"
+      ]
+    }
+  }
 }`
 
-const vectorOrder800JSON = `{
-  "schemaVersion": "grad-auth-v1",
+const vectorAccessRequestJSON = `{
   "deploymentId": "0000000000000000000000000000000000000000000000000000000000000000",
-  "actor": "did:web:broker-b.example.test:agents:B1",
-  "principalDomain": "urn:grad:domain:A",
-  "authorizationMode": "RESOURCE_PREAUTHORIZED",
-  "taskId": "urn:grad:task:purchase-001",
-  "audience": "https://supplier-c.example.test",
-  "resource": "urn:grad:resource:C:orders",
-  "action": "order.create",
-  "supplierId": "urn:grad:supplier:C",
-  "quoteId": "urn:grad:quote:Q800",
-  "productId": "urn:grad:product:P1",
-  "quantity": 1,
-  "currency": "CNY",
-  "amountMinor": 80000,
-  "idempotencyKey": "purchase-001-order-001"
+  "actor": "did:web:broker.example.test:agents:b1",
+  "principalDomain": "A",
+  "authorizationMode": "RESOURCE_PREAUTH",
+  "taskId": "urn:grad:task:records-001",
+  "audience": "https://records.example.test",
+  "resource": "urn:grad:resource:records:documents",
+  "action": "doc.read",
+  "idempotencyKey": "records-001",
+  "payload": {
+    "documentId": "spec",
+    "maxRows": 100
+  }
 }`
 
 const vectorManagementDualProofJSON = `{
   "appJwsProtected": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImRpZDp3ZWI6ZXhhbXBsZS50ZXN0OnZlY3RvciNrZXktMSIsInR5cCI6ImdyYWQtbWFuYWdlbWVudC1wcm9vZitqd3QifQ",
-  "appJwsSignature": "OTzI9unDzkeM2WwD4ItwlE3Pp1OVsrUClg1pgc6XZpaedyaCQbefspRZK_gZU82Y9rVYEVivhrXZ-k2m4dflsA",
+  "appJwsSignature": "2LYaffMKE64NCpnUxIYVB00_70QyslIaqjBMjPcqwRWWscw13tnxbAVTLfNAqCKQSD_FL7wk1B1H7N5JR-LNJA",
   "challenge": {
     "accountCommitment": "4444444444444444444444444444444444444444444444444444444444444444",
     "appKeyId": "did:web:example.test:vector#key-1",
     "appKeyVersion": 1,
-    "appPublicKey": "0431a61fada7406d291c75e0efe1469a2c2fe3e17d699bf9cb94c73546ffcf65af780ceae5c0cd184f810c097d306b6e0bced6b11757be7474111c1e7a3198ba17",
+    "appPublicKey": "040e91c7239c2640d7d28a3e39d4583fa63c0bc0a5df64a4fe672e573045ca78965df65c3b550dba221a22733bb8e0bd6d7e68833575e7a5ae138046543140ad55",
     "challengeId": "registration-vector",
-    "deploymentId": "5fe902e96041547d334a9d7df5744e4587416513d7726a0ae71c98bd35423efa",
+    "deploymentId": "d3e5d04291347d3ce747a4024c6d466379c1451a867e7fe890a5f28568d11a5d",
     "didDocumentDigest": "3333333333333333333333333333333333333333333333333333333333333333",
     "domainId": "A",
     "expiresAt": 1794270060,
     "issuedAt": 1794270000,
     "managementIdentity": {
-      "certificateSha256": "89388e455530a554a374ef021ad195adc74dfbe6f2b69b7b5300720f3d58c719",
-      "mspId": "AMsp"
+      "mspId": "AMsp",
+      "certificateSha256": "c9e005f9ca9cd1c111927c213f7448a3817ebbb1deaf6d055a8f15e714d6ae56"
     },
     "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
-    "purpose": "grad-identity-registration-v1",
+    "purpose": "identity-registration",
     "subjectId": "did:web:example.test:vector"
   },
-  "challengeSha256": "29d51c5814bc4fd04ca389616d2be1d14560ded592a88c7c644101f0ec6939bc",
+  "challengeSha256": "9e73d8720434f7ffa0763e30185ee2d502f62fc43f1b2244cccc3d0c2b24c5a1",
   "deployment": {
-    "channelId": "procurement",
+    "channelId": "authchannel",
     "genesisHash": "1111111111111111111111111111111111111111111111111111111111111111",
     "instanceId": "2222222222222222222222222222222222222222222222222222222222222222",
-    "purpose": "grad-fabric-deployment-v1",
-    "registryName": "authregistry",
-    "schemaVersion": "grad-auth-v1"
+    "purpose": "deployment",
+    "registryName": "authregistry"
   },
-  "deploymentId": "5fe902e96041547d334a9d7df5744e4587416513d7726a0ae71c98bd35423efa",
-  "managementCertificateDer": "MIIBSjCB8aADAgECAgEBMAoGCCqGSM49BAMCMCUxDzANBgNVBAsTBmNsaWVudDESMBAGA1UEAxMJRDAgdmVjdG9yMB4XDTI2MTEwOTIzMjAwMFoXDTI2MTExMDAxMjAwMFowJTEPMA0GA1UECxMGY2xpZW50MRIwEAYDVQQDEwlEMCB2ZWN0b3IwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQjhz6-jSlHcN8B92sGs-kYO9dDGvSzHrYUvHWCpX8T_DhRkmUNukfdVma25kz7RHDu5VK8iQ61MtZW7WLOegI1oxIwEDAOBgNVHQ8BAf8EBAMCB4AwCgYIKoZIzj0EAwIDSAAwRQIhAPz6mpIUqsIvPC7S2gJbxUx2JUUbjVxUYZ12eM5vhBWLAiAl3WlhDLEk-A27ZyUHp7Ew4J3e2OktfkkUeNVjYJo_Mw",
-  "managementSignatureDer": "MEYCIQCMmhtMKHOZMzsesHjIK5fV4l2sG1Q8XjHeSL6-IKI73wIhANWR3n35NV94RujhEGZhZyTAuhihWpazSvTODJSKNbPx"
+  "deploymentId": "d3e5d04291347d3ce747a4024c6d466379c1451a867e7fe890a5f28568d11a5d",
+  "managementCertificateDer": "MIIBVjCB_aADAgECAgEBMAoGCCqGSM49BAMCMCsxDzANBgNVBAsTBmNsaWVudDEYMBYGA1UEAxMPcHJvdG9jb2wgdmVjdG9yMB4XDTI2MTEwOTIzMjAwMFoXDTI2MTExMDAxMjAwMFowKzEPMA0GA1UECxMGY2xpZW50MRgwFgYDVQQDEw9wcm90b2NvbCB2ZWN0b3IwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAATW0zre-hlbB6fDbaCQhTuM_YzRxoi1ikHe3Wk9HHhN74SquhbuGV1-P3gkX1WKXcsJoWarS5Xt7VUMEkWT0bymoxIwEDAOBgNVHQ8BAf8EBAMCB4AwCgYIKoZIzj0EAwIDSAAwRQIhAP0vtyBt2PlbhA6tNAnbw1VRi0_IIH87IdCUK3usbVtZAiBtNXQjtuq4x4J_cQpZbXkLRsUG1T3Mp3xSba4fDnshFQ",
+  "managementSignatureDer": "MEUCIEcZm1d3Z4K5z9fHepa7j-2z8UUPlXiTPEGTKFi_R4pDAiEAoftb2cyAbnNFStb_tblPBPAvaUxNK4dl1hpjn_xtJpQ"
 }`
 
 const (
-	wantTaskSpecDigest = "430541fe288ebcb3eaadbc6ba54765d45e4e56a1131148ff57a5e42c26e7c6ba"
-	wantOrder800Hash   = "ebaa3f7977a96dc46851272c964b135256580b5f8dd0a6b4ca366e472ef668c5"
-	wantOrder1200Hash  = "9ed920b6a8055eb83ad5b3ff7ed91b852211f0975738b8b51f0def3693fe4444"
-	wantQuoteReadHash  = "bb00c19deddca75a715791d25b3670d4679608ff5ad17c3d09c8fc9765d73863"
-	wantDeploymentID   = "5fe902e96041547d334a9d7df5744e4587416513d7726a0ae71c98bd35423efa"
-	wantChallengeHash  = "29d51c5814bc4fd04ca389616d2be1d14560ded592a88c7c644101f0ec6939bc"
+	wantTaskSpecDigest = "902ee0ced7822861d1546e98652ebe621b9f669eb82d3678bb5f9ad6fddec234"
+	wantRequestHash    = "92d35b59ae8e28051ff54174dddd4e54e73bd1bb6380d22822b36df909b9ea78"
+	wantDeploymentID   = "d3e5d04291347d3ce747a4024c6d466379c1451a867e7fe890a5f28568d11a5d"
+	wantChallengeHash  = "9e73d8720434f7ffa0763e30185ee2d502f62fc43f1b2244cccc3d0c2b24c5a1"
 )
 
 func TestTaskSpecAndRequestVectors(t *testing.T) {
@@ -101,59 +105,43 @@ func TestTaskSpecAndRequestVectors(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, wantTaskSpecDigest, specDigest)
 
-	specDigest2, err := spec.Digest()
+	generatedSpecDigest, err := spec.Digest()
 	require.NoError(t, err)
-	assert.Equal(t, wantTaskSpecDigest, specDigest2)
+	assert.Equal(t, wantTaskSpecDigest, generatedSpecDigest)
 
-	// Order 800
-	req800, hash800, err := ParseAccessRequest([]byte(vectorOrder800JSON), true)
+	req, hash, err := ParseAccessRequest([]byte(vectorAccessRequestJSON), true)
 	require.NoError(t, err)
-	assert.Equal(t, wantOrder800Hash, hash800)
+	assert.Equal(t, wantRequestHash, hash)
 
-	// Order 1200
-	req1200 := *req800
-	req1200.AmountMinor = 120000
-	hash1200, err := req1200.Hash(true)
+	generatedHash, err := req.Hash(true)
 	require.NoError(t, err)
-	assert.Equal(t, wantOrder1200Hash, hash1200)
-
-	// Quote read (canonical URI urn:grad:resource:C:quotes)
-	reqQuote := *req800
-	reqQuote.Resource = ResourceQuotes
-	reqQuote.Action = ActionQuoteRead
-	reqQuote.QuoteID = nil
-	reqQuote.AmountMinor = 0
-	reqQuote.IdempotencyKey = "purchase-001-quote-001"
-	hashQuote, err := reqQuote.Hash(true)
+	assert.Equal(t, wantRequestHash, generatedHash)
+	otherPayload := *req
+	otherPayload.Payload = testDocumentPayload("101")
+	changedHash, err := otherPayload.Hash(true)
 	require.NoError(t, err)
-	assert.Equal(t, wantQuoteReadHash, hashQuote)
+	assert.NotEqual(t, wantRequestHash, changedHash)
 
-	// Negative cases: unsorted taskSpec sets, non-canonical resource aliases, mismatched action/resource,
-	// bad quoteId on quote.read, all-zero deploymentId at runtime.
-	unsortedSpec := strings.Replace(vectorTaskSpecJSON, `["order.create", "quote.read"]`, `["quote.read", "order.create"]`, 1)
-	_, _, err = ParseTaskSpec([]byte(unsortedSpec))
-	assert.True(t, registry.HasCode(err, ErrCodeInvalidSchema), "got %v", err)
+	unsortedSpec := *spec
+	unsortedSpec.Actions = []string{testReadAction, testArchiveAction}
+	assert.Equal(t, ErrCodeInvalidSchema, registry.CodeOf(unsortedSpec.Validate()))
 
-	legacySpec := strings.Replace(vectorTaskSpecJSON, ResourceQuotes, "urn:grad:resource:quotes", 1)
-	_, _, err = ParseTaskSpec([]byte(legacySpec))
-	assert.True(t, registry.HasCode(err, ErrCodeInvalidSchema), "got %v", err)
-
-	for _, alias := range []string{"quotes", "urn:grad:resource:quotes", ResourceOrders} {
-		badAlias := reqQuote
+	for _, alias := range []string{"", "*", "documents", "urn:grad:resource:documents"} {
+		badAlias := *req
 		badAlias.Resource = alias
-		assert.True(t, registry.HasCode(badAlias.Validate(true), ErrCodeInvalidSchema), "quote.read alias=%q", alias)
+		assert.Equal(t, ErrCodeInvalidSchema, registry.CodeOf(badAlias.Validate(true)), "resource=%q", alias)
 	}
-	for _, alias := range []string{"orders", "urn:grad:resource:orders", ResourceQuotes} {
-		badAlias := *req800
-		badAlias.Resource = alias
-		assert.True(t, registry.HasCode(badAlias.Validate(true), ErrCodeInvalidSchema), "order.create alias=%q", alias)
-	}
+	assert.Equal(t, ErrCodeInvalidSchema, registry.CodeOf(req.Validate(false)))
 
-	badQuote := reqQuote
-	q := "urn:grad:quote:Q800"
-	badQuote.QuoteID = &q
-	assert.True(t, registry.HasCode(badQuote.Validate(true), ErrCodeInvalidSchema))
-	assert.True(t, registry.HasCode(req800.Validate(false), ErrCodeInvalidSchema))
+	// Reject obsolete envelope members and invalid JSON inside application payloads.
+	legacy := strings.Replace(vectorAccessRequestJSON, "{", `{"schemaVersion":"legacy",`, 1)
+	_, _, err = ParseAccessRequest([]byte(legacy), true)
+	assert.Equal(t, ErrCodeInvalidSchema, registry.CodeOf(err))
+	for _, payload := range []string{"", "null", `{"x":1,"x":2}`, `{"x":9007199254740992}`} {
+		bad := *req
+		bad.Payload = json.RawMessage(payload)
+		assert.Equal(t, ErrCodeInvalidSchema, registry.CodeOf(bad.Validate(true)), "payload=%q", payload)
+	}
 }
 
 func TestManagementDualProofVectorAndTampering(t *testing.T) {
@@ -186,7 +174,10 @@ func TestManagementDualProofVectorAndTampering(t *testing.T) {
 
 	// Negative 3: mutate management signature.
 	tamperedMgmt := bundle
-	tamperedMgmt.ManagementSignatureDER = strings.Replace(tamperedMgmt.ManagementSignatureDER, "MEY", "MEZ", 1)
+	mgmtSignature, err := DecodeStrictBase64URL(tamperedMgmt.ManagementSignatureDER)
+	require.NoError(t, err)
+	mgmtSignature[len(mgmtSignature)-1] ^= 1
+	tamperedMgmt.ManagementSignatureDER = base64.RawURLEncoding.EncodeToString(mgmtSignature)
 	assert.Error(t, tamperedMgmt.Verify())
 
 	// Negative 4: mutate app signature.
@@ -233,12 +224,11 @@ func TestManagementDualProofVectorAndTampering(t *testing.T) {
 func TestRecoveryDualProofAndDIDCanonicalVectors(t *testing.T) {
 	now := time.Now().UTC()
 	dep := DeploymentBinding{
-		Purpose:       DeploymentPurpose,
-		SchemaVersion: SchemaVersion,
-		ChannelID:     "procurement",
-		RegistryName:  "authregistry",
-		GenesisHash:   strings.Repeat("1", 64),
-		InstanceID:    strings.Repeat("2", 64),
+		Purpose:      DeploymentPurpose,
+		ChannelID:    registry.DefaultChannel,
+		RegistryName: "authregistry",
+		GenesisHash:  strings.Repeat("1", 64),
+		InstanceID:   strings.Repeat("2", 64),
 	}
 	depID, err := ComputeDeploymentID(dep)
 	require.NoError(t, err)
@@ -388,4 +378,15 @@ func TestIdentityLinkProofBundleSignVerifyAndTamper(t *testing.T) {
 	badDig := *bundle
 	badDig.ProposalDigest = strings.Repeat("9", 64)
 	assert.True(t, registry.HasCode(badDig.Verify(&srcPriv.PublicKey, &dstPriv.PublicKey), ErrCodeLinkProposalMismatch))
+}
+
+func TestAccessRequestRequiresAnObjectPayload(t *testing.T) {
+	var request AccessRequest
+	require.NoError(t, json.Unmarshal([]byte(vectorAccessRequestJSON), &request))
+	for _, raw := range []string{`123`, `"str"`, `[]`, `true`, `null`, ` {`} {
+		request.Payload = json.RawMessage(raw)
+		require.Equal(t, ErrCodeInvalidSchema, registry.CodeOf(request.Validate(true)), "%s", raw)
+	}
+	request.Payload = json.RawMessage(` { "number": 123 } `)
+	require.NoError(t, request.Validate(true))
 }

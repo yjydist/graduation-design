@@ -75,7 +75,7 @@ export function DecisionsTimelineView({
                 {
                   label: "采用块高",
                   value:
-                    item.blockNumber > 0 || item.blockHash
+                    item.blockNumber !== null || item.blockHash
                       ? formatInteger(item.blockNumber)
                       : EMPTY_PLACEHOLDER,
                 },
@@ -106,7 +106,7 @@ export function DecisionsTimelineView({
                   label: "原探针交易 txId",
                   value: item.probeTxId,
                   mono: true,
-                  copyText: item.probeTxId,
+                  copyText: item.probeTxId ?? undefined,
                 },
                 {
                   label: "关联报价 ID",

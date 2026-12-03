@@ -63,7 +63,7 @@ export function ErrorState({
             strokeWidth={2}
             aria-hidden="true"
           />
-          <span>{retrying ? "正在重试…" : "重新加载"}</span>
+          <span>{retrying ? "正在重试..." : "重新加载"}</span>
         </Button>
       )}
     </div>

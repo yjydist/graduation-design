@@ -6,8 +6,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/url"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 )
@@ -52,13 +56,16 @@ func IsAuthorityEntityKind(kind string) bool {
 	return kind == EntityDomain || kind == EntityIssuer
 }
 
-// IsPublicReadKey reports whether key is the bootstrap key or a public "<kind>/<64-hex-digest>"
-// ledger state key permitted for chaincode Read queries. Internal keys such as "binding/..." are rejected.
+// IsPublicReadKey reports whether key belongs to a public ledger state namespace.
+// Mode keys contain a validated mode identifier. Other object kinds use a digest.
 func IsPublicReadKey(key string) bool {
 	if key == BootstrapKey {
 		return true
 	}
 	kind, digest, ok := strings.Cut(key, "/")
+	if kind == KeyKindMode {
+		return ValidModeID(digest)
+	}
 	if !ok || !IsDigest(digest) {
 		return false
 	}
@@ -100,10 +107,14 @@ func ValidAppPublicKey(publicHex string) bool {
 	return err == nil
 }
 
+// ValidNextAppKey checks that an identity advances to a distinct application key.
+func (i Identity) ValidNextAppKey(keyID, publicHex string) bool {
+	return keyID != i.KeyID && publicHex != i.PublicKey && ValidAppKey(i.ID, keyID, publicHex, i.KeyVersion+1)
+}
+
 // ValidAppKey validates a did:web subject identifier, fragment key ID, uncompressed P-256 hex key, and positive version.
 func ValidAppKey(id, keyID, publicHex string, version uint64) bool {
-	return strings.HasPrefix(id, "did:web:") &&
-		len(id) > len("did:web:") &&
+	return validDIDWebID(id) &&
 		strings.HasPrefix(keyID, id+"#") &&
 		len(keyID) > len(id)+1 &&
 		version > 0 &&
@@ -174,15 +185,99 @@ func (m Management) Valid() bool {
 	return m.MSPID != "" && IsDigest(m.CertificateSHA256)
 }
 
-// Valid reports whether d matches the canonical channel, registry, schema, optional purpose, and non-zero digests.
+var channelIdentifier = regexp.MustCompile(`^[a-z][a-z0-9.-]{0,248}$`)
+
+// Valid reports whether d identifies a named channel, registry and the unique deployment material.
 func (d DeploymentFields) Valid() bool {
 	return (d.Purpose == "" || d.Purpose == DeploymentPurpose) &&
-		d.ChannelID == Channel &&
+		channelIdentifier.MatchString(d.ChannelID) &&
 		d.RegistryName == Registry &&
-		d.SchemaVersion == Schema &&
 		IsDigest(d.GenesisHash) &&
 		IsDigest(d.InstanceID)
 }
+
+// Valid checks the complete approved initialization manifest before any state
+// writes. Each task-creator enrollment and mode identifier is unique.
+func (b Bootstrap) Valid() bool {
+	root := b.Root
+	if !b.DeploymentFields.Valid() || !b.Initializer.Valid() || !root.Management.Valid() ||
+		root.Management == b.Initializer || !IsDigest(root.DocumentDigest) ||
+		!ValidAppKey(root.DID, root.KeyID, root.PublicKey, root.KeyVersion) ||
+		!IsDigest(b.ResourceID) || !validDIDWebID(b.ResourceOwner) || b.ResourceOwner == root.DID ||
+		!b.ResourceManagement.Valid() || b.ResourceManagement == root.Management || b.ResourceManagement == b.Initializer ||
+		len(b.TaskCreators) == 0 || len(b.AuthModeRules) == 0 {
+		return false
+	}
+	subjects := map[string]bool{root.DID: true, b.ResourceOwner: true}
+	bindings := map[Management]bool{root.Management: true, b.Initializer: true, b.ResourceManagement: true}
+	for _, creator := range b.TaskCreators {
+		if creator.Domain == "" || !validDIDWebID(creator.Subject) || !creator.Management.Valid() ||
+			subjects[creator.Subject] || bindings[creator.Management] {
+			return false
+		}
+		subjects[creator.Subject] = true
+		bindings[creator.Management] = true
+	}
+	modes := make(map[string]bool, len(b.AuthModeRules))
+	for _, rule := range b.AuthModeRules {
+		if !rule.Valid() || modes[rule.ModeID] {
+			return false
+		}
+		modes[rule.ModeID] = true
+	}
+	return true
+}
+
+func validDIDWebID(id string) bool {
+	_, err := DIDWebURL(id)
+	return err == nil
+}
+
+// DIDWebURL validates the shared did:web syntax and returns its HTTPS document
+// URL without making network calls. Encoded delimiters cannot alter routing.
+func DIDWebURL(id string) (*url.URL, error) {
+	invalid := func() (*url.URL, error) {
+		return nil, Reject(ErrCodeInvalidSchema)
+	}
+	rest, ok := strings.CutPrefix(id, "did:web:")
+	if !ok || strings.ContainsAny(rest, "/\\?#") || strings.ContainsFunc(rest, unicode.IsSpace) {
+		return invalid()
+	}
+	hostSegment, path, _ := strings.Cut(rest, ":")
+	host, err := url.PathUnescape(hostSegment)
+	if err != nil {
+		return invalid()
+	}
+	u, err := url.Parse("https://" + host)
+	if err != nil || u.Host != host || u.User != nil || !didHostname.MatchString(u.Hostname()) ||
+		hostSegment != strings.ReplaceAll(host, ":", "%3A") {
+		return invalid()
+	}
+	if strings.Contains(host, ":") {
+		port, err := strconv.ParseUint(u.Port(), 10, 16)
+		if err != nil || port == 0 || strconv.FormatUint(port, 10) != u.Port() {
+			return invalid()
+		}
+	}
+	if rest == hostSegment {
+		u.Path = "/.well-known/did.json"
+		return u, nil
+	}
+	var resolved strings.Builder
+	for segment := range strings.SplitSeq(path, ":") {
+		decoded, err := url.PathUnescape(segment)
+		if err != nil || !didPathSegment.MatchString(decoded) || decoded == "." || decoded == ".." || decoded != segment {
+			return invalid()
+		}
+		resolved.WriteByte('/')
+		resolved.WriteString(decoded)
+	}
+	u.Path = resolved.String() + "/did.json"
+	return u, nil
+}
+
+var didHostname = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$`)
+var didPathSegment = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 
 // Valid reports whether b carries a valid non-zero deploymentId digest.
 func (b Bound) Valid() bool {
@@ -206,8 +301,7 @@ func (i Interval) Current(t time.Time, margin time.Duration) bool {
 
 // Valid reports whether s has a valid did:web issuer ID, positive key version, and valid credential/claim sets.
 func (s IssuerScope) Valid() bool {
-	return strings.HasPrefix(s.ID, "did:web:") &&
-		len(s.ID) > len("did:web:") &&
+	return validDIDWebID(s.ID) &&
 		s.AppKeyVersion > 0 &&
 		ValidStringSet(s.CredentialTypes) &&
 		ValidStringSet(s.ClaimNames)

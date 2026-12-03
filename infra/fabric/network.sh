@@ -5,38 +5,51 @@ cd "$(dirname "$0")/../.."
 repo=$PWD
 case "$(uname -s)" in Darwin) platform=darwin-arm64 ;; Linux) platform=linux-arm64 ;; *) exit 1 ;; esac
 tools="$repo/.local/fabric-tools/3.1.5-$platform"
-export FABRIC_INSTANCE=${FABRIC_INSTANCE:-"$repo/.local/fabric-d0"}
-channel=procurement
+export FABRIC_INSTANCE=${FABRIC_INSTANCE:-"$repo/.local/fabric"}
+channel=${FABRIC_CHANNEL:-authchannel}
 action=${1:-}
 [ "$#" -eq 0 ] || shift
 
+new_instance=false
 if [ "$action" = rebuild ]; then
     [ "$#" -ge 1 ] || { echo 'rebuild requires a new instance directory [base-port]' >&2; exit 2; }
     export FABRIC_INSTANCE=$1
-    [ ! -e "$FABRIC_INSTANCE" ] || { echo 'rebuild target already exists' >&2; exit 2; }
     export FABRIC_PORT=${2:-17100}
+    new_instance=true
     action=up
     set --
 fi
 
 init() {
-    sh infra/fabric/tools.sh
-    if [ -f "$FABRIC_INSTANCE/network.env" ]; then
+    if [ "$new_instance" = true ]; then
+        [ ! -e "$FABRIC_INSTANCE" ] && [ ! -L "$FABRIC_INSTANCE" ] || { echo 'rebuild target already exists' >&2; exit 2; }
+    elif [ -f "$FABRIC_INSTANCE/network.env" ]; then
+        sh infra/fabric/tools.sh
         return
     fi
     [ ! -e "$FABRIC_INSTANCE" ] || { echo 'instance directory exists without a completed initialization' >&2; exit 1; }
+    case "$channel" in
+        [a-z]*) ;;
+        *) echo 'FABRIC_CHANNEL must begin with a lowercase letter' >&2; exit 2 ;;
+    esac
+    case "$channel" in
+        *[!a-z0-9.-]*) echo 'FABRIC_CHANNEL contains invalid characters' >&2; exit 2 ;;
+    esac
+    [ "${#channel}" -le 249 ] || { echo 'FABRIC_CHANNEL is too long' >&2; exit 2; }
     base=${FABRIC_PORT:-17000}
     case "$base" in ''|*[!0-9]*) exit 2 ;; esac
     [ "$base" -ge 1024 ] && [ "$base" -le 65526 ] || exit 2
+    sh infra/fabric/tools.sh
     mkdir -p "$(dirname "$FABRIC_INSTANCE")"
     mkdir "$FABRIC_INSTANCE"
     sh infra/fabric/channel.sh crypto > "$FABRIC_INSTANCE/cryptogen.yaml"
     sh infra/fabric/channel.sh config > "$FABRIC_INSTANCE/configtx.yaml"
     "$tools/bin/cryptogen" generate --config="$FABRIC_INSTANCE/cryptogen.yaml" --output="$FABRIC_INSTANCE/crypto"
-    FABRIC_CFG_PATH="$FABRIC_INSTANCE" "$tools/bin/configtxgen" -profile Procurement -channelID "$channel" -outputBlock "$FABRIC_INSTANCE/genesis.pb"
+    FABRIC_CFG_PATH="$FABRIC_INSTANCE" "$tools/bin/configtxgen" -profile Authorization -channelID "$channel" -outputBlock "$FABRIC_INSTANCE/genesis.pb"
     openssl rand -hex 24 > "$FABRIC_INSTANCE/view-password"
     cat > "$FABRIC_INSTANCE/network.env" <<ENV
 COMPOSE_PROJECT_NAME=grad-fabric-$(openssl rand -hex 6)
+FABRIC_CHANNEL=$channel
 FABRIC_PEER_A=$base
 FABRIC_PEER_B=$((base+1))
 FABRIC_PEER_C=$((base+2))
@@ -115,6 +128,7 @@ export FABRIC_INSTANCE
 set -a
 . "$FABRIC_INSTANCE/network.env"
 set +a
+channel=${FABRIC_CHANNEL:-authchannel}
 
 case "$action" in
     init) ;;
@@ -140,7 +154,8 @@ case "$action" in
         fi
         ;;
     down) compose --profile '*' down ;;
-    ps|logs|start|stop) compose "$action" "$@" ;;
+    stop) compose --profile '*' stop "$@" ;;
+    ps|logs|start) compose "$action" "$@" ;;
     compose) compose "$@" ;;
     peer) peer_cli "$@" ;;
     orderer) orderer_admin "$@" ;;

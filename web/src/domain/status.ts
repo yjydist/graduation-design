@@ -23,11 +23,14 @@ const unknown = { label: "业务结果未知", tone: "warning" } as const;
 
 const runs = {
   PENDING: pending,
+  WAITING_AGENT: { label: "等待智能体认领", tone: "warning" },
+  PAUSED: { label: "委托已暂停", tone: "warning" },
   DECIDED: { label: "已定案", tone: "success" },
   GATEWAY_DENIED: denied,
   OUTCOME_UNKNOWN: unknown,
   MODEL_STOPPED: { label: "模型已停止", tone: "warning" },
   FAILED: failed,
+  EXPIRED: { label: "已到期", tone: "neutral" },
 } satisfies Record<RunStatus, StatusBadgeProps>;
 
 export const RUN_STATUS_OPTIONS = (Object.keys(runs) as RunStatus[]).map((value) => ({
@@ -61,12 +64,12 @@ const identities = {
   ACTIVE: active,
   SUSPENDED: suspended,
   REVOKED: revoked,
-} satisfies Record<IdentityEvidence["status"], StatusBadgeProps>;
+} satisfies Record<NonNullable<IdentityEvidence["status"]>, StatusBadgeProps>;
 
 const disclosures = {
   ACTIVE: active,
   REVOKED: revoked,
-} satisfies Record<DisclosureEvidence["status"], StatusBadgeProps>;
+} satisfies Record<NonNullable<DisclosureEvidence["status"]>, StatusBadgeProps>;
 
 const decisions = {
   ALLOW: { label: "已放行", tone: "success" },

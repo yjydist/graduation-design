@@ -48,7 +48,7 @@ func repoRootFrom(start string) (string, error) {
 }
 
 // ValidateIsolatedInstance verifies that instanceDir is isolated from the
-// repository default Fabric instance (.local/fabric-d0), including symlink
+// repository default Fabric instance (.local/fabric), including symlink
 // aliases, and enforces the requested existence condition.
 func ValidateIsolatedInstance(repoRoot, instanceDir string, mustNotExist bool) (string, error) {
 	if strings.TrimSpace(repoRoot) == "" {
@@ -62,7 +62,7 @@ func ValidateIsolatedInstance(repoRoot, instanceDir string, mustNotExist bool) (
 	if err != nil {
 		return "", fmt.Errorf("harness: resolve repoRoot: %w", err)
 	}
-	defaultDir := filepath.Clean(filepath.Join(absRoot, ".local", "fabric-d0"))
+	defaultDir := filepath.Clean(filepath.Join(absRoot, ".local", "fabric"))
 	resolvedDefault := defaultDir
 	if r, err := evalPathWithMissingLeaf(defaultDir); err == nil {
 		resolvedDefault = r
@@ -401,17 +401,37 @@ func BuildSourceSnapshot(repoRoot, outTarGz string, relPatterns []string) (strin
 }
 
 // GitHeadRevision returns the full HEAD commit hash and whether the working
-// tree has uncommitted changes.
-func GitHeadRevision(repoRoot string) (commit string, dirty bool, err error) {
+// tree has uncommitted changes. Exclusions apply only to untracked files at
+// the given repository-relative paths.
+func GitHeadRevision(repoRoot string, excludedPaths ...string) (commit string, dirty bool, err error) {
 	headOut, err := exec.Command("git", "-C", repoRoot, "rev-parse", "--verify", "HEAD^{commit}").Output()
 	if err != nil {
 		return "", false, fmt.Errorf("harness: git rev-parse HEAD: %w", err)
 	}
-	statusOut, err := exec.Command("git", "-C", repoRoot, "status", "--porcelain").Output()
+	commit = strings.TrimSpace(string(headOut))
+	if len(excludedPaths) == 0 {
+		status, err := exec.Command("git", "-C", repoRoot, "status", "--porcelain").Output()
+		if err != nil {
+			return "", false, fmt.Errorf("harness: git status: %w", err)
+		}
+		return commit, len(status) > 0, nil
+	}
+	status, err := exec.Command("git", "-C", repoRoot, "status", "--porcelain", "--untracked-files=no").Output()
 	if err != nil {
 		return "", false, fmt.Errorf("harness: git status: %w", err)
 	}
-	return strings.TrimSpace(string(headOut)), len(bytes.TrimSpace(statusOut)) > 0, nil
+	if len(status) > 0 {
+		return commit, true, nil
+	}
+	args := []string{"-C", repoRoot, "ls-files", "--others", "--exclude-standard", "-z", "--", "."}
+	for _, path := range excludedPaths {
+		args = append(args, ":(exclude,top,literal)"+path)
+	}
+	untracked, err := exec.Command("git", args...).Output()
+	if err != nil {
+		return "", false, fmt.Errorf("harness: git ls-files: %w", err)
+	}
+	return commit, len(untracked) > 0, nil
 }
 
 // ExportGitWorktree extracts the git tree at revision from repoRoot into

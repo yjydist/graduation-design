@@ -32,11 +32,18 @@ type MissingItem struct {
 
 // RunConclusion reports the formal lifecycle's terminal status.
 type RunConclusion struct {
-	RunID        string        `json:"runId"`
-	Status       string        `json:"status"`
-	Stage        string        `json:"stage"`
-	Diagnostic   string        `json:"diagnostic,omitempty"`
-	MissingItems []MissingItem `json:"missingItems,omitempty"`
+	RunID        string                `json:"runId"`
+	Status       string                `json:"status"`
+	Stage        string                `json:"stage"`
+	Diagnostic   string                `json:"diagnostic,omitempty"`
+	MissingItems []MissingItem         `json:"missingItems,omitempty"`
+	SecretScan   *SecretScanConclusion `json:"secretScan,omitempty"`
+}
+
+type SecretScanConclusion struct {
+	Passed   bool `json:"passed"`
+	Files    int  `json:"files"`
+	Findings int  `json:"findings"`
 }
 
 // AnalysisInputs tracks the exact bytes read by an offline analysis.

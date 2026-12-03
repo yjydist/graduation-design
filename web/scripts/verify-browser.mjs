@@ -69,6 +69,16 @@ const state = {
   operationReads: [],
   loginDelayMs: 0,
   loginCalls: 0,
+  assistantConfigured: true,
+  assistantCalls: 0,
+  assistantFails: false,
+  sessionDomain: "A",
+  sessionRole: "BUYER",
+  manualDraft: null,
+  manualRun: null,
+  revokeCalls: 0,
+  reassignmentKeys: [],
+  tokens: [],
 };
 
 const RUN_FIXTURE = {
@@ -84,51 +94,28 @@ const RUN_FIXTURE = {
     version: 2,
     productId: "urn:grad:product:P1",
     quantity: 1,
-    mode: "RESOURCE_PREAUTHORIZED",
+    mode: "RESOURCE_PREAUTH",
     maxAmountMinor: 100000,
     expiresAt: 1764140400,
     delegateDid: "did:web:a.example:agent:a1",
     description: "使用 RP 模式采购 1 件 P1",
   },
   steps: [
-    {
-      stage: "REGISTER_TASK",
-      status: "CONFIRMED",
-      operationId: "op-1",
-      txId: "tx-1",
-      validationCode: "VALID",
-      at: 1764136801,
-    },
-    {
-      stage: "DELIVER_G0",
-      status: "DELIVERED",
-      grantId: "grant-g0-001",
-      at: 1764136802,
-    },
-    {
-      stage: "DELIVER_G1",
-      status: "DELIVERED",
-      grantId: "grant-g1-001",
-      at: 1764136803,
-    },
+    { stage: "CONFIRMED", status: "CONFIRMED", at: 1764136800 },
+    { stage: "REGISTER_TASK", status: "CONFIRMED", txId: "tx-1", at: 1764136801 },
   ],
   traces: [
     {
-      step: 0,
+      step: 1,
       toolName: "reconcile_order",
-      output: {
-        actionStatus: "OUTCOME_UNKNOWN",
-        actionId: "act-1",
-        decisionId: "dec-1",
-        grant: { grantId: "grant-g2-001" },
-      },
+      output: { code: "OK" },
       isError: false,
       durationMs: 120,
     },
     {
-      step: 1,
+      step: 2,
       toolName: "request_quote",
-      output: { decision: "ALLOW", quoteId: "quote-p1", totalAmountMinor: 80000 },
+      output: { code: "OK" },
       isError: false,
       durationMs: 85,
     },
@@ -170,7 +157,7 @@ const EVIDENCE_FIXTURE = {
     {
       grantId: "grant-g0-001",
       rootId: "grant-g0-001",
-      mode: "RESOURCE_PREAUTHORIZED",
+      mode: "RESOURCE_PREAUTH",
       issuerDid: "did:web:c.example:org",
       granteeDid: "did:web:a.example:user:u",
       status: "ACTIVE",
@@ -184,7 +171,7 @@ const EVIDENCE_FIXTURE = {
       grantId: "grant-g1-001",
       parentId: "grant-g0-001",
       rootId: "grant-g0-001",
-      mode: "RESOURCE_PREAUTHORIZED",
+      mode: "RESOURCE_PREAUTH",
       issuerDid: "did:web:a.example:user:u",
       granteeDid: "did:web:a.example:agent:a1",
       status: "ACTIVE",
@@ -247,28 +234,17 @@ const EVIDENCE_FIXTURE = {
   decisions: [
     {
       decisionId: "dec-1",
-      action: "order:create",
+      requestId: "req-1",
+      probeTxId: "tx-probe",
+      action: "order.create",
       outcome: "DENY",
       code: "AMOUNT_LIMIT_EXCEEDED",
-      failedObjectId: "grant-g1-001",
       blockNumber: 12,
       blockHash: "sha256:deadbeef",
       policyDigest: "sha256:pol1",
       contextVersion: 3,
       probeDeadline: 1764137000,
       decisionAt: 1764136840,
-    },
-    {
-      requestId: "req-precheck-001",
-      action: "order:precheck",
-      outcome: "DENY",
-      code: "GRANT_SUSPENDED",
-      blockNumber: 0,
-      blockHash: "",
-      policyDigest: "",
-      contextVersion: 0,
-      probeDeadline: 0,
-      decisionAt: 1764136838,
     },
   ],
 };
@@ -286,11 +262,11 @@ function createTestServer() {
       res.end(body);
     };
 
-    if (urlPath.startsWith("/api/v1/")) {
-      if (urlPath === "/api/v1/health/ready") {
-        return sendJson(200, { domainId: "A", ready: true });
+    if (urlPath.startsWith("/api/")) {
+      if (urlPath === "/api/health/ready") {
+        return sendJson(200, { domainId: state.sessionDomain, ready: true });
       }
-      if (urlPath === "/api/v1/session/login" && req.method === "POST") {
+      if (urlPath === "/api/session/login" && req.method === "POST") {
         state.loginCalls += 1;
         let raw = "";
         req.on("data", (chunk) => {
@@ -332,7 +308,7 @@ function createTestServer() {
         });
         return;
       }
-      if (urlPath === "/api/v1/session") {
+      if (urlPath === "/api/session") {
         if (!state.authenticated) {
           return sendJson(401, {
             requestId: "req-unauth",
@@ -342,17 +318,105 @@ function createTestServer() {
           });
         }
         return sendJson(200, {
-          domainId: "A",
-          subjectId: "did:web:a.example:user:u",
-          role: "BUYER",
-          actions: ["managePurchasingAuthority", "procure", "auditDecisions"],
+          domainId: state.sessionDomain,
+          subjectId: `did:web:${state.sessionDomain.toLowerCase()}.example:user:account`,
+          role: state.sessionRole,
+          actions: state.sessionRole === "ADMIN" ? ["managePurchasingAuthority"] :
+            state.sessionRole === "AUDITOR" ? ["auditDecisions"] : ["managePurchasingAuthority", "procure", "auditDecisions"],
           csrfToken: "a".repeat(43),
         });
       }
-      if (urlPath.startsWith("/api/v1/drafts/")) {
+      const readInput = (apply) => {
+        let raw = "";
+        req.on("data", (part) => { raw += part; });
+        req.on("end", () => {
+          if (req.headers["x-csrf-token"] !== "a".repeat(43)) {
+            sendJson(403, { code: "CSRF_INVALID", requestId: "req-csrf", decisionId: null, message: "invalid CSRF" });
+            return;
+          }
+          apply(JSON.parse(raw || "{}"));
+        });
+      };
+      if (urlPath === "/api/drafts" && req.method === "POST") {
+        return readInput((body) => {
+          state.manualDraft = { ...body, draftId: "draft-manual", version: 1, delegateDid: body.delegateDid ?? "did:web:a.example:agent:a1" };
+          sendJson(201, state.manualDraft);
+        });
+      }
+      if (urlPath === "/api/drafts/draft-manual/confirm" && req.method === "POST") {
+        return readInput((body) => {
+          assert(body.version === state.manualDraft.version, "Confirmed draft changed revision");
+          state.manualRun = {
+            ...RUN_FIXTURE, task: state.manualDraft, runId: "run-manual", draftId: state.manualDraft.draftId,
+            stage: "EXECUTE", status: "WAITING_AGENT", traces: [], allowedActions: ["suspend", "revoke", "reassign"],
+          };
+          sendJson(202, state.manualRun);
+        });
+      }
+      if (urlPath === "/api/drafts/draft-manual") {
+        return sendJson(200, state.manualDraft);
+      }
+      if (urlPath.startsWith("/api/drafts/")) {
         return sendJson(200, RUN_FIXTURE.task);
       }
-      if (urlPath === "/api/v1/management/purchasing-authority") {
+      if (urlPath === "/api/assistant/chat") {
+        return readInput((body) => {
+          state.assistantCalls += 1;
+          state.lastAssistantRequest = body;
+          if (state.assistantFails) {
+            sendJson(503, { code: "ASSISTANT_NOT_CONFIGURED", message: "assistant is unavailable", requestId: "assistant-outage" });
+            return;
+          }
+          const reply = body.message === "触发超长回复" ? "长".repeat(4100) : `已接收 ${body.message}`;
+          sendJson(200, { reply });
+        });
+      }
+      if (urlPath === "/api/mcp") {
+        const actorScopes = ["claim_task", "finish_task", "inspect_wallet"];
+        const userScopes = state.sessionRole === "BUYER"
+          ? ["list_tasks", "list_evidence", "get_decision"]
+          : state.sessionRole === "AUDITOR"
+            ? ["get_decision"]
+            : state.sessionDomain === "B" ? ["get_domain_authority", "list_tasks"] : ["get_domain_authority"];
+        const actors = [];
+        if (state.sessionRole === "ADMIN" && state.sessionDomain === "A") {
+          actors.push({ subjectDid: "did:web:a.example:agent:a1", scopes: [...actorScopes, "delegate_grant", "replace_grant"] });
+        }
+        if (state.sessionRole === "ADMIN" && state.sessionDomain === "B") {
+          for (const role of ["b1", "b2"]) {
+            actors.push({ subjectDid: `did:web:b.example:agent:${role}`, scopes: [...actorScopes, "request_quote", "create_order", "reconcile_order"] });
+          }
+        }
+        return sendJson(200, { endpoint: "/mcp", assistantConfigured: state.assistantConfigured, userScopes, actors });
+      }
+      if (urlPath === "/api/mcp/tokens" && req.method === "POST") {
+        return readInput((body) => {
+          const token = {
+            id: "token-browser-1", kind: body.kind, scopes: body.scopes,
+            subjectDid: body.subjectDid ?? "did:web:a.example:user:u",
+            createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + body.lifetimeSeconds * 1000).toISOString(),
+          };
+          state.tokens.push(token);
+          sendJson(201, { ...token, token: "mcp_browser_fixture_bearer" });
+        });
+      }
+      if (urlPath === "/api/mcp/tokens") return sendJson(200, { tokens: state.tokens });
+      if (urlPath === "/api/mcp/tokens/token-browser-1" && req.method === "DELETE") {
+        return readInput(() => {
+          state.tokens[0].revokedAt = new Date().toISOString();
+          res.writeHead(204).end();
+        });
+      }
+      if (urlPath === "/api/dispatches") {
+        return sendJson(200, { dispatches: [{
+          runId: RUN_FIXTURE.runId, taskId: RUN_FIXTURE.taskId, grantId: "dispatch-grant", actor: "did:web:b.example:agent:b1",
+          phase: "EXECUTE", status: "CLAIMED", steps: RUN_FIXTURE.steps, traces: RUN_FIXTURE.traces,
+        }, {
+          runId: "run-queued", taskId: "task-queued", grantId: "queued-grant", actor: "did:web:b.example:agent:b1",
+          phase: "EXECUTE", status: "QUEUED", steps: [],
+        }] });
+      }
+      if (urlPath === "/api/management/purchasing-authority") {
         return sendJson(200, {
           domainId: "A",
           expectedRevision: 2,
@@ -360,7 +424,7 @@ function createTestServer() {
           eligibleServiceIds: ["did:web:a.example:svc:pa"],
         });
       }
-      if (urlPath.startsWith("/api/v1/operations/")) {
+      if (urlPath.startsWith("/api/operations/")) {
         const operationId = urlPath.split("/").at(-1);
         const read = { operationId, cancelled: false };
         state.operationReads.push(read);
@@ -383,7 +447,7 @@ function createTestServer() {
           delivered: false,
         });
       }
-      if (urlPath === "/api/v1/runs") {
+      if (urlPath === "/api/runs") {
         if (state.runsError) {
           return sendJson(503, {
             requestId: "req-runs-err",
@@ -391,6 +455,14 @@ function createTestServer() {
             decisionId: null,
             message: "procurement state unavailable",
           });
+        }
+        if (state.pagedRuns) {
+          const query = new URL(req.url, "http://localhost").searchParams;
+          const older = { ...RUN_FIXTURE, runId: "run-older-page", taskId: "older-task" };
+          if (query.get("before") === "1764136838/run-first-page") {
+            return sendJson(200, { runs: [older] });
+          }
+          return sendJson(200, { runs: [RUN_FIXTURE], next: "1764136838/run-first-page" });
         }
         return sendJson(200, { runs: state.emptyRuns ? [] : [RUN_FIXTURE] });
       }
@@ -406,10 +478,47 @@ function createTestServer() {
         }
         return sendJson(200, EVIDENCE_FIXTURE);
       }
-      if (urlPath.startsWith("/api/v1/runs/")) {
+      if (urlPath === "/api/runs/run-manual/reassign" && req.method === "POST") {
+        const key = req.headers["idempotency-key"];
+        assert(Boolean(key), "Reassignment request lacks an idempotency key");
+        state.reassignmentKeys.push(key);
+        if (state.reassignmentKeys.length === 1) {
+          return sendJson(409, { code: "STATE_CHANGED", message: "run busy", requestId: "req-busy", decisionId: null });
+        }
+        state.manualRun = { ...state.manualRun, allowedActions: ["suspend", "revoke"] };
+        return sendJson(202, state.manualRun);
+      }
+      if (urlPath === "/api/runs/run-manual/revoke" && req.method === "POST") {
+        return readInput(() => {
+          assert(Boolean(req.headers["idempotency-key"]), "G1 revocation request lacks an idempotency key");
+          state.revokeCalls += 1;
+          state.manualRun = {
+            ...state.manualRun,
+            grantStatus: "REVOKED",
+            allowedActions: [],
+            status: "GATEWAY_DENIED",
+            steps: [...state.manualRun.steps, { stage: "RevokeGrant", status: "CONFIRMED", at: Math.floor(Date.now() / 1000) }],
+          };
+          sendJson(202, state.manualRun);
+        });
+      }
+      if (urlPath === "/api/runs/run-manual") return sendJson(200, state.manualRun);
+      if (urlPath.startsWith("/api/runs/")) {
         return sendJson(200, RUN_FIXTURE);
       }
-      if (urlPath.startsWith("/api/v1/decisions/")) {
+      if (urlPath === "/api/audit/reconciliations" && req.method === "POST") {
+        return readInput((body) => {
+          if (state.sessionDomain !== "C" || state.sessionRole !== "AUDITOR" || body.caseId !== "case-1") {
+            return sendJson(403, { code: "AUDIT_FORBIDDEN", requestId: "req-audit", decisionId: null, message: "audit forbidden" });
+          }
+          sendJson(200, {
+            caseId: body.caseId, checkNo: 1, outcome: "CREATED", resultId: "original-order",
+            creationDecisionId: "dec-1", historicalStatus: "MATCHED", decisionBlock: 12,
+            revocationBlock: 14, auditAt: 1796112000,
+          });
+        });
+      }
+      if (urlPath.startsWith("/api/decisions/")) {
         return sendJson(200, {
           stateSource: "APPLIED",
           revision: 5,
@@ -421,7 +530,7 @@ function createTestServer() {
           challengeId: "ch-1",
           actor: "did:web:b.example:agent:b1",
           taskId: RUN_FIXTURE.taskId,
-          action: "order:create",
+          action: "order.create",
           idempotencyKey: "idem-1",
           outcome: "DENY",
           code: "AMOUNT_LIMIT_EXCEEDED",
@@ -450,8 +559,7 @@ function createTestServer() {
           contextAccessDeadline: 1764140400,
           effectiveDeadline: 1764140400,
           grantPath: ["grant-g0-001", "grant-g1-001"],
-          failedObjectId: "grant-g1-001",
-        });
+            });
       }
       return sendJson(404, {
         requestId: "req-404",
@@ -589,6 +697,7 @@ async function main() {
       deviceScaleFactor: 1,
       mobile: false,
     });
+    state.pagedRuns = true;
     await send("Page.navigate", { url: `${baseUrl}/runs` });
     await wait(900);
 
@@ -625,6 +734,23 @@ async function main() {
       afterFirstSort === "descending",
       `Expected aria-sort="descending" after clicking sortable header, got ${afterFirstSort}`,
     );
+
+    const olderRunLink = 'a[href="/runs/run-older-page"]';
+    await evalJs(`Array.from(document.querySelectorAll('nav[aria-label="采购运行分页"] button'))
+      .find((button) => button.textContent.trim() === "下一页")?.click()`);
+    await wait(250);
+    assert(
+      await evalJs(`Boolean(document.querySelector(${JSON.stringify(olderRunLink)}))`),
+      "Runs list did not load the older page using the returned cursor",
+    );
+    await evalJs(`Array.from(document.querySelectorAll('nav[aria-label="采购运行分页"] button'))
+      .find((button) => button.textContent.trim() === "上一页")?.click()`);
+    await wait(250);
+    assert(
+      await evalJs(`Boolean(document.querySelector('a[href="/runs/${RUN_FIXTURE.runId}"]'))`),
+      "Runs list did not return to the first page",
+    );
+    state.pagedRuns = false;
 
     // Click ThemeToggle to enter dark mode and reload
     const toggledDark = await evalJs(`(() => {
@@ -679,7 +805,9 @@ async function main() {
     // 2. Responsive zero-overflow check across all authenticated routes & 4 viewports
     const routes = [
       "/management",
-      "/chat",
+      "/procure",
+      "/assistant",
+      "/mcp-access",
       "/runs",
       `/runs/${RUN_FIXTURE.runId}`,
       "/decisions/dec-1",
@@ -746,7 +874,7 @@ async function main() {
       "RunDetailPage missing localized Breadcrumb aria-label='面包屑导航'",
     );
 
-    // Switch inner evidence tab to Decisions timeline and verify precheck blockNumber=0 renders em-dash
+    // Switch inner evidence tab to Decisions timeline and verify the committed decision block
     await evalJs(`(() => {
       const tab = Array.from(document.querySelectorAll('[role="tab"]')).find((t) =>
         t.textContent?.includes("决策时间线"),
@@ -754,19 +882,12 @@ async function main() {
       tab?.click();
     })()`);
     await wait(200);
-    const precheckBlockCheck = await evalJs(`(() => {
-      const items = Array.from(document.querySelectorAll("ol li"));
-      const precheckItem = items.find((li) => li.textContent?.includes("预检记录"));
-      if (!precheckItem) return null;
-      const dts = Array.from(precheckItem.querySelectorAll("dt"));
-      const blockDt = dts.find((dt) => dt.textContent?.trim() === "采用块高");
-      const blockDd = blockDt?.nextElementSibling?.textContent?.trim() ?? null;
-      return blockDd;
+    const decisionBlock = await evalJs(`(() => {
+      const item = Array.from(document.querySelectorAll("ol li")).find((li) => li.textContent?.includes("dec-1"));
+      const field = Array.from(item?.querySelectorAll("dt") ?? []).find((dt) => dt.textContent?.trim() === "采用块高");
+      return field?.nextElementSibling?.textContent?.trim();
     })()`);
-    assert(
-      precheckBlockCheck === "—",
-      `Expected precheck decision without block to render '—', got ${JSON.stringify(precheckBlockCheck)}`,
-    );
+    assert(decisionBlock === "12", `Expected decision block 12, got ${JSON.stringify(decisionBlock)}`);
 
     // A partial refresh error leaves the current evidence tab and its contents visible.
     state.failNextEvidenceRead = true;
@@ -779,14 +900,14 @@ async function main() {
       "Evidence refresh failure did not show the request ID",
     );
     assert(
-      await evalJs(`document.body.innerText.includes("预检记录") &&
+      await evalJs(`document.body?.innerText.includes("dec-1") &&
         Array.from(document.querySelectorAll('[role="tab"][aria-selected="true"]'))
           .some((tab) => tab.textContent.includes("决策时间线"))`),
       "Evidence refresh failure removed the loaded evidence or reset its selected tab",
     );
     await evalJs(`(${evidenceRefreshAlert})?.querySelector("button")?.click()`);
     await waitFor(
-      () => evalJs(`!(${evidenceRefreshAlert}) && document.body.innerText.includes("预检记录")`),
+      () => evalJs(`!(${evidenceRefreshAlert}) && document.body?.innerText.includes("dec-1")`),
       "Retry did not clear the evidence refresh error and keep the selected evidence visible",
     );
 
@@ -819,7 +940,7 @@ async function main() {
     await wait(250);
     const tabsKeyboardOk = await evalJs(`(() => {
       const activeTab = document.querySelector('[role="tab"][aria-selected="true"]');
-      return Boolean(activeTab && activeTab.textContent.includes("工具轨迹") && document.body.innerText.includes("服务调用"));
+      return Boolean(activeTab && activeTab.textContent.includes("工具轨迹") && document.body?.innerText.includes("服务调用"));
     })()`);
     assert(tabsKeyboardOk, "Keyboard ArrowRight/Enter failed to switch RunDetail tabs to ToolTraces");
 
@@ -862,16 +983,15 @@ async function main() {
     );
 
     // Verify Topbar user DropdownMenu opens cleanly (including DropdownMenuGroup/Label) and closes on Escape
-    await evalJs(`document.querySelector('[data-slot="dropdown-menu-trigger"]')?.click()`);
-    await wait(250);
-    assert(
-      await evalJs(`Boolean(document.querySelector('[data-slot="dropdown-menu-content"]') && document.body.innerText.includes("退出登录"))`),
+    await evalJs(`document.querySelector('[data-slot="dropdown-menu-trigger"]')?.focus()`);
+    await pressKey("ArrowDown", "ArrowDown", 40);
+    await waitFor(
+      () => evalJs(`Boolean(document.querySelector('[data-slot="dropdown-menu-content"]') && document.body?.innerText.includes("退出登录"))`),
       "Topbar user DropdownMenu failed to render menu label and logout item",
     );
     await pressKey("Escape", "Escape", 27);
-    await wait(200);
-    assert(
-      !(await evalJs(`Boolean(document.querySelector('[data-slot="dropdown-menu-content"]'))`)),
+    await waitFor(
+      () => evalJs(`!document.querySelector('[data-slot="dropdown-menu-content"]')`),
       "Topbar user DropdownMenu did not close on Escape",
     );
 
@@ -931,6 +1051,7 @@ async function main() {
       })()`),
       "DecisionsAuditPage missing field-level aria-invalid / aria-describedby validation",
     );
+    assert(await evalJs('!document.querySelector("#reconciliation-case-input")'), "Buyer unexpectedly received the reconciliation form");
 
     // While the submitted ID is pending, a different ID can replace and cancel it.
     await send("Page.navigate", { url: `${baseUrl}/management/op-slow` });
@@ -968,7 +1089,7 @@ async function main() {
         const input = document.querySelector("#operation-id-input");
         return input?.value === "op-next" &&
           !input.form.querySelector('button[type="submit"]').disabled &&
-          document.body.innerText.includes("已确认");
+          document.body?.innerText.includes("已确认");
       })()`),
       "The replacement lookup did not show its result and clear pending feedback",
     );
@@ -977,9 +1098,9 @@ async function main() {
       "The pending operation ID triggered another request",
     );
 
-    await send("Page.navigate", { url: `${baseUrl}/chat/${RUN_FIXTURE.draftId}` });
+    await send("Page.navigate", { url: `${baseUrl}/procure/${RUN_FIXTURE.draftId}` });
     await wait(700);
-    // Verify DraftEditor Select triggers show human-readable labels, and ChatPage empty submit shows role="alert"
+    // Verify the saved draft select labels and keyboard guidance.
     const draftSelectLabels = await evalJs(`({
       productText: document.querySelector("#draft-product")?.textContent?.trim() ?? "",
       modeText: document.querySelector("#draft-mode")?.textContent?.trim() ?? "",
@@ -988,7 +1109,7 @@ async function main() {
       draftSelectLabels.productText.includes("P1 标准采购品") &&
         !draftSelectLabels.productText.includes("urn:grad:product:P1") &&
         draftSelectLabels.modeText.includes("RP / 供应商预授权") &&
-        !draftSelectLabels.modeText.includes("RESOURCE_PREAUTHORIZED"),
+        !draftSelectLabels.modeText.includes("RESOURCE_PREAUTH"),
       `DraftEditor Select triggers exposed raw values: ${JSON.stringify(draftSelectLabels)}`,
     );
     // Verify disabled Save button exposes tooltip on keyboard Tab focus
@@ -1004,38 +1125,6 @@ async function main() {
     );
     await pressKey("Escape", "Escape", 27);
     await wait(150);
-    await evalJs(`(() => {
-      const form = document.querySelector("#chat-message")?.closest("form");
-      form?.querySelector('button[type="submit"]')?.click();
-    })()`);
-    await wait(150);
-    assert(
-      await evalJs(`Boolean(document.querySelector('#chat-message-hint[role="alert"]'))`),
-      "ChatPage missing role=alert on invalid message hint",
-    );
-
-    // Over-limit chat input (>4000 code points) disables submit button and exposes DisabledReasonTooltip
-    await evalJs(`(() => {
-      const textarea = document.querySelector("#chat-message");
-      if (!textarea) return;
-      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
-      setter.call(textarea, "购".repeat(4001));
-      textarea.dispatchEvent(new Event("input", { bubbles: true }));
-    })()`);
-    await wait(120);
-    await evalJs(`document.querySelector("#chat-message")?.focus()`);
-    await pressKey("Tab", "Tab", 9);
-    await wait(250);
-    const chatOverLimitTooltip = await evalJs(
-      `document.querySelector('[data-slot="tooltip-content"]')?.textContent?.trim() ?? ""`,
-    );
-    assert(
-      chatOverLimitTooltip.includes("4,000 个字符上限"),
-      `Expected disabled ChatPage submit button tooltip when over 4000 code points, got ${JSON.stringify(chatOverLimitTooltip)}`,
-    );
-    await pressKey("Escape", "Escape", 27);
-    await wait(120);
-
     await evalJs(`(() => {
       const setNative = (el, val) => {
         const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
@@ -1093,6 +1182,193 @@ async function main() {
       })()`),
       "DraftEditor missing per-field aria-invalid / alert error feedback",
     );
+
+    await send("Page.navigate", { url: `${baseUrl}/assistant` });
+    await waitFor(() => evalJs('Boolean(document.querySelector("#chat-message"))'), "Assistant message form did not load");
+    await evalJs(`(() => {
+      const form = document.querySelector("#chat-message")?.closest("form");
+      form?.querySelector('button[type="submit"]')?.click();
+    })()`);
+    await wait(150);
+    assert(
+      await evalJs(`Boolean(document.querySelector('#chat-message-hint[role="alert"]'))`),
+      "AssistantPage missing role=alert on invalid message hint",
+    );
+
+    // Over-limit chat input (>4000 code points) disables submit button and exposes DisabledReasonTooltip
+    await evalJs(`(() => {
+      const textarea = document.querySelector("#chat-message");
+      if (!textarea) return;
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+      setter.call(textarea, "购".repeat(4001));
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await wait(120);
+    await evalJs(`document.querySelector("#chat-message")?.focus()`);
+    await pressKey("Tab", "Tab", 9);
+    await wait(250);
+    const chatOverLimitTooltip = await evalJs(
+      `document.querySelector('[data-slot="tooltip-content"]')?.textContent?.trim() ?? ""`,
+    );
+    assert(
+      chatOverLimitTooltip.includes("4,000 个字符上限"),
+      `Expected disabled AssistantPage submit button tooltip when over 4000 code points, got ${JSON.stringify(chatOverLimitTooltip)}`,
+    );
+    await pressKey("Escape", "Escape", 27);
+    await wait(120);
+
+    state.assistantFails = true;
+    await evalJs(`(() => {
+      const textarea = document.querySelector("#chat-message");
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+      setter.call(textarea, "重试同一条消息");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await evalJs('document.querySelector("#chat-message")?.closest("form")?.requestSubmit()');
+    await waitFor(() => evalJs('document.body?.innerText.includes("消息发送失败")'), "Temporary assistant outage did not show a retryable error");
+    assert(await evalJs('document.querySelector("#chat-message")?.value === "重试同一条消息"'), "Assistant did not preserve the original input");
+    state.assistantFails = false;
+    await evalJs('document.querySelector("#chat-message")?.closest("form")?.requestSubmit()');
+    await waitFor(() => evalJs('document.body?.innerText.includes("已接收 重试同一条消息")'), "Assistant could not resend after recovery");
+    assert(state.assistantCalls === 2, "Assistant did not send exactly one retry");
+
+    await evalJs(`(() => {
+      const textarea = document.querySelector("#chat-message");
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+      setter.call(textarea, "继续说明");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await evalJs('document.querySelector("#chat-message")?.closest("form")?.requestSubmit()');
+    await waitFor(() => evalJs('document.body?.innerText.includes("已接收 继续说明")'), "Assistant did not answer the follow-up");
+    assert(JSON.stringify(state.lastAssistantRequest) === JSON.stringify({
+      message: "继续说明",
+      history: [
+        { role: "user", content: "重试同一条消息" },
+        { role: "assistant", content: "已接收 重试同一条消息" },
+      ],
+    }), "Assistant did not send the prior exchange with the follow-up");
+
+    for (const [text, marker] of [
+      ["触发超长回复", "长".repeat(12)],
+      ["第4轮问题", "已接收 第4轮问题"],
+      ["第5轮问题", "已接收 第5轮问题"],
+      ["第6轮问题", "已接收 第6轮问题"],
+    ]) {
+      await evalJs(`(() => {
+        const textarea = document.querySelector("#chat-message");
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+        setter.call(textarea, ${JSON.stringify(text)});
+        textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      })()`);
+      await evalJs('document.querySelector("#chat-message")?.closest("form")?.requestSubmit()');
+      await waitFor(() => evalJs(`document.body?.innerText.includes(${JSON.stringify(marker)})`), `Assistant did not answer ${text}`);
+    }
+    assert(state.lastAssistantRequest.message === "第6轮问题", "Assistant did not record the 6th turn message");
+    assert(state.lastAssistantRequest.history.length === 8, `Expected 8 history messages (4 turns), got ${state.lastAssistantRequest.history.length}`);
+    assert(state.lastAssistantRequest.history[0].content === "继续说明", `Expected oldest retained turn to be 2nd turn, got ${state.lastAssistantRequest.history[0].content}`);
+    assert(Array.from(state.lastAssistantRequest.history[3].content).length === 4000, `Expected long history reply trimmed to 4000 code points, got ${Array.from(state.lastAssistantRequest.history[3].content).length}`);
+
+    state.assistantConfigured = false;
+    await send("Page.reload");
+    await waitFor(() => evalJs('document.body?.innerText.includes("助手暂不可用")'), "Unconfigured assistant did not show MCP fallback");
+    state.assistantConfigured = true;
+    await evalJs(`Array.from(document.querySelectorAll("button")).find((button) => button.textContent === "重新检查")?.click()`);
+    await waitFor(() => evalJs('Boolean(document.querySelector("#chat-message"))'), "Assistant recheck did not restore the composer");
+    state.assistantConfigured = false;
+    const assistantCallsBeforeDraft = state.assistantCalls;
+
+    // Draft establishment and explicit confirmation do not call the assistant.
+    await send("Page.navigate", { url: `${baseUrl}/procure` });
+    await waitFor(() => evalJs('Boolean(document.querySelector("#draft-description"))'), "Direct procurement form did not load");
+    await evalJs(`(() => {
+      const textarea = document.querySelector("#draft-description");
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
+      setter.call(textarea, "从表单创建采购");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await wait(120);
+    await evalJs(`document.querySelector("#draft-description").form.querySelector('button[type="submit"]').click()`);
+    await waitFor(() => evalJs('location.pathname === "/procure/draft-manual"'), "Manual draft was not saved");
+    await waitFor(() => evalJs('document.body?.innerText.includes("确认并派单")'), "Manual draft could not be confirmed");
+    await evalJs(`Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.includes("确认并派单"))?.click()`);
+    await waitFor(() => evalJs('Boolean(document.querySelector("[data-slot=alert-dialog-content]"))'), "Manual draft confirmation did not open");
+    await evalJs(`Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.includes("启动采购派单"))?.click()`);
+    await waitFor(() => evalJs('location.pathname === "/runs/run-manual" && document.body?.innerText.includes("等待外部 MCP")'), "Manual confirmation did not surface the agent wait state");
+    assert(state.assistantCalls === assistantCallsBeforeDraft && state.manualDraft.quantity === 1, "Manual draft depended on assistant or lost form values");
+    await evalJs(`Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.includes("改派到 B2"))?.click()`);
+    await waitFor(() => evalJs('document.body?.innerText.includes("批准 A1 用 B2 的委托替换 B1 的委托")'), "B2 reassignment did not explain the confirmation");
+    const approveReassignment = `Array.from(document.querySelectorAll("[role=alertdialog] button")).find((b) => b.textContent?.includes("批准改派"))`;
+    await evalJs(`${approveReassignment}?.click()`);
+    await waitFor(() => evalJs('document.body?.innerText.includes("改派到 B2 失败")'), "Busy reassignment did not show a retryable error");
+    await waitFor(() => evalJs(`!${approveReassignment}?.disabled`), "Busy reassignment did not restore confirmation");
+    await evalJs(`${approveReassignment}?.click()`);
+    await waitFor(() => evalJs('!document.querySelector("[role=alertdialog]")'), "Accepted reassignment did not close its confirmation");
+    assert(state.reassignmentKeys.length === 2 && state.reassignmentKeys[0] === state.reassignmentKeys[1], "Reassignment retry changed its idempotency key");
+    await evalJs(`Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.includes("撤销 G1"))?.click()`);
+    await waitFor(() => evalJs('document.body?.innerText.includes("撤销后不可恢复")'), "G1 revocation did not request confirmation");
+    await evalJs(`Array.from(document.querySelectorAll("[role=alertdialog] button")).find((b) => b.textContent?.includes("撤销 G1 委托"))?.click()`);
+    await waitFor(() => evalJs('document.body?.innerText.includes("已撤销")'), "G1 revocation did not update its status");
+    assert(state.revokeCalls === 1, "Confirmed G1 revocation did not submit exactly once");
+
+
+    // A one-time bearer can be copied as mcp.json and is removed after closing.
+    await send("Page.navigate", { url: `${baseUrl}/mcp-access` });
+    await waitFor(() => evalJs('document.body?.innerText.includes("list_evidence")'), "MCP tool metadata did not load");
+    await evalJs(`Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.includes("签发令牌"))?.click()`);
+    await waitFor(() => evalJs('Boolean(document.querySelector("#issued-mcp-config"))'), "Token receipt modal did not open");
+    const certificateHelp = await evalJs('document.querySelector("[role=dialog]").innerText');
+    assert(certificateHelp.includes(".local/demo/workbench/a/browser-root.crt") &&
+      certificateHelp.includes("NODE_EXTRA_CA_CERTS") && certificateHelp.includes("SSL_CERT_FILE"),
+    "Token receipt does not explain how to trust the demo domain CA");
+    const configuration = JSON.parse(await evalJs('document.querySelector("#issued-mcp-config").value'));
+    assert(configuration.mcpServers.procurement.url === `${baseUrl}/mcp`, "MCP configuration has the wrong endpoint");
+    assert(configuration.mcpServers.procurement.headers.Authorization === "Bearer mcp_browser_fixture_bearer", "MCP configuration has the wrong token");
+    await evalJs(`(() => {
+      Object.defineProperty(navigator, "clipboard", { value: { writeText: async (text) => { window.copiedMcp = text; } } });
+      Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.includes("复制 mcp.json"))?.click();
+    })()`);
+    await waitFor(() => evalJs('Boolean(window.copiedMcp?.includes("mcp_browser_fixture_bearer"))'), "The copy action did not produce the MCP configuration");
+    await evalJs(`Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.includes("关闭配置"))?.click()`);
+    await waitFor(() => evalJs('!document.querySelector("#issued-mcp-config")'), "Token plaintext remained in the page after closing");
+    await waitFor(() => evalJs(`Boolean(document.querySelector('button[aria-label="令牌 token-browser-1 的操作"]'))`), "Issued token metadata did not refresh");
+    await evalJs(`document.querySelector('button[aria-label="令牌 token-browser-1 的操作"]').click()`);
+    await waitFor(() => evalJs('Boolean(document.querySelector("[role=menuitem]"))'), "Token revocation menu did not open");
+    await evalJs(`Array.from(document.querySelectorAll("[role=menuitem]")).find((entry) => entry.textContent?.includes("吊销令牌"))?.click()`);
+    await waitFor(() => evalJs('Boolean(document.querySelector("[data-slot=alert-dialog-content]"))'), "Token revocation confirmation missing");
+    await evalJs(`Array.from(document.querySelectorAll("[role=alertdialog] button")).find((entry) => entry.textContent?.includes("吊销令牌"))?.click()`);
+    await waitFor(() => evalJs('document.body?.innerText.includes("已吊销")'), "Token did not become revoked");
+
+    state.sessionDomain = "B";
+    state.sessionRole = "ADMIN";
+    await send("Page.navigate", { url: `${baseUrl}/dispatches` });
+    await waitFor(() => evalJs('document.body?.innerText.includes("已认领")'), "B administrator did not get the dispatch queue");
+    assert(await evalJs('document.body?.innerText.includes("等待智能体认领")'), "B dispatch queue did not describe its waiting state");
+    await evalJs(`document.querySelector("tbody button[aria-pressed]")?.click()`);
+    await waitFor(() => evalJs('document.body?.innerText.includes("执行轨迹")'), "B dispatch detail did not expose the execution trail");
+    assert(await evalJs(`Boolean(document.querySelector('nav a[href="/assistant"]') && document.querySelector('nav a[href="/mcp-access"]'))`), "B administrator lacked MCP or assistant nav entry");
+    for (const width of widths) {
+      await send("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: width < 768 });
+      await wait(80);
+      assert(await evalJs('document.documentElement.scrollWidth <= window.innerWidth && document.querySelector("main").scrollWidth <= document.querySelector("main").clientWidth + 1'), `B dispatch layout overflows at ${width}px`);
+    }
+
+    state.sessionDomain = "C";
+    state.sessionRole = "AUDITOR";
+    await send("Page.navigate", { url: `${baseUrl}/assistant` });
+    await waitFor(() => evalJs('document.body?.innerText.includes("助手暂不可用")'), "C auditor could not open assistant");
+    assert(await evalJs(`Boolean(document.querySelector('nav a[href="/mcp-access"]')) && !document.querySelector('nav a[href="/dispatches"]')`), "C auditor has incorrect navigation");
+    await send("Page.navigate", { url: `${baseUrl}/decisions` });
+    await waitFor(() => evalJs('Boolean(document.querySelector("#reconciliation-case-input"))'), "C auditor could not open reconciliation");
+    await evalJs(`(() => {
+      const input = document.querySelector("#reconciliation-case-input");
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, "case-1");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await evalJs('document.querySelector("#reconciliation-case-input").form.querySelector("button[type=submit]").click()');
+    await waitFor(() => evalJs(`document.body.innerText.includes("MATCHED") && document.body.innerText.includes("original-order") &&
+      Boolean(document.querySelector('main a[href="/decisions/dec-1"]'))`), "C auditor did not see the historical reconciliation result and decision link");
+    state.sessionDomain = "A";
+    state.sessionRole = "BUYER";
 
     // Verify fallback ForbiddenPage renders a unique semantic <h1>
     await send("Page.navigate", { url: `${baseUrl}/non-existent-route` });
@@ -1268,8 +1544,9 @@ async function main() {
         const entryUrl = ev.params.entry.url || "";
         const isExpectedSimulatedApiStatus =
           ev.params.entry.source === "network" &&
-          (entryUrl.includes("/api/v1/runs") ||
-            entryUrl.includes("/api/v1/session"));
+          (entryUrl.includes("/api/runs") ||
+            entryUrl.includes("/api/session") ||
+            (entryUrl.endsWith("/api/assistant/chat") && ev.params.entry.text.includes("503 (Service Unavailable)")));
         if (!isExpectedSimulatedApiStatus) {
           errors.push(ev.params.entry);
         }
@@ -1287,7 +1564,7 @@ async function main() {
     );
 
     console.log(
-      "Browser verification passed: strict CSP, offline fonts, Light/Dark persistence, 320/768/1024/1440px zero overflow, opaque sticky cells, single primary button, G1 ceiling comparison, Dialog Esc, and Toast.",
+      "Browser verification passed: strict CSP, offline fonts, themes, responsive navigation, manual procurement, dispatch trail, C reconciliation, assistant fallback, and MCP token issue, copy, and revoke.",
     );
     ws.close();
   } finally {

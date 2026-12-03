@@ -64,7 +64,7 @@ function isDefinitiveRejection(error: unknown, action: string): boolean {
     return false;
   }
   // A busy run explicitly supports a retry with the same key.
-  const runBusy = error.code === "STATE_CHANGED" && (action === "suspend" || action === "resume");
+  const runBusy = error.code === "STATE_CHANGED" && ["suspend", "resume", "reassign"].includes(action);
   return ![408, 425, 429].includes(error.status) && !runBusy;
 }
 

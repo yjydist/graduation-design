@@ -1,7 +1,7 @@
 package main
 
 import (
-	"slices"
+	"strings"
 
 	api "grad/protocol/registry"
 )
@@ -12,7 +12,7 @@ import (
 //     scopes on ACTIVE/SUSPENDED domains while preserving current status.
 //   - RevokeCertification (T only): permanently transitions a certification to terminal REVOKED (repeat -> ALREADY_REVOKED).
 //   - SetDomainStatus (T only): ACTIVE <-> SUSPENDED (resume requires valid active certification), ACTIVE/SUSPENDED -> REVOKED (terminal).
-//   - SetPurchasingAuthority (domain admin): binds an ACTIVE SERVICE identity in the same domain for BM root grants.
+//   - SetDomainAuthority (domain admin): assigns or clears one scope for an active identity in the same domain.
 //   - UpdateAuthorityIdentity (T only): atomically rotates key/management binding for non-REVOKED DOMAIN or ISSUER identities.
 
 func (tx transaction) bootstrapDomain(input api.DomainBootstrap) error {
@@ -20,10 +20,10 @@ func (tx transaction) bootstrapDomain(input api.DomainBootstrap) error {
 		return err
 	}
 	d := input.Domain
-	if !tx.bound(d.Bound) || !slices.Contains([]string{"A", "B", "C"}, d.ID) ||
+	if !tx.bound(d.Bound) || strings.TrimSpace(d.ID) == "" ||
 		d.DID != input.Identity.ID || d.Admin != input.Identity.Management ||
-		!d.Registrar.Valid() || d.Registrar.MSPID != d.ID+"Msp" || d.Certification != "" ||
-		input.Identity.Kind != api.EntityDomain || input.Identity.Domain != d.ID ||
+		!d.Registrar.Valid() || d.Registrar.MSPID != d.Admin.MSPID || d.Certification != "" || len(d.Authorities) != 0 ||
+		input.Identity.Kind != api.EntityDomain || input.Identity.Domain != d.ID || input.Identity.KeyVersion != 1 ||
 		len(input.Issuers) < 1 || len(input.Issuers) > api.MaxIdentityIssuers {
 		return api.Reject(api.ErrCodeInvalidStructure)
 	}
@@ -50,11 +50,11 @@ func (tx transaction) bootstrapDomain(input api.DomainBootstrap) error {
 	if err := tx.bind(d.Registrar, binding{Domain: d.ID, Role: api.RoleRegistrar}); err != nil {
 		return err
 	}
-	if err := tx.storeIdentity(input.Identity); err != nil {
+	if err := tx.storeIdentity(input.Identity, d.Admin.MSPID); err != nil {
 		return err
 	}
 	for _, issuer := range input.Issuers {
-		if err := tx.storeIdentity(issuer); err != nil {
+		if err := tx.storeIdentity(issuer, d.Admin.MSPID); err != nil {
 			return err
 		}
 	}
@@ -102,7 +102,7 @@ func (tx transaction) certifyDomain(input api.Certify) error {
 		if err != nil {
 			return err
 		}
-		if s.ID != d.Issuers[i] || issuer.Status != api.Active || issuer.Domain != c.Domain ||
+		if s.ID != d.Issuers[i] || (issuer.Status != api.Active && issuer.Status != api.Suspended) || issuer.Domain != c.Domain ||
 			issuer.Kind != api.EntityIssuer || issuer.KeyVersion != s.AppKeyVersion ||
 			!api.ValidStringSet(s.CredentialTypes) || !api.ValidStringSet(s.ClaimNames) {
 			return api.Reject(api.ErrCodeInvalidStructure)
@@ -111,6 +111,20 @@ func (tx transaction) certifyDomain(input api.Certify) error {
 	key := api.Key(api.KeyKindCertification, c.ID)
 	if err := tx.vacant(key); err != nil {
 		return err
+	}
+	if d.Certification != "" {
+		previousKey := api.Key(api.KeyKindCertification, d.Certification)
+		previous, err := get[api.Certification](tx.stub, previousKey)
+		if err != nil {
+			return err
+		}
+		if previous.Status != api.Revoked {
+			previous.Status = api.Revoked
+			previous.Revision++
+			if err := tx.put(previousKey, previous); err != nil {
+				return err
+			}
+		}
 	}
 	c.Version = api.Version{Status: api.Active, Revision: 1}
 	d.Certification = c.ID
@@ -174,8 +188,8 @@ func (tx transaction) setDomainStatus(input api.DomainStatus) error {
 	return tx.put(key, d)
 }
 
-func (tx transaction) setPurchasingAuthority(input api.PurchasingAuthorityUpdate) error {
-	if !tx.bound(input.Bound) || input.DomainID == "" || input.ExpectedRevision == 0 {
+func (tx transaction) setDomainAuthority(input api.DomainAuthorityUpdate) error {
+	if !tx.bound(input.Bound) || input.DomainID == "" || !api.ValidAuthorityScope(input.Scope) || input.ExpectedRevision == 0 {
 		return api.Reject(api.ErrCodeInvalidStructure)
 	}
 	key := api.Key(api.KeyKindDomain, input.DomainID)
@@ -195,19 +209,24 @@ func (tx transaction) setPurchasingAuthority(input api.PurchasingAuthorityUpdate
 	if d.Revision != input.ExpectedRevision {
 		return api.Reject(api.ErrCodeStateChanged)
 	}
-	if input.PurchasingAuthority != "" {
-		pa, err := get[api.Identity](tx.stub, api.Key(api.KeyKindIdentity, input.PurchasingAuthority))
+	if input.Subject == "" {
+		delete(d.Authorities, input.Scope)
+	} else {
+		authority, err := get[api.Identity](tx.stub, api.Key(api.KeyKindIdentity, input.Subject))
 		if err != nil {
 			return err
 		}
-		if pa.Status != api.Active {
+		if authority.Status != api.Active {
 			return api.Reject(api.ErrCodeInvalidState)
 		}
-		if pa.Domain != d.ID || pa.Kind != api.EntityService {
-			return api.Reject(api.ErrCodePurchasingAuthorityInvalid)
+		if authority.Domain != d.ID || (authority.Kind != api.EntityUser && authority.Kind != api.EntityService) {
+			return api.Reject(api.ErrCodeRootAuthorityInvalid)
 		}
+		if d.Authorities == nil {
+			d.Authorities = make(map[string]string)
+		}
+		d.Authorities[input.Scope] = authority.ID
 	}
-	d.PurchasingAuthority = input.PurchasingAuthority
 	d.Revision++
 	return tx.put(key, d)
 }
@@ -233,8 +252,8 @@ func (tx transaction) updateAuthorityIdentity(in api.AuthorityIdentityUpdateInpu
 	if i.Revision != in.ExpectedRevision || i.KeyVersion != in.ExpectedKeyVersion {
 		return api.Reject(api.ErrCodeStateChanged)
 	}
-	if !in.Management.Valid() || in.Management.MSPID != i.Domain+"Msp" ||
-		!api.IsDigest(in.DocumentDigest) || !api.ValidAppKey(i.ID, in.KeyID, in.PublicKey, i.KeyVersion+1) {
+	if !in.Management.Valid() || in.Management.MSPID != i.Management.MSPID ||
+		!api.IsDigest(in.DocumentDigest) || !i.ValidNextAppKey(in.KeyID, in.PublicKey) {
 		return api.Reject(api.ErrCodeInvalidStructure)
 	}
 	if in.Management != i.Management {
@@ -267,16 +286,28 @@ func (tx transaction) updateAuthorityIdentity(in api.AuthorityIdentityUpdateInpu
 }
 
 func (tx transaction) qualification(d api.Domain) (api.Certification, error) {
+	identity, err := get[api.Identity](tx.stub, api.Key(api.KeyKindIdentity, d.DID))
+	if err != nil {
+		return api.Certification{}, err
+	}
+	if identity.Status != api.Active {
+		return api.Certification{}, api.Reject(api.ErrCodeInvalidState)
+	}
+	return tx.qualificationFor(d, identity)
+}
+
+// qualificationFor checks certification and identity binding against a domain,
+// independently of the identity status that a transition is about to change.
+func (tx transaction) qualificationFor(d api.Domain, identity api.Identity) (api.Certification, error) {
+	if d.Certification == "" {
+		return api.Certification{}, api.Reject(api.ErrCodeInvalidState)
+	}
 	c, err := get[api.Certification](tx.stub, api.Key(api.KeyKindCertification, d.Certification))
 	if err != nil {
 		return c, err
 	}
-	identity, err := get[api.Identity](tx.stub, api.Key(api.KeyKindIdentity, d.DID))
-	if err != nil {
-		return c, err
-	}
 	if c.Status != api.Active || c.Domain != d.ID || c.RootKeyVersion != tx.boot.Root.KeyVersion ||
-		identity.Status != api.Active || identity.Kind != api.EntityDomain || identity.Domain != d.ID ||
+		identity.ID != d.DID || identity.Kind != api.EntityDomain || identity.Domain != d.ID ||
 		identity.Management != d.Admin || !tx.current(c.Interval) {
 		return c, api.Reject(api.ErrCodeInvalidState)
 	}

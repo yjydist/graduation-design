@@ -6,7 +6,7 @@ import { Badge } from "@/components/ui/badge";
 import type { DelegationHop } from "@/domain/evidence";
 import { statusBadgeProps } from "@/domain/status";
 import { resolveModeLabel } from "@/lib/domain-labels";
-import { formatMinorAmount, formatUnixSeconds, truncateMiddle } from "@/lib/format";
+import { EMPTY_PLACEHOLDER, formatInteger, formatMinorAmount, formatUnixSeconds, truncateMiddle } from "@/lib/format";
 import { cn } from "@/lib/utils";
 
 export function DelegationsView({
@@ -63,7 +63,7 @@ export function DelegationsView({
                   {resolveModeLabel(hop.mode)}
                 </span>
                 <span className="font-mono text-xs text-muted-foreground">
-                  版本 v{hop.revision} · 剩余深度 {hop.remainingDepth}
+                  版本 {hop.revision ?? EMPTY_PLACEHOLDER} / 剩余深度 {formatInteger(hop.remainingDepth)}
                 </span>
               </div>
               <StatusBadge {...statusBadgeProps("grant", hop.status)} />
@@ -121,13 +121,15 @@ export function DelegationsView({
                   {narrowing.amountNarrowed === false && " (超出父上限)"}
                 </span>
                 <span className="tabular-nums text-foreground">
-                  深度 {narrowing.grant.remainingDepth}{" "}
+                  深度 {formatInteger(narrowing.grant.remainingDepth)}{" "}
                   <ArrowRight className="inline size-3" aria-hidden="true" />{" "}
-                  {hop.remainingDepth}
-                  {!narrowing.depthNarrowed && " (剩余深度有误)"}
+                  {formatInteger(hop.remainingDepth)}
+                  {narrowing.depthNarrowed === false && " (剩余深度有误)"}
                 </span>
                 <span className="text-foreground">
-                  {narrowing.validityNarrowed ? "有效期已收敛" : "有效期超出父委托"}
+                  {narrowing.validityNarrowed === undefined
+                    ? "未提供有效期核对字段"
+                    : narrowing.validityNarrowed ? "有效期已收敛" : "有效期超出父委托"}
                 </span>
               </div>
             )}

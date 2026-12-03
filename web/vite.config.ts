@@ -22,6 +22,8 @@ function stripSonnerInlineCss(): Plugin {
   };
 }
 
+const apiTarget = process.env.VITE_API_PROXY_TARGET ?? "http://127.0.0.1:8080";
+
 export default defineConfig({
   plugins: [stripSonnerInlineCss(), react(), tailwindcss()],
   resolve: {
@@ -43,10 +45,8 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      "/api/v1": {
-        target: process.env.VITE_API_PROXY_TARGET ?? "http://127.0.0.1:8080",
-        changeOrigin: true,
-      },
+      "/api": { target: apiTarget, changeOrigin: true },
+      "^/mcp(?:\\?.*)?$": { target: apiTarget, changeOrigin: true },
     },
   },
 });

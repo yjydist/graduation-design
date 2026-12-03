@@ -175,11 +175,11 @@ func TestValidateIsolatedInstance(t *testing.T) {
 	t.Parallel()
 
 	repoRoot := t.TempDir()
-	defaultDir := filepath.Join(repoRoot, ".local", "fabric-d0")
+	defaultDir := filepath.Join(repoRoot, ".local", "fabric")
 	require.NoError(t, os.MkdirAll(defaultDir, 0o755))
 
 	// Direct relative and absolute default path must be rejected.
-	_, err := ValidateIsolatedInstance(repoRoot, ".local/fabric-d0", false)
+	_, err := ValidateIsolatedInstance(repoRoot, ".local/fabric", false)
 	require.Error(t, err)
 	_, err = ValidateIsolatedInstance(repoRoot, defaultDir, true)
 	require.Error(t, err)
@@ -189,21 +189,21 @@ func TestValidateIsolatedInstance(t *testing.T) {
 	require.Error(t, err)
 
 	// Symlink to default instance must be rejected.
-	symlinkPath := filepath.Join(repoRoot, ".local", "alias-d0")
+	symlinkPath := filepath.Join(repoRoot, ".local", "alias-default")
 	require.NoError(t, os.Symlink(defaultDir, symlinkPath))
 	_, err = ValidateIsolatedInstance(repoRoot, symlinkPath, false)
 	require.Error(t, err)
 	_, err = ValidateIsolatedInstance(repoRoot, symlinkPath, true)
 	require.Error(t, err)
 
-	// Symlink to .local parent + fabric-d0 leaf must be rejected even if mustNotExist=true.
+	// Symlink to .local parent + fabric leaf must be rejected even if mustNotExist=true.
 	localLink := filepath.Join(repoRoot, "local-link")
 	require.NoError(t, os.Symlink(filepath.Join(repoRoot, ".local"), localLink))
-	_, err = ValidateIsolatedInstance(repoRoot, filepath.Join(localLink, "fabric-d0"), true)
+	_, err = ValidateIsolatedInstance(repoRoot, filepath.Join(localLink, "fabric"), true)
 	require.Error(t, err)
 
 	// Isolated non-existent path passes when mustNotExist=true, fails when mustNotExist=false.
-	isolated := filepath.Join(repoRoot, ".local", "fabric-e6-iso")
+	isolated := filepath.Join(repoRoot, ".local", "fabric-exp3-iso")
 	got, err := ValidateIsolatedInstance(repoRoot, isolated, true)
 	require.NoError(t, err)
 	assert.Equal(t, isolated, got)
@@ -328,6 +328,23 @@ func TestFabricNetworkCmdRebuildPassesDirectoryAndPort(t *testing.T) {
 	assert.Equal(t, "rebuild\n"+instanceDir+"\n18050\n", string(written))
 }
 
+func TestFabricRebuildRejectsInitializedDirectory(t *testing.T) {
+	root, err := RepoRoot()
+	require.NoError(t, err)
+	instance := t.TempDir()
+	network := filepath.Join(instance, "network.env")
+	const original = "FABRIC_PEER_A=17000\n"
+	require.NoError(t, os.WriteFile(network, []byte(original), 0o600))
+	log := filepath.Join(t.TempDir(), "fabric.log")
+	require.Error(t, FabricNetworkCmd(t.Context(), root, "rebuild", instance, 18050, log))
+	rejection, err := os.ReadFile(log)
+	require.NoError(t, err)
+	require.Contains(t, string(rejection), "rebuild target already exists")
+	contents, err := os.ReadFile(network)
+	require.NoError(t, err)
+	require.Equal(t, original, string(contents))
+}
+
 func TestBuildSourceSnapshotDeterminism(t *testing.T) {
 	t.Parallel()
 
@@ -406,12 +423,30 @@ func TestGitHeadRevisionAndExportGitWorktree(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "hello world\n", string(got))
 
-	// Dirty working tree is detected.
-	require.NoError(t, WriteAtomic(filepath.Join(repoDir, "untracked.txt"), []byte("dirty"), 0o644))
-	commit2, dirty2, err := GitHeadRevision(repoDir)
+	// Exclude just the current snapshot, including literal pathspec characters.
+	artifact := "custom-output/run-[1]/source.tar.gz"
+	require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(repoDir, artifact)), 0o755))
+	require.NoError(t, WriteAtomic(filepath.Join(repoDir, artifact), []byte("snapshot"), 0o644))
+	_, dirty, err = GitHeadRevision(repoDir)
+	require.NoError(t, err)
+	assert.True(t, dirty)
+	_, dirty, err = GitHeadRevision(repoDir, artifact)
+	require.NoError(t, err)
+	assert.False(t, dirty)
+
+	// Another change remains visible with the snapshot excluded.
+	require.NoError(t, WriteAtomic(filepath.Join(repoDir, filepath.Dir(artifact), "untracked.txt"), []byte("dirty"), 0o644))
+	commit2, dirty2, err := GitHeadRevision(repoDir, artifact)
 	require.NoError(t, err)
 	assert.Equal(t, commit, commit2)
 	assert.True(t, dirty2)
+
+	runGit("add", "custom-output")
+	runGit("commit", "-m", "track snapshot")
+	require.NoError(t, WriteAtomic(filepath.Join(repoDir, artifact), []byte("changed tracked snapshot"), 0o644))
+	_, dirty, err = GitHeadRevision(repoDir, artifact)
+	require.NoError(t, err)
+	assert.True(t, dirty)
 }
 
 func TestMeasureClockResolutionNs(t *testing.T) {

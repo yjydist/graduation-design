@@ -3,6 +3,8 @@ package harness
 import (
 	"bytes"
 	"cmp"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -36,6 +38,7 @@ var (
 	rePrivateKeyField = regexp.MustCompile(`(?i)"?(app_?private_?key|private_?key)"?\s*[:=]\s*"?[0-9a-f]{32,}"?`)
 	rePrivateKeyJSON  = regexp.MustCompile(`"(appPrivateKey|app_private_key|privateKey|private_key)"\s*:\s*"[^"]+"`)
 	reBearerToken     = regexp.MustCompile(`(?i)authorization["':=\s]+bearer\s+[A-Za-z0-9._-]{8,}`)
+	reMCPToken        = regexp.MustCompile(`\bmcp_[A-Za-z0-9_-]{43}\b`)
 	reAPIKeyHeader    = regexp.MustCompile(`(?i)(OPENAI_API_KEY|ANTHROPIC_API_KEY|x-api-key|api_key|apiKey)["':=\s]+[A-Za-z0-9._-]{8,}`)
 	reOpenAISecret    = regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{16,}\b`)
 	reSDJWTDisclosure = regexp.MustCompile(`eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+~[A-Za-z0-9_-]{10,}~`)
@@ -78,7 +81,7 @@ func (profile ScanProfile) ScanBytes(relPath string, data []byte, extraSecrets .
 	if rePrivateKeyField.Match(data) || rePrivateKeyJSON.Match(data) {
 		add("private_key_field", "private key material field detected")
 	}
-	if reBearerToken.Match(data) {
+	if reBearerToken.Match(data) || reMCPToken.Match(data) {
 		add("bearer_token", "bearer authorization token detected")
 	}
 	if reAPIKeyHeader.Match(data) || reOpenAISecret.Match(data) {
@@ -181,31 +184,45 @@ func CollectInstanceSecrets(instanceDir string) ([]string, error) {
 		return secrets, fmt.Errorf("read instance database password: %w", err)
 	}
 
-	credsDir := filepath.Join(instanceDir, "registry", "credentials")
-	entries, err := os.ReadDir(credsDir)
-	if errors.Is(err, os.ErrNotExist) {
-		return secrets, nil
-	}
-	if err != nil {
-		return secrets, fmt.Errorf("list instance credentials: %w", err)
-	}
-	for _, entry := range entries {
-		if entry.IsDir() || filepath.Ext(entry.Name()) != ".sdjwt" {
+	for _, folder := range []string{"private/credentials", "registry/credentials"} {
+		dir := filepath.Join(instanceDir, filepath.FromSlash(folder))
+		entries, err := os.ReadDir(dir)
+		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(credsDir, entry.Name()))
 		if err != nil {
-			return secrets, fmt.Errorf("read instance credential: %w", err)
+			return secrets, fmt.Errorf("list instance credentials: %w", err)
 		}
-		presentation := strings.TrimSpace(string(raw))
-		add(presentation)
-		disclosures, err := protocol.ParseSDJWTDisclosures(presentation)
+		for _, entry := range entries {
+			if entry.IsDir() || filepath.Ext(entry.Name()) != ".sdjwt" {
+				continue
+			}
+			raw, err := os.ReadFile(filepath.Join(dir, entry.Name()))
+			if err != nil {
+				return secrets, fmt.Errorf("read instance credential: %w", err)
+			}
+			presentation := strings.TrimSpace(string(raw))
+			add(presentation)
+			disclosures, err := protocol.ParseSDJWTDisclosures(presentation)
+			if err != nil {
+				return secrets, fmt.Errorf("invalid SD-JWT disclosures in %s", entry.Name())
+			}
+			for _, disclosure := range disclosures {
+				add(disclosure.Salt)
+			}
+		}
+	}
+	accountSalts, err := filepath.Glob(filepath.Join(instanceDir, "private", "accounts", "*.salt"))
+	if err != nil {
+		return secrets, fmt.Errorf("find instance account salts: %w", err)
+	}
+	for _, path := range accountSalts {
+		raw, err := os.ReadFile(path)
 		if err != nil {
-			return secrets, fmt.Errorf("invalid SD-JWT disclosures in %s", entry.Name())
+			return secrets, fmt.Errorf("read instance account salt: %w", err)
 		}
-		for _, disclosure := range disclosures {
-			add(disclosure.Salt)
-		}
+		add(base64.RawURLEncoding.EncodeToString(raw))
+		add(hex.EncodeToString(raw))
 	}
 	return secrets, nil
 }

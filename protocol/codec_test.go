@@ -2,6 +2,7 @@ package protocol_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"encoding/json/jsontext"
 	"errors"
 	"strings"
@@ -228,13 +229,13 @@ func TestDecodeStrictJSON(t *testing.T) {
 }
 
 func TestStringSetAndHexDigest(t *testing.T) {
-	require.NoError(t, protocol.ValidateStringSet([]string{"order.create", "quote.read"}, 32))
+	require.NoError(t, protocol.ValidateStringSet([]string{"doc.archive", "doc.read"}, 32))
 	// UTF-16 ordering: U+10000 before U+E000.
 	require.NoError(t, protocol.ValidateStringSet([]string{"\U00010000", "\uE000"}, 32))
 
-	sorted, err := protocol.CanonicalStringSet([]string{"\uE000", "quote.read", "\U00010000"}, 32)
+	sorted, err := protocol.CanonicalStringSet([]string{"\uE000", "doc.read", "\U00010000"}, 32)
 	require.NoError(t, err)
-	assert.Equal(t, []string{"quote.read", "\U00010000", "\uE000"}, sorted)
+	assert.Equal(t, []string{"doc.read", "\U00010000", "\uE000"}, sorted)
 
 	badSets := []struct {
 		name   string
@@ -243,7 +244,7 @@ func TestStringSetAndHexDigest(t *testing.T) {
 	}{
 		{"empty", nil, 32},
 		{"wildcard", []string{"*"}, 32},
-		{"partial wildcard", []string{"order.*"}, 32},
+		{"partial wildcard", []string{"doc.*"}, 32},
 		{"duplicate", []string{"a", "a"}, 32},
 		{"unsorted", []string{"b", "a"}, 32},
 		{"empty element", []string{""}, 32},
@@ -268,33 +269,10 @@ func TestStringSetAndHexDigest(t *testing.T) {
 }
 
 func TestCanonicalResourceAndErrorSingleSourceOfTruth(t *testing.T) {
-	require.NoError(t, protocol.ValidateCanonicalResource(protocol.ActionQuoteRead, protocol.ResourceQuotes))
-	require.NoError(t, protocol.ValidateCanonicalResource(protocol.ActionOrderCreate, protocol.ResourceOrders))
-	assert.True(t, protocol.IsCanonicalResource(protocol.ResourceQuotes))
-	assert.True(t, protocol.IsCanonicalResource(protocol.ResourceOrders))
-	assert.False(t, protocol.IsCanonicalResource("quotes"))
-	assert.False(t, protocol.IsCanonicalResource("urn:grad:resource:quotes"))
-
-	rejected := []struct {
-		name     string
-		action   string
-		resource string
-	}{
-		{"legacy quotes alias", protocol.ActionQuoteRead, "quotes"},
-		{"legacy quotes urn without domain", protocol.ActionQuoteRead, "urn:grad:resource:quotes"},
-		{"legacy orders alias", protocol.ActionOrderCreate, "orders"},
-		{"legacy orders urn without domain", protocol.ActionOrderCreate, "urn:grad:resource:orders"},
-		{"mismatched quote action on orders", protocol.ActionQuoteRead, protocol.ResourceOrders},
-		{"mismatched order action on quotes", protocol.ActionOrderCreate, protocol.ResourceQuotes},
-		{"unknown action", "quote.write", protocol.ResourceQuotes},
-		{"empty resource", protocol.ActionQuoteRead, ""},
-	}
-	for _, tc := range rejected {
-		t.Run(tc.name, func(t *testing.T) {
-			err := protocol.ValidateCanonicalResource(tc.action, tc.resource)
-			require.Error(t, err)
-			assert.True(t, registry.HasCode(err, protocol.ErrCodeInvalidSchema), "got %v", err)
-		})
+	assert.True(t, protocol.IsCanonicalResource("urn:grad:resource:records:documents"))
+	assert.True(t, protocol.IsCanonicalResource("urn:grad:resource:research:public:reports"))
+	for _, resource := range []string{"", "*", "documents", "urn:grad:resource:documents", "urn:grad:resource:records:*", "urn:grad:resource:records:documents?key=value"} {
+		assert.False(t, protocol.IsCanonicalResource(resource), "resource=%q", resource)
 	}
 
 	// Verify protocol.Error and registry.Error are identical types (alias) sharing error codes.
@@ -310,8 +288,7 @@ func TestCanonicalResourceAndErrorSingleSourceOfTruth(t *testing.T) {
 func TestSharedWireDTOsStrictJSONRoundTrip(t *testing.T) {
 	depID := strings.Repeat("a", 64)
 	reqHash := strings.Repeat("b", 64)
-	quoteID := "urn:grad:quote:q1"
-	orderID := "urn:grad:order:o1"
+	resultID := "urn:grad:record:r1"
 	decID := "urn:grad:dec:d1"
 
 	chalReq := protocol.ChallengeRequest{Actor: "did:web:b.local:b1", TaskID: "t1", RequestHash: reqHash}
@@ -324,18 +301,7 @@ func TestSharedWireDTOsStrictJSONRoundTrip(t *testing.T) {
 	execResp := protocol.ExecuteResponse{
 		DecisionID: decID,
 		Code:       "ALLOW",
-		Quote: &protocol.QuotePayload{
-			QuoteID: quoteID, TaskID: "t1", Actor: "did:web:b.local:b1",
-			SupplierID: "urn:grad:supplier:C", ProductID: "urn:grad:product:P1",
-			Quantity: 1, Currency: "CNY", UnitPriceMinor: 80000, TotalAmountMinor: 80000,
-			IssuedAt: 1000, ValidUntil: 2000,
-		},
-		Order: &protocol.OrderPayload{
-			OrderID: orderID, QuoteID: quoteID, TaskID: "t1", Actor: "did:web:b.local:b1",
-			SupplierID: "urn:grad:supplier:C", ProductID: "urn:grad:product:P1",
-			Quantity: 1, Currency: "CNY", TotalAmountMinor: 80000,
-			IdempotencyKey: "k1", Status: "CREATED", CreatedAt: 1005,
-		},
+		Result:     json.RawMessage(`{"documentId":"policy","rows":["first"]}`),
 	}
 	raw, err = protocol.MarshalJCS(execResp)
 	require.NoError(t, err)
@@ -343,31 +309,31 @@ func TestSharedWireDTOsStrictJSONRoundTrip(t *testing.T) {
 	require.NoError(t, protocol.DecodeStrictJSON(raw, &decodedExec))
 	assert.Equal(t, execResp, decodedExec)
 
-	receipt := protocol.OrderOutcomeReceipt{
+	receipt := protocol.ReconciliationReceipt{
 		CaseID: "case-1", CheckNo: 1, SendRevision: 2, DeploymentID: depID,
-		Actor: "did:web:b.local:b1", TaskID: "t1", RequestHash: reqHash,
-		Outcome: "CREATED", OrderID: &orderID, CreationDecisionID: &decID,
+		Actor: "did:web:b.local:b1", TaskID: "t1", Action: "doc.archive", RequestHash: reqHash,
+		Outcome: "CREATED", ResultID: &resultID, CreationDecisionID: &decID,
 		HistoricalStatus: "VALID", AuditAt: 1010,
 	}
-	receiptResp := protocol.OrderOutcomeReceiptResponse{
+	receiptResp := protocol.ReconciliationReceiptResponse{
 		Status: "RECORDED", ClientActionStatus: "RECONCILED", Receipt: receipt,
 	}
 	raw, err = protocol.MarshalJCS(receiptResp)
 	require.NoError(t, err)
-	var decodedReceiptResp protocol.OrderOutcomeReceiptResponse
+	var decodedReceiptResp protocol.ReconciliationReceiptResponse
 	require.NoError(t, protocol.DecodeStrictJSON(raw, &decodedReceiptResp))
 	assert.Equal(t, receiptResp, decodedReceiptResp)
 
-	auditResp := protocol.AuditOrderOutcomeResponse{
+	auditResp := protocol.AuditReconciliationResponse{
 		CaseID: "case-1", CheckNo: 1, SendRevision: 2, DeploymentID: depID,
-		Actor: "did:web:b.local:b1", TaskID: "t1", IdempotencyKey: "k1", RequestHash: reqHash,
-		Outcome: "CREATED", OrderID: &orderID, CreationDecisionID: &decID,
+		Actor: "did:web:b.local:b1", TaskID: "t1", Action: "doc.archive", IdempotencyKey: "k1", RequestHash: reqHash,
+		Outcome: "CREATED", ResultID: &resultID, CreationDecisionID: &decID,
 		HistoricalStatus: "VALID", LockedChallengeIDs: []string{"c1"}, AuditAt: 1010,
 		Receipt: receipt,
 	}
 	raw, err = protocol.MarshalJCS(auditResp)
 	require.NoError(t, err)
-	var decodedAudit protocol.AuditOrderOutcomeResponse
+	var decodedAudit protocol.AuditReconciliationResponse
 	require.NoError(t, protocol.DecodeStrictJSON(raw, &decodedAudit))
 	assert.Equal(t, auditResp, decodedAudit)
 }

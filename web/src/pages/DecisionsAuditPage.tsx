@@ -1,4 +1,5 @@
-import { useNavigate, useParams } from "react-router-dom";
+import { useState } from "react";
+import { Link, useNavigate, useParams } from "react-router-dom";
 import {
   FileCheck2,
   GitBranch,
@@ -6,7 +7,7 @@ import {
   Scale,
   ShieldCheck,
 } from "lucide-react";
-import type { Decision } from "@/api/types";
+import type { AuditReconciliationResult, Decision } from "@/api/types";
 import { EmptyState } from "@/components/patterns/EmptyState";
 import { ErrorState } from "@/components/patterns/ErrorState";
 import { IdLookupForm } from "@/components/patterns/IdLookupForm";
@@ -25,7 +26,9 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { statusBadgeProps } from "@/domain/status";
 import { useAuth } from "@/features/auth/useAuth";
+import { useActionRequest } from "@/hooks/useActionRequest";
 import { useAsyncResource } from "@/hooks/useAsyncResource";
+import { formatApiError, type FormattedApiError } from "@/lib/api-error";
 import {
   EMPTY_PLACEHOLDER,
   formatInteger,
@@ -38,7 +41,7 @@ export function DecisionsAuditPage() {
   const { decisionId: routeDecisionId } = useParams<{ decisionId?: string }>();
   const navigate = useNavigate();
 
-  const { backendApi } = useAuth();
+  const { backendApi, session } = useAuth();
   const { data: decision, loading, refreshing, error, refresh } = useAsyncResource<Decision>(
     routeDecisionId ?? null,
     (signal, id) => backendApi.getDecision(id, signal),
@@ -48,7 +51,7 @@ export function DecisionsAuditPage() {
     <div className="space-y-6">
       <PageHeader
         title="决策审计"
-        description="输入可核对的网关决定 ID，读取当前身份获准查看的完整 C 网关决策、采用块高与策略环境快照。"
+        description="输入可核对的网关决定 ID, 读取当前身份获准查看的完整 C 网关决策, 采用块高与策略环境快照."
         actions={
           routeDecisionId && (
             <Button
@@ -76,7 +79,7 @@ export function DecisionsAuditPage() {
             查询网关决定
           </CardTitle>
           <CardDescription className="text-sm text-muted-foreground">
-            C 域审计员可按决定 ID 复核全部已归档的网关决策记录；其他主体仅限查询与其权限匹配的记录。
+            C 域审计员可按决定 ID 复核全部已归档的网关决策记录; 其他主体仅限查询与其权限匹配的记录.
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -98,6 +101,8 @@ export function DecisionsAuditPage() {
           />
         </CardContent>
       </Card>
+
+      {session?.domainId === "C" && session.role === "AUDITOR" && <ReconciliationAudit />}
 
       {error && !error.sessionInvalidated && !error.cancelled && (
         <ErrorState
@@ -179,7 +184,7 @@ export function DecisionsAuditPage() {
                     copyText: decision.failedObjectId,
                   },
                   {
-                    label: "执行主体（actor）",
+                    label: "执行主体 (actor)",
                     value: decision.actor,
                     mono: true,
                     copyText: decision.actor,
@@ -249,7 +254,7 @@ export function DecisionsAuditPage() {
                     value: formatIsoTimestamp(decision.stateReadAt),
                   },
                   {
-                    label: "撤销纪元（revocationEpoch）",
+                    label: "撤销纪元 (revocationEpoch)",
                     value: formatInteger(decision.revocationEpoch),
                   },
                   {
@@ -277,11 +282,11 @@ export function DecisionsAuditPage() {
                     value: formatUnixSeconds(decision.probeSentAt),
                   },
                   {
-                    label: "原探针期限（probeDeadline）",
+                    label: "原探针期限 (probeDeadline)",
                     value: formatUnixSeconds(decision.probeDeadline),
                   },
                   {
-                    label: "实际有效截止（effectiveDeadline）",
+                    label: "实际有效截止 (effectiveDeadline)",
                     value: formatUnixSeconds(decision.effectiveDeadline),
                   },
                   {
@@ -352,7 +357,7 @@ export function DecisionsAuditPage() {
                 aria-hidden="true"
               />
               <CardTitle className="text-base font-semibold">
-                策略、环境版本与授权路径
+                策略, 环境版本与授权路径
               </CardTitle>
             </CardHeader>
             <CardContent className="space-y-4">
@@ -360,7 +365,7 @@ export function DecisionsAuditPage() {
                 columns={2}
                 items={[
                   {
-                    label: "策略摘要（policyDigest）",
+                    label: "策略摘要 (policyDigest)",
                     value: decision.policyDigest,
                     mono: true,
                     copyText: decision.policyDigest,
@@ -382,7 +387,7 @@ export function DecisionsAuditPage() {
 
               <div className="space-y-2 border-t border-border pt-4">
                 <p className="text-xs font-medium text-muted-foreground">
-                  授权委托路径（grantPath）
+                  授权委托路径 (grantPath)
                 </p>
                 {decision.grantPath && decision.grantPath.length > 0 ? (
                   <ol className="space-y-1.5">
@@ -402,7 +407,7 @@ export function DecisionsAuditPage() {
                   </ol>
                 ) : (
                   <p className="text-xs text-muted-foreground">
-                    本次决策无关联委托路径记录。
+                    本次决策无关联委托路径记录.
                   </p>
                 )}
               </div>
@@ -415,11 +420,86 @@ export function DecisionsAuditPage() {
             <EmptyState
               icon={<Scale className="size-5" strokeWidth={2} />}
               title="尚未选择待审计的决定记录"
-              description="在上方输入来自采购运行证据时间线或日志中的 decisionId，即可核验完整的区块、策略与委托链证据。"
+              description="在上方输入来自采购运行证据时间线或日志中的 decisionId, 即可核验完整的区块, 策略与委托链证据."
             />
           </CardContent>
         </Card>
       ) : null}
     </div>
+  );
+}
+
+function ReconciliationAudit() {
+  const { backendApi } = useAuth();
+  const request = useActionRequest("audit-reconciliation");
+  const [pending, setPending] = useState<string>();
+  const [audit, setAudit] = useState<AuditReconciliationResult | null>(null);
+  const [error, setError] = useState<FormattedApiError | null>(null);
+
+  async function verify(caseId: string) {
+    const signal = request.begin();
+    if (!signal) return;
+    setPending(caseId);
+    setAudit(null);
+    setError(null);
+    try {
+      const result = await backendApi.auditReconciliation(caseId, signal);
+      if (!signal.aborted) setAudit(result);
+    } catch (cause) {
+      if (signal.aborted) return;
+      const failure = formatApiError(cause);
+      if (!failure.sessionInvalidated && !failure.cancelled) setError(failure);
+    } finally {
+      request.finish(signal);
+      if (!signal.aborted) setPending(undefined);
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base font-semibold">复核核账案</CardTitle>
+        <CardDescription>输入 B 域停发后登记的核账案 ID. 核账结果将送回 B 域钱包.</CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <fieldset disabled={pending !== undefined}>
+          <IdLookupForm
+            id="reconciliation-case"
+            name="caseId"
+            label="核账案 ID (caseId)"
+            placeholder="输入已登记的核账案 ID"
+            submitLabel="执行核账"
+            requiredMessage="请输入核账案 ID."
+            pendingId={pending}
+            onLookup={verify}
+            className="max-w-2xl"
+          />
+        </fieldset>
+        {error && <ErrorState title="核账失败" message={error.message} code={error.code} requestId={error.requestId} />}
+        {audit && (
+          <div aria-live="polite">
+            <KeyValueList
+              columns={2}
+              items={[
+                { label: "核账案 ID", value: audit.caseId, mono: true, copyText: audit.caseId },
+                { label: "核账结果", value: audit.outcome, mono: true },
+                { label: "历史复核状态", value: audit.historicalStatus, mono: true },
+                { label: "核账次数", value: formatInteger(audit.checkNo) },
+                { label: "原决定块高", value: formatInteger(audit.decisionBlock) },
+                { label: "撤销块高", value: formatInteger(audit.revocationBlock) },
+                { label: "核账时间", value: formatUnixSeconds(audit.auditAt) },
+                { label: "订单 ID", value: audit.resultId ?? EMPTY_PLACEHOLDER, mono: true },
+              ]}
+            />
+            {audit.historicalReason && <p className="mt-2 text-sm text-muted-foreground">{audit.historicalReason}</p>}
+            {audit.creationDecisionId && (
+              <Link className="mt-2 inline-block text-sm underline" to={`/decisions/${encodeURIComponent(audit.creationDecisionId)}`}>
+                查看原网关决定
+              </Link>
+            )}
+          </div>
+        )}
+      </CardContent>
+    </Card>
   );
 }

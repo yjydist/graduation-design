@@ -241,7 +241,7 @@ export function DataTable<T>({
       {!loading && sortedRows.length > pageSize && (
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
           <p className="tabular-nums">
-            共 {sortedRows.length} 条记录，第 {safePage} / {totalPages} 页
+            共 {sortedRows.length} 条记录, 第 {safePage} / {totalPages} 页
           </p>
           <div className="flex items-center gap-2">
             <Button

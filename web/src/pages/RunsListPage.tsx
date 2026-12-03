@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import {
-  MessageSquarePlus,
+  FilePlus2,
   MoreHorizontal,
   RefreshCw,
   ShoppingBag,
@@ -46,7 +46,6 @@ import {
 import { cn } from "@/lib/utils";
 
 const ALL_FILTER = "__ALL__";
-const NO_RUNS: Run[] = [];
 
 const STATUS_FILTER_OPTIONS = [
   { value: ALL_FILTER, label: "全部状态" },
@@ -56,12 +55,12 @@ const STATUS_FILTER_OPTIONS = [
 const MODE_FILTER_OPTIONS = [
   { value: ALL_FILTER, label: "全部授权模式" },
   {
-    value: "RESOURCE_PREAUTHORIZED",
-    label: MODE_LABELS.RESOURCE_PREAUTHORIZED,
+    value: "RESOURCE_PREAUTH",
+    label: MODE_LABELS.RESOURCE_PREAUTH,
   },
   {
-    value: "BUYER_MANDATE",
-    label: MODE_LABELS.BUYER_MANDATE,
+    value: "DOMAIN_AUTHORITY",
+    label: MODE_LABELS.DOMAIN_AUTHORITY,
   },
 ] as const;
 
@@ -69,42 +68,31 @@ export function RunsListPage() {
   const navigate = useNavigate();
 
   const { backendApi } = useAuth();
-  const { data, loading, refreshing, error, refresh } = useAsyncResource(
-    "runs",
-    (signal) => backendApi.listRuns(signal),
-  );
-  const runs = data ?? NO_RUNS;
-  const visibleError = error && !error.sessionInvalidated && !error.cancelled ? error : null;
-
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<string>(ALL_FILTER);
   const [modeFilter, setModeFilter] = useState<string>(ALL_FILTER);
+  const [cursors, setCursors] = useState<string[]>([]);
+  const query = {
+    search: search.trim(),
+    status: statusFilter === ALL_FILTER ? undefined : statusFilter,
+    mode: modeFilter === ALL_FILTER ? undefined : modeFilter,
+    before: cursors.at(-1),
+  };
+  const { data, loading, refreshing, error, refresh } = useAsyncResource(
+    JSON.stringify(query),
+    (signal) => backendApi.listRuns(query, signal),
+  );
+  const runs = data?.runs ?? [];
+  const visibleError = error && !error.sessionInvalidated && !error.cancelled ? error : null;
+  const hasActiveFilters = Boolean(query.search || query.status || query.mode);
+  const isTrueEmpty = !loading && !error && runs.length === 0 && !hasActiveFilters && cursors.length === 0;
 
-  const hasActiveFilters =
-    search.trim().length > 0 ||
-    statusFilter !== ALL_FILTER ||
-    modeFilter !== ALL_FILTER;
-
-  const isTrueEmpty = !loading && !error && runs.length === 0 && !hasActiveFilters;
-
-  const filteredRuns = useMemo(() => {
-    const query = search.trim().toLowerCase();
-    return runs.filter((run) => {
-      if (statusFilter !== ALL_FILTER && run.status !== statusFilter) {
-        return false;
-      }
-      if (modeFilter !== ALL_FILTER && run.task?.mode !== modeFilter) {
-        return false;
-      }
-      if (!query) return true;
-      return (
-        run.runId.toLowerCase().includes(query) ||
-        run.taskId.toLowerCase().includes(query) ||
-        (run.task?.productId ?? "").toLowerCase().includes(query) ||
-        (run.task?.description ?? "").toLowerCase().includes(query)
-      );
-    });
-  }, [runs, search, statusFilter, modeFilter]);
+  const resetFilters = () => {
+    setSearch("");
+    setStatusFilter(ALL_FILTER);
+    setModeFilter(ALL_FILTER);
+    setCursors([]);
+  };
 
   const columns = useMemo<DataTableColumn<Run>[]>(
     () => [
@@ -220,7 +208,7 @@ export function RunsListPage() {
     <div className="space-y-4">
       <PageHeader
         title="采购运行"
-        description="查看当前采购员已确认的跨域采购任务、委托执行阶段与实时结果。"
+        description="查看当前采购员已确认的跨域采购任务, 委托执行阶段与实时结果."
         actions={
           <>
             <Button
@@ -242,15 +230,15 @@ export function RunsListPage() {
               <Button
                 type="button"
                 size="sm"
-                onClick={() => navigate("/chat")}
+                onClick={() => navigate("/procure")}
                 className="h-9 gap-1.5 rounded-lg"
               >
-                <MessageSquarePlus
+                <FilePlus2
                   className="size-4"
                   strokeWidth={2}
                   aria-hidden="true"
                 />
-                <span>发起采购对话</span>
+                <span>发起采购</span>
               </Button>
             )}
           </>
@@ -259,20 +247,22 @@ export function RunsListPage() {
 
       <FilterBar
         searchValue={search}
-        onSearchChange={setSearch}
-        searchPlaceholder="按运行 ID、任务 ID、商品或说明筛选"
+        onSearchChange={(value) => {
+          setSearch(value);
+          setCursors([]);
+        }}
+        searchPlaceholder="按运行 ID, 任务 ID, 商品或说明筛选"
         searchAriaLabel="筛选采购运行"
         hasActiveFilters={hasActiveFilters}
-        onReset={() => {
-          setSearch("");
-          setStatusFilter(ALL_FILTER);
-          setModeFilter(ALL_FILTER);
-        }}
+        onReset={resetFilters}
       >
         <Select
           items={STATUS_FILTER_OPTIONS}
           value={statusFilter}
-          onValueChange={(val) => setStatusFilter(val ?? ALL_FILTER)}
+          onValueChange={(val) => {
+            setStatusFilter(val ?? ALL_FILTER);
+            setCursors([]);
+          }}
         >
           <SelectTrigger
             aria-label="按状态筛选"
@@ -292,7 +282,10 @@ export function RunsListPage() {
         <Select
           items={MODE_FILTER_OPTIONS}
           value={modeFilter}
-          onValueChange={(val) => setModeFilter(val ?? ALL_FILTER)}
+          onValueChange={(val) => {
+            setModeFilter(val ?? ALL_FILTER);
+            setCursors([]);
+          }}
         >
           <SelectTrigger
             aria-label="按授权模式筛选"
@@ -325,7 +318,8 @@ export function RunsListPage() {
       <DataTable
         caption="已确认的采购运行列表"
         columns={columns}
-        rows={filteredRuns}
+        rows={runs}
+        pageSize={100}
         rowKey={(run) => run.runId}
         loading={loading}
         error={data === null ? visibleError : null}
@@ -336,17 +330,13 @@ export function RunsListPage() {
             <EmptyState
               icon={<ShoppingBag className="size-5" strokeWidth={2} />}
               title="没有符合筛选条件的运行记录"
-              description="调整关键词或清除筛选条件以查看全部采购运行。"
+              description="调整关键词或清除筛选条件以查看全部采购运行."
               action={
                 <Button
                   type="button"
                   variant="outline"
                   size="sm"
-                  onClick={() => {
-                    setSearch("");
-                    setStatusFilter(ALL_FILTER);
-                    setModeFilter(ALL_FILTER);
-                  }}
+                  onClick={resetFilters}
                   className="rounded-lg"
                 >
                   清除筛选条件
@@ -357,26 +347,49 @@ export function RunsListPage() {
             <EmptyState
               icon={<ShoppingBag className="size-5" strokeWidth={2} />}
               title="还没有已确认的采购运行"
-              description="先与 A1 采购智能体发起对话并确认结构化草稿，系统将在此展示实时运行状态。"
+              description="填写并确认采购表单后, 可在此查看运行进度."
               action={
                 <Button
                   type="button"
                   size="sm"
-                  onClick={() => navigate("/chat")}
+                  onClick={() => navigate("/procure")}
                   className="gap-1.5 rounded-lg"
                 >
-                  <MessageSquarePlus
+                  <FilePlus2
                     className="size-4"
                     strokeWidth={2}
                     aria-hidden="true"
                   />
-                  <span>发起采购对话</span>
+                  <span>发起采购</span>
                 </Button>
               }
             />
           )
         }
       />
+      {(cursors.length > 0 || data?.next) && (
+        <nav aria-label="采购运行分页" className="flex items-center justify-end gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={cursors.length === 0}
+            onClick={() => setCursors(cursors.slice(0, -1))}
+          >
+            上一页
+          </Button>
+          <span className="text-xs text-muted-foreground">第 {cursors.length + 1} 页</span>
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={!data?.next || refreshing}
+            onClick={() => {
+              if (data?.next) setCursors([...cursors, data.next]);
+            }}
+          >
+            下一页
+          </Button>
+        </nav>
+      )}
     </div>
   );
 }

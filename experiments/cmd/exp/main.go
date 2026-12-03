@@ -9,11 +9,14 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/spf13/cobra"
 
 	"grad/experiments/baseline"
+	"grad/experiments/exp1_functional"
+	"grad/experiments/exp2_security"
+	"grad/experiments/exp3_dynamic"
+	"grad/experiments/exp4_performance"
 	"grad/experiments/runner"
 )
 
@@ -31,7 +34,7 @@ func main() {
 func newRootCmd() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "exp",
-		Short:         "Unified experiment CLI for baseline, E1/E6 orchestration, and offline analysis",
+		Short:         "Unified experiment CLI for baseline, Exp-1 through Exp-4, and offline analysis",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
@@ -70,38 +73,49 @@ func newBaselineCmd() *cobra.Command {
 
 func newRunCmd() *cobra.Command {
 	var opts runner.Options
-	var seed int
 	cmd := &cobra.Command{
 		Use:   "run",
-		Short: "Execute an isolated E1 or E6 experiment run",
+		Short: "Run Exp-1 through Exp-4 in an isolated environment",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			opts.E1.Seed, opts.E6.Seed = seed, seed
-			res, err := runner.Run(cmd.Context(), opts)
-			if res != nil && res.RunDir != "" {
-				_, writeErr := fmt.Fprintln(cmd.OutOrStdout(), res.RunDir)
+			if cmd.Flags().Changed("port") && opts.BasePort == 0 {
+				return fmt.Errorf("Fabric base port must be between 1024 and 65526")
+			}
+			suite, err := runner.Select(opts.Experiment)
+			if err != nil {
+				return err
+			}
+			var driver runner.Driver
+			switch suite.ID {
+			case "Exp-1":
+				driver = exp1functional.Run
+			case "Exp-2":
+				driver = exp2security.Run
+			case "Exp-3":
+				driver = exp3dynamic.Run
+			case "Exp-4":
+				driver = exp4performance.Run
+			}
+			res, err := runner.Run(cmd.Context(), opts, driver)
+			if res != "" {
+				_, writeErr := fmt.Fprintln(cmd.OutOrStdout(), res)
 				err = errors.Join(err, writeErr)
 			}
 			return err
 		},
 	}
-	cmd.Flags().StringVar(&opts.Experiment, "experiment", "", "experiment identifier (E1 or E6)")
-	cmd.Flags().StringVar(&opts.Revision, "revision", "HEAD", "target git commit for system under test")
+	cmd.Flags().StringVar(&opts.Experiment, "experiment", "", "experiment identifier (Exp-1 through Exp-4)")
+	cmd.Flags().StringVar(&opts.Revision, "revision", "HEAD", "verify the current checkout matches this Git revision")
 	cmd.Flags().StringVar(&opts.InstanceDir, "instance", "", "new isolated Fabric instance directory")
 	cmd.Flags().IntVar(&opts.BasePort, "port", 0, "base TCP port for isolated Fabric network")
 	cmd.Flags().StringVar(&opts.OutRoot, "out-root", "", "optional override for runs root directory")
 	cmd.Flags().StringVar(&opts.RunID, "run-id", "", "optional explicit run ID (must not already exist)")
-	cmd.Flags().IntVar(&seed, "seed", 0, "optional experiment seed")
-	cmd.Flags().StringVar(&opts.E6.Mode, "mode", "", "authorization mode for E6 (RP or BM)")
-	cmd.Flags().StringVar(&opts.E6.Configuration, "configuration", "B0", "verification configuration (B0 or B1)")
-	cmd.Flags().DurationVar(&opts.E6.ProbeInterval, "probe-interval", time.Second, "E6 state probe send interval")
-	cmd.Flags().DurationVar(&opts.E6.ProbeLifetime, "probe-lifetime", 5*time.Second, "E6 state probe lifetime deltaState")
-	cmd.Flags().DurationVar(&opts.E6.DetectInterval, "detect-interval", 20*time.Millisecond, "E6 planned order probe interval")
-	cmd.Flags().DurationVar(&opts.E6.RevokeAfter, "revoke-after", time.Second, "E6 pre-revocation baseline duration")
-	cmd.Flags().DurationVar(&opts.E6.Duration, "duration", 12*time.Second, "E6 post-revocation probing duration")
-	cmd.Flags().IntVar(&opts.E6.Instances, "instances", 2, "E6 number of gateway instances sharing C view")
+	cmd.Flags().IntVar(&opts.Seed, "seed", baseline.DefaultSeed, "paired experiment seed")
+	cmd.Flags().StringVar(&opts.Workbench, "workbench", "", "private JSON setup for an isolated workbench with pinned deploymentId and backendSha256")
+	cmd.Flags().StringVar(&opts.AgentConfig, "agent-config", "", "Agent YAML configuration (defaults to .local/agent.yaml)")
+	cmd.Flags().BoolVar(&opts.SyntheticModel, "synthetic-model", false, "label model responses as synthetic fixture output")
 	cmd.Flags().BoolVar(&opts.PlanOnly, "plan-only", false, "write initial manifest and source snapshot then stop before build")
-	cmd.Flags().BoolVar(&opts.WorkspaceSUT, "workspace-sut", false, "build SUT from current workspace instead of git archive (records workspaceDirty)")
+	cmd.Flags().BoolVar(&opts.WorkspaceSUT, "workspace-sut", false, "allow a dirty checkout and record the actual source snapshot")
 	return cmd
 }
 
@@ -109,23 +123,35 @@ func newAnalyzeCmd() *cobra.Command {
 	var exp, runDir, outDir string
 	cmd := &cobra.Command{
 		Use:   "analyze",
-		Short: "Recompute E1 or E6 metrics offline from a read-only run directory",
+		Short: "Recompute experiment results offline from a read-only run directory",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if strings.TrimSpace(exp) == "" || strings.TrimSpace(runDir) == "" || strings.TrimSpace(outDir) == "" {
 				return fmt.Errorf("experiment, run-dir and out are required")
 			}
-			switch strings.ToUpper(strings.TrimSpace(exp)) {
-			case "E1":
-				return runAnalyzeE1(runDir, outDir, cmd.OutOrStdout())
-			case "E6":
-				return runAnalyzeE6(runDir, outDir, cmd.OutOrStdout())
-			default:
-				return fmt.Errorf("unsupported experiment %q for offline analysis", exp)
+			suite, err := runner.Select(exp)
+			if err != nil {
+				return err
 			}
+			var analyzer runner.Analyzer
+			switch suite.ID {
+			case "Exp-1":
+				analyzer = exp1functional.Analyze
+			case "Exp-2":
+				analyzer = exp2security.Analyze
+			case "Exp-3":
+				analyzer = exp3dynamic.Analyze
+			case "Exp-4":
+				analyzer = exp4performance.Analyze
+			}
+			output, err := runner.Analyze(exp, runDir, outDir, analyzer)
+			if err == nil {
+				_, err = fmt.Fprintln(cmd.OutOrStdout(), output)
+			}
+			return err
 		},
 	}
-	cmd.Flags().StringVar(&exp, "experiment", "", "experiment identifier (E1 or E6)")
+	cmd.Flags().StringVar(&exp, "experiment", "", "experiment identifier (Exp-1 through Exp-4)")
 	cmd.Flags().StringVar(&runDir, "run-dir", "", "raw run directory to analyze (read-only)")
 	cmd.Flags().StringVar(&outDir, "out", "", "derived output directory (must be outside raw run-dir)")
 	return cmd

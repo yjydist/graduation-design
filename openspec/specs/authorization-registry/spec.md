@@ -6,62 +6,6 @@
 
 ## Requirements
 
-### Requirement: 固定根与最小登记路径
-
-登记系统 SHALL 以经三域批准的清单执行一次受限初始化, 固定并只读暴露 RootRecord, instanceId 及 A 域/U 的任务创建资格. 系统 SHALL 通过调用者的 MSPID 和 X.509 客户端证书指纹匹配登记角色, 提供 T 对 A/B/C 域与 IA/IB/IC 的引导及首份域认证, 本域管理员配置 PA 的 `purchasingAuthority` 资格, 经注册挑战与双证明校验的本域身份与凭证锚, U 创建 RP/BM 任务, `C`/`PA` 签发对应根授权 `G0` 以及 `G1`/`G2` 子委托登记. U 创建任务 SHALL 检查其当前管理身份, 主体归属, 域认证及引用凭证的状态, 版本和期限. 系统 SHALL 拒绝绕过角色约束及运行期改变根或任务创建资格的操作.
-
-#### Scenario: 受限初始化
-
-- **WHEN** 普通通道客户端尝试抢先初始化, 或受信初始化方提交偏离已批准清单的根或任务创建资格
-- **THEN** 提案被拒绝, 根记录不被占用
-- **AND** 合法初始化提交为 VALID 后, 再次初始化不能更改任一固定字段
-
-#### Scenario: 初始化提案中断后续跑
-
-- **WHEN** 首次初始化的提案和 txID 已保存, 但背书前中断并在恢复时被明确拒绝
-- **THEN** 系统 SHALL 保留原操作, 提案, txID 和拒绝结果
-- **AND** 仅在操作者显式请求, 原操作未生成已签交易且可信 Peer 确认根仍为空时, 系统 SHALL 用新操作键提交原批准清单
-
-#### Scenario: 根已有效提交后恢复部署清单
-
-- **WHEN** 初始化原交易已有效提交, 但在写出部署清单前中断
-- **THEN** 续跑核对可信 Peer 的原交易及根记录, 使用原安装包及原初始化区块恢复部署清单
-- **AND** 已有重复初始化验证操作保持原结果, 重复初始化拒绝由验收单独检查
-
-#### Scenario: 按角色建立 RP 夹具
-
-- **WHEN** T 引导 A/C 域和 IA/IC 并登记首份认证, 各域获准调用者登记 U, PA, A1, C 服务及凭证锚, U 创建任务, C 登记交给 U 的 G0, U 登记交给 A1 的 G1
-- **THEN** 每一步在依赖满足状态, 当前指针, 密钥版本和期限规则时才能有效提交, 最终 G0/G1 均为 ACTIVE
-- **AND** 根, 身份, 域认证, 凭证锚, 任务及 G0/G1 的链上摘要均由绑定当前部署的真实 DID 文档, ES256/SD-JWT 签名材料与 `taskSpec` 计算并可在同一高度视图复核
-
-#### Scenario: 按角色建立 RP 与 BM 三域多级夹具
-
-- **WHEN** T 引导 A/B/C 域和 IA/IB/IC 并登记首份认证, A 域管理员设置 PA 的 `purchasingAuthority` 资格, 各域获准调用者登记 U, PA, A1, B1, U-in-B, C 服务及凭证锚, U 分别创建 RP 与 BM 任务, C 或当前有效 PA 登记交给 U 的 G0, U 登记交给 A1 的 G1, A1 登记交给 B1 的 G2
-- **THEN** 每一步在依赖满足状态, 当前指针, 密钥版本, 模式权源和期限规则时才能有效提交, 最终两模式路径的 G0/G1/G2 均为 ACTIVE
-- **AND** 根, 身份, 域认证, 凭证锚, 任务及 G0/G1/G2 的链上摘要均由绑定当前部署的真实 DID 文档, ES256/SD-JWT 签名材料与 `taskSpec` 计算并可在同一高度视图复核
-
-#### Scenario: 绕过域权限或父受托者
-
-- **WHEN** 普通域客户端执行 T 的域准入, 跨域注册机构登记普通身份, 非本域签发者登记凭证锚, 非资源方签 RP 根, 非父 grantee 登记 G1, 或同 MSP 的另一张证书冒用已登记角色
-- **THEN** 对应提案被拒绝, 目标记录与已有记录均无变更
-
-#### Scenario: 绕过采购资格或二跳父受托者
-
-- **WHEN** 非有效 PA 签发 BM 根, PA 在 RP 下签发 G0, 非本域管理员设置 PA 资格, 或非父 grantee 登记 G2
-- **THEN** 对应提案被拒绝, 目标记录与已有记录均无变更
-
-#### Scenario: 未配置的合法主体尝试创建任务
-
-- **WHEN** 同属 A 域且身份及凭证有效的其他主体尝试创建任务
-- **THEN** 提案被拒绝, 使用同等合法输入的 U 可有效提交
-- **AND** T 和域管理员均不能在运行期增加任务创建资格
-
-#### Scenario: 注册挑战双证明缺失或证书不匹配
-
-- **WHEN** 普通身份注册受理时提交错误的管理证明证书 (同 MSP 另一证书), 替换挑战或缺少任一双证明
-- **THEN** 注册机构拒绝受理该登记且不消费挑战, 无待提交 `operations` 或链上身份写入
-- **AND** 应用证明与管理证明均有效时消费挑战并持久化 `operations` 后提交上链
-
 ### Requirement: 标识和路径约束
 
 登记对象 SHALL 绑定当前 deploymentId 并拒绝 ID 复用. G1 SHALL 引用已登记的 parentId, parentDigest, rootId, 同一任务和模式, 并绑定有效身份及凭证锚和密钥版本. 链码 SHALL 检查父子结构, 时间区间和深度边界, 将用于决定的对象, 角色, 域认证指针及路径依赖纳入交易读集. 完整集合包含及单笔金额检查 SHALL 由后续 C 验权执行.
@@ -129,8 +73,7 @@
 - **AND** 后续材料交付及业务验权按实际期限拒绝使用到期资格
 
 ### Requirement: 管理交易确认与失败证据
-
-系统 SHALL 在首次提交前持久化原操作键, 输入摘要, txID 及已签交易并绑定调用者, 通道和链码. 链码拒绝提案时 SHALL 直接返回无 `"D0:"` 前缀的规范错误码, 管理服务与网关 SHALL 共用统一 REST 错误信封. 受理前 `expectedRevision` 过时返回 `409 STATE_CHANGED`; 已受理返回 `202` 与原 `operationId`, 同键同摘要重试仍返回 `202` 原 `operationId`, 同键异摘要返回 `409 IDEMPOTENCY_CONFLICT`. 查询 `GET /v1/operations/{id}` SHALL 返回 `HTTP 200` 与 `PENDING`/`CONFIRMED`/`FAILED` 及原提案或提交校验码; 仅 `VALID` 提交可确认并开放后续交付. 公开夹具与部署清单 SHALL 排除 `synthetic` 和 `m2TaskSpec` 等历史遗留键.
+系统 SHALL 在首次提交前持久化原操作键, 输入摘要, txID 及已签交易并绑定调用者, 通道和链码. 链码直接返回无历史前缀规范错误码, 与网关共用统一 REST 错误信封. 受理前过时版本返回 `409 STATE_CHANGED`; 已受理返回 `202` 原 `operationId`, 同键异摘要返回 `409 IDEMPOTENCY_CONFLICT`. 查询 `GET /registry/operations/{id}` (无 `/v1`) 返回 `200` 与 `PENDING`/`CONFIRMED`/`FAILED`. 数据库采用折叠后的单一初始 `schema.sql`.
 
 #### Scenario: 有效提交确认
 
@@ -140,7 +83,7 @@
 #### Scenario: 区分提案拒绝与入块无效
 
 - **WHEN** 分别遇到链码提案拒绝, MVCC_READ_CONFLICT 或无可细分原因的非 VALID 提交结果
-- **THEN** 链码直接输出无 `"D0:"` 前缀的规范错误码, 管理服务记录对应阶段及原始证据, MVCC 冲突报告 `STATE_CHANGED`, 无法细分的入块无效使用通用失败码 `COMMIT_INVALID`, HTTP 错误响应遵循统一结构化错误信封
+- **THEN** 链码直接输出规范错误码, 管理服务记录对应阶段及原始证据, MVCC 冲突报告 `STATE_CHANGED`, 无法细分的入块无效使用通用失败码 `COMMIT_INVALID`, HTTP 错误响应遵循统一结构化错误信封
 - **AND** 所有失败均不触发材料交付
 
 #### Scenario: 提交结果暂不可见或出现重复提交
@@ -152,8 +95,8 @@
 #### Scenario: 受理前版本冲突预检与受理后异步操作状态查询
 
 - **WHEN** 普通身份换钥或状态操作先提交过时 `expectedRevision`, 再使两笔不同操作键通过同一有效版本预检并取得背书后在 `202` 后广播, 以及在 `202` 后隐藏提交结果并在恢复可信 Peer 查询前后查询状态与重试
-- **THEN** 受理前过时版本返回 `409 STATE_CHANGED` (统一错误信封) 且无待提交操作; 两笔背书竞争经 `GET /v1/operations/{id}` 均返回 `HTTP 200`, 胜出者为 `CONFIRMED`/`failureCode=null`, 冲突者为 `FAILED`/`STATE_CHANGED` (`MVCC_READ_CONFLICT`) 且无材料交付
-- **AND** 暂不可见结果时查询返回 `200 PENDING/null`, 恢复查询后准确反映原提案拒绝或入块校验阶段及 `ENDORSEMENT_REJECTED`/`COMMIT_INVALID`, `DUPLICATE_TXID` 不覆盖原结果, 同键同正文重试返回 `202` 原 `operationId`, 同键异正文返回 `409 IDEMPOTENCY_CONFLICT`
+- **THEN** 受理前过时版本返回 `409 STATE_CHANGED` 且无待提交操作; 两笔背书竞争经 `GET /registry/operations/{id}` 均返回 `HTTP 200`, 胜出者为 `CONFIRMED`/`failureCode=null`, 冲突者为 `FAILED`/`STATE_CHANGED` (`MVCC_READ_CONFLICT`) 且无材料交付
+- **AND** 暂不可见结果时查询返回 `200 PENDING/null`, 恢复查询后准确反映原提案拒绝或入块校验阶段, `DUPLICATE_TXID` 不覆盖原结果, 同键同正文重试返回 `202` 原 `operationId`, 同键异正文返回 `409 IDEMPOTENCY_CONFLICT`
 
 ### Requirement: 域认证与根授权材料受控交付
 
@@ -198,32 +141,28 @@
 - **AND** T 离线期间依赖本地副本且资格与探针有效时采购成功并记录 T 在线调用数为 `0`, 本地缺当前认证正文时返回 `503 MATERIAL_NOT_SYNCED` 且不回退旧认证
 
 ### Requirement: 普通身份状态管理, 密钥轮换与管理账户恢复
-
-系统 SHALL 支持普通身份 (`USER`/`AGENT`/`SERVICE`) 状态转换 (`SetIdentityStatus`: `ACTIVE <-> SUSPENDED -> REVOKED`), 应用密钥轮换 (`RotateIdentity`, 仅本人当前管理账户在有效域下递增 `appKeyVersion`) 与普通管理账户恢复 (`RecoverIdentity`), 以及凭证撤销 (`RevokeCredential`), 任务取消 (`CancelTask`) 和委托暂停/恢复 (`SuspendGrant`/`ResumeGrant`). 普通身份暂停或撤销 SHALL 仅允许本人当前管理账户或本域当前注册机构发起, 从 `SUSPENDED` 恢复为 `ACTIVE` SHALL 仅允许本域当前注册机构发起, 域 DID 与身份机构引导身份 SHALL 仅允许 T 管理, 非法状态转换或自 `REVOKED` 变更 SHALL 返回 `409 IDENTITY_STATE_CONFLICT`.
+系统 SHALL 支持普通身份 (`USER`/`AGENT`/`SERVICE`) 状态转换 (`ACTIVE <-> SUSPENDED -> REVOKED`), 应用密钥轮换 (`RotateIdentity`), 管理账户恢复 (`RecoverIdentity`, 绑定 `purpose="identity-recovery"`), 凭证撤销 (`RevokeCredential`), 任务取消 (`CancelTask`) 与委托暂停/恢复 (`SuspendGrant`/`ResumeGrant`). 恢复暂停普通身份仅限本域注册机构, 域引导身份仅限 T 管理, 非法状态转换返回 `409 IDENTITY_STATE_CONFLICT`.
 
 #### Scenario: 普通身份暂停, 恢复与撤销的角色权限边界
 
-- **WHEN** 本人管理账户或本域注册机构暂停普通身份后, 分别由本人, 域管理员, 跨域注册机构和本域注册机构尝试恢复该身份, 以及本域机构尝试管理 `IA`/`IB`/`IC` 状态或操作已撤销身份
+- **WHEN** 本人管理账户或本域注册机构暂停普通身份后, 分别由本人, 域管理员, 跨域注册机构和本域注册机构尝试恢复该身份, 以及本域机构尝试管理域引导身份或操作已撤销身份
 - **THEN** 非本域当前注册机构恢复普通身份或非 T 管理引导身份均返回 `403 IDENTITY_MANAGEMENT_FORBIDDEN` 或被链码提案拒绝, 只有本域当前注册机构可恢复有效域下的暂停普通身份
 - **AND** 同状态重复转换或对 `REVOKED` 身份发起状态变更, 轮换或同 DID 重注册均返回 `409 IDENTITY_STATE_CONFLICT`
 
 #### Scenario: 普通身份管理账户恢复双证明与原状态保留
 
-- **WHEN** 普通身份原管理私钥丢失, 本域注册机构核验原账号承诺并签发 `grad-identity-recovery-v1` 挑战, 提交新应用密钥与新管理证书双证明完成 `RecoverIdentity`, 分别针对 `ACTIVE` 与 `SUSPENDED` 原身份以及并发修改 `revision` 场景测试
-- **THEN** 缺任一证明, 换主体/证书/部署/版本, 复用已消费挑战或在域资格失效时提交均被拒绝; 有效恢复原子切换 `managementIdentity` 并递增 `revision` 与 `appKeyVersion`, 旧管理证书与旧版本凭证/关联/委托立即失效
+- **WHEN** 普通身份原管理私钥丢失, 本域注册机构核验原账号承诺并签发绑定 `purpose="identity-recovery"` 的 300 秒一次性恢复挑战, 提交新应用密钥 ES256 JWS 与新管理证书 P-256 ECDSA 双证明完成 `RecoverIdentity`, 分别针对 `ACTIVE` 与 `SUSPENDED` 原身份以及并发修改 `revision` 场景测试
+- **THEN** 缺任一证明, 换主体/证书/部署/版本, 复用已消费挑战或在域资格失效时提交均被拒绝; 有效恢复原子切换 `managementIdentity`, `didDocumentDigest` 与应用公钥并递增 `revision` 与 `appKeyVersion`, 旧管理证书与旧版本凭证/关联/委托立即失效
 - **AND** 原为 `SUSPENDED` 的身份恢复管理账户后仍保持 `SUSPENDED`, 须由本域注册机构另行恢复状态并重新签发材料后方可访问
-
-- **AND** 普通管理账户恢复 SHALL 由本域当前注册机构重新核验原域内账号承诺, 签发绑定 `purpose="grad-identity-recovery-v1"` 的 300 秒内一次性恢复挑战, 并核验新应用密钥 ES256 JWS 与新管理证书 P-256 ECDSA 双证明后提交链码原子替换 `managementIdentity`, `didDocumentDigest` 与应用公钥, 递增 `revision` 和 `appKeyVersion` 并保留原 `status`.
 
 #### Scenario: 委托暂停恢复, 原子替换改派 B2 与任务取消
 
-- **WHEN** 对同一有效链先后执行委托 `G1` 暂停与恢复, 由 `A1` 原子替换 `G2` 改派给 `B2`, 撤销叶子 `VC`, 以及取消采购任务 (`CancelTask`)
-- **THEN** 暂停期间旧路径在采用变更块后被拒绝 (`GRANT_INACTIVE`/`ANCESTOR_INACTIVE`), 恢复后保持原 `exp` 并重新可用; 原子替换使旧 `G2` 终态撤销且 `B1` 旧路径被拒, `B2` 凭新 `G2'` 与本人 `Q800` 可下单
+- **WHEN** 对同一有效链先后执行委托 `G1` 暂停与恢复, 由原签发者原子替换子委托 `G2` 改派给 `B2`, 撤销叶子凭证, 以及取消任务 (`CancelTask`)
+- **THEN** 暂停期间旧路径在采用变更块后被拒绝 (`GRANT_INACTIVE`/`ANCESTOR_INACTIVE`), 恢复后保持原 `exp` 并重新可用; 原子替换使旧 `G2` 终态撤销且旧智能体路径被拒, `B2` 凭新 `G2'` 与本人材料可执行
 - **AND** 任务取消后进入不可逆 `CANCELLED` 终态并返回 `409 TASK_STATE_CONFLICT` 拒绝重复取消, 凭证撤销后依新高度拒绝使用该凭证的访问
 
 ### Requirement: 链码严格编码解析与受控读取边界
-
-登记链码 (`grad/chaincode/registry`) SHALL 采用与 `grad-auth-v1` 一致的零第三方依赖严格 JSON 解码规则, 拒绝重复 JSON 键, 未知字段, 大小写不敏感字段匹配以及超出 IEEE 754 安全整数范围的数值, 并与协议核共享负载大小上限与角色/实体类型常量. 链码 `Read` 方法 SHALL 在访问世界状态前校验调用者的通道 X.509 身份, 且仅允许读取公开登记键前缀 (`bootstrap`, `domain/`, `certification/`, `identity/`, `credential/`, `task/`, `grant/`, `link/`, `probe/`), 拒绝读取内部绑定键 (`binding/`) 或非法键. 链码内部所有状态读取错误与反序列化异常 SHALL 返回规范错误码且不得被吞并伪装成鉴权否定.
+登记链码 (`grad/chaincode/registry`) SHALL 采用与协议核一致的零第三方依赖严格 JSON 解码规则, 拒绝重复键, 未知字段 (含已移除 `schemaVersion`), 大小写变形键及超安全整数. `Read` SHALL 校验调用者 X.509 身份, 仅允许读取公开前缀 (`bootstrap`, `mode/`, `domain/`, `certification/`, `identity/`, `credential/`, `task/`, `grant/`, `link/`, `probe/`), 拒绝 `binding/` 并透传存储错误规范码.
 
 #### Scenario: 链码拒绝重复键与大小写变形 JSON 载荷
 
@@ -239,3 +178,26 @@
 
 - **WHEN** 非 T 身份调用任一域准入/域认证/域状态管理方法, 或底层 `GetState` 返回存储错误
 - **THEN** 同类信任管理越权统一返回规范权限拒绝码, 底层状态读取错误显式返回状态不可用规范码而不被吞并转成无权拒绝
+
+### Requirement: 固定根与可扩展声明式登记路径
+登记系统 SHALL 以通道成员共同批准的清单执行一次受限初始化, 固定 `RootRecord`, `instanceId`, 初始声明式 `AuthModeRule` 列表与任务创建资格, 且链码中严禁硬编码 `"C"` 域或采购专用字段. 系统 SHALL 按 MSPID 与 X.509 客户端证书指纹匹配角色, 支持 T 引导任意参与域与域身份机构, 本域管理员配置通用多作用域 `DomainAuthority` (`SetDomainAuthority`), 双证明注册 `USER`/`AGENT`/`SERVICE` 主体与凭证锚, 创建通用任务以及按对应 `AuthModeRule` 校验根授权 `G0` 与多跳子委托.
+
+#### Scenario: 受限初始化与声明式模式规则登记
+
+- **WHEN** 普通通道客户端抢先初始化, 或受信初始化方提交偏离批准清单的根或非法 `AuthModeRule`
+- **THEN** 提案被拒绝, 根记录不被占用; 合法初始化为 VALID 后不可篡改, 已注册的 `RESOURCE_PREAUTH`, `DOMAIN_AUTHORITY` 等模式规则可供查询
+
+#### Scenario: 初始化提案中断后续跑与根已提交后恢复清单
+
+- **WHEN** 首次初始化提案背书前中断被明确拒绝, 或初始化原交易已有效提交但在写出部署清单前中断
+- **THEN** 拒绝场景保留原操作记录与 txID, 仅在显式请求且根仍为空时允许新键重试; 已提交场景核对可信 Peer 原交易及根记录恢复部署清单
+
+#### Scenario: 按通用角色与模式规则建立多域多级委托夹具
+
+- **WHEN** T 引导参与域与身份机构, 本域管理员配置 `DomainAuthority`, 获准调用者登记 `USER`/`AGENT`/`SERVICE` 身份与凭证锚, 合资格主体创建任务并按已注册 `AuthModeRule` 登记根授权 `G0` 与多跳子委托
+- **THEN** 每一步满足依赖状态, 密钥版本, 模式规则与时间约束后有效提交为 `ACTIVE`, 链上摘要与真实链下签名材料及 `taskSpecDigest` 在固定高度视图一致
+
+#### Scenario: 绕过域权限, 域权威资格, 模式规则或父受托者
+
+- **WHEN** 未授权客户端执行 T 域准入, 跨域注册机构登记身份, 非本域管理员设置 `DomainAuthority`, 不满足目标 `AuthModeRule` 的主体签发 `G0`, 未授权主体创建任务, 非父 grantee 登记子委托, 或注册双证明缺失/证书不匹配
+- **THEN** 对应提案被拒绝且不消费挑战或产生任何状态写入

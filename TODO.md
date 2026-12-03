@@ -9,9 +9,9 @@
 - [x] 独立 Agent 双模型协议, 标准 MCP, 角色配置和诊断入口.
 - [x] 完成零模型三域启动, 双模式采购, 外部标准 MCP 实机验收和模拟模型热更换.
 - [x] 核验新框架和采购应用的核心能力, 从工作区移除旧平台模块.
-- [ ] 归档本轮 OpenSpec 变更.
+- [x] 归档本轮 OpenSpec 变更.
 
-实现与验收明细见 [OpenSpec 实施清单](openspec/changes/rebuild-agent-auth-framework/tasks.md).
+实现与验收明细见 [OpenSpec 实施清单](openspec/changes/archive/2026-12-03-rebuild-agent-auth-framework/tasks.md).
 
 ## 论文实验与写作
 

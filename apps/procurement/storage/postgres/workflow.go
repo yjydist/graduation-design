@@ -28,7 +28,7 @@ func NewWorkflowStore(db *pgxpool.Pool, deployment string) *WorkflowStore {
 func (s *WorkflowStore) SaveDraft(ctx context.Context, owner string, draft domain.Draft) (domain.Draft, error) {
 	expected := draft.Version
 	draft.Version++
-	err := frameworkdb.RunInTx(ctx, s.db, func(tx frameworkdb.Tx) error {
+	save := func(tx frameworkdb.Tx) error {
 		if expected == 0 {
 			_, err := tx.Exec(ctx, `INSERT INTO drafts (deployment_id, owner, draft_id, version, terms)
 				VALUES ($1,$2,$3,$4,$5)`, s.deployment, owner, draft.DraftID, draft.Version, draft)
@@ -50,8 +50,11 @@ func (s *WorkflowStore) SaveDraft(ctx context.Context, owner string, draft domai
 		_, err := tx.Exec(ctx, `UPDATE drafts SET version=$4, terms=$5 WHERE deployment_id=$1 AND owner=$2 AND draft_id=$3`,
 			s.deployment, owner, draft.DraftID, draft.Version, draft)
 		return err
-	})
-	return draft, err
+	}
+	if tx, ok := frameworkdb.Transaction(ctx); ok {
+		return draft, save(tx)
+	}
+	return draft, frameworkdb.RunInTx(ctx, s.db, save)
 }
 
 func (s *WorkflowStore) Draft(ctx context.Context, owner, id string) (domain.Draft, error) {
@@ -221,12 +224,14 @@ func (s *WorkflowStore) enqueue(ctx context.Context, q frameworkdb.Querier, work
 
 const dispatchColumns = `d.run_details, d.actor, d.grant_id, d.phase, d.status,
 	COALESCE(d.token_id, ''), COALESCE(d.lease_id::text, ''), COALESCE(FLOOR(EXTRACT(EPOCH FROM d.leased_until))::bigint,0),
-	(d.execution_retired OR EXISTS (SELECT 1 FROM retired_dispatches r WHERE (r.deployment_id,r.run_id,r.grant_id)=(d.deployment_id,d.run_id,d.grant_id)))`
+	(d.execution_retired OR EXISTS (SELECT 1 FROM retired_dispatches r WHERE (r.deployment_id,r.run_id,r.grant_id)=(d.deployment_id,d.run_id,d.grant_id))),
+	d.retry_round,d.failed_attempts,d.last_failure,CASE WHEN isfinite(d.available_at) THEN d.available_at END`
 
 func scanDispatch(row pgx.Row) (domain.Dispatch, error) {
 	var dispatch domain.Dispatch
 	err := row.Scan(&dispatch.Run, &dispatch.Actor, &dispatch.GrantID, &dispatch.Phase,
-		&dispatch.Status, &dispatch.TokenID, &dispatch.LeaseID, &dispatch.LeaseUntil, &dispatch.ReconcileOnly)
+		&dispatch.Status, &dispatch.TokenID, &dispatch.LeaseID, &dispatch.LeaseUntil, &dispatch.ReconcileOnly,
+		&dispatch.Attempts.Round, &dispatch.Attempts.Failures, &dispatch.Attempts.LastFailure, &dispatch.Attempts.AvailableAt)
 	return dispatch, err
 }
 
@@ -234,6 +239,9 @@ func (s *WorkflowStore) ClaimDispatch(ctx context.Context, actor, token string, 
 	var dispatch domain.Dispatch
 	err := frameworkdb.RunInTx(ctx, s.db, func(tx frameworkdb.Tx) error {
 		if err := tx.AdvisoryXactLock(ctx, s.deployment+"/dispatch/"+actor); err != nil {
+			return err
+		}
+		if err := s.reapExpiredDispatches(ctx, tx, actor); err != nil {
 			return err
 		}
 		current, err := scanDispatch(tx.QueryRow(ctx, `SELECT `+dispatchColumns+` FROM dispatches d
@@ -249,20 +257,47 @@ func (s *WorkflowStore) ClaimDispatch(ctx context.Context, actor, token string, 
 			return err
 		}
 		dispatch, err = scanDispatch(tx.QueryRow(ctx, `WITH candidate AS (
-			SELECT run_id,grant_id,phase FROM dispatches WHERE deployment_id=$1 AND actor=$2 AND status != 'COMPLETED'
-            AND available_at <= clock_timestamp()
+			SELECT run_id,grant_id,phase FROM dispatches WHERE deployment_id=$1 AND actor=$2 AND status='QUEUED'
+			AND failed_attempts<$6 AND available_at <= clock_timestamp()
+			AND COALESCE(NULLIF((run_details #>> '{task,expiresAt}')::bigint,0)>EXTRACT(EPOCH FROM clock_timestamp()),true)
 			ORDER BY last_claimed_at, created_at, run_id FOR UPDATE SKIP LOCKED LIMIT 1
 		)
 		UPDATE dispatches d SET last_claimed_at=clock_timestamp(),status='CLAIMED',token_id=$3,lease_id=$5::uuid,leased_until=clock_timestamp()+$4::bigint*interval '1 millisecond'
 		FROM candidate c WHERE d.deployment_id=$1 AND (d.run_id,d.grant_id,d.phase)=(c.run_id,c.grant_id,c.phase)
 		RETURNING `+dispatchColumns,
-			s.deployment, actor, token, ttl.Milliseconds(), protocol.NewUUID()))
+			s.deployment, actor, token, ttl.Milliseconds(), protocol.NewUUID(), domain.DispatchAttemptLimit))
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
 		return err
 	})
 	return dispatch, dispatch.RunID != "", err
+}
+
+// A failure consumes the current lease, so a duplicate release and the
+// expiry sweep cannot charge the same attempt. An exhausted row keeps its
+// work and original grant for later recovery.
+const dispatchFailureUpdate = `status='QUEUED',token_id=NULL,lease_id=NULL,leased_until=NULL,
+	failed_attempts=d.failed_attempts+1, order_recovery_done=FALSE, available_at=CASE d.failed_attempts
+		WHEN 0 THEN clock_timestamp()+interval '5 seconds'
+		WHEN 1 THEN clock_timestamp()+interval '15 seconds'
+		ELSE 'infinity'::timestamptz END`
+
+// ReapExpiredDispatches advances abandoned leases even when no worker polls
+// the queue. Claim also sweeps expirations for its own actor before selecting.
+func (s *WorkflowStore) ReapExpiredDispatches(ctx context.Context) error {
+	return s.reapExpiredDispatches(ctx, s.db, "")
+}
+
+func (s *WorkflowStore) reapExpiredDispatches(ctx context.Context, q frameworkdb.Querier, actor string) error {
+	_, err := q.Exec(ctx, `WITH expired AS (
+		SELECT run_id,grant_id,phase FROM dispatches WHERE deployment_id=$1 AND ($2='' OR actor=$2)
+		AND status='CLAIMED' AND leased_until<=clock_timestamp()
+		ORDER BY leased_until FOR UPDATE SKIP LOCKED LIMIT 32
+	) UPDATE dispatches d SET `+dispatchFailureUpdate+`,last_failure=$3
+	FROM expired e WHERE d.deployment_id=$1 AND (d.run_id,d.grant_id,d.phase)=(e.run_id,e.grant_id,e.phase)`,
+		s.deployment, actor, domain.DispatchLeaseExpired)
+	return err
 }
 
 func (s *WorkflowStore) DispatchByClaim(ctx context.Context, actor, token string) (domain.Dispatch, error) {
@@ -284,13 +319,14 @@ func (s *WorkflowStore) ExecutionDispatches(ctx context.Context, runID string) (
 	return collectDispatches(rows, err)
 }
 
-// RecoverableOrders pages through expired or retired execution dispatches.
+// RecoverableOrders pages through retired, expired and released execution dispatches.
 // The cursor advances even if a peer is temporarily unavailable.
 func (s *WorkflowStore) RecoverableOrders(ctx context.Context, after domain.Dispatch) ([]domain.Dispatch, error) {
 	rows, err := s.db.Query(ctx, `SELECT `+dispatchColumns+` FROM dispatches d
 		WHERE deployment_id=$1 AND phase='EXECUTE' AND NOT order_recovery_done
 		AND (run_id, grant_id) > ($2, $3)
 		AND ((run_details #>> '{task,expiresAt}')::bigint <= FLOOR(EXTRACT(EPOCH FROM clock_timestamp()))
+			OR (status='QUEUED' AND available_at>'-infinity'::timestamptz)
 			OR execution_retired OR EXISTS (SELECT 1 FROM retired_dispatches r
 				WHERE (r.deployment_id,r.run_id,r.grant_id)=(d.deployment_id,d.run_id,d.grant_id)))
 		ORDER BY run_id, grant_id LIMIT 16`, s.deployment, after.RunID, after.GrantID)
@@ -299,9 +335,12 @@ func (s *WorkflowStore) RecoverableOrders(ctx context.Context, after domain.Disp
 
 // CompleteOrderRecovery marks a dispatch with a definitive local outcome.
 func (s *WorkflowStore) CompleteOrderRecovery(ctx context.Context, item domain.Dispatch) error {
-	_, err := s.db.Exec(ctx, `UPDATE dispatches SET order_recovery_done=TRUE
-		WHERE deployment_id=$1 AND run_id=$2 AND grant_id=$3 AND phase='EXECUTE'`,
-		s.deployment, item.RunID, item.GrantID)
+	_, err := s.db.Exec(ctx, `UPDATE dispatches d SET order_recovery_done=TRUE
+		WHERE deployment_id=$1 AND run_id=$2 AND grant_id=$3 AND phase='EXECUTE'
+		AND retry_round=$4 AND failed_attempts=$5 AND (status='QUEUED' OR execution_retired
+			OR EXISTS (SELECT 1 FROM retired_dispatches r WHERE (r.deployment_id,r.run_id,r.grant_id)=(d.deployment_id,d.run_id,d.grant_id))
+			OR (run_details #>> '{task,expiresAt}')::bigint <= FLOOR(EXTRACT(EPOCH FROM clock_timestamp())))`,
+		s.deployment, item.RunID, item.GrantID, item.Attempts.Round, item.Attempts.Failures)
 	return err
 }
 
@@ -321,12 +360,17 @@ func collectDispatches(rows pgx.Rows, err error) ([]domain.Dispatch, error) {
 	return items, rows.Err()
 }
 
-func (s *WorkflowStore) FinishDispatch(ctx context.Context, item domain.Dispatch, completed bool) error {
-	next := "QUEUED"
-	if completed {
-		next = "COMPLETED"
-	}
-	return s.releaseDispatch(ctx, item, next, 0)
+func (s *WorkflowStore) CompleteDispatch(ctx context.Context, item domain.Dispatch) error {
+	return s.releaseDispatch(ctx, item, "COMPLETED", 0)
+}
+
+// FailDispatch releases the exact active lease and records a canonical reason.
+func (s *WorkflowStore) FailDispatch(ctx context.Context, item domain.Dispatch, failure domain.DispatchFailure) error {
+	tag, err := s.db.Exec(ctx, `UPDATE dispatches d SET `+dispatchFailureUpdate+`,last_failure=$8
+		WHERE deployment_id=$1 AND run_id=$2 AND grant_id=$3 AND phase=$4 AND actor=$5 AND token_id=$6 AND lease_id=$7::uuid
+		AND leased_until>clock_timestamp() AND status='CLAIMED'`,
+		s.deployment, item.RunID, item.GrantID, item.Phase, item.Actor, item.TokenID, item.LeaseID, failure)
+	return changed(err, tag.RowsAffected())
 }
 
 // DeferDispatch frees this lease and delays its next eligibility so an
@@ -337,7 +381,8 @@ func (s *WorkflowStore) DeferDispatch(ctx context.Context, item domain.Dispatch)
 
 func (s *WorkflowStore) releaseDispatch(ctx context.Context, item domain.Dispatch, next string, delay time.Duration) error {
 	result, err := s.db.Exec(ctx, `UPDATE dispatches SET status=$8,token_id=NULL,lease_id=NULL,leased_until=NULL,
-        available_at=clock_timestamp()+$9::bigint*interval '1 millisecond'
+        available_at=clock_timestamp()+$9::bigint*interval '1 millisecond',
+		order_recovery_done=CASE WHEN $8='QUEUED' THEN FALSE ELSE order_recovery_done END
         WHERE deployment_id=$1 AND run_id=$2 AND grant_id=$3 AND phase=$4 AND actor=$5 AND token_id=$6 AND lease_id=$7::uuid
         AND leased_until > clock_timestamp() AND status='CLAIMED'`,
 		s.deployment, item.RunID, item.GrantID, item.Phase, item.Actor, item.TokenID, item.LeaseID, next, delay.Milliseconds())

@@ -42,6 +42,7 @@ type Management interface {
 	Operation(context.Context, auth.Principal, string) (*identity.OperationView, error)
 	Decision(context.Context, auth.Principal, string) (domain.DecisionDetails, error)
 	AuditReconciliation(context.Context, auth.Principal, string) (*protocol.AuditReconciliationResponse, error)
+	ReadReconciliationAudit(context.Context, auth.Principal, string, int64) (*protocol.AuditReconciliationResponse, error)
 }
 
 // BuildIdentity identifies the deployment and executable observed in each domain.
@@ -51,18 +52,22 @@ type BuildIdentity struct {
 }
 
 type Browser struct {
-	Domain         string
-	Session        *auth.SessionService
-	Tokens         *auth.TokenService
-	Workflow       domain.Workflow
-	Management     Management
-	LocalActors    []string
-	ToolTraces     func(context.Context, string) ([]domain.ToolTrace, error)
-	DispatchTraces func(context.Context, []string) ([]domain.ToolTrace, error)
-	MCP            http.Handler
-	Ready          func(context.Context) error
-	Assistant      *Assistant
-	BuildIdentity  func(context.Context) (BuildIdentity, error)
+	Domain               string
+	Session              *auth.SessionService
+	Tokens               *auth.TokenService
+	Workflow             domain.Workflow
+	Management           Management
+	LocalActors          []string
+	ToolTraces           func(context.Context, string) ([]domain.ToolTrace, error)
+	DispatchTraces       func(context.Context, []string) ([]domain.ToolTrace, error)
+	MCP                  http.Handler
+	Ready                func(context.Context) error
+	Assistant            *Assistant
+	BuildIdentity        func(context.Context) (BuildIdentity, error)
+	ConfirmProposal      func(context.Context, domain.ProposalScope, domain.ProposalRef) (domain.OperationReceipt, error)
+	EditPurchaseProposal func(context.Context, domain.ProposalScope, domain.ProposalRef, domain.Draft) (domain.OperationProposal, error)
+	ChatProposals        func(context.Context, domain.ProposalScope, string) ([]domain.OperationProposal, error)
+	PresentedProposals   func(context.Context, domain.ProposalScope) ([]domain.PresentedProposal, error)
 }
 
 func (b Browser) Handler() http.Handler {
@@ -94,7 +99,54 @@ func (b Browser) Handler() http.Handler {
 	b.mountManagement(mux)
 	b.mountWorkflow(mux)
 	b.mountTokens(mux)
+	if b.ConfirmProposal != nil {
+		mux.HandleFunc("POST /api/assistant/proposals/{proposalId}/confirm", b.session(b.confirmProposal))
+	}
+	if b.EditPurchaseProposal != nil {
+		mux.HandleFunc("PUT /api/assistant/proposals/{proposalId}/draft", b.session(b.editPurchaseProposal))
+	}
+	if b.PresentedProposals != nil {
+		mux.HandleFunc("GET /api/assistant/proposals", b.session(func(w http.ResponseWriter, r *http.Request, p auth.Principal, session string) {
+			cards, err := b.PresentedProposals(r.Context(), domain.ProposalScope{Principal: p, Session: auth.BindSession(session)})
+			write(w, r, http.StatusOK, append([]domain.PresentedProposal{}, cards...), err)
+		}))
+	}
 	return httpx.JSONRoutes(mux)
+}
+
+func (b Browser) editPurchaseProposal(w http.ResponseWriter, r *http.Request, p auth.Principal, session string) {
+	var input struct {
+		Version        int64  `json:"version"`
+		ProductID      string `json:"productId"`
+		Quantity       int64  `json:"quantity"`
+		Mode           string `json:"mode"`
+		MaxAmountMinor int64  `json:"maxAmountMinor"`
+		ExpiresAt      int64  `json:"expiresAt"`
+		Description    string `json:"description"`
+	}
+	if !httpx.DecodeRequest(w, r, &input) {
+		return
+	}
+	scope := domain.ProposalScope{Principal: p, Session: auth.BindSession(session)}
+	ref := domain.ProposalRef{ID: r.PathValue("proposalId"), Version: input.Version}
+	card, err := b.EditPurchaseProposal(r.Context(), scope, ref, domain.Draft{ProductID: input.ProductID,
+		Quantity: input.Quantity, Mode: input.Mode, MaxAmountMinor: input.MaxAmountMinor, ExpiresAt: input.ExpiresAt,
+		Description: input.Description})
+	write(w, r, http.StatusOK, card, err)
+}
+
+func (b Browser) confirmProposal(w http.ResponseWriter, r *http.Request, p auth.Principal, session string) {
+	var input struct {
+		Version int64 `json:"version"`
+	}
+	if err := httpx.DecodeStrictJSON(r, &input); err != nil {
+		write(w, r, 0, nil, err)
+		return
+	}
+	scope := domain.ProposalScope{Principal: p, Session: auth.BindSession(session)}
+	ref := domain.ProposalRef{ID: r.PathValue("proposalId"), Version: input.Version}
+	receipt, err := b.ConfirmProposal(r.Context(), scope, ref)
+	write(w, r, http.StatusOK, receipt, err)
 }
 
 type sessionRoute func(http.ResponseWriter, *http.Request, auth.Principal, string)
@@ -161,6 +213,29 @@ func (b Browser) login(w http.ResponseWriter, r *http.Request) {
 }
 
 func (b Browser) mountManagement(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/audit/reconciliations/{caseId}", b.session(func(w http.ResponseWriter, r *http.Request, p auth.Principal, _ string) {
+		if p.DomainID != "C" || p.Role != auth.RoleAuditor {
+			write(w, r, 0, nil, registry.Reject(registry.ErrCodeAuditForbidden))
+			return
+		}
+		id := r.PathValue("caseId")
+		rev := r.URL.Query().Get("checkNo")
+		var number int64
+		var err error
+		if rev != "" {
+			number, err = strconv.ParseInt(rev, 10, 64)
+		}
+		if id == "" || len(id) > 128 || strings.TrimSpace(id) != id || err != nil || number < 0 {
+			write(w, r, 0, nil, registry.Reject(protocol.ErrCodeInvalidSchema))
+			return
+		}
+		audit, err := b.Management.ReadReconciliationAudit(r.Context(), p, id, number)
+		if err != nil {
+			write(w, r, 0, nil, err)
+			return
+		}
+		write(w, r, http.StatusOK, projectReconciliation(audit), nil)
+	}))
 	mux.HandleFunc("GET /api/management/purchasing-authority", b.session(func(w http.ResponseWriter, r *http.Request, p auth.Principal, _ string) {
 		if p.Role != auth.RoleAdmin {
 			write(w, r, 0, nil, forbidden())
@@ -269,6 +344,10 @@ func (b Browser) mountWorkflow(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/runs/{runId}/evidence", b.session(func(w http.ResponseWriter, r *http.Request, p auth.Principal, _ string) {
 		evidence, err := b.Workflow.Evidence(r.Context(), p, r.PathValue("runId"))
 		write(w, r, 200, projectEvidence(b.Workflow.Deployment, evidence), err)
+	}))
+	mux.HandleFunc("GET /api/runs/{runId}/progress", b.session(func(w http.ResponseWriter, r *http.Request, p auth.Principal, _ string) {
+		progress, err := b.Workflow.Progress(r.Context(), p, r.PathValue("runId"))
+		write(w, r, 200, progress, err)
 	}))
 	mux.HandleFunc("POST /api/runs/{runId}/reassign", b.session(func(w http.ResponseWriter, r *http.Request, p auth.Principal, _ string) {
 		key, err := httpx.RequireIdempotencyKey(r)
@@ -540,6 +619,10 @@ func (b Browser) chat(w http.ResponseWriter, r *http.Request, p auth.Principal, 
 			return
 		}
 	}
+	input.Message = auth.RedactMCPBearers(input.Message)
+	for i := range input.History {
+		input.History[i].Content = auth.RedactMCPBearers(input.History[i].Content)
+	}
 	ctx := r.Context()
 	if !b.Assistant.configured(ctx) {
 		write(w, r, 0, nil, assistantUnavailable())
@@ -550,14 +633,22 @@ func (b Browser) chat(w http.ResponseWriter, r *http.Request, p auth.Principal, 
 		write(w, r, 0, nil, err)
 		return
 	}
-	retire := func() {
+	retired := false
+	retire := func() error {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		defer cancel()
-		if err := b.Tokens.RetireAssistant(cleanup, p, token.ID); err != nil {
+		err := b.Tokens.RetireAssistant(cleanup, p, token.ID)
+		if err != nil {
 			slog.WarnContext(cleanup, "assistant token retirement failed")
 		}
+		retired = err == nil
+		return err
 	}
-	defer retire()
+	defer func() {
+		if !retired {
+			_ = retire()
+		}
+	}()
 	payload, _ := json.Marshal(struct {
 		assistantChatInput
 		MCPURL string `json:"mcpUrl"`
@@ -585,7 +676,24 @@ func (b Browser) chat(w http.ResponseWriter, r *http.Request, p auth.Principal, 
 		return
 	}
 	reply.Reply = auth.RedactMCPBearers(reply.Reply)
-	write(w, r, 200, reply, nil)
+	if err := retire(); err != nil {
+		write(w, r, 0, nil, err)
+		return
+	}
+	cards := []domain.OperationProposal{}
+	if b.ChatProposals != nil {
+		scope := domain.ProposalScope{Principal: p, Session: auth.BindSession(session)}
+		proposals, err := b.ChatProposals(ctx, scope, token.ID)
+		if err != nil {
+			write(w, r, 0, nil, err)
+			return
+		}
+		cards = append(cards, proposals...)
+	}
+	write(w, r, 200, struct {
+		Reply     string                     `json:"reply"`
+		Proposals []domain.OperationProposal `json:"proposals"`
+	}{reply.Reply, cards}, nil)
 }
 
 func assistantUnavailable() error {
@@ -625,8 +733,10 @@ func applicationStatus(code string) int {
 		return 403
 	case "INVALID_MCP_TOKEN":
 		return 400
-	case "DRAFT_VERSION_CONFLICT":
+	case "DRAFT_VERSION_CONFLICT", "PROPOSAL_VERSION_CONFLICT":
 		return 409
+	case "PROPOSAL_EXPIRED":
+		return 410
 	case "ASSISTANT_NOT_CONFIGURED":
 		return 503
 	case "ASSISTANT_UPSTREAM_FAILED":

@@ -54,6 +54,7 @@ type runtime struct {
 	gateway         *gateway.AuthGateway
 	gatewayStore    *frameworkdb.GatewayStore
 	workflow        *appdb.WorkflowStore
+	proposals       *appdb.ProposalStore
 	actions         *appdb.ActionStore
 	traces          *appdb.ToolTraceStore
 	sessions        *auth.SessionService
@@ -148,6 +149,7 @@ func (rt *runtime) configure(ctx context.Context, dir string, startGateway bool)
 	}
 	rt.actions = appdb.NewActionStore(rt.database, rt.cfg.DeploymentID)
 	rt.workflow = appdb.NewWorkflowStore(rt.database, rt.cfg.DeploymentID)
+	rt.proposals = appdb.NewProposalStore(rt.database, rt.cfg.DeploymentID, rt.cfg.DomainID)
 	rt.traces = appdb.NewToolTraceStore(rt.database, rt.cfg.DeploymentID, rt.cfg.DomainID)
 	rt.accounts = appdb.NewSessionStore(rt.database, rt.cfg.DeploymentID, rt.cfg.DomainID)
 	for _, role := range seed.LocalActors(rt.cfg.DomainID) {
@@ -334,7 +336,8 @@ func (rt *runtime) configureGateway(ctx context.Context) error {
 	roleB, didB := seed.TransportRole("B")
 	rt.gateway, err = gateway.New(gateway.Config{
 		DeploymentID: rt.cfg.DeploymentID, Audience: rt.cfg.Peers["C"].URL, ServiceDID: seed.SubjectC,
-		ServiceRole: "supplier-service", State: rt.state.provider, Store: rt.gatewayStore, DIDs: rt.dids, Policy: engine,
+		ServiceRole: "supplier-service", State: rt.state.provider,
+		Store: proposalAuditStore{GatewayStore: rt.gatewayStore, proposals: rt.proposals}, DIDs: rt.dids, Policy: engine,
 		Actions: domain.Actions(rt.actions), Auditors: []gateway.CallerIdentity{
 			rt.auditorIdentity(),
 			reconciliationVerifier,
@@ -397,10 +400,7 @@ func Serve(ctx context.Context, configFile string) error {
 	if err != nil {
 		return err
 	}
-	workflow := domain.Workflow{
-		Repository: rt.workflow, Operations: rt, Deployment: rt.cfg.DeploymentID,
-		Domain: rt.cfg.DomainID, Delegate: rt.fixtures.Identities["A1"].ID,
-	}
+	workflow := rt.workbenchWorkflow()
 	mcpHandler, err := mcp.NewServer(rt.tokens, workflow, rt.traces, slog.Default())
 	if err != nil {
 		return err
@@ -413,7 +413,10 @@ func Serve(ctx context.Context, configFile string) error {
 	browser := api.Browser{
 		Domain: rt.cfg.DomainID, Session: rt.sessions, Tokens: rt.tokens, Workflow: workflow,
 		Management: rt, MCP: mcpHandler, Assistant: assistant, LocalActors: actors, ToolTraces: rt.runToolTraces, DispatchTraces: rt.traces.ToolTracesForRuns,
-		BuildIdentity: rt.buildIdentity,
+		BuildIdentity: rt.buildIdentity, ConfirmProposal: rt.proposalService().Confirm,
+		ChatProposals:        rt.proposals.ProposalsForRequest,
+		PresentedProposals:   rt.proposals.PresentedProposals,
+		EditPurchaseProposal: rt.editPurchaseProposal,
 		Ready: func(ctx context.Context) error {
 			if rt.gateway != nil {
 				return rt.gateway.CheckReady(ctx)

@@ -1,6 +1,5 @@
 import type { AuthorizationMode, Draft } from "@/api/types";
 import type { DraftFieldErrors } from "@/domain/validation";
-import { PRODUCT_CATALOG } from "@/domain/catalog";
 import type { FormattedApiError } from "@/lib/api-error";
 import { toDatetimeLocalValue } from "@/lib/format";
 
@@ -19,8 +18,7 @@ interface DraftFormState {
   fields: DraftFormFields;
   fieldErrors: DraftFieldErrors;
   formError: FormattedApiError | null;
-  confirmOpen: boolean;
-  pending: "save" | "confirm" | null;
+  pending: boolean;
 }
 
 export type DraftFormField = keyof DraftFormFields;
@@ -36,14 +34,12 @@ type EditDraftField = {
 type DraftFormAction =
   | EditDraftField
   | { kind: "invalid"; errors: DraftFieldErrors }
-  | { kind: "confirmation"; open: boolean }
-  | { kind: "pending"; action: DraftFormState["pending"] }
-  | { kind: "error"; error: FormattedApiError | null }
-  | { kind: "saved"; draft: Draft };
+  | { kind: "pending" }
+  | { kind: "error"; error: FormattedApiError | null };
 
 /** Establishes the revision snapshot used to identify unsaved changes. */
-export function createDraftForm(draft?: Draft): DraftFormState {
-  const initial: DraftFormFields = draft ? {
+export function createDraftForm(draft: Draft): DraftFormState {
+  const initial: DraftFormFields = {
     productId: draft.productId,
     quantity: String(draft.quantity),
     mode: draft.mode,
@@ -51,22 +47,14 @@ export function createDraftForm(draft?: Draft): DraftFormState {
     expiresAtLocal: toDatetimeLocalValue(draft.expiresAt),
     delegateDid: draft.delegateDid,
     description: draft.description,
-  } : {
-    productId: PRODUCT_CATALOG[0]?.productId ?? "",
-    quantity: "1",
-    mode: "RESOURCE_PREAUTH",
-    maxAmountMinor: "100000",
-    expiresAtLocal: toDatetimeLocalValue(Math.floor(Date.now() / 1000) + 3600),
-    delegateDid: "",
-    description: "",
+
   };
   return {
     initial,
     fields: initial,
     fieldErrors: {},
     formError: null,
-    confirmOpen: false,
-    pending: null,
+    pending: false,
   };
 }
 
@@ -84,15 +72,11 @@ export function reduceDraftForm(state: DraftFormState, action: DraftFormAction):
       };
     }
     case "invalid":
-      return { ...state, fieldErrors: action.errors, formError: null, confirmOpen: false };
-    case "confirmation":
-      return { ...state, confirmOpen: action.open };
+      return { ...state, fieldErrors: action.errors, formError: null };
     case "pending":
-      return { ...state, pending: action.action, formError: null };
+      return { ...state, pending: true, formError: null };
     case "error":
-      return { ...state, pending: null, formError: action.error, confirmOpen: false };
-    case "saved":
-      return createDraftForm(action.draft);
+      return { ...state, pending: false, formError: action.error };
   }
 }
 

@@ -157,19 +157,24 @@ func (a authority) AllowedScopes(ctx context.Context, id auth.MCPIdentity) ([]st
 		return nil, auth.ErrScopeForbidden
 	}
 	if id.Kind == auth.TokenUser {
+		var scopes []string
 		switch id.Role {
 		case auth.RoleBuyer:
-			return []string{string(domain.ListTasksTool), string(domain.ListEvidenceTool), string(domain.GetDecisionTool)}, nil
+			scopes = []string{string(domain.ListTasksTool), string(domain.ListEvidenceTool), string(domain.GetDecisionTool)}
 		case auth.RoleAdmin:
-			scopes := []string{string(domain.GetAuthorityTool)}
+			scopes = []string{string(domain.GetAuthorityTool)}
 			if a.domain == "B" {
 				scopes = append(scopes, string(domain.ListTasksTool))
 			}
-			return scopes, nil
 		case auth.RoleAuditor:
-			return []string{string(domain.GetDecisionTool)}, nil
+			scopes = []string{string(domain.GetDecisionTool)}
+		default:
+			return nil, auth.ErrScopeForbidden
 		}
-		return nil, auth.ErrScopeForbidden
+		if id.Assistant != nil {
+			scopes = append(scopes, domain.AssistantToolScopes(id.Role)...)
+		}
+		return scopes, nil
 	}
 	role, allowed := a.actors[id.SubjectDID]
 	if !allowed || id.Kind != auth.TokenActor {

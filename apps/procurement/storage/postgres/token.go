@@ -67,7 +67,7 @@ func (s *TokenStore) InsertToken(ctx context.Context, record auth.TokenRecord, d
 func (s *TokenStore) ActiveToken(ctx context.Context, digest []byte) (auth.TokenRecord, error) {
 	var record auth.TokenRecord
 	meta, issuer := &record.Info, &record.Issuer
-	err := s.pool.QueryRow(ctx, `SELECT t.token_id, t.subject_did, t.kind, t.scopes, t.created_at, t.expires_at,
+	err := s.pool.QueryRow(ctx, `SELECT t.token_id, t.subject_did, t.kind, t.scopes, t.created_at, t.expires_at,t.assistant_session_digest,
 			a.domain_id, a.subject_id, a.role, a.management_msp_id, a.management_fingerprint, a.auth_revision
 		FROM mcp_tokens AS t JOIN accounts AS a ON a.deployment_id=t.deployment_id AND a.domain_id=t.domain_id
 			AND a.auth_revision=t.issuer_revision AND a.subject_id=t.issuer_id AND a.role=t.issuer_role
@@ -79,7 +79,7 @@ func (s *TokenStore) ActiveToken(ctx context.Context, digest []byte) (auth.Token
 					AND s.session_digest=t.assistant_session_digest AND s.username=a.username
 					AND s.expires_at>clock_timestamp()))`,
 		s.deploymentID, s.domainID, digest).Scan(&meta.ID, &meta.SubjectDID, &meta.Kind, &meta.Scopes, &meta.CreatedAt,
-		&meta.ExpiresAt, &issuer.DomainID, &issuer.SubjectID, &issuer.Role,
+		&meta.ExpiresAt, &record.AssistantSessionDigest, &issuer.DomainID, &issuer.SubjectID, &issuer.Role,
 		&issuer.Management.MSPID, &issuer.Management.CertificateSHA256, &issuer.AccountRevision)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return auth.TokenRecord{}, nil

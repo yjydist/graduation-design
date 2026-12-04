@@ -27,6 +27,7 @@ export interface RunEvidencePanelProps {
   retrying?: boolean;
   canAuditDecisions: boolean;
   taskMaxAmountMinor?: number;
+  showDecisions?: boolean;
 }
 
 /** Keeps the loaded evidence tabs mounted when a refresh reports an error. */
@@ -38,6 +39,7 @@ export function RunEvidencePanel({
   retrying,
   canAuditDecisions,
   taskMaxAmountMinor,
+  showDecisions,
 }: RunEvidencePanelProps) {
   if (loading && !evidence) {
     return (
@@ -99,7 +101,7 @@ export function RunEvidencePanel({
 
       <CardContent className="space-y-4">
         {refreshError}
-        <Tabs defaultValue="purchase" className="space-y-4">
+        <Tabs defaultValue={showDecisions ? "decisions" : "purchase"} className="space-y-4">
           <TabsList className="flex h-auto w-full flex-wrap justify-start gap-1">
             <TabsTrigger value="purchase">
               报价与订单 ({evidence.purchase.quotes.length}/

@@ -7,7 +7,7 @@ export type ErrorEnvelope = {
   message: string;
 };
 
-export type ErrorCode = "ALREADY_REVOKED" | "AMOUNT_LIMIT_EXCEEDED" | "AMOUNT_MISMATCH" | "ANCESTOR_INACTIVE" | "ASSISTANT_NOT_CONFIGURED" | "ASSISTANT_TIMEOUT" | "ASSISTANT_UPSTREAM_FAILED" | "AUDIT_FORBIDDEN" | "AUTHORIZATION_MODE_MISMATCH" | "BINDING_MISMATCH" | "CHALLENGE_EXPIRED" | "CHALLENGE_MISMATCH" | "CHALLENGE_REPLAY" | "CHALLENGE_UNKNOWN" | "COMMIT_INVALID" | "CONTEXT_STALE" | "CREDENTIAL_STATUS_INVALID" | "CSRF_INVALID" | "DELEGATION_EXPANSION" | "DELIVERY_CONFLICT" | "DID_DOCUMENT_MISMATCH" | "DID_KEY_PURPOSE_INVALID" | "DOMAIN_CERTIFICATION_INVALID" | "DOMAIN_INACTIVE" | "DRAFT_VERSION_CONFLICT" | "ENDORSEMENT_REJECTED" | "GRANT_CHAIN_INVALID" | "GRANT_EXPIRED" | "GRANT_INACTIVE" | "GRANT_STATE_CONFLICT" | "HOLDER_MISMATCH" | "IDEMPOTENCY_CONFLICT" | "IDENTITY_INACTIVE" | "IDENTITY_MANAGEMENT_FORBIDDEN" | "IDENTITY_RECOVERY_FORBIDDEN" | "IDENTITY_STATE_CONFLICT" | "ID_ALREADY_USED" | "INTERNAL_ERROR" | "INVALID_DISCLOSURE" | "INVALID_MCP_TOKEN" | "INVALID_SCHEMA" | "INVALID_STATE" | "INVALID_STRUCTURE" | "ISSUER_SCOPE_INVALID" | "KEY_VERSION_STALE" | "LINK_APPROVAL_FORBIDDEN" | "LINK_PROOF_INVALID" | "LINK_PROPOSAL_MISMATCH" | "LINK_STATE_CONFLICT" | "LOGIN_FAILED" | "MATERIAL_INVALID" | "MATERIAL_NOT_SYNCED" | "MCP_BEARER_REQUIRED" | "MCP_SCOPE_FORBIDDEN" | "METHOD_NOT_ALLOWED" | "MISSING_DEPENDENCY" | "NOT_FOUND" | "OPERATION_UNKNOWN" | "PATH_INVALID" | "PAYLOAD_TOO_LARGE" | "POLICY_DENIED" | "PRICE_UNAVAILABLE" | "QUOTE_EXPIRED" | "QUOTE_SCOPE_MISMATCH" | "RECOVERY_PROOF_INVALID" | "REGISTRATION_PROOF_INVALID" | "ROOT_AUTHORITY_INVALID" | "SESSION_REQUIRED" | "SIGNATURE_INVALID" | "STATE_CHANGED" | "STATE_STALE" | "STATE_UNAVAILABLE" | "TASK_INACTIVE" | "TASK_SCOPE_MISMATCH" | "TASK_STATE_CONFLICT" | "TRUST_MANAGEMENT_FORBIDDEN" | "UNAUTHORIZED" | "UNSUPPORTED_MEDIA_TYPE";
+export type ErrorCode = "ALREADY_REVOKED" | "AMOUNT_LIMIT_EXCEEDED" | "AMOUNT_MISMATCH" | "ANCESTOR_INACTIVE" | "ASSISTANT_NOT_CONFIGURED" | "ASSISTANT_TIMEOUT" | "ASSISTANT_UPSTREAM_FAILED" | "AUDIT_FORBIDDEN" | "AUTHORIZATION_MODE_MISMATCH" | "BINDING_MISMATCH" | "CHALLENGE_EXPIRED" | "CHALLENGE_MISMATCH" | "CHALLENGE_REPLAY" | "CHALLENGE_UNKNOWN" | "COMMIT_INVALID" | "CONTEXT_STALE" | "CREDENTIAL_STATUS_INVALID" | "CSRF_INVALID" | "DELEGATION_EXPANSION" | "DELIVERY_CONFLICT" | "DID_DOCUMENT_MISMATCH" | "DID_KEY_PURPOSE_INVALID" | "DOMAIN_CERTIFICATION_INVALID" | "DOMAIN_INACTIVE" | "DRAFT_VERSION_CONFLICT" | "PROPOSAL_EXPIRED" | "PROPOSAL_VERSION_CONFLICT" | "ENDORSEMENT_REJECTED" | "GRANT_CHAIN_INVALID" | "GRANT_EXPIRED" | "GRANT_INACTIVE" | "GRANT_STATE_CONFLICT" | "HOLDER_MISMATCH" | "IDEMPOTENCY_CONFLICT" | "IDENTITY_INACTIVE" | "IDENTITY_MANAGEMENT_FORBIDDEN" | "IDENTITY_RECOVERY_FORBIDDEN" | "IDENTITY_STATE_CONFLICT" | "ID_ALREADY_USED" | "INTERNAL_ERROR" | "INVALID_DISCLOSURE" | "INVALID_MCP_TOKEN" | "INVALID_SCHEMA" | "INVALID_STATE" | "INVALID_STRUCTURE" | "ISSUER_SCOPE_INVALID" | "KEY_VERSION_STALE" | "LINK_APPROVAL_FORBIDDEN" | "LINK_PROOF_INVALID" | "LINK_PROPOSAL_MISMATCH" | "LINK_STATE_CONFLICT" | "LOGIN_FAILED" | "MATERIAL_INVALID" | "MATERIAL_NOT_SYNCED" | "MCP_BEARER_REQUIRED" | "MCP_SCOPE_FORBIDDEN" | "METHOD_NOT_ALLOWED" | "MISSING_DEPENDENCY" | "NOT_FOUND" | "OPERATION_UNKNOWN" | "PATH_INVALID" | "PAYLOAD_TOO_LARGE" | "POLICY_DENIED" | "PRICE_UNAVAILABLE" | "QUOTE_EXPIRED" | "QUOTE_SCOPE_MISMATCH" | "RECOVERY_PROOF_INVALID" | "REGISTRATION_PROOF_INVALID" | "ROOT_AUTHORITY_INVALID" | "SESSION_REQUIRED" | "SIGNATURE_INVALID" | "STATE_CHANGED" | "STATE_STALE" | "STATE_UNAVAILABLE" | "TASK_INACTIVE" | "TASK_SCOPE_MISMATCH" | "TASK_STATE_CONFLICT" | "TRUST_MANAGEMENT_FORBIDDEN" | "UNAUTHORIZED" | "UNSUPPORTED_MEDIA_TYPE";
 
 export type Ready = {
   domainId: "A" | "B" | "C";
@@ -67,6 +67,120 @@ export type ChatHistoryMessage = {
 
 export type ChatResult = {
   reply: string;
+  proposals: Array<OperationProposal>;
+};
+
+export type PresentedProposal = {
+  proposalId: string;
+  version: number;
+  terms: ProposalTerms;
+  expiresAt: string;
+  receipt?: ProposalReceipt;
+};
+
+export type PurchaseProposalEdit = {
+  version: number;
+  productId: ProductId;
+  quantity: number;
+  mode: AuthorizationMode;
+  maxAmountMinor: number;
+  expiresAt: number;
+  description: string;
+};
+
+export type ProposalVersion = {
+  version: number;
+};
+
+export type OperationProposal = {
+  proposalId: string;
+  version: number;
+  terms: ProposalTerms;
+  expiresAt: string;
+};
+
+export type ProposalTerms = {
+  kind: "PURCHASE";
+  draft: Draft;
+} | {
+  kind: "SUSPEND" | "RESUME" | "REVOKE" | "REASSIGN" | "RETRY";
+  run: RunProposalTarget;
+} | {
+  kind: "SET_AUTHORITY";
+  authority: AuthorityProposalTarget;
+} | {
+  kind: "AUDIT_RECONCILIATION";
+  reconciliation: AuditProposalTarget;
+};
+
+export type RunProgress = {
+  runId: string;
+  businessStatus: string;
+  actor?: string;
+  actorRole?: string;
+  dispatchPhase?: string;
+  orderId?: string;
+  decisionId?: string;
+  caseId?: string;
+  previousReconciliation?: PreviousReconciliation;
+  code?: string;
+  phase: "REGISTERING" | "GRANT_DELIVERY" | "QUEUED" | "CLAIMED" | "DELEGATING" | "REASSIGNING" | "HANDED_OFF" | "QUOTING" | "QUOTED" | "ORDERING" | "RETRY_WAIT" | "NEEDS_ATTENTION" | "AUTHORIZATION_PAUSED" | "AUTHORIZATION_INACTIVE" | "RECONCILING" | "FINALIZING" | "FINAL";
+  lastFailure?: "WORKER_RELEASED" | "LEASE_EXPIRED" | "MODEL_ENDED_EARLY" | "MODEL_REQUEST_FAILED" | "COMPLETION_UNCERTAIN";
+  nextRetryAt?: string;
+  attempt?: number;
+  attemptLimit?: number;
+  retryRound?: number;
+  canRetry: boolean;
+  peerUnavailable: boolean;
+};
+
+export type PreviousReconciliation = {
+  actor: string;
+  actorRole?: string;
+  caseId?: string;
+  pending: boolean;
+};
+
+export type DispatchRetryTarget = {
+  runId: string;
+  taskId: string;
+  actor: string;
+  grantId: string;
+  phase: string;
+  round: number;
+};
+
+export type RunProposalTarget = {
+  runId: string;
+  grantRevision: number;
+  recipient?: string;
+  priorGrantId?: string;
+  priorGrantRevision?: number;
+  retry?: DispatchRetryTarget;
+};
+
+export type AuthorityProposalTarget = {
+  domainId: "A" | "B" | "C";
+  expectedRevision: number;
+  purchasingAuthority: string | null;
+};
+
+export type AuditProposalTarget = {
+  caseId: string;
+  sendRevision: number;
+};
+
+export type ProposalReceipt = {
+  status: string;
+  code?: string;
+  runId?: string;
+  operationId?: string;
+  txId?: string;
+  validationCode?: string;
+  caseId?: string;
+  checkNo?: number;
+  orderId?: string;
+  decisionId?: string;
 };
 
 export type AuthorizationMode = "RESOURCE_PREAUTH" | "DOMAIN_AUTHORITY";
@@ -109,6 +223,8 @@ export type RunStep = {
   stage: "REGISTER_TASK" | "DELIVER_G0" | "DELIVER_G1" | "EXECUTE" | "SuspendGrant" | "ResumeGrant" | "CONFIRMED" | "RevokeGrant";
   status: "PENDING" | "CONFIRMED" | "DELIVERED" | "FAILED" | "MODEL_STOPPED" | "GATEWAY_DENIED" | "EXPIRED" | "OUTCOME_UNKNOWN" | "DECIDED";
   operationId?: string;
+  decisionId?: string;
+  orderId?: string;
   txId?: string;
   validationCode?: string;
   code?: string;
@@ -414,6 +530,30 @@ export const WORKBENCH_OPERATIONS = {
     "csrf": true,
     "authenticated": true
   },
+  "listPresentedProposals": {
+    "path": "/assistant/proposals",
+    "method": "GET",
+    "csrf": false,
+    "authenticated": true
+  },
+  "editPurchaseProposal": {
+    "path": "/assistant/proposals/{proposalId}/draft",
+    "method": "PUT",
+    "csrf": true,
+    "authenticated": true
+  },
+  "confirmProposal": {
+    "path": "/assistant/proposals/{proposalId}/confirm",
+    "method": "POST",
+    "csrf": true,
+    "authenticated": true
+  },
+  "getReconciliationAudit": {
+    "path": "/audit/reconciliations/{caseId}",
+    "method": "GET",
+    "csrf": false,
+    "authenticated": true
+  },
   "auditReconciliation": {
     "path": "/audit/reconciliations",
     "method": "POST",
@@ -522,6 +662,12 @@ export const WORKBENCH_OPERATIONS = {
     "csrf": false,
     "authenticated": true
   },
+  "getRunProgress": {
+    "path": "/runs/{runId}/progress",
+    "method": "GET",
+    "csrf": false,
+    "authenticated": true
+  },
   "getRunEvidence": {
     "path": "/runs/{runId}/evidence",
     "method": "GET",
@@ -575,6 +721,10 @@ export const WORKBENCH_OPERATIONS = {
 export interface WorkbenchOperations {
   buildIdentity: { input: unknown; output: BuildIdentity };
   chat: { input: { body: ChatInput }; output: ChatResult };
+  listPresentedProposals: { input: unknown; output: Array<PresentedProposal> };
+  editPurchaseProposal: { input: { path: { proposalId: string }; body: PurchaseProposalEdit }; output: OperationProposal };
+  confirmProposal: { input: { path: { proposalId: string }; body: ProposalVersion }; output: ProposalReceipt };
+  getReconciliationAudit: { input: { path: { caseId: string }; query?: { checkNo?: number } }; output: AuditReconciliationResult };
   auditReconciliation: { input: { body: AuditReconciliationInput }; output: AuditReconciliationResult };
   getDecision: { input: { path: { decisionId: string } }; output: Decision };
   listDispatches: { input: unknown; output: DispatchList };
@@ -593,6 +743,7 @@ export interface WorkbenchOperations {
   getOperation: { input: { path: { operationId: string } }; output: Operation };
   listRuns: { input: { query?: { before?: string; search?: string; status?: string; mode?: string } }; output: RunList };
   getRun: { input: { path: { runId: string } }; output: Run };
+  getRunProgress: { input: { path: { runId: string } }; output: RunProgress };
   getRunEvidence: { input: { path: { runId: string } }; output: RunEvidence };
   resumeRunGrant: { input: { path: { runId: string }; idempotencyKey: string }; output: Run };
   reassignRunGrant: { input: { path: { runId: string }; idempotencyKey: string }; output: Run };

@@ -162,6 +162,12 @@ END $$;
 ALTER TABLE dispatches ADD COLUMN IF NOT EXISTS execution_retired BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE dispatches ADD COLUMN IF NOT EXISTS available_at TIMESTAMPTZ NOT NULL DEFAULT '-infinity';
 ALTER TABLE dispatches ADD COLUMN IF NOT EXISTS last_claimed_at TIMESTAMPTZ NOT NULL DEFAULT '-infinity';
+ALTER TABLE dispatches ADD COLUMN IF NOT EXISTS retry_round BIGINT NOT NULL DEFAULT 1 CHECK (retry_round>0);
+ALTER TABLE dispatches ADD COLUMN IF NOT EXISTS failed_attempts INTEGER NOT NULL DEFAULT 0 CHECK (failed_attempts BETWEEN 0 AND 3);
+ALTER TABLE dispatches ADD COLUMN IF NOT EXISTS last_failure TEXT NOT NULL DEFAULT '';
+
+CREATE INDEX IF NOT EXISTS dispatches_expired_leases ON dispatches (deployment_id, actor, leased_until)
+    WHERE status='CLAIMED';
 
 ALTER TABLE dispatches ADD COLUMN IF NOT EXISTS order_recovery_done BOOLEAN NOT NULL DEFAULT FALSE;
 
@@ -207,3 +213,49 @@ CREATE TABLE IF NOT EXISTS grant_controls (
 
 CREATE INDEX IF NOT EXISTS grant_controls_pending ON grant_controls (deployment_id, owner, run_id, request_key)
     WHERE receipt->>'Run' IS NULL AND receipt->>'Failure' IS NULL;
+
+CREATE TABLE IF NOT EXISTS operation_proposals (
+    deployment_id TEXT NOT NULL,
+    domain_id TEXT NOT NULL CHECK (domain_id IN ('A','B','C')),
+    proposal_id TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    owner_role TEXT NOT NULL,
+    account_revision BIGINT NOT NULL,
+    session_digest BYTEA NOT NULL CHECK (octet_length(session_digest)=32),
+    request_token_id TEXT NOT NULL,
+    terms JSONB NOT NULL,
+    version BIGINT NOT NULL DEFAULT 1 CHECK (version>0),
+    request_key TEXT NOT NULL,
+    expires_at TIMESTAMPTZ NOT NULL,
+    admitted_at TIMESTAMPTZ,
+    lease_id TEXT,
+    leased_until TIMESTAMPTZ,
+    receipt JSONB,
+    PRIMARY KEY (deployment_id,domain_id,proposal_id),
+    CHECK ((lease_id IS NULL)=(leased_until IS NULL)),
+    CHECK (admitted_at IS NOT NULL OR (lease_id IS NULL AND receipt IS NULL)),
+    CHECK (receipt IS NULL OR lease_id IS NULL)
+);
+CREATE INDEX IF NOT EXISTS operation_proposals_request
+    ON operation_proposals (deployment_id,domain_id,request_token_id);
+ALTER TABLE operation_proposals ADD COLUMN IF NOT EXISTS presented_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS operation_proposals_session
+    ON operation_proposals (deployment_id,domain_id,session_digest,presented_at DESC) WHERE presented_at IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS dispatch_retry_admissions (
+    deployment_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    request_key TEXT NOT NULL,
+    target JSONB NOT NULL,
+    PRIMARY KEY (deployment_id,run_id,request_key)
+);
+
+CREATE TABLE IF NOT EXISTS run_dispatch_progress (
+    deployment_id TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    grant_id TEXT NOT NULL,
+    observed_at TIMESTAMPTZ NOT NULL,
+    progress JSONB NOT NULL,
+    PRIMARY KEY (deployment_id,run_id,actor,grant_id)
+);

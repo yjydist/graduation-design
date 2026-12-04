@@ -118,6 +118,12 @@ func sessionDigest(token string) [sha256.Size]byte {
 	return sha256.Sum256([]byte(token))
 }
 
+// SessionBinding identifies one authenticated browser session for storage.
+// Callers must authenticate the session before using its binding.
+type SessionBinding [sha256.Size]byte
+
+func BindSession(token string) SessionBinding { return SessionBinding(sessionDigest(token)) }
+
 // SeedAccounts reconciles the host-supplied local account list and revokes superseded sessions.
 func (s *SessionService) SeedAccounts(ctx context.Context, accounts []AccountSeed) error {
 	seen := make(map[string]bool, len(accounts))

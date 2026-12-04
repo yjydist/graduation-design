@@ -30,7 +30,7 @@ export class ApiError extends Error {
 
 interface RequestOptions {
   path?: Record<string, string>;
-  query?: Record<string, string | undefined>;
+  query?: Record<string, string | number | undefined>;
   body?: unknown;
   idempotencyKey?: string;
   signal?: AbortSignal;
@@ -63,7 +63,7 @@ export class ApiClient {
     });
     const search = new URLSearchParams();
     for (const [key, value] of Object.entries(query ?? {})) {
-      if (value !== undefined && value !== "") search.set(key, value);
+      if (value !== undefined && value !== "") search.set(key, String(value));
     }
     const headers: Record<string, string> = { Accept: "application/json" };
     const serialized = body === undefined ? undefined : JSON.stringify(body);

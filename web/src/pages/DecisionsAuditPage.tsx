@@ -1,5 +1,4 @@
-import { useState } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import {
   FileCheck2,
   GitBranch,
@@ -7,7 +6,7 @@ import {
   Scale,
   ShieldCheck,
 } from "lucide-react";
-import type { AuditReconciliationResult, Decision } from "@/api/types";
+import type { Decision } from "@/api/types";
 import { EmptyState } from "@/components/patterns/EmptyState";
 import { ErrorState } from "@/components/patterns/ErrorState";
 import { IdLookupForm } from "@/components/patterns/IdLookupForm";
@@ -26,9 +25,7 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { statusBadgeProps } from "@/domain/status";
 import { useAuth } from "@/features/auth/useAuth";
-import { useActionRequest } from "@/hooks/useActionRequest";
 import { useAsyncResource } from "@/hooks/useAsyncResource";
-import { formatApiError, type FormattedApiError } from "@/lib/api-error";
 import {
   EMPTY_PLACEHOLDER,
   formatInteger,
@@ -431,51 +428,36 @@ export function DecisionsAuditPage() {
 
 function ReconciliationAudit() {
   const { backendApi } = useAuth();
-  const request = useActionRequest("audit-reconciliation");
-  const [pending, setPending] = useState<string>();
-  const [audit, setAudit] = useState<AuditReconciliationResult | null>(null);
-  const [error, setError] = useState<FormattedApiError | null>(null);
-
-  async function verify(caseId: string) {
-    const signal = request.begin();
-    if (!signal) return;
-    setPending(caseId);
-    setAudit(null);
-    setError(null);
-    try {
-      const result = await backendApi.auditReconciliation(caseId, signal);
-      if (!signal.aborted) setAudit(result);
-    } catch (cause) {
-      if (signal.aborted) return;
-      const failure = formatApiError(cause);
-      if (!failure.sessionInvalidated && !failure.cancelled) setError(failure);
-    } finally {
-      request.finish(signal);
-      if (!signal.aborted) setPending(undefined);
-    }
-  }
+  const [params, setParams] = useSearchParams();
+  const caseId = params.get("caseId");
+  const checkNo = Number(params.get("checkNo"));
+  const auditResource = useAsyncResource(caseId ? JSON.stringify([caseId, checkNo]) : null, (signal) =>
+    backendApi.getReconciliationAudit(caseId!, Number.isSafeInteger(checkNo) && checkNo > 0 ? checkNo : undefined, signal),
+  );
+  const { data: audit, loading, refreshing, error, refresh } = auditResource;
 
   return (
     <Card>
       <CardHeader>
-        <CardTitle className="text-base font-semibold">复核核账案</CardTitle>
-        <CardDescription>输入 B 域停发后登记的核账案 ID. 核账结果将送回 B 域钱包.</CardDescription>
+        <CardTitle className="text-base font-semibold">查询核账记录</CardTitle>
+        <CardDescription>输入案号读取已保存的核账结果. 通过 Agent 助手办理新的核账复核.</CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
-        <fieldset disabled={pending !== undefined}>
           <IdLookupForm
             id="reconciliation-case"
             name="caseId"
             label="核账案 ID (caseId)"
             placeholder="输入已登记的核账案 ID"
-            submitLabel="执行核账"
+            initialId={caseId ?? undefined}
+            key={caseId}
+            submitLabel="读取核账记录"
             requiredMessage="请输入核账案 ID."
-            pendingId={pending}
-            onLookup={verify}
+            pendingId={loading || refreshing ? caseId ?? undefined : undefined}
+            onLookup={(id) => { if (id === caseId && checkNo === 0) refresh(); else setParams({ caseId: id }); }}
             className="max-w-2xl"
           />
-        </fieldset>
-        {error && <ErrorState title="核账失败" message={error.message} code={error.code} requestId={error.requestId} />}
+        {loading && <Skeleton className="h-24 w-full" />}
+        {error && !error.cancelled && !error.sessionInvalidated && <ErrorState {...error} title="核账记录读取失败" onRetry={refresh} retrying={refreshing} />}
         {audit && (
           <div aria-live="polite">
             <KeyValueList

@@ -74,10 +74,12 @@ const state = {
   assistantFails: false,
   sessionDomain: "A",
   sessionRole: "BUYER",
-  manualDraft: null,
   manualRun: null,
-  revokeCalls: 0,
-  reassignmentKeys: [],
+  cards: [],
+  proposalAttempts: [],
+  observationWrites: [],
+  progressReads: [],
+  progressPhase: "DELEGATING",
   tokens: [],
 };
 
@@ -337,27 +339,50 @@ function createTestServer() {
           apply(JSON.parse(raw || "{}"));
         });
       };
-      if (urlPath === "/api/drafts" && req.method === "POST") {
+      if (req.method !== "GET" && (
+        urlPath.startsWith("/api/drafts") || urlPath.startsWith("/api/runs") ||
+        urlPath === "/api/audit/reconciliations" || urlPath === "/api/management/purchasing-authority"
+      )) {
+        state.observationWrites.push(urlPath);
+        return sendJson(405, { code: "METHOD_NOT_ALLOWED", message: "Use the assistant card" });
+      }
+      const proposalSession = `${state.sessionDomain}/${state.sessionRole}`;
+      if (urlPath === "/api/assistant/proposals") {
+        return sendJson(200, state.cards.filter((entry) => entry.session === proposalSession).map(({ card }) => card));
+      }
+      const cardRoute = urlPath.match(/^\/api\/assistant\/proposals\/([^/]+)\/(confirm|draft)$/);
+      if (cardRoute) {
         return readInput((body) => {
-          state.manualDraft = { ...body, draftId: "draft-manual", version: 1, delegateDid: body.delegateDid ?? "did:web:a.example:agent:a1" };
-          sendJson(201, state.manualDraft);
+          const entry = state.cards.find(({ session, card }) => session === proposalSession && card.proposalId === cardRoute[1]);
+          if (!entry) return sendJson(404, { code: "NOT_FOUND" });
+          const { card } = entry;
+          if (body.version !== card.version) return sendJson(409, { code: "PROPOSAL_VERSION_CONFLICT" });
+          if (cardRoute[2] === "draft") {
+            const { version, ...fields } = body;
+            card.terms.draft = { ...card.terms.draft, ...fields, version: card.terms.draft.version + 1 };
+            card.version = version + 1;
+            return sendJson(200, card);
+          }
+          assert(JSON.stringify(Object.keys(body)) === '["version"]', "Confirmation sent mutable terms");
+          state.proposalAttempts.push({ id: card.proposalId, version: body.version });
+          if (card.receipt) return sendJson(200, card.receipt);
+          switch (card.terms.kind) {
+            case "PURCHASE":
+              state.manualRun = { ...RUN_FIXTURE, runId: "run-manual", status: "WAITING_AGENT", task: card.terms.draft };
+              card.receipt = { status: "PENDING", runId: "run-manual" };
+              return sendJson(503, { code: "STATE_UNAVAILABLE", requestId: "lost-confirmation", message: "Response lost" });
+            case "SUSPEND":
+              card.receipt = { status: "CONFIRMED", runId: "run-manual", txId: "tx-suspend", validationCode: "VALID" };
+              break;
+            case "SET_AUTHORITY":
+              card.receipt = { status: "PENDING", operationId: "op-authority" };
+              break;
+            case "AUDIT_RECONCILIATION":
+              card.receipt = { status: "CREATED", caseId: "case-1", checkNo: 1, orderId: "original-order", decisionId: "dec-1" };
+              break;
+          }
+          return sendJson(200, card.receipt);
         });
-      }
-      if (urlPath === "/api/drafts/draft-manual/confirm" && req.method === "POST") {
-        return readInput((body) => {
-          assert(body.version === state.manualDraft.version, "Confirmed draft changed revision");
-          state.manualRun = {
-            ...RUN_FIXTURE, task: state.manualDraft, runId: "run-manual", draftId: state.manualDraft.draftId,
-            stage: "EXECUTE", status: "WAITING_AGENT", traces: [], allowedActions: ["suspend", "revoke", "reassign"],
-          };
-          sendJson(202, state.manualRun);
-        });
-      }
-      if (urlPath === "/api/drafts/draft-manual") {
-        return sendJson(200, state.manualDraft);
-      }
-      if (urlPath.startsWith("/api/drafts/")) {
-        return sendJson(200, RUN_FIXTURE.task);
       }
       if (urlPath === "/api/assistant/chat") {
         return readInput((body) => {
@@ -367,8 +392,22 @@ function createTestServer() {
             sendJson(503, { code: "ASSISTANT_NOT_CONFIGURED", message: "assistant is unavailable", requestId: "assistant-outage" });
             return;
           }
+          const deadline = Math.floor(Date.now()/1000) + 3600;
+          const termsByMessage = {
+            "采购 1 件 P1": { kind: "PURCHASE", draft: { ...RUN_FIXTURE.task, version: 1, expiresAt: deadline } },
+            "暂停原授权": { kind: "SUSPEND", run: { runId: "run-manual", grantRevision: 1 } },
+            "变更本域采购权威": { kind: "SET_AUTHORITY", authority: { domainId: state.sessionDomain, expectedRevision: 2, purchasingAuthority: "did:web:b.example:svc:pa" } },
+            "复核原核账案": { kind: "AUDIT_RECONCILIATION", reconciliation: { caseId: "case-1", sendRevision: 2 } },
+          };
+          const terms = termsByMessage[body.message];
+          const proposals = [];
+          if (terms) {
+            const card = { proposalId: `card-${state.cards.length+1}`, version: 1, expiresAt: new Date(Date.now()+900000).toISOString(), terms };
+            state.cards.push({ session: proposalSession, card });
+            proposals.push(card);
+          }
           const reply = body.message === "触发超长回复" ? "长".repeat(4100) : `已接收 ${body.message}`;
-          sendJson(200, { reply });
+          sendJson(200, { reply, proposals });
         });
       }
       if (urlPath === "/api/mcp") {
@@ -478,44 +517,34 @@ function createTestServer() {
         }
         return sendJson(200, EVIDENCE_FIXTURE);
       }
-      if (urlPath === "/api/runs/run-manual/reassign" && req.method === "POST") {
-        const key = req.headers["idempotency-key"];
-        assert(Boolean(key), "Reassignment request lacks an idempotency key");
-        state.reassignmentKeys.push(key);
-        if (state.reassignmentKeys.length === 1) {
-          return sendJson(409, { code: "STATE_CHANGED", message: "run busy", requestId: "req-busy", decisionId: null });
+      if (urlPath.endsWith("/progress")) {
+        const runId = urlPath.split("/").at(-2);
+        const read = { runId, held: state.holdProgress === true, cancelled: false };
+        state.progressReads.push(read);
+        if (state.holdProgress) {
+          res.on("close", () => { read.cancelled = !res.writableEnded; });
+          return;
         }
-        state.manualRun = { ...state.manualRun, allowedActions: ["suspend", "revoke"] };
-        return sendJson(202, state.manualRun);
-      }
-      if (urlPath === "/api/runs/run-manual/revoke" && req.method === "POST") {
-        return readInput(() => {
-          assert(Boolean(req.headers["idempotency-key"]), "G1 revocation request lacks an idempotency key");
-          state.revokeCalls += 1;
-          state.manualRun = {
-            ...state.manualRun,
-            grantStatus: "REVOKED",
-            allowedActions: [],
-            status: "GATEWAY_DENIED",
-            steps: [...state.manualRun.steps, { stage: "RevokeGrant", status: "CONFIRMED", at: Math.floor(Date.now() / 1000) }],
-          };
-          sendJson(202, state.manualRun);
+        const phase = runId === "run-manual" ? state.progressPhase : "RECONCILING";
+        const previousReconciliation = runId === "run-manual" ? state.previousReconciliation : undefined;
+        return sendJson(200, { runId, phase, businessStatus: phase === "FINAL" ? "DECIDED" : "WAITING_AGENT",
+          canRetry: phase === "NEEDS_ATTENTION", actorRole: previousReconciliation ? "B2" : "A1",
+          previousReconciliation, peerUnavailable: Boolean(previousReconciliation),
+          nextRetryAt: phase === "RETRY_WAIT" ? new Date(Date.now()+5000).toISOString() : undefined,
+          lastFailure: phase === "RETRY_WAIT" || phase === "NEEDS_ATTENTION" ? "MODEL_ENDED_EARLY" : undefined,
+          orderId: phase === "FINAL" ? "original-order" : undefined, decisionId: phase === "FINAL" ? "dec-1" : undefined,
         });
       }
       if (urlPath === "/api/runs/run-manual") return sendJson(200, state.manualRun);
       if (urlPath.startsWith("/api/runs/")) {
         return sendJson(200, RUN_FIXTURE);
       }
-      if (urlPath === "/api/audit/reconciliations" && req.method === "POST") {
-        return readInput((body) => {
-          if (state.sessionDomain !== "C" || state.sessionRole !== "AUDITOR" || body.caseId !== "case-1") {
-            return sendJson(403, { code: "AUDIT_FORBIDDEN", requestId: "req-audit", decisionId: null, message: "audit forbidden" });
-          }
-          sendJson(200, {
-            caseId: body.caseId, checkNo: 1, outcome: "CREATED", resultId: "original-order",
-            creationDecisionId: "dec-1", historicalStatus: "MATCHED", decisionBlock: 12,
-            revocationBlock: 14, auditAt: 1796112000,
-          });
+      if (urlPath === "/api/audit/reconciliations/case-1") {
+        assert(state.sessionDomain === "C" && state.sessionRole === "AUDITOR", "Audit evidence mounted for the wrong role");
+        return sendJson(200, {
+          caseId: "case-1", checkNo: 1, outcome: "CREATED", resultId: "original-order",
+          creationDecisionId: "dec-1", historicalStatus: "MATCHED", decisionBlock: 12,
+          revocationBlock: 14, auditAt: 1796112000,
         });
       }
       if (urlPath.startsWith("/api/decisions/")) {
@@ -586,8 +615,8 @@ async function wait(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-async function waitFor(check, message) {
-  for (let attempt = 0; attempt < 100; attempt++) {
+async function waitFor(check, message, timeoutMs = 5000) {
+  for (let attempt = 0; attempt < timeoutMs / 50; attempt++) {
     if (await check()) return;
     await wait(50);
   }
@@ -858,7 +887,7 @@ async function main() {
     await wait(800);
 
     const quoteBadgeCheck = await evalJs(`(() => {
-      const text = document.body.innerText;
+      const text = document.body?.innerText;
       const breadcrumb = document.querySelector('nav[aria-label="面包屑导航"]');
       return {
         quotesOk: text.includes("在上限内") && text.includes("超出单笔上限"),
@@ -944,25 +973,6 @@ async function main() {
     })()`);
     assert(tabsKeyboardOk, "Keyboard ArrowRight/Enter failed to switch RunDetail tabs to ToolTraces");
 
-    const openedDialog = await evalJs(`(() => {
-      const btn = Array.from(document.querySelectorAll("button")).find((b) => b.textContent.includes("暂停 G1"));
-      if (!btn) return false;
-      btn.click();
-      return true;
-    })()`);
-    assert(openedDialog, "Suspend G1 trigger button not found");
-    await wait(250);
-    assert(
-      await evalJs(`Boolean(document.querySelector('[data-slot="alert-dialog-content"]'))`),
-      "ConfirmDialog did not open",
-    );
-    await pressKey("Escape", "Escape", 27);
-    await wait(600);
-    assert(
-      !(await evalJs(`Boolean(document.querySelector('[data-slot="alert-dialog-content"]'))`)),
-      "ConfirmDialog did not close on Escape",
-    );
-
     await evalJs(`(() => {
       const copyBtn = document.querySelector('button[aria-label^="复制"]');
       if (copyBtn) copyBtn.click();
@@ -998,26 +1008,8 @@ async function main() {
     // 3b. Field-level ARIA validation & Base UI Select label checks on Management, Decisions, Chat, and DraftEditor
     await send("Page.navigate", { url: `${baseUrl}/management` });
     await wait(600);
-    // Select the clear-PA sentinel option and verify trigger renders Chinese label (not __CLEAR_PA__)
-    await evalJs(`document.querySelector('#pa-service-select')?.click()`);
-    await wait(250);
-    const selectedClear = await evalJs(`(() => {
-      const items = Array.from(document.querySelectorAll('[data-slot="select-item"]'));
-      const clearItem = items.find((el) => el.textContent?.includes("清除当前采购权威"));
-      if (!clearItem) return false;
-      clearItem.click();
-      return true;
-    })()`);
-    assert(selectedClear, "ManagementPage clear PA SelectItem not found");
-    await wait(200);
-    const paTriggerText = await evalJs(
-      `document.querySelector('#pa-service-select')?.textContent?.trim() ?? ""`,
-    );
-    assert(
-      paTriggerText.includes("清除当前采购权威") && !paTriggerText.includes("__CLEAR_PA__"),
-      `ManagementPage Select trigger exposed raw sentinel: ${paTriggerText}`,
-    );
-
+    assert(await evalJs('!document.querySelector("#pa-service-select") && document.body?.innerText.includes("合资格服务")'),
+      "Observe-only management did not show registered services");
     const opValidationOk = await evalJs(`(() => {
       const form = document.querySelector('#operation-id-input')?.closest('form');
       const submitBtn = form?.querySelector('button[type="submit"]');
@@ -1099,89 +1091,7 @@ async function main() {
     );
 
     await send("Page.navigate", { url: `${baseUrl}/procure/${RUN_FIXTURE.draftId}` });
-    await wait(700);
-    // Verify the saved draft select labels and keyboard guidance.
-    const draftSelectLabels = await evalJs(`({
-      productText: document.querySelector("#draft-product")?.textContent?.trim() ?? "",
-      modeText: document.querySelector("#draft-mode")?.textContent?.trim() ?? "",
-    })`);
-    assert(
-      draftSelectLabels.productText.includes("P1 标准采购品") &&
-        !draftSelectLabels.productText.includes("urn:grad:product:P1") &&
-        draftSelectLabels.modeText.includes("RP / 供应商预授权") &&
-        !draftSelectLabels.modeText.includes("RESOURCE_PREAUTH"),
-      `DraftEditor Select triggers exposed raw values: ${JSON.stringify(draftSelectLabels)}`,
-    );
-    // Verify disabled Save button exposes tooltip on keyboard Tab focus
-    await evalJs(`document.querySelector("#draft-description")?.focus()`);
-    await pressKey("Tab", "Tab", 9);
-    await wait(250);
-    const saveTooltipText = await evalJs(
-      `document.querySelector('[data-slot="tooltip-content"]')?.textContent?.trim() ?? ""`,
-    );
-    assert(
-      saveTooltipText.includes("当前草稿尚无未保存的修改"),
-      `Expected disabled Save button tooltip explanation on keyboard Tab, got ${JSON.stringify(saveTooltipText)}`,
-    );
-    await pressKey("Escape", "Escape", 27);
-    await wait(150);
-    await evalJs(`(() => {
-      const setNative = (el, val) => {
-        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-        setter.call(el, val);
-        el.dispatchEvent(new Event("input", { bubbles: true }));
-      };
-      const qty = document.querySelector("#draft-quantity");
-      const did = document.querySelector("#draft-delegate");
-      if (qty) setNative(qty, "0");
-      if (did) setNative(did, "not-a-did");
-    })()`);
-    await wait(100);
-    // When dirty, disabled Confirm button must expose tooltip on hover explaining to save first
-    const confirmRect = await evalJs(`(() => {
-      const confirmBtn = Array.from(document.querySelectorAll("button")).find((b) =>
-        b.textContent?.includes("确认并派单"),
-      );
-      const trigger = confirmBtn?.closest('[data-slot="tooltip-trigger"]');
-      if (!trigger) return null;
-      trigger.scrollIntoView({ block: "center" });
-      const rect = trigger.getBoundingClientRect();
-      return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
-    })()`);
-    assert(confirmRect, "Disabled Confirm button TooltipTrigger wrapper not found");
-    await send("Input.dispatchMouseEvent", {
-      type: "mouseMoved",
-      x: confirmRect.x,
-      y: confirmRect.y,
-    });
-    await wait(250);
-    const confirmTooltipText = await evalJs(
-      `document.querySelector('[data-slot="tooltip-content"]')?.textContent?.trim() ?? ""`,
-    );
-    assert(
-      confirmTooltipText.includes("请先保存草稿修改"),
-      `Expected disabled Confirm button tooltip explanation on hover, got ${JSON.stringify(confirmTooltipText)}`,
-    );
-    await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0 });
-    await wait(150);
-    await evalJs(`(() => {
-      const btn = Array.from(document.querySelectorAll("button")).find((b) => b.textContent.includes("保存草稿修改"));
-      btn?.click();
-    })()`);
-    await wait(150);
-    assert(
-      await evalJs(`(() => {
-        const qty = document.querySelector("#draft-quantity");
-        const did = document.querySelector("#draft-delegate");
-        return (
-          qty?.getAttribute("aria-invalid") === "true" &&
-          Boolean(document.querySelector('#draft-quantity-error[role="alert"]')) &&
-          did?.getAttribute("aria-invalid") === "true" &&
-          Boolean(document.querySelector('#draft-delegate-error[role="alert"]'))
-        );
-      })()`),
-      "DraftEditor missing per-field aria-invalid / alert error feedback",
-    );
+    await waitFor(() => evalJs('location.pathname === "/assistant" && Boolean(document.querySelector("#chat-message"))'), "Old procurement URL did not redirect to Agent");
 
     await send("Page.navigate", { url: `${baseUrl}/assistant` });
     await waitFor(() => evalJs('Boolean(document.querySelector("#chat-message"))'), "Assistant message form did not load");
@@ -1274,47 +1184,93 @@ async function main() {
     state.assistantConfigured = true;
     await evalJs(`Array.from(document.querySelectorAll("button")).find((button) => button.textContent === "重新检查")?.click()`);
     await waitFor(() => evalJs('Boolean(document.querySelector("#chat-message"))'), "Assistant recheck did not restore the composer");
-    state.assistantConfigured = false;
-    const assistantCallsBeforeDraft = state.assistantCalls;
 
-    // Draft establishment and explicit confirmation do not call the assistant.
-    await send("Page.navigate", { url: `${baseUrl}/procure` });
-    await waitFor(() => evalJs('Boolean(document.querySelector("#draft-description"))'), "Direct procurement form did not load");
-    await evalJs(`(() => {
-      const textarea = document.querySelector("#draft-description");
-      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
-      setter.call(textarea, "从表单创建采购");
-      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+
+    state.assistantConfigured = true;
+    await send("Page.navigate", { url: `${baseUrl}/` });
+    await waitFor(() => evalJs('location.pathname === "/assistant" && Boolean(document.querySelector("#chat-message"))'), "Default route did not open Agent");
+
+    const clickLabel = async (text, selector = "main") => evalJs(`(() => {
+      const button = Array.from(document.querySelectorAll(${JSON.stringify(selector)} + " :is(button,a)"))
+        .find((entry) => entry.textContent?.trim() === ${JSON.stringify(text)});
+      if (!button || button.disabled) return false;
+      button.click();
+      return true;
     })()`);
-    await wait(120);
-    await evalJs(`document.querySelector("#draft-description").form.querySelector('button[type="submit"]').click()`);
-    await waitFor(() => evalJs('location.pathname === "/procure/draft-manual"'), "Manual draft was not saved");
-    await waitFor(() => evalJs('document.body?.innerText.includes("确认并派单")'), "Manual draft could not be confirmed");
-    await evalJs(`Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.includes("确认并派单"))?.click()`);
-    await waitFor(() => evalJs('Boolean(document.querySelector("[data-slot=alert-dialog-content]"))'), "Manual draft confirmation did not open");
-    await evalJs(`Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.includes("启动采购派单"))?.click()`);
-    await waitFor(() => evalJs('location.pathname === "/runs/run-manual" && document.body?.innerText.includes("等待外部 MCP")'), "Manual confirmation did not surface the agent wait state");
-    assert(state.assistantCalls === assistantCallsBeforeDraft && state.manualDraft.quantity === 1, "Manual draft depended on assistant or lost form values");
-    await evalJs(`Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.includes("改派到 B2"))?.click()`);
-    await waitFor(() => evalJs('document.body?.innerText.includes("批准 A1 用 B2 的委托替换 B1 的委托")'), "B2 reassignment did not explain the confirmation");
-    const approveReassignment = `Array.from(document.querySelectorAll("[role=alertdialog] button")).find((b) => b.textContent?.includes("批准改派"))`;
-    await evalJs(`${approveReassignment}?.click()`);
-    await waitFor(() => evalJs('document.body?.innerText.includes("改派到 B2 失败")'), "Busy reassignment did not show a retryable error");
-    await waitFor(() => evalJs(`!${approveReassignment}?.disabled`), "Busy reassignment did not restore confirmation");
-    await evalJs(`${approveReassignment}?.click()`);
-    await waitFor(() => evalJs('!document.querySelector("[role=alertdialog]")'), "Accepted reassignment did not close its confirmation");
-    assert(state.reassignmentKeys.length === 2 && state.reassignmentKeys[0] === state.reassignmentKeys[1], "Reassignment retry changed its idempotency key");
-    await evalJs(`Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.includes("撤销 G1"))?.click()`);
-    await waitFor(() => evalJs('document.body?.innerText.includes("撤销后不可恢复")'), "G1 revocation did not request confirmation");
-    await evalJs(`Array.from(document.querySelectorAll("[role=alertdialog] button")).find((b) => b.textContent?.includes("撤销 G1 委托"))?.click()`);
-    await waitFor(() => evalJs('document.body?.innerText.includes("已撤销")'), "G1 revocation did not update its status");
-    assert(state.revokeCalls === 1, "Confirmed G1 revocation did not submit exactly once");
+    const chatText = async (text) => {
+      await evalJs(`(() => {
+        const input = document.querySelector("#chat-message");
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(input, ${JSON.stringify(text)});
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.form.requestSubmit();
+      })()`);
+    };
+    const confirmCard = async (cardLabel, buttonLabel = cardLabel, keyboard = false) => {
+      await waitFor(() => clickLabel(buttonLabel, `main [aria-label="${cardLabel}"]`), "Operation card confirmation unavailable");
+      await waitFor(() => evalJs('Boolean(document.querySelector("[role=alertdialog]"))'), "Confirmation dialog not opened");
+      if (keyboard) {
+        await evalJs(`Array.from(document.querySelectorAll("[role=alertdialog] button")).find((button) => button.textContent.trim() === ${JSON.stringify(cardLabel)}).focus()`);
+        await pressKey("Enter", "Enter", 13, "\r");
+      } else {
+        assert(await clickLabel(cardLabel, "[role=alertdialog]"), "Cannot confirm operation card");
+      }
+    };
+    await chatText("采购 1 件 P1");
+    await waitFor(() => clickLabel("修改草稿"), "Purchase draft card did not appear");
+    await evalJs(`(() => {
+      const input = Array.from(document.querySelectorAll('form[aria-label="修改采购草稿"] input')).find((field) => field.id.endsWith("-quantity"));
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, "2");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    assert(await clickLabel("保存草稿"), "Draft edit was not actionable");
+    await waitFor(() => evalJs('document.body?.innerText.includes("卡片 v2")'), "Edited draft was not verified as a new card version");
+    await confirmCard("确认采购", "确认采购", true);
+    await waitFor(() => evalJs('document.body?.innerText.includes("确认未完成")'), "Lost confirmation did not offer retry");
+    await confirmCard("确认采购", "重试确认");
+    await waitFor(() => evalJs(`Boolean(document.querySelector('main a[href="/runs/run-manual"]'))`), "Confirmed purchase did not link the original run");
+    assert(state.proposalAttempts[0].id === state.proposalAttempts[1].id && state.proposalAttempts[1].version === 2,
+      "Resubmission did not preserve the confirmed card and revision");
+    assert(state.manualRun.task.quantity === 2, "Purchase confirmation lost the displayed draft edit");
+    await waitFor(() => evalJs('document.body?.innerText.includes("转委托待完成")'), "Agent did not show the claimed phase");
+    for (const [phase, label] of [["RETRY_WAIT", "等待重试"], ["NEEDS_ATTENTION", "需要处理"], ["AUTHORIZATION_INACTIVE", "授权已失效"], ["RECONCILING", "核账中"]]) {
+      state.progressPhase = phase;
+      await waitFor(() => evalJs(`Array.from(document.querySelectorAll('[aria-label="执行进度"]')).some((panel) => panel.textContent.includes(${JSON.stringify(label)}))`),
+        `Agent progress never reached ${label}`, 6000);
+    }
+    state.progressPhase = "QUOTING";
+    state.previousReconciliation = { actor: "did:web:b.local:b1", actorRole: "B1", caseId: "prior-case", pending: true };
+    await waitFor(() => evalJs(`Array.from(document.querySelectorAll('[aria-label="执行进度"]')).some((panel) =>
+      ["正在询价", "B2", "原执行人 B1 核账中 prior-case", "B 域新进度暂不可用"].every((text) => panel.textContent.includes(text)))`),
+    "Previous reconciliation obscured the current assignment or was lost during peer outage", 6000);
+    state.previousReconciliation = undefined;
+    state.progressPhase = "FINAL";
+    await waitFor(() => evalJs(`Array.from(document.querySelectorAll('[aria-label="执行进度"]')).some((panel) =>
+      panel.textContent.includes("已定案") && panel.textContent.includes("original-order"))`), "Agent progress never reached final", 6000);
+    assert(await evalJs('document.body?.innerText.includes("original-order")'), "Final progress omitted the original order");
+    state.progressPhase = "DELEGATING";
+    await chatText("暂停原授权");
+    await confirmCard("暂停 G1");
+    await waitFor(() => evalJs('document.body?.innerText.includes("tx-suspend")'), "G1 control did not show the original transaction");
+    await send("Page.navigate", { url: `${baseUrl}/runs/run-manual` });
+    await waitFor(() => evalJs('document.body?.innerText.includes("转委托待完成")'), "Run detail lacked the shared progress");
+    assert(await evalJs('!Array.from(document.querySelectorAll("main button")).some((button) => ["暂停 G1", "恢复 G1", "撤销 G1", "改派到 B2"].includes(button.textContent.trim()))'),
+      "Run observation page retained a business write control");
 
+    state.holdProgress = true;
+    await waitFor(() => state.progressReads.some((read) => read.runId === "run-manual" && read.held),
+      "Progress polling did not begin the next read", 6000);
 
-    // A one-time bearer can be copied as mcp.json and is removed after closing.
-    await send("Page.navigate", { url: `${baseUrl}/mcp-access` });
+    // A one-time bearer is issued only from the trusted Agent control.
+    await evalJs(`document.querySelector('nav a[href="/mcp-access"]').click()`);
+    await waitFor(() => state.progressReads.some((read) => read.held && read.cancelled), "Leaving the page did not cancel progress polling");
+    state.holdProgress = false;
     await waitFor(() => evalJs('document.body?.innerText.includes("list_evidence")'), "MCP tool metadata did not load");
-    await evalJs(`Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.includes("签发令牌"))?.click()`);
+    assert(await evalJs('!Array.from(document.querySelectorAll("main button")).some((button) => button.textContent.includes("签发令牌"))'),
+      "MCP observe page retained token issuance");
+    await send("Page.navigate", { url: `${baseUrl}/assistant` });
+    await waitFor(() => clickLabel("管理 MCP 令牌"), "Trusted token management UI not found");
+    await waitFor(() => clickLabel("签发令牌"), "Token issuance control not found");
+    await waitFor(() => clickLabel("签发令牌", "[role=alertdialog]"), "Token issuance was not explicitly confirmed");
     await waitFor(() => evalJs('Boolean(document.querySelector("#issued-mcp-config"))'), "Token receipt modal did not open");
     const certificateHelp = await evalJs('document.querySelector("[role=dialog]").innerText');
     assert(certificateHelp.includes(".local/demo/workbench/a/browser-root.crt") &&
@@ -1352,21 +1308,23 @@ async function main() {
       assert(await evalJs('document.documentElement.scrollWidth <= window.innerWidth && document.querySelector("main").scrollWidth <= document.querySelector("main").clientWidth + 1'), `B dispatch layout overflows at ${width}px`);
     }
 
+    await send("Page.navigate", { url: `${baseUrl}/` });
+    await waitFor(() => evalJs('location.pathname === "/assistant" && Boolean(document.querySelector("#chat-message"))'), "Administrator did not default to Agent");
+    await chatText("变更本域采购权威");
+    await confirmCard("变更采购权威");
+    await waitFor(() => evalJs(`Boolean(document.querySelector('main a[href="/management/op-authority"]'))`), "Authority card lacked original operation link");
+
     state.sessionDomain = "C";
     state.sessionRole = "AUDITOR";
-    await send("Page.navigate", { url: `${baseUrl}/assistant` });
-    await waitFor(() => evalJs('document.body?.innerText.includes("助手暂不可用")'), "C auditor could not open assistant");
+    await send("Page.navigate", { url: `${baseUrl}/` });
+    await waitFor(() => evalJs('location.pathname === "/assistant" && Boolean(document.querySelector("#chat-message"))'), "Auditor did not default to Agent");
     assert(await evalJs(`Boolean(document.querySelector('nav a[href="/mcp-access"]')) && !document.querySelector('nav a[href="/dispatches"]')`), "C auditor has incorrect navigation");
-    await send("Page.navigate", { url: `${baseUrl}/decisions` });
-    await waitFor(() => evalJs('Boolean(document.querySelector("#reconciliation-case-input"))'), "C auditor could not open reconciliation");
-    await evalJs(`(() => {
-      const input = document.querySelector("#reconciliation-case-input");
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, "case-1");
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-    })()`);
-    await evalJs('document.querySelector("#reconciliation-case-input").form.querySelector("button[type=submit]").click()');
-    await waitFor(() => evalJs(`document.body.innerText.includes("MATCHED") && document.body.innerText.includes("original-order") &&
-      Boolean(document.querySelector('main a[href="/decisions/dec-1"]'))`), "C auditor did not see the historical reconciliation result and decision link");
+    await chatText("复核原核账案");
+    await confirmCard("复核核账案");
+    await waitFor(() => clickLabel("查看核账记录", "main"), "Audit card did not link the recorded check");
+    await waitFor(() => evalJs(`document.body?.innerText.includes("MATCHED") && document.body?.innerText.includes("original-order") &&
+      Boolean(document.querySelector('main a[href="/decisions/dec-1"]'))`), "Audit lookup did not show the original check");
+    assert(state.observationWrites.length === 0, "An observation page submitted a business write");
     state.sessionDomain = "A";
     state.sessionRole = "BUYER";
 
@@ -1405,13 +1363,11 @@ async function main() {
     );
 
     // Verify ConfirmDialog at 320px viewport keeps >= 12px horizontal margin on both sides
-    await send("Page.navigate", { url: `${baseUrl}/runs/${RUN_FIXTURE.runId}` });
-    await wait(700);
-    await evalJs(`(() => {
-      const btn = Array.from(document.querySelectorAll("button")).find((b) => b.textContent?.includes("暂停 G1"));
-      btn?.click();
-    })()`);
-    await wait(250);
+    await send("Page.navigate", { url: `${baseUrl}/assistant` });
+    await waitFor(() => evalJs('Boolean(document.querySelector("#chat-message"))'), "Mobile Agent composer not loaded");
+    await chatText("暂停原授权");
+    await waitFor(() => clickLabel("暂停 G1", 'main [aria-label="暂停 G1"]'), "Mobile operation card not loaded");
+    await waitFor(() => evalJs('Boolean(document.querySelector("[role=alertdialog]"))'), "Mobile confirmation not opened");
     const mobileDialogRect = await evalJs(`(() => {
       const el = document.querySelector('[data-slot="alert-dialog-content"]');
       if (!el) return null;
@@ -1529,8 +1485,8 @@ async function main() {
       };
     })()`);
     assert(
-      postLogin.path === "/runs" && postLogin.toastY === "top" && postLogin.toastX === "center",
-      `Expected redirect to /runs with mobile top-center toast, got ${JSON.stringify(postLogin)}`,
+      postLogin.path === "/assistant" && postLogin.toastY === "top" && postLogin.toastX === "center",
+      `Expected redirect to /assistant with mobile top-center toast, got ${JSON.stringify(postLogin)}`,
     );
 
     // Verify zero CSP violations, console errors, or uncaught exceptions
@@ -1546,7 +1502,7 @@ async function main() {
           ev.params.entry.source === "network" &&
           (entryUrl.includes("/api/runs") ||
             entryUrl.includes("/api/session") ||
-            (entryUrl.endsWith("/api/assistant/chat") && ev.params.entry.text.includes("503 (Service Unavailable)")));
+            ((entryUrl.endsWith("/api/assistant/chat") || entryUrl.endsWith("/confirm")) && ev.params.entry.text.includes("503 (Service Unavailable)")));
         if (!isExpectedSimulatedApiStatus) {
           errors.push(ev.params.entry);
         }
@@ -1564,7 +1520,7 @@ async function main() {
     );
 
     console.log(
-      "Browser verification passed: strict CSP, offline fonts, themes, responsive navigation, manual procurement, dispatch trail, C reconciliation, assistant fallback, and MCP token issue, copy, and revoke.",
+      "Browser verification passed: strict CSP, offline fonts, themes, responsive navigation, Agent operation cards, dispatch trail, C reconciliation, assistant fallback, and MCP token issue, copy, and revoke.",
     );
     ws.close();
   } finally {

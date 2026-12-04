@@ -21,9 +21,14 @@ const (
 	finishTool = "finish_task"
 )
 
+var errOutcomeRejected = errors.New("MCP rejected the task outcome")
+
 const (
-	delegatePrompt = "You are A1. Use only the provided MCP tools for the assigned task. Inspect the bound wallet and delegate G2 under the exact confirmed limits. If the assignment is a replacement, use replace_grant within those limits."
-	executePrompt  = "You are %s. Use only the provided MCP tools for the assigned task. Inspect the bound wallet for maxAmountMinor, request a quote, and place at most one order within the confirmed limit. Use the exact quote amount and identifiers. If the order outcome is unknown, reconcile it instead of re-sending the order."
+	delegatePrompt = `You are A1. The buyer has confirmed this assignment. Use the exposed MCP tools to carry it out.
+For an initial delegation, call inspect_wallet with {}, then call delegate_grant with {} to deliver G2. The service fills in the approved recipient, spending limit and deadline from the assignment.
+For an approved replacement, call replace_grant with {} to apply the recorded replacement approval.
+Wallet inspection only reads the grant. Continue to the delegation or replacement tool and report its actual result.`
+	executePrompt = "You are %s. Use only the provided MCP tools for the assigned task. Inspect the bound wallet for maxAmountMinor, request a quote, and place at most one order within the confirmed limit. Use the exact quote amount and identifiers. If the order outcome is unknown, reconcile it instead of re-sending the order."
 )
 
 type assignment struct {
@@ -182,13 +187,18 @@ func runAssignment(ctx context.Context, model llm.RunnerConfig, systemPrompt str
 		return nil, err
 	}
 	summary, runErr := executeAssignment(ctx, model, systemPrompt, client, task.LeaseID, string(prompt))
+	failure := "MODEL_REQUEST_FAILED"
 	if runErr == nil {
-		runErr = finishAssignment(ctx, client, task, "COMPLETED")
+		runErr = finishAssignment(ctx, client, task, "COMPLETED", "")
 		if runErr == nil {
 			return summary, nil
 		}
+		failure = "COMPLETION_UNCERTAIN"
+		if errors.Is(runErr, errOutcomeRejected) {
+			failure = "MODEL_ENDED_EARLY"
+		}
 	}
-	return summary, errors.Join(runErr, finishAssignment(ctx, client, task, "FAILED"))
+	return summary, errors.Join(runErr, finishAssignment(ctx, client, task, "FAILED", failure))
 }
 
 func executeAssignment(ctx context.Context, model llm.RunnerConfig, systemPrompt string, client *mcpclient.Client, leaseID, raw string) (*llm.RunResult, error) {
@@ -223,18 +233,22 @@ func executeAssignment(ctx context.Context, model llm.RunnerConfig, systemPrompt
 	})
 }
 
-func finishAssignment(ctx context.Context, client *mcpclient.Client, task assignment, outcome string) error {
+func finishAssignment(ctx context.Context, client *mcpclient.Client, task assignment, outcome, failure string) error {
 	// A cancelled worker still attempts its scoped release before shutdown.
 	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	_, rejected, err := client.Call(finishCtx, finishTool, map[string]any{
+	args := map[string]any{
 		"taskId": task.TaskID, "runId": task.RunID, "leaseId": task.LeaseID, "outcome": outcome,
-	})
+	}
+	if failure != "" {
+		args["failureCategory"] = failure
+	}
+	_, rejected, err := client.Call(finishCtx, finishTool, args)
 	if err != nil {
 		return err
 	}
 	if rejected {
-		return errors.New("MCP rejected the task outcome")
+		return errOutcomeRejected
 	}
 	return nil
 }

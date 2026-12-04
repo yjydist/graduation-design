@@ -28,6 +28,11 @@ var toolBindings = []toolBinding{
 	bind[domain.ListEvidenceArgs](domain.ListEvidenceTool, "Read evidence for an authorized procurement run."),
 	bind[domain.GetAuthorityArgs](domain.GetAuthorityTool, "Read the current domain's registered delegation authority."),
 	bind[domain.GetDecisionArgs](domain.GetDecisionTool, "Read a procurement decision visible to this user or auditor."),
+	bind[domain.GetRunProgressArgs](domain.GetRunProgressTool, "Read the original run's current execution phase, retry availability and confirmed business result."),
+	bind[domain.ProposePurchaseArgs](domain.ProposePurchaseTool, "Prepare a purchase card for the buyer to review. Explicit confirmation in the workbench is required to submit it."),
+	bind[domain.ProposeRunArgs](domain.ProposeRunTool, "Prepare a card for the buyer to control an existing run. Use only the run ID supplied or found through the buyer's tools."),
+	bind[domain.ProposeAuthorityArgs](domain.ProposeAuthorityTool, "Prepare a card to change the local purchasing authority. The administrator must confirm it in the workbench."),
+	bind[domain.ProposeAuditArgs](domain.ProposeAuditTool, "Prepare a card to review a registered reconciliation case. The auditor must confirm it in the workbench."),
 }
 
 func bind[Args any](name domain.ToolName, description string) toolBinding {
@@ -44,10 +49,6 @@ func bind[Args any](name domain.ToolName, description string) toolBinding {
 			var args Args
 			if err := registry.DecodeStrictJSON(raw, &args); err != nil {
 				return domain.ToolCommand{}, err
-			}
-			if finish, ok := any(args).(domain.FinishTaskArgs); ok &&
-				finish.Outcome != domain.TaskCompleted && finish.Outcome != domain.TaskFailed {
-				return domain.ToolCommand{}, registry.Reject(registry.ErrCodeInvalidSchema)
 			}
 			return domain.ToolCommand{Name: name, Arguments: args}, nil
 		},

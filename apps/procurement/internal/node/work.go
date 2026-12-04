@@ -136,6 +136,11 @@ func (rt *runtime) runBackground(ctx context.Context) {
 		recovery.Go(func() { rt.runReconciliationAudits(ctx) })
 	}
 	for ctx.Err() == nil {
+		if rt.cfg.DomainID != "C" {
+			if err := rt.workflow.ReapExpiredDispatches(ctx); err != nil && ctx.Err() == nil {
+				slog.WarnContext(ctx, "expired dispatch sweep failed", "code", registry.ErrCodeStateUnavailable)
+			}
+		}
 		if rt.cfg.DomainID == "A" {
 			for _, stage := range []string{"REGISTER_TASK", "DELIVER_G0", "DELIVER_G1", "EXECUTE"} {
 				if err := rt.advanceRun(ctx, stage); err != nil && ctx.Err() == nil {
@@ -331,13 +336,15 @@ func (rt *runtime) advance(ctx context.Context, run *domain.Run) error {
 		switch {
 		case outcome.Ordered:
 			run.Status = "DECIDED"
-			run.Steps = append(run.Steps, domain.RunStep{Stage: run.Stage, Status: run.Status, Code: "ALLOW", At: time.Now().Unix()})
+			run.Steps = append(run.Steps, domain.RunStep{Stage: run.Stage, Status: run.Status, Code: "ALLOW", At: time.Now().Unix(),
+				OrderID: outcome.OrderID, DecisionID: outcome.DecisionID})
 		case pending.Unknown:
 			run.Status = "OUTCOME_UNKNOWN"
 		case outcome.DenialCode != "":
 			run.Status = "GATEWAY_DENIED"
 			run.AllowedActions = []string{}
-			run.Steps = append(run.Steps, domain.RunStep{Stage: run.Stage, Status: run.Status, Code: outcome.DenialCode, At: time.Now().Unix()})
+			run.Steps = append(run.Steps, domain.RunStep{Stage: run.Stage, Status: run.Status, Code: outcome.DenialCode, At: time.Now().Unix(),
+				DecisionID: outcome.DecisionID})
 		case expired:
 			recordRunExpiry(run)
 		case run.Status == "GATEWAY_DENIED":
@@ -352,17 +359,23 @@ type dispatchContextKey struct{}
 // Check classifies inactive claims before the actor can start any action.
 func (rt *runtime) Check(ctx context.Context, claim domain.Dispatch, active bool) error {
 	_, err := rt.bound(ctx, claim, active)
-	if errors.Is(err, domain.ErrDispatchDeferred) && claim.Phase == "EXECUTE" {
-		key, lookupErr := rt.orderIntentKey(claim)
+	if active && claim.Phase == "EXECUTE" && (err == nil || errors.Is(err, domain.ErrDispatchDeferred)) {
+		assignments, lookupErr := rt.workflow.ExecutionDispatches(ctx, claim.RunID)
 		if lookupErr != nil {
 			return lookupErr
 		}
-		intent, lookupErr := rt.wallet.InspectStoredIntent(ctx, key)
-		if lookupErr != nil && !errors.Is(lookupErr, wallet.ErrNotFound) {
-			return lookupErr
-		}
-		if intent.Status == wallet.IntentOutcomeUnknown {
-			return errors.Join(domain.ErrDispatchReconcile, err)
+		for _, assignment := range assignments {
+			key, lookupErr := rt.orderIntentKey(assignment)
+			if lookupErr != nil {
+				return lookupErr
+			}
+			intent, lookupErr := rt.wallet.InspectStoredIntent(ctx, key)
+			if lookupErr != nil && !errors.Is(lookupErr, wallet.ErrNotFound) {
+				return lookupErr
+			}
+			if intent.Status == wallet.IntentOutcomeUnknown {
+				return errors.Join(domain.ErrDispatchReconcile, err)
+			}
 		}
 	}
 	return err
@@ -400,14 +413,19 @@ func (rt *runtime) orderIntentKey(claim domain.Dispatch) (wallet.IntentKey, erro
 		Action: domain.OrderCreate, IdempotencyKey: scope.IdempotencyKey(domain.OrderCreate)}, nil
 }
 
-// recoverOrder seals unsent work from expired or retired dispatches and
-// registers any uncertain send using B's existing peer identity.
+// recoverOrder seals unsent work after permanent retirement and registers
+// uncertain sends from released work using B's existing peer identity.
 func (rt *runtime) recoverOrder(ctx context.Context, claim domain.Dispatch) (bool, error) {
 	key, err := rt.orderIntentKey(claim)
 	if err != nil {
 		return false, err
 	}
-	intent, err := rt.wallet.StopUnsentIntent(ctx, key)
+	var intent wallet.IntentView
+	if claim.ReconcileOnly || time.Now().Unix() >= claim.Task.ExpiresAt {
+		intent, err = rt.wallet.StopUnsentIntent(ctx, key)
+	} else {
+		intent, err = rt.wallet.InspectStoredIntent(ctx, key)
+	}
 	if err != nil && !errors.Is(err, wallet.ErrNotFound) {
 		return false, err
 	}

@@ -1,0 +1,249 @@
+{
+  "run": {
+    "runId": "bcd91d37-41c8-4be9-98e8-1d166a95fbf0",
+    "taskId": "449a56b5b9c857bcad1b79fe9765306932f077e110b3325b951bbe7eb1c93df7",
+    "draftId": "1f8729b2-88d6-4d00-a306-bb9c76d86e02",
+    "task": {
+      "draftId": "1f8729b2-88d6-4d00-a306-bb9c76d86e02",
+      "version": 1,
+      "productId": "urn:grad:product:P1",
+      "quantity": 1,
+      "mode": "RESOURCE_PREAUTH",
+      "maxAmountMinor": 100000,
+      "expiresAt": 1796305168,
+      "delegateDid": "did:web:a.local:a1",
+      "description": "Agent-first 验收 early"
+    },
+    "confirmedAt": 1796302469,
+    "stage": "EXECUTE",
+    "status": "WAITING_AGENT",
+    "grantStatus": "ACTIVE",
+    "grantRevision": 1,
+    "allowedActions": [
+      "suspend",
+      "revoke"
+    ],
+    "steps": [
+      {
+        "stage": "CONFIRMED",
+        "status": "CONFIRMED",
+        "at": 1796302469
+      },
+      {
+        "stage": "REGISTER_TASK",
+        "status": "CONFIRMED",
+        "txId": "9362f2565a63e9cb01d3f4d86808dbc1fbf18ed83863afe558043c60dfc68aaa",
+        "at": 1796302470
+      }
+    ],
+    "traces": [
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 1,
+        "toolName": "claim_task",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 15
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 2,
+        "toolName": "finish_task",
+        "output": {
+          "code": "STATE_CHANGED"
+        },
+        "isError": true,
+        "durationMs": 0
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 3,
+        "toolName": "finish_task",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 1
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 4,
+        "toolName": "claim_task",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 15
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 5,
+        "toolName": "inspect_wallet",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 40
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 6,
+        "toolName": "finish_task",
+        "output": {
+          "code": "STATE_CHANGED"
+        },
+        "isError": true,
+        "durationMs": 2
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 7,
+        "toolName": "finish_task",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 1
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 8,
+        "toolName": "claim_task",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 13
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 9,
+        "toolName": "inspect_wallet",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 37
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 10,
+        "toolName": "finish_task",
+        "output": {
+          "code": "STATE_CHANGED"
+        },
+        "isError": true,
+        "durationMs": 0
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 11,
+        "toolName": "finish_task",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 1
+      }
+    ]
+  },
+  "progress": {
+    "runId": "bcd91d37-41c8-4be9-98e8-1d166a95fbf0",
+    "businessStatus": "WAITING_AGENT",
+    "phase": "NEEDS_ATTENTION",
+    "actor": "did:web:a.local:a1",
+    "actorRole": "A1",
+    "dispatchPhase": "DELEGATE",
+    "attempt": 3,
+    "attemptLimit": 3,
+    "retryRound": 1,
+    "lastFailure": "MODEL_ENDED_EARLY",
+    "canRetry": true,
+    "peerUnavailable": false
+  },
+  "evidence": {
+    "identity": [
+      {
+        "did": "did:web:a.local:a1",
+        "domainId": "A",
+        "kind": "AGENT",
+        "status": "ACTIVE",
+        "keyVersion": 1,
+        "issuerDid": "did:web:a.local:issuer",
+        "certificationId": "urn:grad:domain-certification:A",
+        "certificationDigest": "abda8ba56137947be6c6f547fe8f186962db0df6f582cd284dbb02d10b5ae62e"
+      },
+      {
+        "did": "did:web:a.local:u",
+        "domainId": "A",
+        "kind": "USER",
+        "status": "ACTIVE",
+        "keyVersion": 1,
+        "issuerDid": "did:web:a.local:issuer",
+        "certificationId": "urn:grad:domain-certification:A",
+        "certificationDigest": "abda8ba56137947be6c6f547fe8f186962db0df6f582cd284dbb02d10b5ae62e"
+      },
+      {
+        "did": "did:web:c.local:supplier",
+        "domainId": "C",
+        "kind": "SERVICE",
+        "status": "ACTIVE",
+        "keyVersion": 1,
+        "issuerDid": "did:web:c.local:issuer",
+        "certificationId": "urn:grad:domain-certification:C",
+        "certificationDigest": "f93492d78ce563ccd0825ddabb91ba8bc202fa00dc943575af0a5e05af1175c4"
+      }
+    ],
+    "disclosures": [],
+    "delegations": [
+      {
+        "grantId": "309c92b2168c368c97ddaf524eea4e4219c6ab46b7023bc68858cfe65aafce73",
+        "parentId": "3536025315ae1b44231e69fa0907d6cfde40f92ee4a76505a7edd4753cd911fe",
+        "rootId": "3536025315ae1b44231e69fa0907d6cfde40f92ee4a76505a7edd4753cd911fe",
+        "issuerDid": "did:web:a.local:u",
+        "granteeDid": "did:web:a.local:a1",
+        "mode": "RESOURCE_PREAUTH",
+        "status": "ACTIVE",
+        "revision": 1,
+        "remainingDepth": 1,
+        "nbf": 1796302459,
+        "exp": 1796305168,
+        "maxAmountMinor": 100000
+      },
+      {
+        "grantId": "3536025315ae1b44231e69fa0907d6cfde40f92ee4a76505a7edd4753cd911fe",
+        "rootId": "3536025315ae1b44231e69fa0907d6cfde40f92ee4a76505a7edd4753cd911fe",
+        "issuerDid": "did:web:c.local:supplier",
+        "granteeDid": "did:web:a.local:u",
+        "mode": "RESOURCE_PREAUTH",
+        "status": "ACTIVE",
+        "revision": 1,
+        "remainingDepth": 2,
+        "nbf": 1796302459,
+        "exp": 1796305168,
+        "maxAmountMinor": 100000
+      }
+    ],
+    "purchase": {
+      "taskId": "449a56b5b9c857bcad1b79fe9765306932f077e110b3325b951bbe7eb1c93df7",
+      "productId": "urn:grad:product:P1",
+      "quantity": 1,
+      "quotes": [],
+      "orders": []
+    },
+    "decisions": []
+  }
+}

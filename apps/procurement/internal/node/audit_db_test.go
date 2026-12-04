@@ -218,9 +218,10 @@ func TestReconciliationSeparatesRecoveryVerifierAndReceiptCustody(t *testing.T) 
 	const actorDID = "did:web:b.local:b1"
 	auditor := auditTestCertificate(t, ca, auditorDID, string(auth.RoleAuditor), "CMsp")
 	rt := &runtime{
-		cfg:      seed.Config{DomainID: "C", DeploymentID: deployment, Peers: peers, AuditorFingerprint: registry.Digest(auditor.Certificate[0])},
-		database: db,
-		actions:  appdb.NewActionStore(db, deployment),
+		cfg:       seed.Config{DomainID: "C", DeploymentID: deployment, Peers: peers, AuditorFingerprint: registry.Digest(auditor.Certificate[0])},
+		database:  db,
+		actions:   appdb.NewActionStore(db, deployment),
+		proposals: appdb.NewProposalStore(db, deployment, "C"),
 		fixtures: &seed.Fixtures{
 			Domains:    map[string]registry.DomainBootstrap{"C": {Domain: registry.Domain{DID: auditorDID}}},
 			Identities: map[string]registry.Identity{"B1": {ID: actorDID}},
@@ -313,6 +314,40 @@ func TestReconciliationSeparatesRecoveryVerifierAndReceiptCustody(t *testing.T) 
 	require.NoError(t, json.Unmarshal(body, &remote))
 	require.Equal(t, auditorDID, remote.VerifierID)
 	require.EqualValues(t, 3, remote.CheckNo)
+
+	scope := domain.ProposalScope{Principal: human, Session: auth.BindSession("audit login")}
+	err = db.QueryRow(ctx, `INSERT INTO accounts(deployment_id,domain_id,username,subject_id,role,
+		management_msp_id,management_fingerprint,password_hash) VALUES ($1,'C','auditor',$2,'AUDITOR','CMsp',$3,decode('00','hex'))
+		RETURNING auth_revision`, deployment, auditorDID, registry.Digest([]byte(auditorDID))).Scan(&scope.Principal.AccountRevision)
+	require.NoError(t, err)
+	_, err = db.Exec(ctx, `INSERT INTO sessions(deployment_id,domain_id,username,session_digest,expires_at)
+		VALUES ($1,'C','auditor',$2,clock_timestamp()+interval '1 hour')`, deployment, scope.Session[:])
+	require.NoError(t, err)
+	_, err = db.Exec(ctx, `INSERT INTO mcp_tokens(deployment_id,domain_id,token_id,token_digest,issuer_id,issuer_role,
+		issuer_revision,subject_did,kind,scopes,assistant,assistant_session_digest,expires_at)
+		VALUES ($1,'C','assistant-request',$2,$3,'AUDITOR',$4,$3,'USER',ARRAY['propose_reconciliation_audit'],true,$5,clock_timestamp()+interval '2 minutes')`,
+		deployment, make([]byte, 32), auditorDID, scope.Principal.AccountRevision, scope.Session[:])
+	require.NoError(t, err)
+	card, err := rt.prepareProposal(ctx, scope, "assistant-request", proposalInput{kind: domain.ProposeAudit, caseID: caseID})
+	require.NoError(t, err)
+	_, err = rt.proposals.ProposalsForRequest(ctx, scope, "assistant-request")
+	require.NoError(t, err)
+	ref := domain.ProposalRef{ID: card.ID, Version: card.Version}
+	claim, err := rt.proposals.ClaimProposal(ctx, scope, ref, time.Minute)
+	require.NoError(t, err)
+	// Lose the HTTP reply immediately after the gateway commits its audit.
+	confirmed, err := rt.applyProposal(ctx, scope, claim)
+	require.NoError(t, err)
+	require.EqualValues(t, 4, confirmed.CheckNo)
+	replayed, err := rt.proposalService().Confirm(ctx, scope, ref)
+	require.NoError(t, err)
+	require.Equal(t, confirmed, replayed)
+	originalCheck, err := rt.ReadReconciliationAudit(ctx, human, caseID, confirmed.CheckNo)
+	require.NoError(t, err)
+	require.Equal(t, confirmed, auditReceipt(*originalCheck))
+	var checks int
+	require.NoError(t, db.QueryRow(ctx, `SELECT count(*) FROM reconciliation_audits WHERE deployment_id=$1 AND case_id=$2`, deployment, caseID).Scan(&checks))
+	require.Equal(t, 4, checks)
 }
 
 func TestInterdomainEvidencePaginationExceedsSingleResponseLimit(t *testing.T) {

@@ -75,12 +75,15 @@ func TestTaskOutcomeDefersTemporaryDenialUntilExpiry(t *testing.T) {
 			request := taskOutcomeRequest{TaskID: task, Actor: seed.SubjectB1}
 			outcome, err := rt.taskOutcome(ctx, request)
 			require.NoError(t, err)
-			require.Equal(t, taskOutcome{DenialCode: scenario.beforeExpiry}, outcome)
+			require.Equal(t, scenario.beforeExpiry, outcome.DenialCode)
+			if scenario.beforeExpiry != "" {
+				require.Equal(t, "decision-"+task, outcome.DecisionID)
+			}
 
 			request.Expired = true
 			outcome, err = rt.taskOutcome(ctx, request)
 			require.NoError(t, err)
-			require.Equal(t, taskOutcome{DenialCode: scenario.code}, outcome)
+			require.Equal(t, taskOutcome{DenialCode: scenario.code, DecisionID: "decision-" + task}, outcome)
 		})
 	}
 }
@@ -442,7 +445,8 @@ func TestPendingGrantControlSettlesFromOriginalJournalWithoutEnrollment(t *testi
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "network.env"), nil, 0600))
 	instance, err := fabric.OpenInstance(dir)
 	require.NoError(t, err)
-	rt := runtime{workflow: store, journal: fabric.NewJournal(instance, db, deployment)}
+	rt := runtime{cfg: seed.Config{DeploymentID: deployment, DomainID: "A"}, fixtures: &seed.Fixtures{},
+		workflow: store, journal: fabric.NewJournal(instance, db, deployment)}
 	const owner, runID, key = "owner", "reserved-run", "suspend"
 	caller := registry.Management{MSPID: "AMsp", CertificateSHA256: registry.Digest([]byte(owner))}
 	draft, err := store.SaveDraft(ctx, owner, domain.Draft{DraftID: "draft", ExpiresAt: time.Now().Add(time.Hour).Unix()})
@@ -482,6 +486,14 @@ func TestPendingGrantControlSettlesFromOriginalJournalWithoutEnrollment(t *testi
 	require.EqualValues(t, 2, projected.GrantRevision)
 	require.Equal(t, registry.Suspended, projected.GrantStatus)
 	require.Equal(t, "original-tx", projected.Steps[0].TxID)
+	p := auth.Principal{DomainID: "A", Role: auth.RoleBuyer, SubjectID: owner, Management: caller}
+	proposal := domain.OperationProposal{Terms: domain.ProposalTerms{Kind: domain.ProposeSuspend,
+		Run: &domain.RunProposalTarget{RunID: runID, GrantRevision: 1}}}
+	receipt, err := rt.applyProposal(ctx, domain.ProposalScope{Principal: p}, domain.ProposalClaim{Proposal: proposal, Key: key})
+	require.NoError(t, err)
+	require.Equal(t, "original-tx", receipt.TxID)
+	_, err = rt.applyProposal(ctx, domain.ProposalScope{Principal: p}, domain.ProposalClaim{Proposal: proposal, Key: "another-key"})
+	require.True(t, registry.HasCode(err, protocol.ErrCodeStateChanged), "%v", err)
 	pending, err = store.PendingGrantControls(ctx, postgres.ReservedGrantControl{})
 	require.NoError(t, err)
 	require.Empty(t, pending)

@@ -68,7 +68,7 @@
     "/assistant/chat": {
       "post": {
         "operationId": "chat",
-        "summary": "调用本域配置的助手",
+        "summary": "调用本域助手并读取本次请求准备的操作卡",
         "responses": {
           "200": {
             "description": "成功.",
@@ -130,6 +130,157 @@
                 "$ref": "#/components/schemas/ChatInput"
               }
             }
+          }
+        }
+      }
+    },
+    "/assistant/proposals": {
+      "get": {
+        "operationId": "listPresentedProposals",
+        "summary": "读取当前会话已展示的操作卡及回执",
+        "responses": {
+          "200": {
+            "description": "当前会话的操作卡与受理记录.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PresentedProposal"
+                  }
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/assistant/proposals/{proposalId}/draft": {
+      "put": {
+        "operationId": "editPurchaseProposal",
+        "summary": "修改已展示采购卡的草稿参数并返回新版本",
+        "parameters": [
+          {
+            "name": "proposalId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/CsrfToken"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PurchaseProposalEdit"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "当前会话的操作卡与受理记录.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationProposal"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
+    "/assistant/proposals/{proposalId}/confirm": {
+      "post": {
+        "operationId": "confirmProposal",
+        "summary": "通过当前浏览器会话确认服务端保存的操作卡版本",
+        "parameters": [
+          {
+            "name": "proposalId",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string", "format": "uuid" }
+          },
+          {
+            "$ref": "#/components/parameters/CsrfToken"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/ProposalVersion" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "已确认操作的原受理或处理回执.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ProposalReceipt" }
+              }
+            }
+          },
+          "409": { "$ref": "#/components/responses/Error" },
+          "410": { "$ref": "#/components/responses/Error" },
+          "default": { "$ref": "#/components/responses/Error" }
+        }
+      }
+    },
+    "/audit/reconciliations/{caseId}": {
+      "get": {
+        "operationId": "getReconciliationAudit",
+        "summary": "读取 C 域已登记的原核账记录",
+        "security": [
+          {
+            "sessionC": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "caseId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "checkNo",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "已保存的核账结果.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditReconciliationResult"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
           }
         }
       }
@@ -1036,6 +1187,42 @@
         }
       }
     },
+    "/runs/{runId}/progress": {
+      "get": {
+        "operationId": "getRunProgress",
+        "summary": "读取本人采购运行的已核对执行阶段",
+        "security": [
+          {
+            "sessionA": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "runId",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "执行阶段, 业务结果及证据引用.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunProgress"
+                }
+              }
+            }
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        }
+      }
+    },
     "/runs/{runId}/evidence": {
       "get": {
         "operationId": "getRunEvidence",
@@ -1590,6 +1777,8 @@
           "DOMAIN_CERTIFICATION_INVALID",
           "DOMAIN_INACTIVE",
           "DRAFT_VERSION_CONFLICT",
+          "PROPOSAL_EXPIRED",
+          "PROPOSAL_VERSION_CONFLICT",
           "ENDORSEMENT_REJECTED",
           "GRANT_CHAIN_INVALID",
           "GRANT_EXPIRED",
@@ -1964,12 +2153,354 @@
         "type": "object",
         "additionalProperties": false,
         "required": [
-          "reply"
+          "reply",
+          "proposals"
         ],
         "properties": {
           "reply": {
             "type": "string"
+          },
+          "proposals": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/OperationProposal" }
           }
+        }
+      },
+      "PresentedProposal": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "proposalId",
+          "version",
+          "terms",
+          "expiresAt"
+        ],
+        "properties": {
+          "proposalId": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "terms": {
+            "$ref": "#/components/schemas/ProposalTerms"
+          },
+          "expiresAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "receipt": {
+            "$ref": "#/components/schemas/ProposalReceipt"
+          }
+        }
+      },
+      "PurchaseProposalEdit": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "version",
+          "productId",
+          "quantity",
+          "mode",
+          "maxAmountMinor",
+          "expiresAt",
+          "description"
+        ],
+        "properties": {
+          "version": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "productId": {
+            "$ref": "#/components/schemas/ProductId"
+          },
+          "quantity": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "mode": {
+            "$ref": "#/components/schemas/AuthorizationMode"
+          },
+          "maxAmountMinor": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "expiresAt": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix timestamp in seconds."
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512,
+            "description": "长度按 Unicode 码点计数."
+          }
+        }
+      },
+      "ProposalVersion": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["version"],
+        "properties": {
+          "version": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 }
+        }
+      },
+      "OperationProposal": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["proposalId", "version", "terms", "expiresAt"],
+        "properties": {
+          "proposalId": { "type": "string", "format": "uuid" },
+          "version": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+          "terms": { "$ref": "#/components/schemas/ProposalTerms" },
+          "expiresAt": { "type": "string", "format": "date-time" }
+        }
+      },
+      "ProposalTerms": {
+        "anyOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "draft"],
+            "properties": {
+              "kind": { "const": "PURCHASE" },
+              "draft": { "$ref": "#/components/schemas/Draft" }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "run"],
+            "properties": {
+              "kind": { "enum": ["SUSPEND", "RESUME", "REVOKE", "REASSIGN", "RETRY"] },
+              "run": { "$ref": "#/components/schemas/RunProposalTarget" }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "authority"],
+            "properties": {
+              "kind": { "const": "SET_AUTHORITY" },
+              "authority": { "$ref": "#/components/schemas/AuthorityProposalTarget" }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "reconciliation"],
+            "properties": {
+              "kind": { "const": "AUDIT_RECONCILIATION" },
+              "reconciliation": { "$ref": "#/components/schemas/AuditProposalTarget" }
+            }
+          }
+        ]
+      },
+      "RunProgress": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "runId",
+          "businessStatus",
+          "phase",
+          "canRetry",
+          "peerUnavailable"
+        ],
+        "properties": {
+          "runId": {
+            "type": "string"
+          },
+          "businessStatus": {
+            "type": "string"
+          },
+          "actor": {
+            "type": "string"
+          },
+          "actorRole": {
+            "type": "string"
+          },
+          "dispatchPhase": {
+            "type": "string"
+          },
+          "orderId": {
+            "type": "string"
+          },
+          "decisionId": {
+            "type": "string"
+          },
+          "caseId": {
+            "type": "string"
+          },
+          "previousReconciliation": {
+            "$ref": "#/components/schemas/PreviousReconciliation"
+          },
+          "code": {
+            "type": "string"
+          },
+          "phase": {
+            "type": "string",
+            "enum": [
+              "REGISTERING",
+              "GRANT_DELIVERY",
+              "QUEUED",
+              "CLAIMED",
+              "DELEGATING",
+              "REASSIGNING",
+              "HANDED_OFF",
+              "QUOTING",
+              "QUOTED",
+              "ORDERING",
+              "RETRY_WAIT",
+              "NEEDS_ATTENTION",
+              "AUTHORIZATION_PAUSED",
+              "AUTHORIZATION_INACTIVE",
+              "RECONCILING",
+              "FINALIZING",
+              "FINAL"
+            ]
+          },
+          "lastFailure": {
+            "enum": [
+              "WORKER_RELEASED",
+              "LEASE_EXPIRED",
+              "MODEL_ENDED_EARLY",
+              "MODEL_REQUEST_FAILED",
+              "COMPLETION_UNCERTAIN"
+            ]
+          },
+          "nextRetryAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "attempt": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "attemptLimit": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "retryRound": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "canRetry": {
+            "type": "boolean"
+          },
+          "peerUnavailable": {
+            "type": "boolean"
+          }
+        }
+      },
+      "PreviousReconciliation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "actor",
+          "pending"
+        ],
+        "properties": {
+          "actor": {
+            "type": "string"
+          },
+          "actorRole": {
+            "type": "string"
+          },
+          "caseId": {
+            "type": "string"
+          },
+          "pending": {
+            "type": "boolean"
+          }
+        }
+      },
+      "DispatchRetryTarget": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "runId",
+          "taskId",
+          "actor",
+          "grantId",
+          "phase",
+          "round"
+        ],
+        "properties": {
+          "runId": {
+            "type": "string"
+          },
+          "taskId": {
+            "type": "string"
+          },
+          "actor": {
+            "type": "string"
+          },
+          "grantId": {
+            "type": "string"
+          },
+          "phase": {
+            "type": "string"
+          },
+          "round": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      },
+      "RunProposalTarget": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["runId", "grantRevision"],
+        "properties": {
+          "runId": { "type": "string" },
+          "grantRevision": { "type": "integer", "minimum": 1 },
+          "recipient": { "type": "string" },
+          "priorGrantId": { "type": "string" },
+          "priorGrantRevision": { "type": "integer", "minimum": 1 },
+          "retry": { "$ref": "#/components/schemas/DispatchRetryTarget" }
+        }
+      },
+      "AuthorityProposalTarget": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["domainId", "expectedRevision", "purchasingAuthority"],
+        "properties": {
+          "domainId": { "enum": ["A", "B", "C"] },
+          "expectedRevision": { "type": "integer", "minimum": 1 },
+          "purchasingAuthority": { "type": ["string", "null"] }
+        }
+      },
+      "AuditProposalTarget": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["caseId", "sendRevision"],
+        "properties": {
+          "caseId": { "type": "string" },
+          "sendRevision": { "type": "integer", "minimum": 1 }
+        }
+      },
+      "ProposalReceipt": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["status"],
+        "properties": {
+          "status": { "type": "string" },
+          "code": { "type": "string" },
+          "runId": { "type": "string" },
+          "operationId": { "type": "string" },
+          "txId": { "type": "string" },
+          "validationCode": { "type": "string" },
+          "caseId": { "type": "string" },
+          "checkNo": { "type": "integer", "minimum": 1 },
+          "orderId": { "type": "string" },
+          "decisionId": { "type": "string" }
         }
       },
       "AuthorizationMode": {
@@ -2149,6 +2680,8 @@
             "type": "string",
             "minLength": 1
           },
+          "decisionId": { "type": "string" },
+          "orderId": { "type": "string" },
           "txId": {
             "type": "string",
             "minLength": 1

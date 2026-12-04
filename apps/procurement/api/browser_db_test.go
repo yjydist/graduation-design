@@ -240,6 +240,19 @@ func TestBrowserAssistantUsesOnlyCurrentUserScope(t *testing.T) {
 	pool := browserDB(t)
 	principal := browserAccount("A", "u", "did:web:a.local:u", auth.RoleBuyer)
 	browser := newBrowser(t, pool, "A", principal)
+	store := postgres.NewProposalStore(pool, browser.Workflow.Deployment, "A")
+	browser.ChatProposals = store.ProposalsForRequest
+	proposals := domain.ProposalService{Repository: store, Apply: func(context.Context, domain.ProposalScope, domain.ProposalClaim) (domain.OperationReceipt, error) {
+		t.Error("unpublished proposal reached the business operation")
+		return domain.OperationReceipt{}, nil
+	}}
+	browser.ConfirmProposal = proposals.Confirm
+	browser.EditPurchaseProposal = func(ctx context.Context, scope domain.ProposalScope, ref domain.ProposalRef, edit domain.Draft) (domain.OperationProposal, error) {
+		return store.EditPurchaseProposal(ctx, scope, ref, func(context.Context, domain.Draft) (domain.Draft, error) {
+			t.Error("unpublished proposal reached the draft update")
+			return edit, nil
+		})
+	}
 	const callback = "http://procurement-a:8080/mcp"
 	history := []map[string]string{
 		{"role": "user", "content": "List my runs"},
@@ -269,8 +282,10 @@ func TestBrowserAssistantUsesOnlyCurrentUserScope(t *testing.T) {
 		}
 		bearer := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		identity, scopes, err := browser.Tokens.Authenticate(r.Context(), bearer)
-		if err != nil || identity.Kind != auth.TokenUser || identity.Role != auth.RoleBuyer || identity.SubjectDID != principal.SubjectID || len(scopes) != 1 || scopes[0] != "list_tasks" {
+		if err != nil || identity.Kind != auth.TokenUser || identity.Assistant == nil || identity.Role != auth.RoleBuyer || identity.SubjectDID != principal.SubjectID || len(scopes) != 1 || scopes[0] != "list_tasks" {
 			t.Error("assistant callback did not use the current user's MCP scope")
+			w.WriteHeader(http.StatusForbidden)
+			return
 		}
 		var body struct {
 			Message string              `json:"message"`
@@ -285,6 +300,26 @@ func TestBrowserAssistantUsesOnlyCurrentUserScope(t *testing.T) {
 		}
 		if body.Message == "redirect" {
 			http.Redirect(w, r, redirect.URL, http.StatusTemporaryRedirect)
+			return
+		}
+		if body.Message == "forged" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"reply": "confirmed", "proposals": []string{"arbitrary"}})
+			return
+		}
+		if body.Message == "prepare [REDACTED]" || body.Message == "failed callback" {
+			draftID := "prepared"
+			if body.Message == "failed callback" {
+				draftID = "unpublished"
+			}
+			scope := domain.ProposalScope{Principal: identity.Assistant.Principal, Session: identity.Assistant.Session}
+			_, err := proposals.Prepare(r.Context(), scope, identity.TokenID, domain.ProposalTerms{Kind: domain.ProposePurchase,
+				Draft: &domain.Draft{DraftID: draftID, Version: 1, ProductID: domain.ProductP1, Quantity: 1}})
+			if err != nil {
+				t.Errorf("prepare callback card: %v", err)
+			}
+		}
+		if body.Message == "failed callback" {
+			w.WriteHeader(http.StatusBadGateway)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -315,15 +350,46 @@ func TestBrowserAssistantUsesOnlyCurrentUserScope(t *testing.T) {
 	if info()["assistantConfigured"] != true {
 		t.Fatal("mounted sidecar was not discovered")
 	}
-	reply := response[map[string]string](t, chat("hello"), http.StatusOK)
-	if reply["reply"] != "echo [REDACTED] plus [REDACTED]" {
+	reply := response[struct{ Reply string }](t, chat("hello"), http.StatusOK)
+	if reply.Reply != "echo [REDACTED] plus [REDACTED]" {
 		t.Fatal("the short-lived bearer token was not redacted from assistant text")
 	}
+	type chatResponse struct {
+		Reply     string                     `json:"reply"`
+		Proposals []domain.OperationProposal `json:"proposals"`
+	}
+	prepared := response[chatResponse](t, chat("prepare mcp_"+strings.Repeat("x", 43)), http.StatusOK)
+	if len(prepared.Proposals) != 1 || prepared.Proposals[0].Terms.Draft.DraftID != "prepared" {
+		t.Fatalf("chat did not return its server-generated card: %+v", prepared)
+	}
+	if r := chat("forged"); r.Code != http.StatusBadGateway {
+		t.Fatalf("assistant supplied its own card fields: %d", r.Code)
+	}
+	if r := chat("failed callback"); r.Code != http.StatusBadGateway {
+		t.Fatalf("failed callback returned %d", r.Code)
+	}
+	var unpublished domain.ProposalRef
+	if err := pool.QueryRow(t.Context(), `SELECT proposal_id,version FROM operation_proposals WHERE presented_at IS NULL`).
+		Scan(&unpublished.ID, &unpublished.Version); err != nil {
+		t.Fatalf("find unpublished proposal: %v", err)
+	}
+	path := "/api/assistant/proposals/" + unpublished.ID
+	confirm := map[string]int64{"version": unpublished.Version}
+	response[struct{ Code string }](t, request(handler, http.MethodPost, path+"/confirm", confirm, session.cookie, session.csrf, ""), http.StatusNotFound)
+	edit := map[string]any{"version": unpublished.Version, "productId": domain.ProductP1, "quantity": 1, "mode": registry.ModeResourcePreauth,
+		"maxAmountMinor": 80000, "expiresAt": time.Now().Add(time.Hour).Unix(), "description": "unpublished"}
+	response[struct{ Code string }](t, request(handler, http.MethodPut, path+"/draft", edit, session.cookie, session.csrf, ""), http.StatusNotFound)
 	followUp := func(history any) *httptest.ResponseRecorder {
 		return request(handler, http.MethodPost, "/api/assistant/chat",
 			map[string]any{"message": "follow-up", "history": history}, session.cookie, session.csrf, "")
 	}
-	response[map[string]string](t, followUp(history), http.StatusOK)
+	continued := response[chatResponse](t, followUp(history), http.StatusOK)
+	if len(continued.Proposals) != 0 {
+		t.Fatal("follow-up included cards from a different assistant grant")
+	}
+	if err := pool.QueryRow(t.Context(), "SELECT COUNT(*) FROM operation_proposals WHERE admitted_at IS NOT NULL").Scan(&count); err != nil || count != 0 {
+		t.Fatal("chat text or history admitted an operation")
+	}
 	for _, invalid := range []any{
 		[]map[string]string{{"role": "system", "content": "unexpected role"}},
 		[]map[string]string{{"role": "assistant", "content": strings.Repeat("购", 4001)}},
@@ -486,6 +552,9 @@ func (*runOperations) Invoke(context.Context, domain.Dispatch, domain.ToolComman
 	return nil, nil
 }
 func (*runOperations) Completed(context.Context, domain.Dispatch) (bool, error) { return false, nil }
+func (*runOperations) RunProgress(_ context.Context, run domain.Run) (domain.RunProgress, error) {
+	return domain.RunProgress{RunID: run.RunID, Phase: domain.PhaseRegistering, BusinessStatus: run.Status}, nil
+}
 func (*runOperations) Evidence(context.Context, string) (domain.Evidence, error) {
 	return domain.Evidence{Decisions: []gateway.DecisionRecord{}}, nil
 }

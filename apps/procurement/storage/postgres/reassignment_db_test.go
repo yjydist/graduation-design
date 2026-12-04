@@ -44,7 +44,7 @@ func TestApprovedReplacementPreservesLeaseAndRetiresOnlyOriginalDispatch(t *test
 	require.NoError(t, err)
 	require.True(t, found)
 	require.True(t, registry.HasCode(a.ApproveReassignment(ctx, owner, "approval", run, approval), protocol.ErrCodeStateChanged))
-	require.NoError(t, a.FinishDispatch(ctx, original, true))
+	require.NoError(t, a.CompleteDispatch(ctx, original))
 	coordinator, found, err := a.ClaimRun(ctx, "EXECUTE", time.Minute)
 	require.NoError(t, err)
 	require.True(t, found)

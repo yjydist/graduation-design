@@ -72,14 +72,19 @@ func TestFormConfirmationAndDispatchLease(t *testing.T) {
 	_, found, err = store.ClaimDispatch(ctx, actor, "issuer-b", time.Minute)
 	require.NoError(t, err)
 	require.False(t, found)
-	require.NoError(t, store.FinishDispatch(ctx, work, false))
+	require.NoError(t, store.FailDispatch(ctx, work, domain.DispatchReleased))
+	_, found, err = store.ClaimDispatch(ctx, actor, "issuer-a", time.Minute)
+	require.NoError(t, err)
+	require.False(t, found)
+	_, err = database.Exec(ctx, `UPDATE dispatches SET available_at=clock_timestamp() WHERE deployment_id=$1 AND run_id=$2`, deployment, run.RunID)
+	require.NoError(t, err)
 	again, found, err := store.ClaimDispatch(ctx, actor, "issuer-a", time.Minute)
 	require.NoError(t, err)
 	require.True(t, found)
 	require.NotEqual(t, work.LeaseID, again.LeaseID)
-	err = store.FinishDispatch(ctx, work, true)
+	err = store.CompleteDispatch(ctx, work)
 	require.True(t, registry.HasCode(err, protocol.ErrCodeStateChanged), "%v", err)
-	require.NoError(t, store.FinishDispatch(ctx, again, true))
+	require.NoError(t, store.CompleteDispatch(ctx, again))
 }
 
 func TestRunCoordinatorRotatesUnresolvedWorkAndSkipsCompletedRuns(t *testing.T) {
@@ -206,6 +211,7 @@ func TestCatalogHandlersUseTrustedQuote(t *testing.T) {
 
 type dispatchOperations struct {
 	domain.Operations
+	completed map[string]bool
 }
 
 func (dispatchOperations) Check(_ context.Context, claim domain.Dispatch, active bool) error {
@@ -222,8 +228,8 @@ func (dispatchOperations) Check(_ context.Context, claim domain.Dispatch, active
 	}
 }
 
-func (dispatchOperations) Completed(_ context.Context, claim domain.Dispatch) (bool, error) {
-	return claim.RunID != "expired", nil
+func (ops dispatchOperations) Completed(_ context.Context, claim domain.Dispatch) (bool, error) {
+	return ops.completed[claim.RunID], nil
 }
 
 func TestDispatchQueueSkipsInactiveWorkAndRejectsStaleCompletion(t *testing.T) {
@@ -233,7 +239,8 @@ func TestDispatchQueueSkipsInactiveWorkAndRejectsStaleCompletion(t *testing.T) {
 	deployment := protocol.DigestBytes([]byte(t.Name()))
 	store := postgres.NewWorkflowStore(db, deployment)
 	const actor = "actor"
-	workflow := domain.Workflow{Repository: store, Operations: dispatchOperations{}, Domain: "B", Deployment: deployment}
+	operations := dispatchOperations{completed: map[string]bool{}}
+	workflow := domain.Workflow{Repository: store, Operations: operations, Domain: "B", Deployment: deployment}
 	identity := auth.MCPIdentity{Kind: auth.TokenActor, DomainID: "B", DeploymentID: deployment, SubjectDID: actor, TokenID: "actor-token"}
 	for _, id := range []string{"suspended", "expired", "active"} {
 		require.NoError(t, store.Enqueue(ctx, domain.Dispatch{Run: domain.Run{RunID: id, TaskID: "task-" + id},
@@ -261,8 +268,14 @@ func TestDispatchQueueSkipsInactiveWorkAndRejectsStaleCompletion(t *testing.T) {
 	_, err := db.Exec(ctx, `UPDATE dispatches SET leased_until=clock_timestamp()-interval '1 second'
         WHERE deployment_id=$1 AND run_id=$2`, deployment, active.RunID)
 	require.NoError(t, err)
-	// The older uncertain dispatch rotates ahead once, then the active
-	// assignment gets a fresh lease using the same actor token.
+	require.Empty(t, claim())
+	makeDue := func(assignment domain.TaskAssignment) {
+		t.Helper()
+		_, err := db.Exec(ctx, `UPDATE dispatches SET available_at=clock_timestamp() WHERE deployment_id=$1 AND run_id=$2`, deployment, assignment.RunID)
+		require.NoError(t, err)
+	}
+	// Each retry must become due before it can obtain a fresh lease.
+	makeDue(retired)
 	retiredAgain := claim()
 	require.Equal(t, retired.RunID, retiredAgain.RunID)
 	require.Contains(t, retiredAgain.Instructions, "reconcile_order")
@@ -270,6 +283,7 @@ func TestDispatchQueueSkipsInactiveWorkAndRejectsStaleCompletion(t *testing.T) {
 		Arguments: domain.ReconcileOrderArgs{ActorLease: domain.ActorLease{LeaseID: active.LeaseID}}})
 	require.Equal(t, protocol.ErrCodePolicyDenied, registry.CodeOf(err))
 	require.NoError(t, finish(retiredAgain, domain.TaskFailed))
+	makeDue(active)
 	reclaimed := claim()
 	require.Equal(t, active.RunID, reclaimed.RunID)
 	require.NotEqual(t, active.LeaseID, reclaimed.LeaseID)
@@ -281,6 +295,7 @@ func TestDispatchQueueSkipsInactiveWorkAndRejectsStaleCompletion(t *testing.T) {
 		require.Empty(t, reply.RunID)
 	}
 	require.Equal(t, reclaimed, claim())
+	operations.completed[reclaimed.RunID] = true
 	require.NoError(t, finish(reclaimed, domain.TaskCompleted))
 }
 

@@ -5,6 +5,7 @@ package testkit
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -205,6 +206,54 @@ func TestQuoteReplayRechecksRiskAndValidity(t *testing.T) {
 	require.Len(t, quotes, 2)
 }
 
+func TestFirstOrderReusesOriginalQuoteAfterWalletRestart(t *testing.T) {
+	ctx := t.Context()
+	test := newProcurementActionHarness(t)
+	walletDB := frameworkkit.OpenMigratedPool(t)
+	newScope := func() *wallet.ExecutionScope {
+		intents, err := frameworkdb.NewWalletIntentStore(walletDB, test.config.DeploymentID)
+		require.NoError(t, err)
+		return test.newScope(t, intents)
+	}
+	before := newScope()
+	first, err := before.InvokeRenewableAction(ctx, test.quoteInput, domain.CodeQuoteExpiry)
+	require.NoError(t, err)
+	var quote domain.Quote
+	require.NoError(t, json.Unmarshal(first.Result, &quote))
+	orders, err := test.actions.Orders(ctx, quote.TaskID)
+	require.NoError(t, err)
+	require.Empty(t, orders)
+
+	// A fresh wallet with freshly loaded signer and grant materials only shares
+	// the durable intent store with the process that obtained the quote.
+	after := newScope()
+	intent, err := after.InspectIntent(ctx, domain.QuoteRead)
+	require.NoError(t, err)
+	require.Equal(t, wallet.IntentCompleted, intent.Status)
+	require.Equal(t, first.DecisionID, intent.DecisionID)
+	replayed, err := after.InvokeRenewableAction(ctx, test.quoteInput, domain.CodeQuoteExpiry)
+	require.NoError(t, err)
+	require.JSONEq(t, string(first.Result), string(replayed.Result))
+
+	payload, err := json.Marshal(domain.OrderInput{Terms: quote.Terms, QuoteID: quote.QuoteID, AmountMinor: quote.TotalAmountMinor})
+	require.NoError(t, err)
+	input := wallet.ActionInput{Resource: domain.OrdersURI, Action: domain.OrderCreate, Payload: payload}
+	key := before.IdempotencyKey(domain.OrderCreate)
+	require.Equal(t, key, after.IdempotencyKey(domain.OrderCreate))
+	ordered, err := after.InvokeAction(ctx, input)
+	require.NoError(t, err)
+	retry, err := newScope().InvokeAction(ctx, input)
+	require.NoError(t, err)
+	require.Equal(t, ordered.DecisionID, retry.DecisionID)
+	require.JSONEq(t, string(ordered.Result), string(retry.Result))
+	orders, err = test.actions.Orders(ctx, quote.TaskID)
+	require.NoError(t, err)
+	require.Len(t, orders, 1)
+	require.Equal(t, key, orders[0].Order.IdempotencyKey)
+	require.Equal(t, quote.QuoteID, orders[0].Order.QuoteID)
+	require.Equal(t, ordered.DecisionID, orders[0].DecisionID)
+}
+
 func TestOrderCanUseRenewedQuoteAfterCommittedRiskDenial(t *testing.T) {
 	ctx := t.Context()
 	test := newProcurementActionHarness(t)
@@ -377,9 +426,110 @@ type procurementActionHarness struct {
 	signer       wallet.Signer
 	initial      *gateway.TrustedContext
 	grantPath    []string
+	walletConfig wallet.Config
+	binding      wallet.ScopeBinding
 	scope        *wallet.ExecutionScope
 	quoteInput   wallet.ActionInput
 	httpStatus   int
+}
+
+func (h *procurementActionHarness) newScope(t *testing.T, intents wallet.IntentStore) *wallet.ExecutionScope {
+	t.Helper()
+	cfg := h.walletConfig
+	cfg.Store = intents
+	broker, err := wallet.New(cfg)
+	require.NoError(t, err)
+	require.NoError(t, broker.RegisterSigner(h.signer))
+	require.NoError(t, broker.AddGrant(h.evidence))
+	scope, err := broker.Bind(h.binding)
+	require.NoError(t, err)
+	return scope
+}
+
+type lostOrderResponse struct {
+	wallet.GatewayPort
+	service       *gateway.AuthGateway
+	recorder      gateway.CallerIdentity
+	orderAttempts int
+}
+
+func (p *lostOrderResponse) Execute(ctx context.Context, pkg protocol.AccessEvidencePackage) (*protocol.ExecuteResponse, error) {
+	if pkg.Request.Action == domain.OrderCreate {
+		p.orderAttempts++
+	}
+	reply, err := p.GatewayPort.Execute(ctx, pkg)
+	if err == nil && pkg.Request.Action == domain.OrderCreate {
+		return nil, errors.New("order response lost after commit")
+	}
+	return reply, err
+}
+
+func (p *lostOrderResponse) RegisterReconciliationCase(ctx context.Context, request protocol.ReconciliationCaseRequest) (*protocol.ReconciliationCaseResponse, error) {
+	return p.service.RegisterReconciliationCase(ctx, p.recorder, request)
+}
+
+func TestOriginalCommittedOrderIsReconciledAfterResponseLoss(t *testing.T) {
+	ctx := t.Context()
+	test := newProcurementActionHarness(t)
+	cfg := test.config
+	auditor := gateway.CallerIdentity{DID: "did:web:c.local:audit", Role: "AUDITOR"}
+	recorder := gateway.CallerIdentity{DID: "did:web:b.local:recorder", Role: "RECORDER"}
+	cfg.Auditors = []gateway.CallerIdentity{auditor}
+	cfg.AuthorizeRecovery = func(caller gateway.CallerIdentity, actor string) bool {
+		return caller == recorder && actor == test.signer.DID
+	}
+	service, err := gateway.New(cfg)
+	require.NoError(t, err)
+	mux := http.NewServeMux()
+	gatewayhttp.Mount(mux, service, gatewayhttp.Options{ActionErrorStatus: api.SupplierActionStatus})
+	local := &http.Client{Transport: actionTestTransport(func(r *http.Request) (*http.Response, error) {
+		reply := httptest.NewRecorder()
+		mux.ServeHTTP(reply, r)
+		return reply.Result(), nil
+	})}
+	client, err := gatewayhttp.NewClient(cfg.Audience, local, nil, nil)
+	require.NoError(t, err)
+	peer := &lostOrderResponse{GatewayPort: client, service: service, recorder: recorder}
+	var retired bool
+	broker, err := wallet.New(wallet.Config{DeploymentID: cfg.DeploymentID, Audience: cfg.Audience, Store: wallet.NewMemoryIntentStore(),
+		Gateway: peer, ValidateActionResult: domain.ValidateActionResult, ExemptConstraints: domain.ExemptActionConstraints,
+		ValidateScope: func(context.Context, wallet.ScopeBinding, bool) error {
+			if retired {
+				return registry.Reject(protocol.ErrCodeTaskScopeMismatch)
+			}
+			return nil
+		}})
+	require.NoError(t, err)
+	require.NoError(t, broker.RegisterSigner(test.signer))
+	require.NoError(t, broker.AddGrant(test.evidence))
+	scope, err := broker.Bind(wallet.ScopeBinding{Actor: test.signer.DID, TaskID: test.evidence.TaskID,
+		GrantID: test.grantPath[len(test.grantPath)-1], AuthorizationMode: protocol.ModeResourcePreauth, IdempotencyPrefix: "procurement"})
+	require.NoError(t, err)
+	quoteReply, err := scope.InvokeRetryableAction(ctx, test.quoteInput)
+	require.NoError(t, err)
+	var quote domain.Quote
+	require.NoError(t, json.Unmarshal(quoteReply.Result, &quote))
+	payload, err := json.Marshal(domain.OrderInput{Terms: quote.Terms, QuoteID: quote.QuoteID, AmountMinor: quote.TotalAmountMinor})
+	require.NoError(t, err)
+	_, err = scope.InvokeAction(ctx, wallet.ActionInput{Resource: domain.OrdersURI, Action: domain.OrderCreate, Payload: payload})
+	require.True(t, registry.HasCode(err, wallet.IntentOutcomeUnknown), "%v", err)
+	retired = true
+	key := wallet.IntentKey{Actor: quote.Actor, TaskID: quote.TaskID, Action: domain.OrderCreate, IdempotencyKey: scope.IdempotencyKey(domain.OrderCreate)}
+	unknown, err := broker.ReconcileStoredIntent(ctx, key)
+	require.NoError(t, err)
+	audit, err := service.AuditReconciliation(ctx, auditor, protocol.AuditReconciliationRequest{CaseID: unknown.CaseID})
+	require.NoError(t, err)
+	require.Equal(t, gateway.OutcomeCreated, audit.Outcome)
+	_, err = broker.ApplyReconciliationReceipt(ctx, audit.Receipt)
+	require.NoError(t, err)
+	reconciled, err := broker.ReconcileStoredIntent(ctx, key)
+	require.NoError(t, err)
+	orders, err := test.actions.Orders(ctx, quote.TaskID)
+	require.NoError(t, err)
+	require.Len(t, orders, 1)
+	require.Equal(t, orders[0].Order.OrderID, reconciled.ResultID)
+	require.Equal(t, orders[0].DecisionID, reconciled.DecisionID)
+	require.Equal(t, 1, peer.orderAttempts)
 }
 
 type recordingOrderPolicy struct {
@@ -462,18 +612,15 @@ func newProcurementActionHarness(t *testing.T) *procurementActionHarness {
 
 	client, err := gatewayhttp.NewClient(cfg.Audience, local, nil, nil)
 	require.NoError(t, err)
-	broker, err := wallet.New(wallet.Config{DeploymentID: cfg.DeploymentID, Audience: cfg.Audience, Store: wallet.NewMemoryIntentStore(), Gateway: client,
+	test.walletConfig = wallet.Config{DeploymentID: cfg.DeploymentID, Audience: cfg.Audience, Gateway: client,
 		ValidateActionResult: domain.ValidateActionResult, ExemptConstraints: domain.ExemptActionConstraints,
 		RetryCommittedDenial: func(req protocol.AccessRequest, code string) bool {
 			return req.Action == domain.OrderCreate && domain.RetryOrderDenial(code)
 		},
-	})
-	require.NoError(t, err)
-	require.NoError(t, broker.RegisterSigner(signer))
-	require.NoError(t, broker.AddGrant(evidence))
-	test.scope, err = broker.Bind(wallet.ScopeBinding{Actor: signer.DID, TaskID: task.ID, GrantID: path[len(path)-1],
-		AuthorizationMode: task.Mode, IdempotencyPrefix: "procurement"})
-	require.NoError(t, err)
+	}
+	test.binding = wallet.ScopeBinding{Actor: signer.DID, TaskID: task.ID, GrantID: path[len(path)-1],
+		AuthorizationMode: task.Mode, IdempotencyPrefix: "procurement"}
+	test.scope = test.newScope(t, wallet.NewMemoryIntentStore())
 	quotePayload, err := json.Marshal(draft.Terms())
 	require.NoError(t, err)
 	test.quoteInput = wallet.ActionInput{Action: domain.QuoteRead, Resource: domain.QuotesURI, Payload: quotePayload}

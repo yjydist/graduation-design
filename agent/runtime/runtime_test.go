@@ -82,7 +82,7 @@ func checkClaimedTask(t *testing.T, role, f07Run, prompt string) {
 			})
 	}
 	taskFinished := make(chan string, 1)
-	addFinishTool(t, mcpServer, taskFinished)
+	addFinishTool(t, mcpServer, taskFinished, "")
 	service := httpMCP(mcpServer)
 	defer service.Close()
 	model := modelSequenceServer(t, steps, "finished", func(body []byte, n int32) {
@@ -159,7 +159,7 @@ func TestWorkerReleasesLeaseWhenModelFails(t *testing.T) {
 		return map[string]any{}
 	})
 	taskFinished := make(chan string, 1)
-	addFinishTool(t, mcpServer, taskFinished)
+	addFinishTool(t, mcpServer, taskFinished, "MODEL_REQUEST_FAILED")
 	service := httpMCP(mcpServer)
 	defer service.Close()
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -194,13 +194,67 @@ func TestWorkerReleasesLeaseWhenModelFails(t *testing.T) {
 	}
 }
 
-func addFinishTool(t *testing.T, server *mcp.Server, outcomes chan<- string) {
+func TestWorkerReportsModelThatOnlyInspectsWallet(t *testing.T) {
+	server := mcp.NewServer(&mcp.Implementation{Name: "task-server"}, nil)
+	addTool(server, "claim_task", func() map[string]any {
+		return map[string]any{"taskId": "task-01", "runId": "run-01", "leaseId": "lease-01", "instructions": "Delegate the assigned grant"}
+	})
+	var inspected atomic.Int32
+	addTool(server, "inspect_wallet", func() map[string]any {
+		inspected.Add(1)
+		return map[string]any{"maxAmountMinor": 80000}
+	})
+	outcome := make(chan map[string]string, 2)
+	server.AddTool(&mcp.Tool{Name: "finish_task", InputSchema: map[string]any{"type": "object"}},
+		func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			var args map[string]string
+			if err := json.Unmarshal(req.Params.Arguments, &args); err != nil {
+				return nil, err
+			}
+			outcome <- args
+			return &mcp.CallToolResult{IsError: args["outcome"] == "COMPLETED"}, nil
+		})
+	service := httpMCP(server)
+	defer service.Close()
+	model := modelServer(t, "inspect_wallet", `{}`, "I inspected the wallet.", nil)
+	defer model.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	worker := runtime.Worker{Role: "a1", Model: modelConfig(model.URL),
+		Endpoint: mcpclient.Options{URL: service.URL, BearerToken: mcpToken}}
+	go func() { done <- worker.Run(ctx) }()
+	for _, want := range []struct{ outcome, failure string }{{"COMPLETED", ""}, {"FAILED", "MODEL_ENDED_EARLY"}} {
+		select {
+		case args := <-outcome:
+			if args["outcome"] != want.outcome || args["failureCategory"] != want.failure || args["leaseId"] != "lease-01" {
+				t.Fatalf("unexpected finish_task parameters: %v", args)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("worker did not release the unfinished assignment")
+		}
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil || inspected.Load() != 1 {
+			t.Fatalf("unexpected worker result: %v, inspected %d times", err, inspected.Load())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not stop")
+	}
+}
+
+func addFinishTool(t *testing.T, server *mcp.Server, outcomes chan<- string, failure string) {
 	t.Helper()
 	server.AddTool(&mcp.Tool{Name: "finish_task", InputSchema: map[string]any{"type": "object"}},
 		func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			var arguments map[string]string
 			if err := json.Unmarshal(req.Params.Arguments, &arguments); err != nil || arguments["taskId"] != "task-01" || arguments["runId"] != "run-01" || arguments["leaseId"] != "lease-01" {
 				t.Errorf("worker did not finish the claimed run: %s", req.Params.Arguments)
+			}
+			if arguments["failureCategory"] != failure {
+				t.Errorf("finish failureCategory = %q, want %q", arguments["failureCategory"], failure)
 			}
 			outcomes <- arguments["outcome"]
 			return &mcp.CallToolResult{}, nil
@@ -315,6 +369,10 @@ func TestAssistantForwardsMultiTurnHistoryAndValidatesBounds(t *testing.T) {
 		receivedRoles[8] != "assistant" || receivedContents[8] != "a-4" ||
 		receivedRoles[9] != "user" || receivedContents[9] != "q-5" {
 		t.Fatalf("unexpected forwarded conversation: roles=%v contents=%v", receivedRoles, receivedContents)
+	}
+	if !strings.Contains(receivedContents[0], "ask the user to review and confirm the workbench card") ||
+		strings.Contains(strings.Join(receivedContents, " "), mcpToken) {
+		t.Fatal("assistant prompt omitted the confirmation boundary or exposed the callback credential")
 	}
 
 	tooMany := append(append([]map[string]string{}, history...), map[string]string{"role": "user", "content": "extra"})

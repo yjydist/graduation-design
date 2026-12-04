@@ -1,8 +1,6 @@
-import { useEffect, useState } from "react";
-import { useParams } from "react-router-dom";
-import { AlertTriangle, PauseCircle, PlayCircle, RefreshCw } from "lucide-react";
-import type { Run, RunAction, RunEvidence } from "@/api/types";
-import { ConfirmDialog } from "@/components/patterns/ConfirmDialog";
+import { useParams, useSearchParams } from "react-router-dom";
+import { AlertTriangle, RefreshCw } from "lucide-react";
+import type { Run, RunEvidence } from "@/api/types";
 import { ErrorState } from "@/components/patterns/ErrorState";
 import { KeyValueList } from "@/components/patterns/KeyValueList";
 import { PageHeader } from "@/components/patterns/PageHeader";
@@ -18,14 +16,13 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { resolveProductLabel } from "@/domain/catalog";
-import { settleIdempotencyKey, withIdempotencyKey } from "@/domain/idempotency";
-import { pendingGrantOperationId, settledGrantOperationIds, shouldPollRun } from "@/domain/run";
+import { shouldPollRun } from "@/domain/run";
 import { statusBadgeProps } from "@/domain/status";
 import { useAuth } from "@/features/auth/useAuth";
 import { RunEvidencePanel } from "@/features/evidence/RunEvidencePanel";
+import { RunProgressPanel } from "@/features/procurement/RunProgressPanel";
 import { RunStepsList } from "@/features/procurement/RunStepsList";
 import { ToolTracesList } from "@/features/procurement/ToolTracesList";
-import { useActionRequest } from "@/hooks/useActionRequest";
 import { usePollingResource } from "@/hooks/usePollingResource";
 import { formatApiError, type FormattedApiError } from "@/lib/api-error";
 import { resolveModeLabel, resolveStageLabel } from "@/lib/domain-labels";
@@ -36,7 +33,6 @@ import {
   formatUnixSeconds,
   truncateMiddle,
 } from "@/lib/format";
-import { notify } from "@/lib/notify";
 import { cn } from "@/lib/utils";
 
 interface RunDetailData {
@@ -61,8 +57,9 @@ export function RunDetailPage() {
 }
 
 function RunDetail({ runId }: { runId: string }) {
-  const { backendApi, hasAction, session } = useAuth();
-  const request = useActionRequest(runId);
+  const { backendApi, hasAction } = useAuth();
+  const [params] = useSearchParams();
+  const decisionId = params.get("decisionId");
   const runResource = usePollingResource<RunDetailData>(
     runId,
     async (signal, id, previous) => {
@@ -81,75 +78,8 @@ function RunDetail({ runId }: { runId: string }) {
     },
     { intervalMs: POLL_INTERVAL_MS, shouldPoll: ({ run }) => shouldPollRun(run) },
   );
-  const confirmedRun = runResource.data?.run ?? null;
+  const run = runResource.data?.run;
   const runError = visibleError(runResource.error);
-  const [pendingAction, setPendingAction] = useState<RunAction | null>(null);
-  const [actionLoading, setActionLoading] = useState(false);
-
-  useEffect(() => {
-    if (confirmedRun) settledGrantOperationIds(confirmedRun).forEach(settleIdempotencyKey);
-  }, [confirmedRun]);
-
-  const grantActions = {
-    suspend: backendApi.suspendRunGrant,
-    resume: backendApi.resumeRunGrant,
-    revoke: backendApi.revokeRunGrant,
-    reassign: backendApi.reassignRunGrant,
-  };
-  const grantActionLabels = { suspend: "暂停", resume: "恢复", revoke: "撤销", reassign: "改派" } as const;
-
-  const handleGrantAction = async () => {
-    if (!confirmedRun || !session || !pendingAction) return;
-    if (!confirmedRun.allowedActions?.includes(pendingAction)) {
-      setPendingAction(null);
-      return;
-    }
-    const signal = request.begin();
-    if (!signal) return;
-    const actionLabel = grantActionLabels[pendingAction];
-    setActionLoading(true);
-    try {
-      const updated = await withIdempotencyKey(
-        {
-          domainId: session.domainId,
-          subjectId: session.subjectId,
-          action: pendingAction,
-          targetId: confirmedRun.runId,
-          payload: pendingAction === "reassign" ? null : confirmedRun.grantRevision ?? null,
-        },
-        (key) => grantActions[pendingAction](confirmedRun.runId, key, signal),
-        (response) => pendingAction === "reassign" ? undefined : pendingGrantOperationId(response, pendingAction),
-      );
-      if (signal.aborted) return;
-      runResource.update((previous) => ({
-        run: updated,
-        evidence: previous?.evidence ?? null,
-        evidenceError: previous?.evidenceError ?? null,
-      }));
-      setPendingAction(null);
-      notify.success(pendingAction === "reassign" ? "已批准改派到 B2, 等待 A1 执行." : `已提交${actionLabel} G1 委托操作.`);
-      runResource.refresh();
-    } catch (error) {
-      if (!signal.aborted) notify.error(pendingAction === "reassign" ? "改派到 B2 失败" : `${actionLabel} G1 失败`, error);
-    } finally {
-      request.finish(signal);
-      if (!signal.aborted) setActionLoading(false);
-    }
-  };
-
-  const run = confirmedRun;
-  const canReassign = run?.allowedActions?.includes("reassign");
-  const reassigning = pendingAction === "reassign";
-  const canSuspend = run?.allowedActions?.includes("suspend");
-  const canResume = run?.allowedActions?.includes("resume");
-  const canRevoke = run?.allowedActions?.includes("revoke");
-  const actionLabel = pendingAction ? grantActionLabels[pendingAction] : "";
-  const grantReference = `运行 "${run?.runId ?? ""}" 的 G1 委托 (登记版本 ${run?.grantRevision ?? EMPTY_PLACEHOLDER})`;
-  const consequence = pendingAction === "resume"
-    ? "恢复后保留原截止期限, 子委托随祖先恢复生效."
-    : pendingAction === "revoke"
-      ? "撤销后不可恢复. 网关采用该区块后将拒绝依赖此委托的新请求."
-      : "网关采用该区块后将拒绝依赖此委托的新请求.";
 
   return (
     <div className="space-y-6">
@@ -181,49 +111,6 @@ function RunDetail({ runId }: { runId: string }) {
               />
               <span>{runResource.refreshing ? "正在刷新..." : "立即刷新"}</span>
             </Button>
-            {canReassign && (
-              <Button type="button" variant="outline" size="sm" onClick={() => setPendingAction("reassign")}
-                className="h-9 gap-1.5 rounded-lg">
-                改派到 B2
-              </Button>
-            )}
-            {canSuspend && (
-              <Button
-                type="button"
-                variant="destructive"
-                size="sm"
-                onClick={() => setPendingAction("suspend")}
-                className="h-9 gap-1.5 rounded-lg"
-              >
-                <PauseCircle
-                  className="size-4"
-                  strokeWidth={2}
-                  aria-hidden="true"
-                />
-                <span>暂停 G1</span>
-              </Button>
-            )}
-            {canRevoke && (
-              <Button type="button" variant="outline" size="sm" onClick={() => setPendingAction("revoke")}
-                className="h-9 gap-1.5 rounded-lg text-destructive">
-                <span>撤销 G1</span>
-              </Button>
-            )}
-            {canResume && (
-              <Button
-                type="button"
-                size="sm"
-                onClick={() => setPendingAction("resume")}
-                className="h-9 gap-1.5 rounded-lg"
-              >
-                <PlayCircle
-                  className="size-4"
-                  strokeWidth={2}
-                  aria-hidden="true"
-                />
-                <span>恢复 G1</span>
-              </Button>
-            )}
           </>
         }
       />
@@ -295,6 +182,8 @@ function RunDetail({ runId }: { runId: string }) {
 
                 <TabsContent value="evidence">
                   <RunEvidencePanel
+                    key={decisionId ?? "evidence"}
+                    showDecisions={Boolean(decisionId)}
                     evidence={runResource.data?.evidence ?? null}
                     loading={false}
                     error={runResource.data?.evidenceError ?? null}
@@ -341,6 +230,7 @@ function RunDetail({ runId }: { runId: string }) {
 
             {/* Secondary 1/3 metadata rail */}
             <aside className="space-y-6 lg:col-span-4">
+              <RunProgressPanel runId={run.runId} />
               <Card>
                 <CardHeader className="flex flex-row items-center justify-between gap-2">
                   <CardTitle className="text-base font-semibold">
@@ -442,21 +332,6 @@ function RunDetail({ runId }: { runId: string }) {
         </>
       )}
 
-      <ConfirmDialog
-        open={pendingAction !== null}
-        onOpenChange={(open) => {
-          if (!open) setPendingAction(null);
-        }}
-        variant={pendingAction === "resume" || reassigning ? "default" : "destructive"}
-        title={reassigning ? "将本次运行改派到 B2?" : `${actionLabel}本次运行的 G1 委托?`}
-        description={reassigning
-          ? "批准 A1 用 B2 的委托替换 B1 的委托. 此运行只会生成一个订单."
-          : `将提交 Fabric 操作以${actionLabel}${grantReference}. ${consequence}`}
-        confirmLabel={reassigning ? "批准改派" : `${actionLabel} G1 委托`}
-        cancelLabel="暂不变更"
-        loading={actionLoading}
-        onConfirm={handleGrantAction}
-      />
     </div>
   );
 }

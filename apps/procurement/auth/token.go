@@ -41,12 +41,20 @@ func RedactMCPBearers(text string) string {
 
 // MCPIdentity is the trusted actor bound to a token by the server.
 type MCPIdentity struct {
-	DeploymentID string    `json:"deploymentId"`
-	DomainID     string    `json:"domainId"`
-	SubjectDID   string    `json:"subjectDid"`
-	Kind         TokenKind `json:"kind"`
-	Role         Role      `json:"role,omitempty"`
-	TokenID      string    `json:"-"`
+	DeploymentID string          `json:"deploymentId"`
+	DomainID     string          `json:"domainId"`
+	SubjectDID   string          `json:"subjectDid"`
+	Kind         TokenKind       `json:"kind"`
+	Role         Role            `json:"role,omitempty"`
+	TokenID      string          `json:"-"`
+	Assistant    *AssistantGrant `json:"-"`
+}
+
+// AssistantGrant is present only for a short-lived USER token issued from an
+// authenticated browser session. It is never projected into a tool response.
+type AssistantGrant struct {
+	Principal Principal
+	Session   SessionBinding
 }
 
 // TokenAuthority verifies the current local identity and returns its permitted
@@ -151,6 +159,9 @@ func (s *TokenService) issue(ctx context.Context, issuer Principal, request Toke
 	if err != nil {
 		return IssuedToken{}, err
 	}
+	if assistantSessionDigest != nil {
+		identity.Assistant = &AssistantGrant{Principal: issuer, Session: SessionBinding(assistantSessionDigest)}
+	}
 	allowed, err := s.authority.AllowedScopes(ctx, identity)
 	if err != nil {
 		return IssuedToken{}, err
@@ -216,6 +227,9 @@ func (s *TokenService) Authenticate(ctx context.Context, bearer string) (MCPIden
 		return MCPIdentity{}, nil, err
 	}
 	identity.TokenID = record.Info.ID
+	if record.AssistantSessionDigest != nil {
+		identity.Assistant = &AssistantGrant{Principal: record.Issuer, Session: SessionBinding(record.AssistantSessionDigest)}
+	}
 	allowed, err := s.authority.AllowedScopes(ctx, identity)
 	if err != nil {
 		return MCPIdentity{}, nil, err

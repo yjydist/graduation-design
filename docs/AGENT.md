@@ -1,6 +1,6 @@
 # Agent 配置与 MCP 接入
 
-三域工作台可直接通过表单发起采购. 安装 Agent 后, A1 从本域 MCP 收件箱认领任务并委派 G2, B1 在协作域认领派单并询价, 下单或核账. 工作台助手通过当前用户的短命令牌调用同一套 MCP 工具.
+三域工作台助手可准备采购, G1 授权控制, 改派, 本域采购权威和核账卡片. 买方确认采购后, A1 从本域 MCP 收件箱认领任务并委派 G2, B1 在协作域认领派单并询价, 下单或核账. 工作台助手通过当前用户的短命令牌调用同一套 MCP 工具.
 
 ## 启用内置 Agent
 
@@ -95,9 +95,11 @@ build/grad-agent worker --role b1
 
 独立运行助手时执行 `build/grad-agent serve --listen 127.0.0.1:8080`. `assistant.mcp_endpoints` 只列后端可信回调的 `mcp` 配置项. 工作台后台将短命 USER Token 与回调 URL 传到 `/chat`, 助手只向配置中完全相同的 URL 转发令牌.
 
+当前浏览器会话签发的助手令牌可以查询并准备本角色开放的提议. 买方使用 `propose_purchase` 和 `propose_run_action`, 管理员使用 `propose_domain_authority`, C 域审计员使用 `propose_reconciliation_audit`. 用户补齐必要信息后, 采购服务保存带目标版本的操作卡, 并通过 `POST /api/assistant/chat` 的 `proposals` 字段返回. 浏览器使用同一会话及 CSRF 请求 `POST /api/assistant/proposals/{proposalId}/confirm`, 请求体只含卡片 `version`. 同一确认使用原业务键恢复. 助手回调仅返回 `reply`, 外部长命 USER Token 保持查询权限, ACTOR Token 继续依任务租约执行.
+
 ## Claude Code 与 Cursor
 
-登录对应域的工作台, 在 MCP 接入中心复制该域 `/mcp` URL 和新签发的 Token. MCP 工具由 Token 所绑定的身份和 Scope 决定. 定期使用时可从客户端环境读取 Token, 方便后续更换或吊销.
+登录对应域的工作台, 在 MCP 接入页查看该域 `/mcp` URL 和信任指引, 在 Agent 页的令牌管理中签发或吊销令牌. MCP 工具由令牌绑定的身份和 Scope 决定. 签发界面可复制一次 `mcp.json` 配置, 令牌明文在关闭后不可再次读取.
 
 Claude Code 可在项目的 `.mcp.json` 中使用 `${GRAD_MCP_TOKEN}` 引用专用环境变量. 在启动 Claude Code 前将当前域的 Token 提供给该变量. 加载项目配置后, 在 `/mcp` 查看连接及工具列表. [Claude Code MCP 文档](https://code.claude.com/docs/en/mcp)
 

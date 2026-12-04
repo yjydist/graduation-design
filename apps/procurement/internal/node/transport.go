@@ -46,6 +46,8 @@ type taskOutcomeRequest struct {
 type taskOutcome struct {
 	Ordered    bool   `json:"ordered"`
 	DenialCode string `json:"denialCode,omitempty"`
+	DecisionID string `json:"decisionId,omitempty"`
+	OrderID    string `json:"orderId,omitempty"`
 }
 
 type buyerDecision struct {
@@ -199,6 +201,23 @@ func (rt *runtime) internalHandler() http.Handler {
 			accepted, err := rt.workflow.HasDispatch(r.Context(), r.PathValue("id"))
 			peerResponse(w, r, map[string]bool{"accepted": accepted}, err)
 		}))
+		mux.HandleFunc("GET /internal/dispatches/{id}/progress", rt.from("A", func(w http.ResponseWriter, r *http.Request) {
+			items, err := rt.dispatchRetryStates(r.Context(), r.PathValue("id"))
+			peerResponse(w, r, items, err)
+		}))
+		mux.HandleFunc("POST /internal/dispatches/{id}/retry", rt.from("A", func(w http.ResponseWriter, r *http.Request) {
+			var request dispatchRetryRequest
+			if !httpx.DecodeRequest(w, r, &request) {
+				return
+			}
+			if request.Target.RunID != r.PathValue("id") || request.Target.Phase != "EXECUTE" || request.Target.Round < 1 ||
+				request.GrantRevision == 0 || !strings.HasPrefix(request.Key, "proposal/") || len(request.Key) > 64 {
+				peerResponse(w, r, nil, registry.Reject(protocol.ErrCodeInvalidSchema))
+				return
+			}
+			receipt, err := rt.applyDispatchRetry(r.Context(), request)
+			peerResponse(w, r, receipt, err)
+		}))
 	}
 	handler := httpx.JSONRoutes(mux)
 	internal := http.NewServeMux()
@@ -280,14 +299,24 @@ func (rt *runtime) taskOutcome(ctx context.Context, request taskOutcomeRequest) 
 		return taskOutcome{}, registry.Reject(protocol.ErrCodeInvalidStructure)
 	}
 	state, err := rt.actions.InteractiveOrderState(ctx, request.TaskID)
-	if err != nil || !state.Admitted || state.Ordered {
-		return taskOutcome{Ordered: state.Admitted && state.Ordered}, err
+	if err != nil || !state.Admitted {
+		return taskOutcome{}, err
 	}
-	code, err := rt.gatewayStore.TaskDenialCode(ctx, request.TaskID, request.Actor, domain.OrderCreate, filterDenialCode(request.Expired))
-	if err == nil && code == "" && request.Expired {
-		code, err = rt.gatewayStore.TaskDenialCode(ctx, request.TaskID, request.Actor, domain.QuoteRead, "")
+	if state.Ordered {
+		orders, err := rt.actions.OrderPage(ctx, request.TaskID, 0, new(1))
+		if err != nil {
+			return taskOutcome{}, err
+		}
+		if len(orders) == 1 {
+			return taskOutcome{Ordered: true, OrderID: orders[0].Order.OrderID, DecisionID: orders[0].DecisionID}, nil
+		}
+		return taskOutcome{}, registry.Reject(protocol.ErrCodeStateUnavailable)
 	}
-	return taskOutcome{DenialCode: code}, err
+	denial, err := rt.gatewayStore.TaskDenial(ctx, request.TaskID, request.Actor, domain.OrderCreate, filterDenialCode(request.Expired))
+	if err == nil && denial.DecisionID == "" && request.Expired {
+		denial, err = rt.gatewayStore.TaskDenial(ctx, request.TaskID, request.Actor, domain.QuoteRead, "")
+	}
+	return taskOutcome{DenialCode: denial.Code, DecisionID: denial.DecisionID}, err
 }
 
 func filterDenialCode(expired bool) string {
@@ -399,7 +428,7 @@ func eligiblePurchasingAuthority(domainID string, id registry.Identity) bool {
 }
 
 func (rt *runtime) SetAuthority(ctx context.Context, p auth.Principal, key string, revision uint64, did string) (*identity.OperationView, error) {
-	if p.Role != auth.RoleAdmin || (did != "" && !strings.HasPrefix(did, "did:web:")) {
+	if p.DomainID != rt.cfg.DomainID || p.Role != auth.RoleAdmin || (did != "" && !strings.HasPrefix(did, "did:web:")) {
 		return nil, registry.NewError(protocol.ErrCodePolicyDenied, "local administrator required")
 	}
 	if did != "" {
@@ -426,8 +455,7 @@ func (rt *runtime) AuditReconciliation(ctx context.Context, p auth.Principal, ca
 	if rt.cfg.DomainID != "C" || p.DomainID != "C" || p.Role != auth.RoleAuditor || rt.gateway == nil {
 		return nil, registry.Reject(registry.ErrCodeAuditForbidden)
 	}
-	caller := gateway.CallerIdentity{DID: p.SubjectID, Role: string(p.Role)}
-	return rt.gateway.AuditReconciliation(ctx, caller, protocol.AuditReconciliationRequest{CaseID: caseID})
+	return rt.gateway.AuditReconciliation(ctx, gatewayAuditCaller(p), protocol.AuditReconciliationRequest{CaseID: caseID})
 }
 
 func (rt *runtime) Decision(ctx context.Context, p auth.Principal, id string) (domain.DecisionDetails, error) {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -87,6 +88,8 @@ type RunStep struct {
 	Status      string `json:"status"`
 	OperationID string `json:"operationId,omitempty"`
 	TxID        string `json:"txId,omitempty"`
+	DecisionID  string `json:"decisionId,omitempty"`
+	OrderID     string `json:"orderId,omitempty"`
 	Code        string `json:"code,omitempty"`
 	At          int64  `json:"at"`
 }
@@ -101,15 +104,38 @@ var (
 
 type Dispatch struct {
 	Run
-	Actor         string `json:"actor"`
-	GrantID       string `json:"grantId"`
-	Phase         string `json:"phase"`
-	Status        string `json:"status"`
-	LeaseUntil    int64  `json:"leaseUntil,omitempty"`
-	ReconcileOnly bool   `json:"reconcileOnly,omitempty"`
-	TokenID       string `json:"-"`
-	LeaseID       string `json:"-"`
+	Actor         string           `json:"actor"`
+	GrantID       string           `json:"grantId"`
+	Phase         string           `json:"phase"`
+	Status        string           `json:"status"`
+	LeaseUntil    int64            `json:"leaseUntil,omitempty"`
+	ReconcileOnly bool             `json:"reconcileOnly,omitempty"`
+	TokenID       string           `json:"-"`
+	LeaseID       string           `json:"-"`
+	Attempts      DispatchAttempts `json:"-"`
 }
+
+const DispatchAttemptLimit = 3
+
+type DispatchFailure string
+
+const (
+	DispatchReleased            DispatchFailure = "WORKER_RELEASED"
+	DispatchLeaseExpired        DispatchFailure = "LEASE_EXPIRED"
+	DispatchModelEndedEarly     DispatchFailure = "MODEL_ENDED_EARLY"
+	DispatchModelRequestFailed  DispatchFailure = "MODEL_REQUEST_FAILED"
+	DispatchCompletionUncertain DispatchFailure = "COMPLETION_UNCERTAIN"
+)
+
+// DispatchAttempts tracks retry eligibility independently of business results.
+type DispatchAttempts struct {
+	Round       int64
+	Failures    int
+	LastFailure DispatchFailure
+	AvailableAt *time.Time
+}
+
+func (a DispatchAttempts) Exhausted() bool { return a.Failures >= DispatchAttemptLimit }
 
 // RunFilter matches the buyer's confirmed runs before they are paged.
 type RunFilter struct {
@@ -142,7 +168,8 @@ type WorkflowRepository interface {
 	ClaimDispatch(context.Context, string, string, time.Duration) (Dispatch, bool, error)
 	DispatchByClaim(context.Context, string, string) (Dispatch, error)
 	Dispatches(context.Context, string) ([]Dispatch, error)
-	FinishDispatch(context.Context, Dispatch, bool) error
+	CompleteDispatch(context.Context, Dispatch) error
+	FailDispatch(context.Context, Dispatch, DispatchFailure) error
 	DeferDispatch(context.Context, Dispatch) error
 	RetireDispatch(context.Context, Dispatch) error
 }
@@ -377,6 +404,18 @@ func (w Workflow) InvokeTool(ctx context.Context, principal auth.MCPIdentity, co
 			}
 			view, err := reader.Decision(ctx, browser, command.Arguments.(GetDecisionArgs).DecisionID)
 			return ToolReply{Output: view.DecisionRecord, TaskID: view.TaskID}, err
+		case GetRunProgressTool:
+			if principal.Assistant == nil {
+				return ToolReply{}, wrongScope()
+			}
+			progress, err := w.Progress(ctx, browser, command.Arguments.(GetRunProgressArgs).RunID)
+			return ToolReply{Output: progress, RunID: progress.RunID}, err
+		case ProposePurchaseTool, ProposeRunTool, ProposeAuthorityTool, ProposeAuditTool:
+			operations, ok := w.Operations.(proposalToolOperation)
+			if !ok || principal.Assistant == nil || !slices.Contains(AssistantToolScopes(browser.Role), string(command.Name)) {
+				return ToolReply{}, wrongScope()
+			}
+			return operations.ProposeTool(ctx, principal, command)
 		default:
 			return ToolReply{}, wrongScope()
 		}
@@ -393,12 +432,14 @@ func (w Workflow) InvokeTool(ctx context.Context, principal auth.MCPIdentity, co
 	}
 	if command.Name == FinishTaskTool {
 		args := command.Arguments.(FinishTaskArgs)
+		if err := args.ValidateOutcome(); err != nil {
+			return ToolReply{}, err
+		}
 		if args.TaskID != claim.TaskID || args.RunID != claim.RunID || args.LeaseID != claim.LeaseID {
 			return ToolReply{}, wrongScope()
 		}
 		reply := ToolReply{TaskID: claim.TaskID, RunID: claim.RunID}
-		finish := args.Outcome == TaskCompleted
-		if finish {
+		if args.Outcome == TaskCompleted {
 			confirmed, err := w.Operations.Completed(ctx, claim)
 			if err != nil {
 				return reply, err
@@ -406,9 +447,16 @@ func (w Workflow) InvokeTool(ctx context.Context, principal auth.MCPIdentity, co
 			if !confirmed {
 				return reply, registry.NewError(protocol.ErrCodeStateChanged, "task outcome is not confirmed")
 			}
+			err = w.Repository.CompleteDispatch(ctx, claim)
+		} else {
+			failure := args.FailureCategory
+			if failure == "" {
+				failure = DispatchReleased
+			}
+			err = w.Repository.FailDispatch(ctx, claim, failure)
 		}
 		reply.Output = map[string]bool{"acknowledged": true}
-		return reply, w.Repository.FinishDispatch(ctx, claim, finish)
+		return reply, err
 	}
 	lease, ok := command.Arguments.(interface{ matches(Dispatch) bool })
 	if !ok || !lease.matches(claim) {
@@ -434,6 +482,18 @@ func (w Workflow) claimTask(ctx context.Context, principal auth.MCPIdentity) (To
 			return ToolReply{Output: TaskAssignment{}}, err
 		}
 		cleanup := context.WithoutCancel(ctx)
+		if claim.Attempts.Failures > 0 && !claim.ReconcileOnly {
+			finished, err := w.Operations.Completed(ctx, claim)
+			if err != nil {
+				return ToolReply{}, errors.Join(err, w.Repository.DeferDispatch(cleanup, claim))
+			}
+			if finished {
+				if err := w.Repository.CompleteDispatch(cleanup, claim); err != nil {
+					return ToolReply{}, err
+				}
+				continue
+			}
+		}
 		err = w.Operations.Check(ctx, claim, !claim.ReconcileOnly)
 		switch {
 		case errors.Is(err, ErrDispatchRetired):
@@ -442,8 +502,11 @@ func (w Workflow) claimTask(ctx context.Context, principal auth.MCPIdentity) (To
 			}
 			claim.ReconcileOnly = true
 		case errors.Is(err, ErrDispatchReconcile):
-			// The authorization may resume. Only this assignment is presented as reconciliation work.
-			claim.ReconcileOnly = true
+			// B's recovery process checks the original intent without an actor lease.
+			if err := w.Repository.DeferDispatch(cleanup, claim); err != nil {
+				return ToolReply{}, err
+			}
+			continue
 		case errors.Is(err, ErrDispatchDeferred):
 			if err := w.Repository.DeferDispatch(cleanup, claim); err != nil {
 				return ToolReply{}, err
@@ -452,13 +515,13 @@ func (w Workflow) claimTask(ctx context.Context, principal auth.MCPIdentity) (To
 		case err != nil:
 			return ToolReply{}, errors.Join(err, w.Repository.DeferDispatch(cleanup, claim))
 		}
-		if claim.ReconcileOnly && !errors.Is(err, ErrDispatchReconcile) {
+		if claim.ReconcileOnly {
 			finished, err := w.Operations.Completed(ctx, claim)
 			if err != nil {
 				return ToolReply{}, errors.Join(err, w.Repository.DeferDispatch(cleanup, claim))
 			}
 			if finished {
-				if err := w.Repository.FinishDispatch(cleanup, claim, true); err != nil {
+				if err := w.Repository.CompleteDispatch(cleanup, claim); err != nil {
 					return ToolReply{}, err
 				}
 				continue

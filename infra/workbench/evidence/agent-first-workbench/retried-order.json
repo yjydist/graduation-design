@@ -1,0 +1,478 @@
+{
+  "run": {
+    "runId": "bcd91d37-41c8-4be9-98e8-1d166a95fbf0",
+    "taskId": "449a56b5b9c857bcad1b79fe9765306932f077e110b3325b951bbe7eb1c93df7",
+    "draftId": "1f8729b2-88d6-4d00-a306-bb9c76d86e02",
+    "task": {
+      "draftId": "1f8729b2-88d6-4d00-a306-bb9c76d86e02",
+      "version": 1,
+      "productId": "urn:grad:product:P1",
+      "quantity": 1,
+      "mode": "RESOURCE_PREAUTH",
+      "maxAmountMinor": 100000,
+      "expiresAt": 1796305168,
+      "delegateDid": "did:web:a.local:a1",
+      "description": "Agent-first 验收 early"
+    },
+    "confirmedAt": 1796302469,
+    "stage": "EXECUTE",
+    "status": "DECIDED",
+    "grantStatus": "ACTIVE",
+    "grantRevision": 1,
+    "allowedActions": [
+      "suspend",
+      "revoke"
+    ],
+    "steps": [
+      {
+        "stage": "CONFIRMED",
+        "status": "CONFIRMED",
+        "at": 1796302469
+      },
+      {
+        "stage": "REGISTER_TASK",
+        "status": "CONFIRMED",
+        "txId": "9362f2565a63e9cb01d3f4d86808dbc1fbf18ed83863afe558043c60dfc68aaa",
+        "at": 1796302470
+      },
+      {
+        "stage": "EXECUTE",
+        "status": "DECIDED",
+        "decisionId": "urn:grad:decision:1eebb9dc-c93c-4cc0-912e-2b0df9965c63",
+        "orderId": "99c48664-6686-480e-9d35-85e0e39458a1",
+        "code": "ALLOW",
+        "at": 1796302514
+      }
+    ],
+    "traces": [
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 1,
+        "toolName": "claim_task",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 15
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 2,
+        "toolName": "finish_task",
+        "output": {
+          "code": "STATE_CHANGED"
+        },
+        "isError": true,
+        "durationMs": 0
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 3,
+        "toolName": "finish_task",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 1
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 4,
+        "toolName": "claim_task",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 15
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 5,
+        "toolName": "inspect_wallet",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 40
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 6,
+        "toolName": "finish_task",
+        "output": {
+          "code": "STATE_CHANGED"
+        },
+        "isError": true,
+        "durationMs": 2
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 7,
+        "toolName": "finish_task",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 1
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 8,
+        "toolName": "claim_task",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 13
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 9,
+        "toolName": "inspect_wallet",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 37
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 10,
+        "toolName": "finish_task",
+        "output": {
+          "code": "STATE_CHANGED"
+        },
+        "isError": true,
+        "durationMs": 0
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 11,
+        "toolName": "finish_task",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 1
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:u",
+        "step": 12,
+        "toolName": "get_run_progress",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 1
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:u",
+        "step": 13,
+        "toolName": "propose_run_action",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 1
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 14,
+        "toolName": "claim_task",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 16
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 15,
+        "toolName": "inspect_wallet",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 41
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 16,
+        "toolName": "delegate_grant",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 208
+      },
+      {
+        "domainId": "B",
+        "subjectDid": "did:web:b.local:b1",
+        "step": 17,
+        "toolName": "claim_task",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 13
+      },
+      {
+        "domainId": "B",
+        "subjectDid": "did:web:b.local:b1",
+        "step": 18,
+        "toolName": "inspect_wallet",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 44
+      },
+      {
+        "domainId": "B",
+        "subjectDid": "did:web:b.local:b1",
+        "step": 19,
+        "toolName": "request_quote",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 66
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 20,
+        "toolName": "finish_task",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 1
+      },
+      {
+        "domainId": "B",
+        "subjectDid": "did:web:b.local:b1",
+        "step": 21,
+        "toolName": "create_order",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 63
+      }
+    ]
+  },
+  "progress": {
+    "runId": "bcd91d37-41c8-4be9-98e8-1d166a95fbf0",
+    "businessStatus": "DECIDED",
+    "phase": "FINAL",
+    "canRetry": false,
+    "peerUnavailable": false,
+    "orderId": "99c48664-6686-480e-9d35-85e0e39458a1",
+    "decisionId": "urn:grad:decision:1eebb9dc-c93c-4cc0-912e-2b0df9965c63",
+    "code": "ALLOW"
+  },
+  "evidence": {
+    "identity": [
+      {
+        "did": "did:web:a.local:a1",
+        "domainId": "A",
+        "kind": "AGENT",
+        "status": "ACTIVE",
+        "keyVersion": 1,
+        "issuerDid": "did:web:a.local:issuer",
+        "certificationId": "urn:grad:domain-certification:A",
+        "certificationDigest": "abda8ba56137947be6c6f547fe8f186962db0df6f582cd284dbb02d10b5ae62e"
+      },
+      {
+        "did": "did:web:a.local:u",
+        "domainId": "A",
+        "kind": "USER",
+        "status": "ACTIVE",
+        "keyVersion": 1,
+        "issuerDid": "did:web:a.local:issuer",
+        "certificationId": "urn:grad:domain-certification:A",
+        "certificationDigest": "abda8ba56137947be6c6f547fe8f186962db0df6f582cd284dbb02d10b5ae62e"
+      },
+      {
+        "did": "did:web:b.local:b1",
+        "domainId": "B",
+        "kind": "AGENT",
+        "status": "ACTIVE",
+        "keyVersion": 1,
+        "issuerDid": "did:web:b.local:issuer",
+        "certificationId": "urn:grad:domain-certification:B",
+        "certificationDigest": "3a5e3c02f1e1b1de51603826a6193364ff0ac476e31c9f78257014aed0599cbc",
+        "decisionId": "urn:grad:decision:1eebb9dc-c93c-4cc0-912e-2b0df9965c63"
+      },
+      {
+        "did": "did:web:c.local:supplier",
+        "domainId": "C",
+        "kind": "SERVICE",
+        "status": "ACTIVE",
+        "keyVersion": 1,
+        "issuerDid": "did:web:c.local:issuer",
+        "certificationId": "urn:grad:domain-certification:C",
+        "certificationDigest": "f93492d78ce563ccd0825ddabb91ba8bc202fa00dc943575af0a5e05af1175c4"
+      }
+    ],
+    "disclosures": [
+      {
+        "subjectDid": "did:web:b.local:b1",
+        "disclosed": {
+          "domain": "B",
+          "role": "broker-agent"
+        },
+        "issuerDid": "did:web:b.local:issuer",
+        "credentialId": "urn:grad:credential:B1",
+        "subjectKeyVersion": 1,
+        "issuerKeyVersion": 1,
+        "status": "ACTIVE",
+        "decisionId": "urn:grad:decision:aba1a044-978c-4d6d-bd68-b1704cadd9f3"
+      },
+      {
+        "subjectDid": "did:web:b.local:b1",
+        "disclosed": {
+          "domain": "B",
+          "role": "broker-agent"
+        },
+        "issuerDid": "did:web:b.local:issuer",
+        "credentialId": "urn:grad:credential:B1",
+        "subjectKeyVersion": 1,
+        "issuerKeyVersion": 1,
+        "status": "ACTIVE",
+        "decisionId": "urn:grad:decision:1eebb9dc-c93c-4cc0-912e-2b0df9965c63"
+      }
+    ],
+    "delegations": [
+      {
+        "grantId": "309c92b2168c368c97ddaf524eea4e4219c6ab46b7023bc68858cfe65aafce73",
+        "parentId": "3536025315ae1b44231e69fa0907d6cfde40f92ee4a76505a7edd4753cd911fe",
+        "rootId": "3536025315ae1b44231e69fa0907d6cfde40f92ee4a76505a7edd4753cd911fe",
+        "issuerDid": "did:web:a.local:u",
+        "granteeDid": "did:web:a.local:a1",
+        "mode": "RESOURCE_PREAUTH",
+        "status": "ACTIVE",
+        "revision": 1,
+        "remainingDepth": 1,
+        "nbf": 1796302459,
+        "exp": 1796305168,
+        "maxAmountMinor": 100000,
+        "decisionId": "urn:grad:decision:1eebb9dc-c93c-4cc0-912e-2b0df9965c63"
+      },
+      {
+        "grantId": "3536025315ae1b44231e69fa0907d6cfde40f92ee4a76505a7edd4753cd911fe",
+        "rootId": "3536025315ae1b44231e69fa0907d6cfde40f92ee4a76505a7edd4753cd911fe",
+        "issuerDid": "did:web:c.local:supplier",
+        "granteeDid": "did:web:a.local:u",
+        "mode": "RESOURCE_PREAUTH",
+        "status": "ACTIVE",
+        "revision": 1,
+        "remainingDepth": 2,
+        "nbf": 1796302459,
+        "exp": 1796305168,
+        "maxAmountMinor": 100000,
+        "decisionId": "urn:grad:decision:1eebb9dc-c93c-4cc0-912e-2b0df9965c63"
+      },
+      {
+        "grantId": "c3ff2dc8ec5a6f57948622414f08e4fd8bafa91340d21f876ca238a6fec1ffde",
+        "parentId": "309c92b2168c368c97ddaf524eea4e4219c6ab46b7023bc68858cfe65aafce73",
+        "rootId": "3536025315ae1b44231e69fa0907d6cfde40f92ee4a76505a7edd4753cd911fe",
+        "issuerDid": "did:web:a.local:a1",
+        "granteeDid": "did:web:b.local:b1",
+        "mode": "RESOURCE_PREAUTH",
+        "status": "ACTIVE",
+        "revision": 1,
+        "remainingDepth": 0,
+        "nbf": 1796302459,
+        "exp": 1796305168,
+        "maxAmountMinor": 100000,
+        "decisionId": "urn:grad:decision:1eebb9dc-c93c-4cc0-912e-2b0df9965c63"
+      }
+    ],
+    "purchase": {
+      "taskId": "449a56b5b9c857bcad1b79fe9765306932f077e110b3325b951bbe7eb1c93df7",
+      "productId": "urn:grad:product:P1",
+      "quantity": 1,
+      "quotes": [
+        {
+          "supplierId": "urn:grad:supplier:C",
+          "productId": "urn:grad:product:P1",
+          "quantity": 1,
+          "currency": "CNY",
+          "quoteId": "c1de43ea-cd1d-42bf-9936-0302c097d3d4",
+          "taskId": "449a56b5b9c857bcad1b79fe9765306932f077e110b3325b951bbe7eb1c93df7",
+          "actor": "did:web:b.local:b1",
+          "unitPriceMinor": 80000,
+          "totalAmountMinor": 80000,
+          "issuedAt": 1796302512,
+          "validUntil": 1796302812
+        }
+      ],
+      "orders": [
+        {
+          "supplierId": "urn:grad:supplier:C",
+          "productId": "urn:grad:product:P1",
+          "quantity": 1,
+          "currency": "CNY",
+          "orderId": "99c48664-6686-480e-9d35-85e0e39458a1",
+          "quoteId": "c1de43ea-cd1d-42bf-9936-0302c097d3d4",
+          "taskId": "449a56b5b9c857bcad1b79fe9765306932f077e110b3325b951bbe7eb1c93df7",
+          "actor": "did:web:b.local:b1",
+          "totalAmountMinor": 80000,
+          "idempotencyKey": "act-f26ffebd8fad4db3a4b2c871eb78c06c81fb35e2",
+          "status": "CREATED",
+          "createdAt": 1796302514
+        }
+      ]
+    },
+    "decisions": [
+      {
+        "decisionId": "urn:grad:decision:aba1a044-978c-4d6d-bd68-b1704cadd9f3",
+        "requestId": "urn:grad:req:e047d698-32b5-4da9-95c3-c760fd521c5a",
+        "action": "quote.read",
+        "outcome": "ALLOW",
+        "code": "ALLOW",
+        "quoteId": "c1de43ea-cd1d-42bf-9936-0302c097d3d4",
+        "decisionAt": 1796302512,
+        "blockNumber": 428,
+        "blockHash": "3bbbdad19e4f076ca33fa04f58b5f647fa814951edbe0457ca479f3f3fbb9603",
+        "probeTxId": "4490b863d285af52f0e86feb3831b8e6d2e2c0a01efb4fd753ab2e167871dd2a",
+        "probeDeadline": 1796302517,
+        "policyDigest": "71a9a0bfc59f400857a868fcf4386f9ebc628bbef163a9db2c3a6a4d037a1b74",
+        "contextVersion": 1
+      },
+      {
+        "decisionId": "urn:grad:decision:1eebb9dc-c93c-4cc0-912e-2b0df9965c63",
+        "requestId": "urn:grad:req:f22c6f8b-cbd9-425d-8361-50285acf4273",
+        "action": "order.create",
+        "outcome": "ALLOW",
+        "code": "ALLOW",
+        "orderId": "99c48664-6686-480e-9d35-85e0e39458a1",
+        "decisionAt": 1796302514,
+        "blockNumber": 429,
+        "blockHash": "43fb26258d6f097ff580bb392a7a7377c8319c8e27cc24ee85a0dfe1ab68f9dd",
+        "probeTxId": "c505f811c93830eda18853b45a7e9c9ef7ad7af5759d84037ae21c8bf9b4abb0",
+        "probeDeadline": 1796302518,
+        "policyDigest": "71a9a0bfc59f400857a868fcf4386f9ebc628bbef163a9db2c3a6a4d037a1b74",
+        "contextVersion": 1
+      }
+    ]
+  }
+}

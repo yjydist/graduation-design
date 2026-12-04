@@ -112,13 +112,20 @@ describe("HTTP client, CSRF propagation, and ErrorEnvelope decoding", () => {
     const draft = { ...fields, draftId: "draft-1", version: 1, delegateDid: "did:web:a.example:agent:a1" };
     fetchMock
       .mockResolvedValueOnce(new Response(JSON.stringify(draft), { status: 201 }))
-      .mockResolvedValueOnce(new Response(JSON.stringify({ reply: "当前账号可查看采购运行." }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ reply: "请核对采购任务.", proposals: [
+        { proposalId: "proposal-1", version: 1, terms: { kind: "PURCHASE", draft }, expiresAt: "2026-12-03T12:00:00Z" },
+      ] }), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ status: "PENDING", runId: "run-1" }), { status: 200 }))
       .mockResolvedValueOnce(new Response(null, { status: 204 }));
 
     expect((await backendApi.createDraft(fields)).draftId).toBe("draft-1");
-    expect((await agentApi.sendChat({ message: "如何查看进度?" })).reply).toContain("采购运行");
+    const chat = await agentApi.sendChat({ message: "采购一件 P1" });
+    expect(chat.proposals[0]?.terms).toEqual({ kind: "PURCHASE", draft });
+    expect((await backendApi.confirmProposal("proposal-1", 1)).runId).toBe("run-1");
     expect(await backendApi.revokeMcpToken("id with space")).toBeNull();
-    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(["/api/drafts", "/api/assistant/chat", "/api/mcp/tokens/id%20with%20space"]);
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
+      "/api/drafts", "/api/assistant/chat", "/api/assistant/proposals/proposal-1/confirm", "/api/mcp/tokens/id%20with%20space",
+    ]);
 
     for (const [, init] of fetchMock.mock.calls) {
       const headers = init?.headers as Record<string, string>;

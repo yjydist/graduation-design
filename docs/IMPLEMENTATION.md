@@ -641,7 +641,7 @@ B1/B2 的执行主体取自受限 MCP Token 和有效的任务认领. 隔离钱�
 
 ### 6.4 浏览器工作台接口
 
-浏览器以同源 `/api/*` 调用本域服务, `GET /api/openapi.json` 提供 [OpenAPI 契约](../apps/procurement/api/openapi.json). 工作台只从服务端会话确认身份, 域和角色. 会话 Cookie 只送往本域, 写操作校验 CSRF. 采购先以结构化表单填写任务, 通过明确的版本确认登记并派发, 同版本重试复用原任务和运行.
+浏览器以同源 `/api/*` 调用本域服务, `GET /api/openapi.json` 提供 [OpenAPI 契约](../apps/procurement/api/openapi.json). 工作台只从服务端会话确认身份, 域和角色. 会话 Cookie 只送往本域, 写操作校验 CSRF. 对话先准备结构化操作卡, 采购确认继续使用草稿版本登记任务并派发, 同版本重试复用原任务和运行.
 
 | 入口 | 会话与业务边界 |
 | --- | --- |
@@ -651,18 +651,28 @@ B1/B2 的执行主体取自受限 MCP Token 和有效的任务认领. 隔离钱�
 | `/api/runs`, `/api/runs/{runId}`, `/api/runs/{runId}/{suspend,resume,revoke}` | U 查询运行或按当前版本控制自己已签发的 G1. 列表按确认时间和运行 ID 倒序, 每页最多 100 条. 在所有本人运行上先应用 `search`, `status`, `mode` 筛选. 请求下一页时将响应的 `next` 作为 `before` 传入. 已确定的任务登记失败以 `FAILED` 步骤记录原错误码及可用的交易 ID. |
 | `POST /api/runs/{runId}/reassign` | U 以同一幂等键批准由 B1 改派到 B2. A1 在新租约中执行已批准的替换. |
 | `/api/runs/{runId}/evidence`, `/api/decisions/{decisionId}` | 按任务归属和审计权限提供可分享证据和原决策. |
+| `GET /api/runs/{runId}/progress` | A 域买方读取本人运行的 `businessStatus` 与独立执行 `phase`, 执行者, 最近失败, 重试时间及证据标识. 助手 `get_run_progress` 复用同一视图. |
 | `/api/dispatches` | B 域管理员查看本域派单及脱敏执行轨迹. |
 | `/api/audit/reconciliations` | C 域审计员用会话, CSRF 和已登记案号复核未知结果. |
 | `/api/mcp`, `/api/mcp/tokens`, `/api/mcp/tokens/{id}`, `/mcp` | 查看本域 MCP 地址和工具范围, 签发及撤销限定令牌, 建立标准 Streamable HTTP MCP 会话. |
-| `/api/assistant/chat` | 接收 `message` 和可选 `history`, 历史最多 8 条 `user` 或 `assistant` 消息, 每条最多 4000 字符. 保序转发至获准助手, 通过当前会话签发短时 USER 令牌供其回调本域 MCP. 会话退出或轮换立即使令牌失效, 调用结束后撤销令牌. 未配置或未就绪返回 503, 上游失败返回 502, 超时返回 504. |
+| `POST /api/assistant/chat` | 接收 `message` 和可选 `history`, 历史最多 8 条 `user` 或 `assistant` 消息, 每条最多 4000 字符. 保序转发至获准助手, 通过当前会话签发短命 USER 令牌供其回调本域 MCP. 会话退出或轮换立即使令牌失效. 本次令牌撤销后按其标识和会话读取 `proposals`, 与助手文字 `reply` 一起返回. 未配置或未就绪返回 503, 上游失败返回 502, 超时返回 504. |
+| `POST /api/assistant/proposals/{proposalId}/confirm` | 使用原浏览器会话及 CSRF, 请求体只含 `version`. 首次受理只接受已向该会话发布的当前卡片版本, 并使用已保存的类型, 目标版本和参数重核操作资格. 返回原受理或处理回执及对应证据标识. 未发布返回 404, 版本冲突返回 409, 超过 15 分钟且尚未受理的提议返回 410. |
+| `GET /api/assistant/proposals`, `PUT /api/assistant/proposals/{proposalId}/draft` | 查询当前会话已展示的卡片和回执, 或在明确确认前修改采购草稿. 更新在同一事务内推进草稿和卡片版本, 保留原受托者. |
+| `GET /api/audit/reconciliations/{caseId}` | C 域审计员按案号读取原核账记录. 可用 `checkNo` 指定核查编号, 省略时读取最近一次. |
 
 草稿, 运行和委托记录使用 `RESOURCE_PREAUTH` 和 `DOMAIN_AUTHORITY`. 后端根据任务状态, 版本, 确认记录和当前授权决定可用操作. 真实定案由 C 执行, 工作台证据只保留脱敏后的关联标识与结果.
+
+提议记录绑定部署, 域, 主体, 账号版本, 会话摘要及本次助手令牌标识. 确认先保存受理状态和原业务键, 再执行已有用例. 确认中断后同一会话可按原版本继续恢复已受理操作. C 域在同一数据库事务内保存原核账记录及确认回执. 外部 USER Token 仅保留获准查询能力.
 
 #### 6.4.1 域间工作台接口
 
 A 经域间 mTLS 向 C 申请 RESOURCE_PREAUTH 根授权并初始化已登记任务的可信环境, 向 B 递交派单与逐跳受控证据. B 按部署, 任务, 受托者和委托摘要核验收到的材料后入队. A 可通过原运行标识查询送达结果, 并按任务从 C 读取报价, 订单和原决定的脱敏投影. 网关不会根据普通请求头授权域间调用.
 
 改派保存在原采购运行下, 绑定被替换子委托的原始版本, 摘要, 新受托者, 授权额度和期限. A1 使用原操作键重试 Fabric 原子替换, B 核对旧子委托已撤销及新委托的关联后, 原子更新本域派单. B1 对旧派单仅保留原意图核账权限, B2 在新租约内重新询价. C 对工作台任务串行核对已提交的订单, 确保跨旧新执行主体最多产生一笔订单. 同一动作键的精确重试仍复用原结果.
+
+服务端在主动失败释放或过期回收租约时最多计入一次失败. 每轮最多 3 次, 两次退避分别为 5 秒和 15 秒, 且任务期限仍有效才会重新认领. `finish_task` 的可选 `failureCategory` 接收 `MODEL_ENDED_EARLY`, `MODEL_REQUEST_FAILED`, `COMPLETION_UNCERTAIN`. 省略时仍按原 `FAILED` 释放语义处理. 用尽后买方可确认原运行的 `RETRY` 卡, 服务端核对授权, 现有交付及原订单意图后打开新一轮. B 域通过后台按原订单键停发及核账, 可在没有执行租约时恢复.
+
+A 通过 `GET /internal/dispatches/{runId}/progress` 读取该运行在 B 的有界派单投影, 按当前获准执行者和已知委托绑定采纳. 旧执行者的核账引用通过 `previousReconciliation` 随原运行展示, 派单解除授权后若无尚待核对的业务结果则显示 `AUTHORIZATION_INACTIVE`. B 域不可达时保留已核对投影和核账引用并标明暂不可用. 最终成交及拒绝由 C 的业务记录和决定提供, 证据历史继续按域间分页接口读取.
 
 ## 7 订单核账
 

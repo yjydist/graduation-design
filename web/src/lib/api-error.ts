@@ -27,6 +27,8 @@ const messages = {
   DOMAIN_CERTIFICATION_INVALID: "域认证无效.",
   DOMAIN_INACTIVE: "该域当前未激活.",
   DRAFT_VERSION_CONFLICT: "草稿版本已更新, 请重新加载当前草稿核对后再确认.",
+  PROPOSAL_EXPIRED: "操作卡已过期. 请在对话中重新准备.",
+  PROPOSAL_VERSION_CONFLICT: "操作卡版本已变更. 请核对当前版本.",
   ENDORSEMENT_REJECTED: "链上交易背书被拒绝.",
   GRANT_CHAIN_INVALID: "委托链校验未通过.",
   GRANT_EXPIRED: "委托已过期.",

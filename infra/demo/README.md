@@ -15,7 +15,7 @@ A/B/C 使用同一组镜像和 Compose 模板, 浏览器通过同源 HTTPS 访�
 | `https://b.localhost:18442` | `admin` | `b/admin-password` |
 | `https://c.localhost:18443` | `auditor` | `c/auditor-password` |
 
-每域的 `admin` 口令存于本域 `admin-password`. `u` 可直接用结构化采购表单发起任务. A 域签发并交付 G1 后, 运行将等待具有 ACTOR Token 的 A1/B1 工作进程. B 域的 `admin` 可查看协作派单和执行状态. C 域的 `auditor` 可核对决策.
+每域的 `admin` 口令存于本域 `admin-password`. 所有角色登录后进入 Agent 页. 助手未挂载或暂不可用时, 可登录并查询采购运行, 域治理, 协作派单, 审计和 MCP 接入信息. 已确认任务由可用的工作进程和恢复服务继续推进.
 
 新预置的工作台在 `workbench/auditor/` 单独生成 mTLS 客户端证书 `internal.crt`, 私钥 `internal.key` 和 CA `internal-ca.crt`. 这些材料由审计端保管, C 域配置中的 `auditorFingerprint` 绑定该证书. 审计端可从域间网络调用 `POST https://workbench-c:8081/audit/reconciliations`. 此前生成的工作台材料需要另行配置审计员证书绑定才能使用该入口.
 
@@ -32,6 +32,11 @@ mise run demo:logs -- agent b1
 mise run demo:logs -- b backend
 mise run demo:logs -- fabric peer-c --tail 20
 ```
+
+1. 在 A 域用 `u` 登录, 向 Agent 提出采购 1 件 P1, 指定 RP 或 BM, 单笔上限 1000 元和任务期限. 核对商品, 数量, 授权模式, 金额, 截止时间及受托者后确认. 可在卡片内修改草稿并确认新版本.
+2. 在对话和运行详情查看已登记任务, `G0/G1/G2` 证据, A1 转委托和 B1 执行进度. 核对 C 定案的 800 元原订单. 用隔离 F07 夹具核对 1200 元超额请求的拒绝决定及订单主库.
+3. 在 Agent 页按原运行 ID 请求暂停, 恢复, 撤销, 改派或重试. 核对卡片后确认. 暂停后原路径请求受当前授权约束, 订单响应未知时沿原意图核账.
+4. B 域管理员在协作派单页查看执行轨迹. 域管理员及 C 域审计员可在 Agent 页分别确认本域采购权威变更和已登记核账案复核, 再通过证据链接检查原记录. MCP 令牌也在 Agent 页签发或吊销, 签发后可复制一次接入配置.
 
 ## 停机, 恢复和清理
 

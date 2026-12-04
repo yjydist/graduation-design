@@ -1,6 +1,6 @@
 import type { ApiClient } from "./client";
 import type { WorkbenchOperations } from "./contract.generated";
-import type { DraftCreate, DraftEdit, LoginInput, McpTokenCreate, SetPurchasingAuthorityInput } from "./types";
+import type { DraftCreate, DraftEdit, LoginInput, McpTokenCreate, PurchaseProposalEdit, SetPurchasingAuthorityInput } from "./types";
 
 /** Binds the L3 workbench endpoints to one transport session. */
 export function createBackendApi(client: ApiClient) {
@@ -10,6 +10,9 @@ export function createBackendApi(client: ApiClient) {
     },
     buildIdentity(signal?: AbortSignal) {
       return client.request("buildIdentity", { signal });
+    },
+    getReconciliationAudit(caseId: string, checkNo?: number, signal?: AbortSignal) {
+      return client.request("getReconciliationAudit", { path: { caseId }, query: { checkNo }, signal });
     },
     getSession(signal?: AbortSignal) {
       return client.request("getSession", { signal });
@@ -28,6 +31,18 @@ export function createBackendApi(client: ApiClient) {
     },
     getOperation(operationId: string, signal?: AbortSignal) {
       return client.request("getOperation", { path: { operationId }, signal });
+    },
+    getRunProgress(runId: string, signal?: AbortSignal) {
+      return client.request("getRunProgress", { path: { runId }, signal });
+    },
+    confirmProposal(proposalId: string, version: number, signal?: AbortSignal) {
+      return client.request("confirmProposal", { path: { proposalId }, body: { version }, signal });
+    },
+    listPresentedProposals(signal?: AbortSignal) {
+      return client.request("listPresentedProposals", { signal });
+    },
+    editPurchaseProposal(proposalId: string, body: PurchaseProposalEdit, signal?: AbortSignal) {
+      return client.request("editPurchaseProposal", { path: { proposalId }, body, signal });
     },
     createDraft(body: DraftCreate, signal?: AbortSignal) {
       return client.request("createDraft", { body, signal });

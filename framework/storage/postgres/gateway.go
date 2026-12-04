@@ -248,16 +248,16 @@ func (s *GatewayStore) DecisionPage(ctx context.Context, actor, taskID string, o
 	})
 }
 
-// TaskDenialCode returns the first matching committed denial. Empty actor
+// TaskDenial returns the first matching committed denial. Empty actor
 // and code filters match all actors and denial codes respectively.
-func (s *GatewayStore) TaskDenialCode(ctx context.Context, task, actor, action, code string) (string, error) {
-	var denial string
-	err := s.query(ctx).QueryRow(ctx, `SELECT payload->>'code' FROM decisions WHERE deployment_id=$1 AND task_id=$2
+func (s *GatewayStore) TaskDenial(ctx context.Context, task, actor, action, code string) (gateway.DecisionRecord, error) {
+	var denial gateway.DecisionRecord
+	err := s.query(ctx).QueryRow(ctx, `SELECT payload FROM decisions WHERE deployment_id=$1 AND task_id=$2
 		AND ($3='' OR actor=$3) AND payload->>'action'=$4 AND payload->>'outcome'='DENY'
 		AND ($5='' OR payload->>'code'=$5) ORDER BY decision_at, decision_id LIMIT 1`,
 		s.deployment, task, actor, action, code).Scan(&denial)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
+		return gateway.DecisionRecord{}, nil
 	}
 	return denial, err
 }
@@ -265,6 +265,14 @@ func (s *GatewayStore) TaskDenialCode(ctx context.Context, task, actor, action, 
 func (s *GatewayStore) Case(ctx context.Context, id string) (protocol.ReconciliationCaseRequest, error) {
 	return scanGatewayJSON[protocol.ReconciliationCaseRequest](s.query(ctx).QueryRow(ctx,
 		"SELECT payload FROM reconciliation_cases WHERE deployment_id=$1 AND case_id=$2", s.deployment, id))
+}
+
+// ReconciliationAudit reads one recorded check, or the latest check when
+// checkNo is zero. It creates no new audit or receipt.
+func (s *GatewayStore) ReconciliationAudit(ctx context.Context, id string, checkNo int64) (protocol.AuditReconciliationResponse, error) {
+	return scanGatewayJSON[protocol.AuditReconciliationResponse](s.query(ctx).QueryRow(ctx,
+		`SELECT payload FROM reconciliation_audits WHERE deployment_id=$1 AND case_id=$2
+		AND ($3=0 OR check_no=$3) ORDER BY check_no DESC LIMIT 1`, s.deployment, id, checkNo))
 }
 
 func (s *GatewayStore) CaseForAction(ctx context.Context, k gateway.ActionKey) (protocol.ReconciliationCaseRequest, error) {

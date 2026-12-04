@@ -1,0 +1,335 @@
+{
+  "run": {
+    "runId": "fa4c3e8b-aaa8-4f35-bdf2-3f7539d7d2c8",
+    "taskId": "7583f8c55451c5973889c74ca6ba5128aedfbff1cfcaf32149d670aea6d1de1b",
+    "draftId": "e9adefd7-f61f-4721-a2f8-1882f7a1622c",
+    "task": {
+      "draftId": "e9adefd7-f61f-4721-a2f8-1882f7a1622c",
+      "version": 1,
+      "productId": "urn:grad:product:P1",
+      "quantity": 1,
+      "mode": "DOMAIN_AUTHORITY",
+      "maxAmountMinor": 100000,
+      "expiresAt": 1796304973,
+      "delegateDid": "did:web:a.local:a1",
+      "description": "Agent-first 验收 bm"
+    },
+    "confirmedAt": 1796302274,
+    "stage": "EXECUTE",
+    "status": "DECIDED",
+    "grantStatus": "ACTIVE",
+    "grantRevision": 1,
+    "allowedActions": [
+      "suspend",
+      "revoke"
+    ],
+    "steps": [
+      {
+        "stage": "CONFIRMED",
+        "status": "CONFIRMED",
+        "at": 1796302274
+      },
+      {
+        "stage": "REGISTER_TASK",
+        "status": "CONFIRMED",
+        "txId": "c64e715e11cce24edbf4c1cd0641c8120748b93dfc56f83b1f13b2a9480a6e9b",
+        "at": 1796302275
+      },
+      {
+        "stage": "EXECUTE",
+        "status": "DECIDED",
+        "decisionId": "urn:grad:decision:d9f9ff7e-d8de-49b9-b2b6-5602935e4f79",
+        "orderId": "d0188da3-d91e-4399-9525-0279767a5c01",
+        "code": "ALLOW",
+        "at": 1796302284
+      }
+    ],
+    "traces": [
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 1,
+        "toolName": "claim_task",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 13
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 2,
+        "toolName": "inspect_wallet",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 39
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 3,
+        "toolName": "delegate_grant",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 318
+      },
+      {
+        "domainId": "B",
+        "subjectDid": "did:web:b.local:b1",
+        "step": 4,
+        "toolName": "claim_task",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 11
+      },
+      {
+        "domainId": "A",
+        "subjectDid": "did:web:a.local:a1",
+        "step": 5,
+        "toolName": "finish_task",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 1
+      },
+      {
+        "domainId": "B",
+        "subjectDid": "did:web:b.local:b1",
+        "step": 6,
+        "toolName": "inspect_wallet",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 44
+      },
+      {
+        "domainId": "B",
+        "subjectDid": "did:web:b.local:b1",
+        "step": 7,
+        "toolName": "request_quote",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 64
+      },
+      {
+        "domainId": "B",
+        "subjectDid": "did:web:b.local:b1",
+        "step": 8,
+        "toolName": "create_order",
+        "output": {
+          "code": "OK"
+        },
+        "isError": false,
+        "durationMs": 62
+      }
+    ]
+  },
+  "progress": {
+    "runId": "fa4c3e8b-aaa8-4f35-bdf2-3f7539d7d2c8",
+    "businessStatus": "DECIDED",
+    "phase": "FINAL",
+    "canRetry": false,
+    "peerUnavailable": false,
+    "orderId": "d0188da3-d91e-4399-9525-0279767a5c01",
+    "decisionId": "urn:grad:decision:d9f9ff7e-d8de-49b9-b2b6-5602935e4f79",
+    "code": "ALLOW"
+  },
+  "evidence": {
+    "identity": [
+      {
+        "did": "did:web:a.local:a1",
+        "domainId": "A",
+        "kind": "AGENT",
+        "status": "ACTIVE",
+        "keyVersion": 1,
+        "issuerDid": "did:web:a.local:issuer",
+        "certificationId": "urn:grad:domain-certification:A",
+        "certificationDigest": "abda8ba56137947be6c6f547fe8f186962db0df6f582cd284dbb02d10b5ae62e"
+      },
+      {
+        "did": "did:web:a.local:pa",
+        "domainId": "A",
+        "kind": "SERVICE",
+        "status": "ACTIVE",
+        "keyVersion": 1,
+        "issuerDid": "did:web:a.local:issuer",
+        "certificationId": "urn:grad:domain-certification:A",
+        "certificationDigest": "abda8ba56137947be6c6f547fe8f186962db0df6f582cd284dbb02d10b5ae62e"
+      },
+      {
+        "did": "did:web:a.local:u",
+        "domainId": "A",
+        "kind": "USER",
+        "status": "ACTIVE",
+        "keyVersion": 1,
+        "issuerDid": "did:web:a.local:issuer",
+        "certificationId": "urn:grad:domain-certification:A",
+        "certificationDigest": "abda8ba56137947be6c6f547fe8f186962db0df6f582cd284dbb02d10b5ae62e"
+      },
+      {
+        "did": "did:web:b.local:b1",
+        "domainId": "B",
+        "kind": "AGENT",
+        "status": "ACTIVE",
+        "keyVersion": 1,
+        "issuerDid": "did:web:b.local:issuer",
+        "certificationId": "urn:grad:domain-certification:B",
+        "certificationDigest": "3a5e3c02f1e1b1de51603826a6193364ff0ac476e31c9f78257014aed0599cbc",
+        "decisionId": "urn:grad:decision:d9f9ff7e-d8de-49b9-b2b6-5602935e4f79"
+      }
+    ],
+    "disclosures": [
+      {
+        "subjectDid": "did:web:b.local:b1",
+        "disclosed": {
+          "domain": "B",
+          "role": "broker-agent"
+        },
+        "issuerDid": "did:web:b.local:issuer",
+        "credentialId": "urn:grad:credential:B1",
+        "subjectKeyVersion": 1,
+        "issuerKeyVersion": 1,
+        "status": "ACTIVE",
+        "decisionId": "urn:grad:decision:e4602a43-e9e8-45cf-9c3e-77ef97aa12da"
+      },
+      {
+        "subjectDid": "did:web:b.local:b1",
+        "disclosed": {
+          "domain": "B",
+          "role": "broker-agent"
+        },
+        "issuerDid": "did:web:b.local:issuer",
+        "credentialId": "urn:grad:credential:B1",
+        "subjectKeyVersion": 1,
+        "issuerKeyVersion": 1,
+        "status": "ACTIVE",
+        "decisionId": "urn:grad:decision:d9f9ff7e-d8de-49b9-b2b6-5602935e4f79"
+      }
+    ],
+    "delegations": [
+      {
+        "grantId": "0611e3e3019d342a4a0944e849e12ee57ce7838ae0a3ce5d06e3e2f0bcd76db1",
+        "rootId": "0611e3e3019d342a4a0944e849e12ee57ce7838ae0a3ce5d06e3e2f0bcd76db1",
+        "issuerDid": "did:web:a.local:pa",
+        "granteeDid": "did:web:a.local:u",
+        "mode": "DOMAIN_AUTHORITY",
+        "status": "ACTIVE",
+        "revision": 1,
+        "remainingDepth": 2,
+        "nbf": 1796302264,
+        "exp": 1796304973,
+        "maxAmountMinor": 100000,
+        "decisionId": "urn:grad:decision:d9f9ff7e-d8de-49b9-b2b6-5602935e4f79"
+      },
+      {
+        "grantId": "3f26dd5125522cecb6f0acce2a963fd5d7212b5dbd15c0a3f8838b048e24318e",
+        "parentId": "0611e3e3019d342a4a0944e849e12ee57ce7838ae0a3ce5d06e3e2f0bcd76db1",
+        "rootId": "0611e3e3019d342a4a0944e849e12ee57ce7838ae0a3ce5d06e3e2f0bcd76db1",
+        "issuerDid": "did:web:a.local:u",
+        "granteeDid": "did:web:a.local:a1",
+        "mode": "DOMAIN_AUTHORITY",
+        "status": "ACTIVE",
+        "revision": 1,
+        "remainingDepth": 1,
+        "nbf": 1796302264,
+        "exp": 1796304973,
+        "maxAmountMinor": 100000,
+        "decisionId": "urn:grad:decision:d9f9ff7e-d8de-49b9-b2b6-5602935e4f79"
+      },
+      {
+        "grantId": "74bc40831e3bf128efe87c02cd9218960b2a7100a7d1cda089c3e15450e297e1",
+        "parentId": "3f26dd5125522cecb6f0acce2a963fd5d7212b5dbd15c0a3f8838b048e24318e",
+        "rootId": "0611e3e3019d342a4a0944e849e12ee57ce7838ae0a3ce5d06e3e2f0bcd76db1",
+        "issuerDid": "did:web:a.local:a1",
+        "granteeDid": "did:web:b.local:b1",
+        "mode": "DOMAIN_AUTHORITY",
+        "status": "ACTIVE",
+        "revision": 1,
+        "remainingDepth": 0,
+        "nbf": 1796302264,
+        "exp": 1796304973,
+        "maxAmountMinor": 100000,
+        "decisionId": "urn:grad:decision:d9f9ff7e-d8de-49b9-b2b6-5602935e4f79"
+      }
+    ],
+    "purchase": {
+      "taskId": "7583f8c55451c5973889c74ca6ba5128aedfbff1cfcaf32149d670aea6d1de1b",
+      "productId": "urn:grad:product:P1",
+      "quantity": 1,
+      "quotes": [
+        {
+          "supplierId": "urn:grad:supplier:C",
+          "productId": "urn:grad:product:P1",
+          "quantity": 1,
+          "currency": "CNY",
+          "quoteId": "6ca19080-39d1-4ff3-ac15-fefe0a9a7aaa",
+          "taskId": "7583f8c55451c5973889c74ca6ba5128aedfbff1cfcaf32149d670aea6d1de1b",
+          "actor": "did:web:b.local:b1",
+          "unitPriceMinor": 80000,
+          "totalAmountMinor": 80000,
+          "issuedAt": 1796302282,
+          "validUntil": 1796302582
+        }
+      ],
+      "orders": [
+        {
+          "supplierId": "urn:grad:supplier:C",
+          "productId": "urn:grad:product:P1",
+          "quantity": 1,
+          "currency": "CNY",
+          "orderId": "d0188da3-d91e-4399-9525-0279767a5c01",
+          "quoteId": "6ca19080-39d1-4ff3-ac15-fefe0a9a7aaa",
+          "taskId": "7583f8c55451c5973889c74ca6ba5128aedfbff1cfcaf32149d670aea6d1de1b",
+          "actor": "did:web:b.local:b1",
+          "totalAmountMinor": 80000,
+          "idempotencyKey": "act-80b04a9e99874a4d0b816eadb0dd670d0beac539",
+          "status": "CREATED",
+          "createdAt": 1796302283
+        }
+      ]
+    },
+    "decisions": [
+      {
+        "decisionId": "urn:grad:decision:e4602a43-e9e8-45cf-9c3e-77ef97aa12da",
+        "requestId": "urn:grad:req:021f50e6-b29b-4b5a-af12-66ae84be435a",
+        "action": "quote.read",
+        "outcome": "ALLOW",
+        "code": "ALLOW",
+        "quoteId": "6ca19080-39d1-4ff3-ac15-fefe0a9a7aaa",
+        "decisionAt": 1796302282,
+        "blockNumber": 187,
+        "blockHash": "9a807b8b15626d582db81fc5e9b82205d287a8f9e47163c0d9b7a5471924bc44",
+        "probeTxId": "b4b5a4d5101ecf5d84a4687a546d1032627c5fb9cbbdcca725f637e79b6b1dd3",
+        "probeDeadline": 1796302287,
+        "policyDigest": "71a9a0bfc59f400857a868fcf4386f9ebc628bbef163a9db2c3a6a4d037a1b74",
+        "contextVersion": 1
+      },
+      {
+        "decisionId": "urn:grad:decision:d9f9ff7e-d8de-49b9-b2b6-5602935e4f79",
+        "requestId": "urn:grad:req:0175e104-5169-4121-bc3c-74e4a9a882c2",
+        "action": "order.create",
+        "outcome": "ALLOW",
+        "code": "ALLOW",
+        "orderId": "d0188da3-d91e-4399-9525-0279767a5c01",
+        "decisionAt": 1796302283,
+        "blockNumber": 188,
+        "blockHash": "674a391dab1d0a0fbb72e8fe3287b42e7301a4ce03fcd5d7e4b0f16b7bcb6918",
+        "probeTxId": "47ab2b467e48e02bc871370b171e966c178a908b50f0cec0d4608c30967501c6",
+        "probeDeadline": 1796302288,
+        "policyDigest": "71a9a0bfc59f400857a868fcf4386f9ebc628bbef163a9db2c3a6a4d037a1b74",
+        "contextVersion": 1
+      }
+    ]
+  }
+}

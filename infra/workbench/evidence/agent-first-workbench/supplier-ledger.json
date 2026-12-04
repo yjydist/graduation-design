@@ -1,0 +1,694 @@
+{
+  "deploymentId": "332ffabc1c177a7f73608b2eeb47e4cc03c6680216bc9bcf953f1fb55e9e1711",
+  "supplier": {
+    "rp": {
+      "orders": [
+        {
+          "actor": "did:web:b.local:b1",
+          "record": {
+            "actor": "did:web:b.local:b1",
+            "status": "CREATED",
+            "taskId": "61294eb7e0cea8b5990eeb8055a3e4a86673ab71b4a155a676e9ff6257925514",
+            "orderId": "ae8b8ee7-1927-4b0f-b2a7-59147b4aebb1",
+            "quoteId": "84af96df-ff38-4963-8baa-d0605edab82b",
+            "currency": "CNY",
+            "quantity": 1,
+            "createdAt": 1796302234,
+            "productId": "urn:grad:product:P1",
+            "supplierId": "urn:grad:supplier:C",
+            "idempotencyKey": "act-64de72c5ae09368c5fb2619c53eb91c0dea7fbb9",
+            "totalAmountMinor": 80000
+          },
+          "orderId": "ae8b8ee7-1927-4b0f-b2a7-59147b4aebb1",
+          "decisionId": "urn:grad:decision:1cbf6daf-9316-4c2e-a85c-6bbc55421048"
+        }
+      ],
+      "taskId": "61294eb7e0cea8b5990eeb8055a3e4a86673ab71b4a155a676e9ff6257925514",
+      "decisions": [
+        {
+          "code": "ALLOW",
+          "actor": "did:web:b.local:b1",
+          "action": "quote.read",
+          "fabric": {
+            "probe": {
+              "txId": "7ffd7be684f50c5d4f26b5e141563493b98a452156fad4afe5b0e2f9f6f961f9",
+              "sentAt": "2026-12-03T12:50:32.16406072Z",
+              "deadline": "2026-12-03T12:50:37.16406072Z",
+              "sentMonoNs": 95004998209,
+              "checkedMonoNs": 95965277085,
+              "deadlineMonoNs": 100004998209,
+              "probeBlockNumber": 133
+            },
+            "blockHash": "7f764cb1b1474d28c3c904b85f34ecf4ee3557bd6310dfb214669bd0f227ba6b",
+            "blockNumber": 133
+          },
+          "taskId": "61294eb7e0cea8b5990eeb8055a3e4a86673ab71b4a155a676e9ff6257925514",
+          "context": {
+            "taskId": "61294eb7e0cea8b5990eeb8055a3e4a86673ab71b4a155a676e9ff6257925514",
+            "sourceId": "authorized-task",
+            "riskLevel": "NORMAL",
+            "observedAt": 1796302223,
+            "accessDeadline": 1796304922,
+            "contextVersion": 1
+          },
+          "outcome": "ALLOW",
+          "resource": "urn:grad:resource:C:quotes",
+          "resultId": "84af96df-ff38-4963-8baa-d0605edab82b",
+          "grantPath": [
+            "4724faf19f2eb2cebd370b85cf2ebacc7ccadffd505926491cae88c1e561c9e6",
+            "0f3a8e6f7d59e179828e457bb349fcbdfb0bb8847af41c35f369846df4323fb0",
+            "19907b80785c63e844b3e1c089b2bbf059f7409099c14fa7a145e26201400c25"
+          ],
+          "requestId": "urn:grad:req:5f6276e9-7ff7-4ad9-bcde-2df894e7fc66",
+          "decisionAt": "2026-12-03T12:50:33.124322Z",
+          "decisionId": "urn:grad:decision:fec646ee-2d92-4dbe-ba03-82b5970404a1",
+          "challengeId": "urn:grad:challenge:478563e1-c497-4535-ba06-1e26d0858562",
+          "requestHash": "d3e268d7aa82ee218d5cb1e449d67e8fefcdbc13e25c8c17f9c050411540f50b",
+          "stateSource": "fabric",
+          "policyDigest": "71a9a0bfc59f400857a868fcf4386f9ebc628bbef163a9db2c3a6a4d037a1b74",
+          "idempotencyKey": "act-bcec373225a3edb4c4b6f1cf1b10ba8e4ccc942f",
+          "principalDomain": "A",
+          "effectiveDeadline": 1796304922
+        },
+        {
+          "code": "ALLOW",
+          "actor": "did:web:b.local:b1",
+          "action": "order.create",
+          "fabric": {
+            "probe": {
+              "txId": "e7b8089fad8909fc3041a630aa267da4417b8fd76264e6d5650e15befc66b69d",
+              "sentAt": "2026-12-03T12:50:33.161827929Z",
+              "deadline": "2026-12-03T12:50:38.161827929Z",
+              "sentMonoNs": 96002765418,
+              "checkedMonoNs": 97068547377,
+              "deadlineMonoNs": 101002765418,
+              "probeBlockNumber": 134
+            },
+            "blockHash": "d24b1d978afe5de1a439f50182649b10e1e9adfc53f672096c97ab51d0dc0ae6",
+            "blockNumber": 134
+          },
+          "taskId": "61294eb7e0cea8b5990eeb8055a3e4a86673ab71b4a155a676e9ff6257925514",
+          "context": {
+            "taskId": "61294eb7e0cea8b5990eeb8055a3e4a86673ab71b4a155a676e9ff6257925514",
+            "sourceId": "authorized-task",
+            "riskLevel": "NORMAL",
+            "observedAt": 1796302223,
+            "accessDeadline": 1796304922,
+            "contextVersion": 1
+          },
+          "outcome": "ALLOW",
+          "resource": "urn:grad:resource:C:orders",
+          "resultId": "ae8b8ee7-1927-4b0f-b2a7-59147b4aebb1",
+          "grantPath": [
+            "4724faf19f2eb2cebd370b85cf2ebacc7ccadffd505926491cae88c1e561c9e6",
+            "0f3a8e6f7d59e179828e457bb349fcbdfb0bb8847af41c35f369846df4323fb0",
+            "19907b80785c63e844b3e1c089b2bbf059f7409099c14fa7a145e26201400c25"
+          ],
+          "requestId": "urn:grad:req:fcdf9a71-d7f2-407a-bd4b-b6e9180f8d4a",
+          "decisionAt": "2026-12-03T12:50:34.227593Z",
+          "decisionId": "urn:grad:decision:1cbf6daf-9316-4c2e-a85c-6bbc55421048",
+          "challengeId": "urn:grad:challenge:c9edaa22-f20e-4dde-9d05-425628cb80a8",
+          "requestHash": "b70679e38155a39888265aa931e39ab4abe9879653344f32e33260e3ddf006f2",
+          "stateSource": "fabric",
+          "policyDigest": "71a9a0bfc59f400857a868fcf4386f9ebc628bbef163a9db2c3a6a4d037a1b74",
+          "idempotencyKey": "act-64de72c5ae09368c5fb2619c53eb91c0dea7fbb9",
+          "principalDomain": "A",
+          "effectiveDeadline": 1796302533
+        }
+      ]
+    },
+    "bm": {
+      "orders": [
+        {
+          "actor": "did:web:b.local:b1",
+          "record": {
+            "actor": "did:web:b.local:b1",
+            "status": "CREATED",
+            "taskId": "7583f8c55451c5973889c74ca6ba5128aedfbff1cfcaf32149d670aea6d1de1b",
+            "orderId": "d0188da3-d91e-4399-9525-0279767a5c01",
+            "quoteId": "6ca19080-39d1-4ff3-ac15-fefe0a9a7aaa",
+            "currency": "CNY",
+            "quantity": 1,
+            "createdAt": 1796302283,
+            "productId": "urn:grad:product:P1",
+            "supplierId": "urn:grad:supplier:C",
+            "idempotencyKey": "act-80b04a9e99874a4d0b816eadb0dd670d0beac539",
+            "totalAmountMinor": 80000
+          },
+          "orderId": "d0188da3-d91e-4399-9525-0279767a5c01",
+          "decisionId": "urn:grad:decision:d9f9ff7e-d8de-49b9-b2b6-5602935e4f79"
+        }
+      ],
+      "taskId": "7583f8c55451c5973889c74ca6ba5128aedfbff1cfcaf32149d670aea6d1de1b",
+      "decisions": [
+        {
+          "code": "ALLOW",
+          "actor": "did:web:b.local:b1",
+          "action": "quote.read",
+          "fabric": {
+            "probe": {
+              "txId": "b4b5a4d5101ecf5d84a4687a546d1032627c5fb9cbbdcca725f637e79b6b1dd3",
+              "sentAt": "2026-12-03T12:51:22.164574048Z",
+              "deadline": "2026-12-03T12:51:27.164574048Z",
+              "sentMonoNs": 145005573273,
+              "checkedMonoNs": 145475244398,
+              "deadlineMonoNs": 150005573273,
+              "probeBlockNumber": 187
+            },
+            "blockHash": "9a807b8b15626d582db81fc5e9b82205d287a8f9e47163c0d9b7a5471924bc44",
+            "blockNumber": 187
+          },
+          "taskId": "7583f8c55451c5973889c74ca6ba5128aedfbff1cfcaf32149d670aea6d1de1b",
+          "context": {
+            "taskId": "7583f8c55451c5973889c74ca6ba5128aedfbff1cfcaf32149d670aea6d1de1b",
+            "sourceId": "authorized-task",
+            "riskLevel": "NORMAL",
+            "observedAt": 1796302275,
+            "accessDeadline": 1796304973,
+            "contextVersion": 1
+          },
+          "outcome": "ALLOW",
+          "resource": "urn:grad:resource:C:quotes",
+          "resultId": "6ca19080-39d1-4ff3-ac15-fefe0a9a7aaa",
+          "grantPath": [
+            "0611e3e3019d342a4a0944e849e12ee57ce7838ae0a3ce5d06e3e2f0bcd76db1",
+            "3f26dd5125522cecb6f0acce2a963fd5d7212b5dbd15c0a3f8838b048e24318e",
+            "74bc40831e3bf128efe87c02cd9218960b2a7100a7d1cda089c3e15450e297e1"
+          ],
+          "requestId": "urn:grad:req:021f50e6-b29b-4b5a-af12-66ae84be435a",
+          "decisionAt": "2026-12-03T12:51:22.634231Z",
+          "decisionId": "urn:grad:decision:e4602a43-e9e8-45cf-9c3e-77ef97aa12da",
+          "challengeId": "urn:grad:challenge:bf5f3c90-ca36-45ce-8adf-186f5eb90463",
+          "requestHash": "e7334ad5c1ed5bbf8d99006c51b720a35c5d4686afd3796829fc100baa5ee264",
+          "stateSource": "fabric",
+          "policyDigest": "71a9a0bfc59f400857a868fcf4386f9ebc628bbef163a9db2c3a6a4d037a1b74",
+          "idempotencyKey": "act-a4b40a7fe68d35243a32345c8263aa2d256100ce",
+          "principalDomain": "A",
+          "effectiveDeadline": 1796304973
+        },
+        {
+          "code": "ALLOW",
+          "actor": "did:web:b.local:b1",
+          "action": "order.create",
+          "fabric": {
+            "probe": {
+              "txId": "47ab2b467e48e02bc871370b171e966c178a908b50f0cec0d4608c30967501c6",
+              "sentAt": "2026-12-03T12:51:23.162637049Z",
+              "deadline": "2026-12-03T12:51:28.162637049Z",
+              "sentMonoNs": 146003636273,
+              "checkedMonoNs": 146584537732,
+              "deadlineMonoNs": 151003636273,
+              "probeBlockNumber": 188
+            },
+            "blockHash": "674a391dab1d0a0fbb72e8fe3287b42e7301a4ce03fcd5d7e4b0f16b7bcb6918",
+            "blockNumber": 188
+          },
+          "taskId": "7583f8c55451c5973889c74ca6ba5128aedfbff1cfcaf32149d670aea6d1de1b",
+          "context": {
+            "taskId": "7583f8c55451c5973889c74ca6ba5128aedfbff1cfcaf32149d670aea6d1de1b",
+            "sourceId": "authorized-task",
+            "riskLevel": "NORMAL",
+            "observedAt": 1796302275,
+            "accessDeadline": 1796304973,
+            "contextVersion": 1
+          },
+          "outcome": "ALLOW",
+          "resource": "urn:grad:resource:C:orders",
+          "resultId": "d0188da3-d91e-4399-9525-0279767a5c01",
+          "grantPath": [
+            "0611e3e3019d342a4a0944e849e12ee57ce7838ae0a3ce5d06e3e2f0bcd76db1",
+            "3f26dd5125522cecb6f0acce2a963fd5d7212b5dbd15c0a3f8838b048e24318e",
+            "74bc40831e3bf128efe87c02cd9218960b2a7100a7d1cda089c3e15450e297e1"
+          ],
+          "requestId": "urn:grad:req:0175e104-5169-4121-bc3c-74e4a9a882c2",
+          "decisionAt": "2026-12-03T12:51:23.743521Z",
+          "decisionId": "urn:grad:decision:d9f9ff7e-d8de-49b9-b2b6-5602935e4f79",
+          "challengeId": "urn:grad:challenge:35c90516-7a9c-4e83-b272-b04d17062512",
+          "requestHash": "efd81e8cbf92d5e585c822de24e239987257c134e6f20b4a0c12546d210c702c",
+          "stateSource": "fabric",
+          "policyDigest": "71a9a0bfc59f400857a868fcf4386f9ebc628bbef163a9db2c3a6a4d037a1b74",
+          "idempotencyKey": "act-80b04a9e99874a4d0b816eadb0dd670d0beac539",
+          "principalDomain": "A",
+          "effectiveDeadline": 1796302582
+        }
+      ]
+    },
+    "f07": {
+      "orders": [],
+      "taskId": "803943f118998022560c1aee50dfb70ef271ba1edfb8edd1bd269966782330d1",
+      "decisions": [
+        {
+          "code": "ALLOW",
+          "actor": "did:web:b.local:b1",
+          "action": "quote.read",
+          "fabric": {
+            "probe": {
+              "txId": "39fe3db525ec6aeb229dcd988face35df7a12d8448021da62f25a0a738a2360e",
+              "sentAt": "2026-12-03T12:52:43.161605877Z",
+              "deadline": "2026-12-03T12:52:48.161605877Z",
+              "sentMonoNs": 226002311810,
+              "checkedMonoNs": 226232764560,
+              "deadlineMonoNs": 231002311810,
+              "probeBlockNumber": 272
+            },
+            "blockHash": "e42faa995eedc2351ac706a4cde8f7b6ebc02b8a97eb566c3900651f7de9f3bc",
+            "blockNumber": 272
+          },
+          "taskId": "803943f118998022560c1aee50dfb70ef271ba1edfb8edd1bd269966782330d1",
+          "context": {
+            "taskId": "803943f118998022560c1aee50dfb70ef271ba1edfb8edd1bd269966782330d1",
+            "sourceId": "authorized-task",
+            "riskLevel": "NORMAL",
+            "observedAt": 1796302358,
+            "accessDeadline": 1796305056,
+            "contextVersion": 1
+          },
+          "outcome": "ALLOW",
+          "resource": "urn:grad:resource:C:quotes",
+          "resultId": "50b6ff8b-8fd5-4240-a24c-968fb533e441",
+          "grantPath": [
+            "3fc7d4beb50beda9fb904b2097acd45ca768daaf537343cac1c578a833ad26f9",
+            "3641d7960ad0facb7f84a1dc9dbfc5e0c350e943103f172f3763e40f83ffc054",
+            "a96772cfd5ba6db9404721377e4812066bd3fa13104b28c73ce2baf019a78aee"
+          ],
+          "requestId": "urn:grad:req:bc3a7d4a-1b90-410c-8dce-ab5b72e41f3b",
+          "decisionAt": "2026-12-03T12:52:43.392043Z",
+          "decisionId": "urn:grad:decision:d9227ec5-3d80-4fb1-9500-a8ab7b7a44fb",
+          "challengeId": "urn:grad:challenge:16ec46dd-fe7e-4974-9263-027d14508dc6",
+          "requestHash": "445f6962731ec3be52c4bf21d19665a7bc64203b0582ff15061d1c4e13b51cab",
+          "stateSource": "fabric",
+          "policyDigest": "71a9a0bfc59f400857a868fcf4386f9ebc628bbef163a9db2c3a6a4d037a1b74",
+          "idempotencyKey": "act-196c10bb6dda11286e4b6c668d95588b568e5c5d",
+          "principalDomain": "A",
+          "effectiveDeadline": 1796305056
+        },
+        {
+          "code": "AMOUNT_LIMIT_EXCEEDED",
+          "actor": "did:web:b.local:b1",
+          "action": "order.create",
+          "fabric": {
+            "probe": {
+              "txId": "c5703cdce0aa7524084bae1d2d61c8a4b3991112b45d4f1fb1c2b057db4d34fd",
+              "sentAt": "2026-12-03T12:52:44.167387211Z",
+              "deadline": "2026-12-03T12:52:49.167387211Z",
+              "sentMonoNs": 227008093186,
+              "checkedMonoNs": 227207045228,
+              "deadlineMonoNs": 232008093186,
+              "probeBlockNumber": 273
+            },
+            "blockHash": "80bc402a5e35136d3084516a4f7073bc9329b5cc8f47114bdb45786725bce148",
+            "blockNumber": 273
+          },
+          "taskId": "803943f118998022560c1aee50dfb70ef271ba1edfb8edd1bd269966782330d1",
+          "context": {
+            "taskId": "803943f118998022560c1aee50dfb70ef271ba1edfb8edd1bd269966782330d1",
+            "sourceId": "authorized-task",
+            "riskLevel": "NORMAL",
+            "observedAt": 1796302358,
+            "accessDeadline": 1796305056,
+            "contextVersion": 1
+          },
+          "outcome": "DENY",
+          "resource": "urn:grad:resource:C:orders",
+          "grantPath": [
+            "3fc7d4beb50beda9fb904b2097acd45ca768daaf537343cac1c578a833ad26f9",
+            "3641d7960ad0facb7f84a1dc9dbfc5e0c350e943103f172f3763e40f83ffc054",
+            "a96772cfd5ba6db9404721377e4812066bd3fa13104b28c73ce2baf019a78aee"
+          ],
+          "requestId": "urn:grad:req:f589aac0-067a-4541-be2a-9d12a40e5fc0",
+          "decisionAt": "2026-12-03T12:52:44.36632Z",
+          "decisionId": "urn:grad:decision:bcd2355a-9ecc-4a2a-b87a-67afcc2ba10f",
+          "challengeId": "urn:grad:challenge:d63bf78a-4329-47f7-8cc3-d93ac0cb3a24",
+          "requestHash": "b1a4a220f7d12f7e3ac9def78ad384f130f612845bd71d831b88327ce1cb3df6",
+          "stateSource": "fabric",
+          "policyDigest": "71a9a0bfc59f400857a868fcf4386f9ebc628bbef163a9db2c3a6a4d037a1b74",
+          "idempotencyKey": "act-c06c1e9f710bd5d0d33a154dd87a2e647f0986c6",
+          "principalDomain": "A",
+          "effectiveDeadline": 1796302663
+        }
+      ]
+    },
+    "resumed-order": {
+      "orders": [
+        {
+          "actor": "did:web:b.local:b1",
+          "record": {
+            "actor": "did:web:b.local:b1",
+            "status": "CREATED",
+            "taskId": "358fe28572f18b20d1d0cc54cf777c3207a0aeeb72fc16019ebd9ea9a710bdce",
+            "orderId": "27498d36-d712-452a-824b-298ec4a9dcdf",
+            "quoteId": "e06c0cd8-576e-49ce-ac62-0b9e493b3f7c",
+            "currency": "CNY",
+            "quantity": 1,
+            "createdAt": 1796302458,
+            "productId": "urn:grad:product:P1",
+            "supplierId": "urn:grad:supplier:C",
+            "idempotencyKey": "act-f12ad557c8745990387de0fe15090a2572fa321b",
+            "totalAmountMinor": 80000
+          },
+          "orderId": "27498d36-d712-452a-824b-298ec4a9dcdf",
+          "decisionId": "urn:grad:decision:55425d45-814b-453c-b619-bb91b127d2a9"
+        }
+      ],
+      "taskId": "358fe28572f18b20d1d0cc54cf777c3207a0aeeb72fc16019ebd9ea9a710bdce",
+      "decisions": [
+        {
+          "code": "ALLOW",
+          "actor": "did:web:b.local:b1",
+          "action": "quote.read",
+          "fabric": {
+            "probe": {
+              "txId": "2bdf9a42512453bac8c65b1ea7274c3dbd4a187e2132668af7ae7d4367a84454",
+              "sentAt": "2026-12-03T12:54:17.164930463Z",
+              "deadline": "2026-12-03T12:54:22.164930463Z",
+              "sentMonoNs": 320004495228,
+              "checkedMonoNs": 320298768645,
+              "deadlineMonoNs": 325004495228,
+              "probeBlockNumber": 370
+            },
+            "blockHash": "22b1091a6515056c41a06a4230b0faa996644ca754f68f04364de9baf126352d",
+            "blockNumber": 370
+          },
+          "taskId": "358fe28572f18b20d1d0cc54cf777c3207a0aeeb72fc16019ebd9ea9a710bdce",
+          "context": {
+            "taskId": "358fe28572f18b20d1d0cc54cf777c3207a0aeeb72fc16019ebd9ea9a710bdce",
+            "sourceId": "authorized-task",
+            "riskLevel": "NORMAL",
+            "observedAt": 1796302437,
+            "accessDeadline": 1796305135,
+            "contextVersion": 1
+          },
+          "outcome": "ALLOW",
+          "resource": "urn:grad:resource:C:quotes",
+          "resultId": "e06c0cd8-576e-49ce-ac62-0b9e493b3f7c",
+          "grantPath": [
+            "e9e18d620ca2beaf56c8cd6cd7d0ff570556a744448e2cbb763bf3681c45e5b6",
+            "693916d1b0b205586fda4510f65b1a4eb9f28cc610506093a33a3c5a4a1c5bc8",
+            "cc00777db9fdb2ed0fbbc5a61b1f742b7523505538e58f74c58015b8b4e7d2c3"
+          ],
+          "requestId": "urn:grad:req:cebe468e-92e7-45b3-97be-a3ffc24f6505",
+          "decisionAt": "2026-12-03T12:54:17.459187Z",
+          "decisionId": "urn:grad:decision:fa4ea919-c4be-4b3e-9cdd-b70d0a8cdfc0",
+          "challengeId": "urn:grad:challenge:67303261-e64b-41e7-b50c-53ec9019f8ae",
+          "requestHash": "52398686e676d291c037b3a0014b817e43bd104eb6de4eaa84ed637645c0d356",
+          "stateSource": "fabric",
+          "policyDigest": "71a9a0bfc59f400857a868fcf4386f9ebc628bbef163a9db2c3a6a4d037a1b74",
+          "idempotencyKey": "act-5b64f6ad0fc8d93f2fb2ba1adacb10e9644ae697",
+          "principalDomain": "A",
+          "effectiveDeadline": 1796305135
+        },
+        {
+          "code": "ALLOW",
+          "actor": "did:web:b.local:b1",
+          "action": "order.create",
+          "fabric": {
+            "probe": {
+              "txId": "b2a10860d47799da1b0711b252e874f3ffaa825618343be98bdf69ebd5400f98",
+              "sentAt": "2026-12-03T12:54:18.164043005Z",
+              "deadline": "2026-12-03T12:54:23.164043005Z",
+              "sentMonoNs": 321003607770,
+              "checkedMonoNs": 321255529979,
+              "deadlineMonoNs": 326003607770,
+              "probeBlockNumber": 371
+            },
+            "blockHash": "456a0eb29222adb48f32f13fcfeb2c13b1c580234ba969f563988a00b21b7518",
+            "blockNumber": 371
+          },
+          "taskId": "358fe28572f18b20d1d0cc54cf777c3207a0aeeb72fc16019ebd9ea9a710bdce",
+          "context": {
+            "taskId": "358fe28572f18b20d1d0cc54cf777c3207a0aeeb72fc16019ebd9ea9a710bdce",
+            "sourceId": "authorized-task",
+            "riskLevel": "NORMAL",
+            "observedAt": 1796302437,
+            "accessDeadline": 1796305135,
+            "contextVersion": 1
+          },
+          "outcome": "ALLOW",
+          "resource": "urn:grad:resource:C:orders",
+          "resultId": "27498d36-d712-452a-824b-298ec4a9dcdf",
+          "grantPath": [
+            "e9e18d620ca2beaf56c8cd6cd7d0ff570556a744448e2cbb763bf3681c45e5b6",
+            "693916d1b0b205586fda4510f65b1a4eb9f28cc610506093a33a3c5a4a1c5bc8",
+            "cc00777db9fdb2ed0fbbc5a61b1f742b7523505538e58f74c58015b8b4e7d2c3"
+          ],
+          "requestId": "urn:grad:req:2b299781-9e2a-4e95-9b09-c67b091b1e3c",
+          "decisionAt": "2026-12-03T12:54:18.415952Z",
+          "decisionId": "urn:grad:decision:55425d45-814b-453c-b619-bb91b127d2a9",
+          "challengeId": "urn:grad:challenge:9ce6aa6a-8d4f-4552-a6a8-075685cf44a6",
+          "requestHash": "303b98b4530162810e1c63638b5f6e0b4f150d3041efd919e29e4b692d4209cf",
+          "stateSource": "fabric",
+          "policyDigest": "71a9a0bfc59f400857a868fcf4386f9ebc628bbef163a9db2c3a6a4d037a1b74",
+          "idempotencyKey": "act-f12ad557c8745990387de0fe15090a2572fa321b",
+          "principalDomain": "A",
+          "effectiveDeadline": 1796302757
+        }
+      ]
+    },
+    "retried-order": {
+      "orders": [
+        {
+          "actor": "did:web:b.local:b1",
+          "record": {
+            "actor": "did:web:b.local:b1",
+            "status": "CREATED",
+            "taskId": "449a56b5b9c857bcad1b79fe9765306932f077e110b3325b951bbe7eb1c93df7",
+            "orderId": "99c48664-6686-480e-9d35-85e0e39458a1",
+            "quoteId": "c1de43ea-cd1d-42bf-9936-0302c097d3d4",
+            "currency": "CNY",
+            "quantity": 1,
+            "createdAt": 1796302514,
+            "productId": "urn:grad:product:P1",
+            "supplierId": "urn:grad:supplier:C",
+            "idempotencyKey": "act-f26ffebd8fad4db3a4b2c871eb78c06c81fb35e2",
+            "totalAmountMinor": 80000
+          },
+          "orderId": "99c48664-6686-480e-9d35-85e0e39458a1",
+          "decisionId": "urn:grad:decision:1eebb9dc-c93c-4cc0-912e-2b0df9965c63"
+        }
+      ],
+      "taskId": "449a56b5b9c857bcad1b79fe9765306932f077e110b3325b951bbe7eb1c93df7",
+      "decisions": [
+        {
+          "code": "ALLOW",
+          "actor": "did:web:b.local:b1",
+          "action": "quote.read",
+          "fabric": {
+            "probe": {
+              "txId": "4490b863d285af52f0e86feb3831b8e6d2e2c0a01efb4fd753ab2e167871dd2a",
+              "sentAt": "2026-12-03T12:55:12.16261671Z",
+              "deadline": "2026-12-03T12:55:17.16261671Z",
+              "sentMonoNs": 375002064420,
+              "checkedMonoNs": 375623575254,
+              "deadlineMonoNs": 380002064420,
+              "probeBlockNumber": 428
+            },
+            "blockHash": "3bbbdad19e4f076ca33fa04f58b5f647fa814951edbe0457ca479f3f3fbb9603",
+            "blockNumber": 428
+          },
+          "taskId": "449a56b5b9c857bcad1b79fe9765306932f077e110b3325b951bbe7eb1c93df7",
+          "context": {
+            "taskId": "449a56b5b9c857bcad1b79fe9765306932f077e110b3325b951bbe7eb1c93df7",
+            "sourceId": "authorized-task",
+            "riskLevel": "NORMAL",
+            "observedAt": 1796302470,
+            "accessDeadline": 1796305168,
+            "contextVersion": 1
+          },
+          "outcome": "ALLOW",
+          "resource": "urn:grad:resource:C:quotes",
+          "resultId": "c1de43ea-cd1d-42bf-9936-0302c097d3d4",
+          "grantPath": [
+            "3536025315ae1b44231e69fa0907d6cfde40f92ee4a76505a7edd4753cd911fe",
+            "309c92b2168c368c97ddaf524eea4e4219c6ab46b7023bc68858cfe65aafce73",
+            "c3ff2dc8ec5a6f57948622414f08e4fd8bafa91340d21f876ca238a6fec1ffde"
+          ],
+          "requestId": "urn:grad:req:e047d698-32b5-4da9-95c3-c760fd521c5a",
+          "decisionAt": "2026-12-03T12:55:12.78411Z",
+          "decisionId": "urn:grad:decision:aba1a044-978c-4d6d-bd68-b1704cadd9f3",
+          "challengeId": "urn:grad:challenge:b033f3ad-a89c-44a0-8fe0-d769934ba505",
+          "requestHash": "0b85fefa514cd184a9727cefbcbf602f216e112480144d5a83de32c742cd3e1b",
+          "stateSource": "fabric",
+          "policyDigest": "71a9a0bfc59f400857a868fcf4386f9ebc628bbef163a9db2c3a6a4d037a1b74",
+          "idempotencyKey": "act-53871d9a4a8f26ed66fa11df89392c431311ae83",
+          "principalDomain": "A",
+          "effectiveDeadline": 1796305168
+        },
+        {
+          "code": "ALLOW",
+          "actor": "did:web:b.local:b1",
+          "action": "order.create",
+          "fabric": {
+            "probe": {
+              "txId": "c505f811c93830eda18853b45a7e9c9ef7ad7af5759d84037ae21c8bf9b4abb0",
+              "sentAt": "2026-12-03T12:55:13.162884544Z",
+              "deadline": "2026-12-03T12:55:18.162884544Z",
+              "sentMonoNs": 376002332296,
+              "checkedMonoNs": 376925102296,
+              "deadlineMonoNs": 381002332296,
+              "probeBlockNumber": 429
+            },
+            "blockHash": "43fb26258d6f097ff580bb392a7a7377c8319c8e27cc24ee85a0dfe1ab68f9dd",
+            "blockNumber": 429
+          },
+          "taskId": "449a56b5b9c857bcad1b79fe9765306932f077e110b3325b951bbe7eb1c93df7",
+          "context": {
+            "taskId": "449a56b5b9c857bcad1b79fe9765306932f077e110b3325b951bbe7eb1c93df7",
+            "sourceId": "authorized-task",
+            "riskLevel": "NORMAL",
+            "observedAt": 1796302470,
+            "accessDeadline": 1796305168,
+            "contextVersion": 1
+          },
+          "outcome": "ALLOW",
+          "resource": "urn:grad:resource:C:orders",
+          "resultId": "99c48664-6686-480e-9d35-85e0e39458a1",
+          "grantPath": [
+            "3536025315ae1b44231e69fa0907d6cfde40f92ee4a76505a7edd4753cd911fe",
+            "309c92b2168c368c97ddaf524eea4e4219c6ab46b7023bc68858cfe65aafce73",
+            "c3ff2dc8ec5a6f57948622414f08e4fd8bafa91340d21f876ca238a6fec1ffde"
+          ],
+          "requestId": "urn:grad:req:f22c6f8b-cbd9-425d-8361-50285acf4273",
+          "decisionAt": "2026-12-03T12:55:14.085639Z",
+          "decisionId": "urn:grad:decision:1eebb9dc-c93c-4cc0-912e-2b0df9965c63",
+          "challengeId": "urn:grad:challenge:5b94de5d-59c5-414d-9b05-45a4cd315a82",
+          "requestHash": "dcceaac69da18cdc4d257544a2ba62416f36fbc29f44a01ee435cfe2a287c80c",
+          "stateSource": "fabric",
+          "policyDigest": "71a9a0bfc59f400857a868fcf4386f9ebc628bbef163a9db2c3a6a4d037a1b74",
+          "idempotencyKey": "act-f26ffebd8fad4db3a4b2c871eb78c06c81fb35e2",
+          "principalDomain": "A",
+          "effectiveDeadline": 1796302812
+        }
+      ]
+    },
+    "retried-ui-order": {
+      "orders": [
+        {
+          "actor": "did:web:b.local:b1",
+          "record": {
+            "actor": "did:web:b.local:b1",
+            "status": "CREATED",
+            "taskId": "35c2cacbf0e78be9d51687f55970b9779c85937a57f42ab49e3dbedb5815c86f",
+            "orderId": "ae07808d-0765-4347-bc48-05459fe09dde",
+            "quoteId": "0f40195b-c3fd-4678-bb9a-917585742f8b",
+            "currency": "CNY",
+            "quantity": 1,
+            "createdAt": 1796302629,
+            "productId": "urn:grad:product:P1",
+            "supplierId": "urn:grad:supplier:C",
+            "idempotencyKey": "act-bc0210b60970daefcbcb3e798e7a557fec27662a",
+            "totalAmountMinor": 80000
+          },
+          "orderId": "ae07808d-0765-4347-bc48-05459fe09dde",
+          "decisionId": "urn:grad:decision:4a3bcda5-a612-475c-82b9-5d48b55f63fb"
+        }
+      ],
+      "taskId": "35c2cacbf0e78be9d51687f55970b9779c85937a57f42ab49e3dbedb5815c86f",
+      "decisions": [
+        {
+          "code": "ALLOW",
+          "actor": "did:web:b.local:b1",
+          "action": "quote.read",
+          "fabric": {
+            "probe": {
+              "txId": "8a3e0a39d08062a189e327f62ca191df225f04858117c0a563e45e8642bc8630",
+              "sentAt": "2026-12-03T12:57:08.166498458Z",
+              "deadline": "2026-12-03T12:57:13.166498458Z",
+              "sentMonoNs": 491005868764,
+              "checkedMonoNs": 491456672389,
+              "deadlineMonoNs": 496005868764,
+              "probeBlockNumber": 548
+            },
+            "blockHash": "c6f676b733c9810ae6396ddbef6d5f85cc7c360075b3519061d5347e08b243a1",
+            "blockNumber": 548
+          },
+          "taskId": "35c2cacbf0e78be9d51687f55970b9779c85937a57f42ab49e3dbedb5815c86f",
+          "context": {
+            "taskId": "35c2cacbf0e78be9d51687f55970b9779c85937a57f42ab49e3dbedb5815c86f",
+            "sourceId": "authorized-task",
+            "riskLevel": "NORMAL",
+            "observedAt": 1796302579,
+            "accessDeadline": 1796305277,
+            "contextVersion": 1
+          },
+          "outcome": "ALLOW",
+          "resource": "urn:grad:resource:C:quotes",
+          "resultId": "0f40195b-c3fd-4678-bb9a-917585742f8b",
+          "grantPath": [
+            "67b1e6fca75b1a8b8caa85f76079ebeca5fb19d19ee4d5d8c214b521e4f1152f",
+            "e3ed4ea43855aab6b15ec9a04aa671781463a3c5362f6693f6f6cf9e5522cc3a",
+            "511fc4da9552e8e6aece68fb0723c4be6f21e3e28cc5024f471b937d40355c4a"
+          ],
+          "requestId": "urn:grad:req:ca74fa86-1d91-4bb1-bb10-277438854b63",
+          "decisionAt": "2026-12-03T12:57:08.617287Z",
+          "decisionId": "urn:grad:decision:ad9d6613-10ff-4a55-8a4c-81bf25b447de",
+          "challengeId": "urn:grad:challenge:23f1e64b-5ac8-42ca-86f1-03f364bcb45b",
+          "requestHash": "dc29bec29dcb77fbf2d1f34033177cf5de49ed4a0faf8b35b7f986de9321b681",
+          "stateSource": "fabric",
+          "policyDigest": "71a9a0bfc59f400857a868fcf4386f9ebc628bbef163a9db2c3a6a4d037a1b74",
+          "idempotencyKey": "act-009c06ffc3b70c75cb6906066d7aacfad0161e20",
+          "principalDomain": "A",
+          "effectiveDeadline": 1796305277
+        },
+        {
+          "code": "ALLOW",
+          "actor": "did:web:b.local:b1",
+          "action": "order.create",
+          "fabric": {
+            "probe": {
+              "txId": "3bf823010facd346294cf32a6bd8038bb8c64f0796fcf7f84b089ab1276b8d80",
+              "sentAt": "2026-12-03T12:57:09.167383125Z",
+              "deadline": "2026-12-03T12:57:14.167383125Z",
+              "sentMonoNs": 492006753431,
+              "checkedMonoNs": 492396949390,
+              "deadlineMonoNs": 497006753431,
+              "probeBlockNumber": 549
+            },
+            "blockHash": "11e2a300c4f67544aba94217971f187035c22b35b2ce87587723156d084560a6",
+            "blockNumber": 549
+          },
+          "taskId": "35c2cacbf0e78be9d51687f55970b9779c85937a57f42ab49e3dbedb5815c86f",
+          "context": {
+            "taskId": "35c2cacbf0e78be9d51687f55970b9779c85937a57f42ab49e3dbedb5815c86f",
+            "sourceId": "authorized-task",
+            "riskLevel": "NORMAL",
+            "observedAt": 1796302579,
+            "accessDeadline": 1796305277,
+            "contextVersion": 1
+          },
+          "outcome": "ALLOW",
+          "resource": "urn:grad:resource:C:orders",
+          "resultId": "ae07808d-0765-4347-bc48-05459fe09dde",
+          "grantPath": [
+            "67b1e6fca75b1a8b8caa85f76079ebeca5fb19d19ee4d5d8c214b521e4f1152f",
+            "e3ed4ea43855aab6b15ec9a04aa671781463a3c5362f6693f6f6cf9e5522cc3a",
+            "511fc4da9552e8e6aece68fb0723c4be6f21e3e28cc5024f471b937d40355c4a"
+          ],
+          "requestId": "urn:grad:req:5513ec43-7f05-4529-b40a-2ad44e198816",
+          "decisionAt": "2026-12-03T12:57:09.557548Z",
+          "decisionId": "urn:grad:decision:4a3bcda5-a612-475c-82b9-5d48b55f63fb",
+          "challengeId": "urn:grad:challenge:c4a1d3bc-980a-4534-8533-dd452c9c31d2",
+          "requestHash": "af8c4f6c83042f9b7ca4e42d95bc14f50f127571a83c9409d92ec583c72ef47f",
+          "stateSource": "fabric",
+          "policyDigest": "71a9a0bfc59f400857a868fcf4386f9ebc628bbef163a9db2c3a6a4d037a1b74",
+          "idempotencyKey": "act-bc0210b60970daefcbcb3e798e7a557fec27662a",
+          "principalDomain": "A",
+          "effectiveDeadline": 1796302928
+        }
+      ]
+    }
+  },
+  "control": {
+    "grantId": "693916d1b0b205586fda4510f65b1a4eb9f28cc610506093a33a3c5a4a1c5bc8",
+    "deadline": 1796305135,
+    "whilePaused": {
+      "output": {
+        "code": "ANCESTOR_INACTIVE",
+        "message": "procurement operation declined"
+      },
+      "rejected": true
+    },
+    "suspendedRevision": 2,
+    "resumedRevision": 3,
+    "ordersAtPause": 0
+  }
+}

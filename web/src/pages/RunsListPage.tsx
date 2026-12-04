@@ -230,7 +230,7 @@ export function RunsListPage() {
               <Button
                 type="button"
                 size="sm"
-                onClick={() => navigate("/procure")}
+                onClick={() => navigate("/assistant")}
                 className="h-9 gap-1.5 rounded-lg"
               >
                 <FilePlus2
@@ -238,7 +238,7 @@ export function RunsListPage() {
                   strokeWidth={2}
                   aria-hidden="true"
                 />
-                <span>发起采购</span>
+                <span>打开 Agent</span>
               </Button>
             )}
           </>
@@ -352,7 +352,7 @@ export function RunsListPage() {
                 <Button
                   type="button"
                   size="sm"
-                  onClick={() => navigate("/procure")}
+                  onClick={() => navigate("/assistant")}
                   className="gap-1.5 rounded-lg"
                 >
                   <FilePlus2
@@ -360,7 +360,7 @@ export function RunsListPage() {
                     strokeWidth={2}
                     aria-hidden="true"
                   />
-                  <span>发起采购</span>
+                  <span>打开 Agent</span>
                 </Button>
               }
             />

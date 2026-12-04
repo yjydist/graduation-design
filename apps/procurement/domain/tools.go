@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"grad/procurement/auth"
+	"grad/protocol"
+	"grad/protocol/registry"
 )
 
 // ToolName labels a deterministic procurement operation, shared by the
@@ -12,18 +14,23 @@ import (
 type ToolName string
 
 const (
-	InspectWalletTool  ToolName = "inspect_wallet"
-	DelegateGrantTool  ToolName = "delegate_grant"
-	ReplaceGrantTool   ToolName = "replace_grant"
-	RequestQuoteTool   ToolName = "request_quote"
-	CreateOrderTool    ToolName = "create_order"
-	ReconcileOrderTool ToolName = "reconcile_order"
-	ClaimTaskTool      ToolName = "claim_task"
-	FinishTaskTool     ToolName = "finish_task"
-	ListTasksTool      ToolName = "list_tasks"
-	ListEvidenceTool   ToolName = "list_evidence"
-	GetAuthorityTool   ToolName = "get_domain_authority"
-	GetDecisionTool    ToolName = "get_decision"
+	InspectWalletTool    ToolName = "inspect_wallet"
+	DelegateGrantTool    ToolName = "delegate_grant"
+	ReplaceGrantTool     ToolName = "replace_grant"
+	RequestQuoteTool     ToolName = "request_quote"
+	CreateOrderTool      ToolName = "create_order"
+	ReconcileOrderTool   ToolName = "reconcile_order"
+	ClaimTaskTool        ToolName = "claim_task"
+	FinishTaskTool       ToolName = "finish_task"
+	ListTasksTool        ToolName = "list_tasks"
+	ListEvidenceTool     ToolName = "list_evidence"
+	GetAuthorityTool     ToolName = "get_domain_authority"
+	GetDecisionTool      ToolName = "get_decision"
+	GetRunProgressTool   ToolName = "get_run_progress"
+	ProposePurchaseTool  ToolName = "propose_purchase"
+	ProposeRunTool       ToolName = "propose_run_action"
+	ProposeAuthorityTool ToolName = "propose_domain_authority"
+	ProposeAuditTool     ToolName = "propose_reconciliation_audit"
 )
 
 // ToolCommand carries a schema-validated operation. The concrete Arguments
@@ -113,10 +120,24 @@ const (
 )
 
 type FinishTaskArgs struct {
-	TaskID  string      `json:"taskId" jsonschema:"The claimed task ID."`
-	RunID   string      `json:"runId" jsonschema:"The claimed run ID."`
-	LeaseID string      `json:"leaseId" jsonschema:"Opaque lease ID returned by claim_task."`
-	Outcome TaskOutcome `json:"outcome" jsonschema:"COMPLETED or FAILED. The backend checks durable business state."`
+	TaskID          string          `json:"taskId" jsonschema:"The claimed task ID."`
+	RunID           string          `json:"runId" jsonschema:"The claimed run ID."`
+	LeaseID         string          `json:"leaseId" jsonschema:"Opaque lease ID returned by claim_task."`
+	Outcome         TaskOutcome     `json:"outcome" jsonschema:"COMPLETED or FAILED. The backend checks durable business state."`
+	FailureCategory DispatchFailure `json:"failureCategory,omitempty" jsonschema:"Optional for FAILED: MODEL_ENDED_EARLY, MODEL_REQUEST_FAILED or COMPLETION_UNCERTAIN."`
+}
+
+func (args FinishTaskArgs) ValidateOutcome() error {
+	if args.Outcome == TaskCompleted && args.FailureCategory == "" {
+		return nil
+	}
+	if args.Outcome == TaskFailed {
+		switch args.FailureCategory {
+		case "", DispatchModelEndedEarly, DispatchModelRequestFailed, DispatchCompletionUncertain:
+			return nil
+		}
+	}
+	return registry.Reject(protocol.ErrCodeInvalidSchema)
 }
 
 type ListTasksArgs struct{}
@@ -129,6 +150,51 @@ type GetAuthorityArgs struct{}
 
 type GetDecisionArgs struct {
 	DecisionID string `json:"decisionId" jsonschema:"Recorded decision ID within the caller's authority."`
+}
+
+type GetRunProgressArgs struct {
+	RunID string `json:"runId" jsonschema:"Your original procurement run ID."`
+}
+
+type ProposePurchaseArgs struct {
+	ProductID        string `json:"productId" jsonschema:"Catalog product ID."`
+	Quantity         int64  `json:"quantity" jsonschema:"Requested quantity."`
+	Mode             string `json:"mode" jsonschema:"RP or BM as requested by the user."`
+	MaxAmountMinor   int64  `json:"maxAmountMinor" jsonschema:"Total spending limit in minor currency units (800 yuan is 80000)."`
+	ExpiresAt        int64  `json:"expiresAt,omitempty" jsonschema:"Requested deadline in Unix seconds. Supply this or expiresInMinutes."`
+	ExpiresInMinutes int64  `json:"expiresInMinutes,omitempty" jsonschema:"Requested lifetime in minutes, up to 1440. Use for relative deadlines instead of expiresAt."`
+	Description      string `json:"description" jsonschema:"Short description of the requested purchase."`
+}
+
+type ProposeRunArgs struct {
+	RunID  string        `json:"runId" jsonschema:"ID of the buyer's existing procurement run."`
+	Action OperationKind `json:"action" jsonschema:"SUSPEND, RESUME, REVOKE, REASSIGN or RETRY. RETRY resumes an existing run whose attempts were exhausted."`
+}
+
+type ProposeAuthorityArgs struct {
+	SubjectDID string `json:"subjectDid,omitempty" jsonschema:"Eligible local service DID to set as purchasing authority."`
+	Clear      bool   `json:"clear,omitempty" jsonschema:"Set true only if the user wants to remove the authority. Omit subjectDid when clearing."`
+}
+
+type ProposeAuditArgs struct {
+	CaseID string `json:"caseId" jsonschema:"ID of the registered reconciliation case to review."`
+}
+
+// AssistantToolScopes lists extra tools for browser-bound assistant tokens.
+func AssistantToolScopes(role auth.Role) []string {
+	switch role {
+	case auth.RoleBuyer:
+		return []string{string(ProposePurchaseTool), string(ProposeRunTool), string(GetRunProgressTool)}
+	case auth.RoleAdmin:
+		return []string{string(ProposeAuthorityTool)}
+	case auth.RoleAuditor:
+		return []string{string(ProposeAuditTool)}
+	}
+	return nil
+}
+
+type proposalToolOperation interface {
+	ProposeTool(context.Context, auth.MCPIdentity, ToolCommand) (ToolReply, error)
 }
 
 type AuthoritySummary struct {

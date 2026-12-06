@@ -1,2 +1,0 @@
-{"displayedExhaustion":"需要处理\nA1\n尝试 3/3\n\n模型提前结束, 本次工作尚未完成\n\n在 Agent 中请求重试","inspections":3,"observedAfterMs":6500}
-{"tag":"exhausted-ui","progress":{"runId":"495a7a70-8462-43b1-8bcf-c8286d2fb5af","businessStatus":"WAITING_AGENT","phase":"NEEDS_ATTENTION","actor":"did:web:a.local:a1","actorRole":"A1","dispatchPhase":"DELEGATE","attempt":3,"attemptLimit":3,"retryRound":1,"lastFailure":"MODEL_ENDED_EARLY","canRetry":true,"peerUnavailable":false},"grantStatus":"ACTIVE"}

@@ -1,6 +1,0 @@
-**
-!agent/
-!agent/**
-**/.DS_Store
-**/*.env
-**/.local/

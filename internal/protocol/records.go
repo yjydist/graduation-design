@@ -1,0 +1,225 @@
+package protocol
+
+import (
+	"slices"
+	"strings"
+)
+
+const (
+	Channel         = "authchannel"
+	Registry        = "authregistry"
+	RegistryChanged = "RegistryChanged"
+	RootKey         = "root"
+
+	ResourcePreauth = "RESOURCE_PREAUTH"
+	DomainAuthority = "DOMAIN_AUTHORITY"
+
+	Active    = "ACTIVE"
+	Pending   = "PENDING"
+	Suspended = "SUSPENDED"
+	Revoked   = "REVOKED"
+	Cancelled = "CANCELLED"
+
+	MaxDepth = 8
+)
+
+type Window struct {
+	NotBefore int64 `json:"nbf"`
+	Expires   int64 `json:"exp"`
+}
+
+func (w Window) Valid() bool            { return w.NotBefore > 0 && w.Expires > w.NotBefore }
+func (w Window) Current(now int64) bool { return w.NotBefore <= now && now < w.Expires }
+func (w Window) Within(parent Window) bool {
+	return w.Valid() && w.NotBefore >= parent.NotBefore && w.Expires <= parent.Expires
+}
+
+type State struct {
+	Status   string `json:"status"`
+	Revision uint64 `json:"revision"`
+}
+
+type ApplicationKey struct {
+	DID            string `json:"did"`
+	KeyID          string `json:"appKeyId"`
+	KeyVersion     uint64 `json:"appKeyVersion"`
+	DocumentDigest string `json:"didDocumentDigest"`
+	PublicKey      string `json:"appPublicKey"`
+}
+
+func (k ApplicationKey) Valid() bool {
+	_, didErr := DIDWebURL(k.DID)
+	_, keyErr := ParsePublicKey(k.PublicKey)
+	fragment, ok := strings.CutPrefix(k.KeyID, k.DID+"#")
+	return didErr == nil && keyErr == nil && ok && fragment != "" &&
+		!strings.ContainsAny(fragment, "#/?") && k.KeyVersion > 0 && ValidDigest(k.DocumentDigest)
+}
+
+type Management struct {
+	MSP         string `json:"mspId"`
+	Fingerprint string `json:"certificateSha256"`
+}
+
+func (m Management) Valid() bool {
+	return slices.Contains([]string{"TMsp", "AMsp", "BMsp", "CMsp"}, m.MSP) && ValidDigest(m.Fingerprint)
+}
+
+type Root struct {
+	ApplicationKey
+	Manager Management `json:"manager"`
+	Modes   []string   `json:"modes"`
+}
+
+type Domain struct {
+	ID            string            `json:"id"`
+	DID           string            `json:"did"`
+	Admin         Management        `json:"admin"`
+	Registrar     Management        `json:"registrar"`
+	Certification string            `json:"certificationId"`
+	Authorities   map[string]string `json:"authorities,omitempty"`
+	State
+}
+
+type Identity struct {
+	ApplicationKey
+	Domain            string     `json:"domain"`
+	Role              string     `json:"role"`
+	Manager           Management `json:"manager"`
+	AccountCommitment string     `json:"accountCommitment"`
+	State
+}
+
+type IssuerScope struct {
+	Issuer     string   `json:"issuer"`
+	KeyVersion uint64   `json:"keyVersion"`
+	Claims     []string `json:"claims"`
+}
+
+type CertificationClaims struct {
+	ID     string `json:"id"`
+	Issuer string `json:"iss"`
+	Domain string `json:"sub"`
+	Window
+	Scopes []IssuerScope `json:"scopes"`
+}
+
+type Certification struct {
+	CertificationClaims
+	Digest string `json:"digest"`
+	State
+}
+
+type Credential struct {
+	ID             string `json:"id"`
+	Subject        string `json:"subject"`
+	Issuer         string `json:"issuer"`
+	SubjectVersion uint64 `json:"subjectVersion"`
+	IssuerVersion  uint64 `json:"issuerVersion"`
+	Digest         string `json:"digest"`
+	Window
+	State
+}
+
+// Task is the registered task specification. Revision and status do not contribute to its digest.
+type Task struct {
+	ID              string `json:"id"`
+	Mode            string `json:"mode"`
+	PrincipalDomain string `json:"principalDomain"`
+	Delegate        string `json:"delegate"`
+	ResourceDomain  string `json:"resourceDomain"`
+	ResourceOwner   string `json:"resourceOwner"`
+	AuthorityScope  string `json:"authorityScope"`
+	Rights          Rights `json:"rights"`
+	Window
+	State
+}
+
+func (t Task) Digest() (string, error) {
+	t.State = State{}
+	return Digest(t)
+}
+
+// RootIssuer applies the fixed root signing rule using current domain authority.
+func (t Task) RootIssuer(domain Domain) string {
+	switch t.Mode {
+	case ResourcePreauth:
+		return t.ResourceOwner
+	case DomainAuthority:
+		return domain.Authorities[t.AuthorityScope]
+	}
+	return ""
+}
+
+type GrantClaims struct {
+	ID                string `json:"id"`
+	Issuer            string `json:"iss"`
+	Subject           string `json:"sub"`
+	IssuerCredential  string `json:"issuerCredential"`
+	SubjectCredential string `json:"subjectCredential"`
+	TaskID            string `json:"taskId"`
+	TaskDigest        string `json:"taskDigest"`
+	ParentID          string `json:"parentId,omitempty"`
+	ParentDigest      string `json:"parentDigest,omitempty"`
+	Depth             int    `json:"remainingDepth"`
+	Rights            Rights `json:"rights"`
+	Window
+}
+
+type Grant struct {
+	GrantClaims
+	Digest string `json:"digest"`
+	State
+}
+
+type IdentityLink struct {
+	ID               string `json:"id"`
+	Source           string `json:"source"`
+	SourceVersion    uint64 `json:"sourceVersion"`
+	SourceCommitment string `json:"sourceCommitment"`
+	Target           string `json:"target"`
+	TargetVersion    uint64 `json:"targetVersion"`
+	TargetCommitment string `json:"targetCommitment"`
+	Window
+	ProposalDigest string `json:"proposalDigest"`
+	State
+}
+
+func (l IdentityLink) Digest() (string, error) {
+	l.State, l.ProposalDigest = State{}, ""
+	return Digest(l)
+}
+
+type Mutation struct {
+	ID               string `json:"id"`
+	ExpectedRevision uint64 `json:"expectedRevision"`
+}
+
+// VerifiedChainSnapshot carries only objects used by the selected authorization path.
+type VerifiedChainSnapshot struct {
+	Root           Root                     `json:"root"`
+	Task           Task                     `json:"task"`
+	Grants         []Grant                  `json:"grants"`
+	Identities     map[string]Identity      `json:"identities"`
+	Domains        map[string]Domain        `json:"domains"`
+	Certifications map[string]Certification `json:"certifications"`
+	Credentials    map[string]Credential    `json:"credentials"`
+	ValidFrom      int64                    `json:"validFrom"`
+	ValidUntil     int64                    `json:"validUntil"`
+}
+
+type RegistryEvent struct {
+	Changes []RegistryChange `json:"changes"`
+}
+
+type RegistryChange struct {
+	Kind   string `json:"kind"`
+	ID     string `json:"id"`
+	Status string `json:"status"`
+}
+
+type HistoryEntry struct {
+	TxID    string `json:"txId"`
+	Unix    int64  `json:"unix"`
+	Value   []byte `json:"value,omitempty"`
+	Deleted bool   `json:"deleted"`
+}

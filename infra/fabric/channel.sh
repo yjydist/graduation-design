@@ -8,20 +8,18 @@ readers="OR('AMsp.member','BMsp.member','CMsp.member','TMsp.client','OrdererAMsp
 case "$1" in
 crypto)
     echo 'OrdererOrgs:'
-    for x in a b c d x; do
-        n=$x
-        [ "$x" != x ] || n=rogue
+    for x in a b c d; do
         cat <<YAML
-  - Name: orderer-$n
+  - Name: orderer-$x
     Domain: o$x.local
     EnableNodeOUs: true
     Specs:
-      - Hostname: orderer-$n
-        SANS: [orderer-$n, 127.0.0.1]
+      - Hostname: orderer-$x
+        SANS: [orderer-$x, 127.0.0.1]
 YAML
     done
     echo 'PeerOrgs:'
-    for x in a b c t x; do
+    for x in a b c t; do
         cat <<YAML
   - Name: org-$x
     Domain: $x.local
@@ -33,10 +31,10 @@ YAML
     Specs:
       - Hostname: peer-$x
         SANS: [peer-$x, 127.0.0.1]
-    Users: {Count: 9}
+    Users: {Count: 4}
 YAML
                 ;;
-            t|x) echo '    Users: {Count: 1}' ;;
+            t) echo '    Users: {Count: 1}' ;;
         esac
     done
     ;;

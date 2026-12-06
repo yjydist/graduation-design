@@ -1,0 +1,187 @@
+package chaincode
+
+import "grad/internal/protocol"
+
+func (tx *transaction) registerTask(task protocol.Task) error {
+	principal, err := read[protocol.Domain](tx.stub, "domain/"+task.PrincipalDomain)
+	if err != nil {
+		return err
+	}
+	if tx.caller != principal.Admin || principal.Status != protocol.Active {
+		return protocol.Reject(protocol.Unauthorized, task.ID)
+	}
+	resource, err := read[protocol.Domain](tx.stub, "domain/"+task.ResourceDomain)
+	if err != nil {
+		return err
+	}
+	delegate, err := read[protocol.Identity](tx.stub, "identity/"+task.Delegate)
+	if err != nil {
+		return err
+	}
+	if resource.Status != protocol.Active || delegate.Status != protocol.Active || delegate.Domain != principal.ID ||
+		task.ResourceOwner == "" || resource.Authorities[task.AuthorityScope] != task.ResourceOwner ||
+		task.RootIssuer(principal) == "" || !task.Window.Valid() || !task.Window.Current(tx.at) || !task.Rights.Valid() {
+		return protocol.Reject(protocol.InvalidSchema, task.ID)
+	}
+	if err := tx.vacant("task/" + task.ID); err != nil {
+		return err
+	}
+	task.State = initialState()
+	return tx.write("task", task.ID, task.Status, task)
+}
+
+func (tx *transaction) cancelTask(input protocol.Mutation) error {
+	task, err := read[protocol.Task](tx.stub, "task/"+input.ID)
+	if err != nil {
+		return err
+	}
+	domain, err := read[protocol.Domain](tx.stub, "domain/"+task.PrincipalDomain)
+	if err != nil {
+		return err
+	}
+	if tx.caller != domain.Admin {
+		return protocol.Reject(protocol.Unauthorized, input.ID)
+	}
+	if err := changeState(&task.State, input.ExpectedRevision, protocol.Cancelled, input.ID); err != nil {
+		return err
+	}
+	return tx.write("task", task.ID, task.Status, task)
+}
+
+func (tx *transaction) checkNewGrant(input protocol.GrantInput) (protocol.Grant, error) {
+	candidate := input.Claims
+	grant := protocol.Grant{GrantClaims: candidate, Digest: protocol.DigestBytes([]byte(input.Token)), State: initialState()}
+	if err := candidate.Validate(); err != nil || !protocol.ValidRecordID(candidate.ID) {
+		return grant, protocol.Reject(protocol.InvalidSchema, candidate.ID)
+	}
+	issuer, err := read[protocol.Identity](tx.stub, "identity/"+candidate.Issuer)
+	if err != nil {
+		return grant, err
+	}
+	if tx.caller != issuer.Manager || tx.caller.MSP == "TMsp" {
+		return grant, protocol.Reject(protocol.Unauthorized, candidate.ID)
+	}
+	pub, err := protocol.ParsePublicKey(issuer.PublicKey)
+	if err != nil {
+		return grant, err
+	}
+	var signed protocol.GrantClaims
+	if err := protocol.VerifySignature(input.Token, protocol.TypeGrant, issuer.ApplicationKey, pub, nil, &signed); err != nil {
+		return grant, err
+	}
+	want, wantErr := protocol.Digest(candidate)
+	got, gotErr := protocol.Digest(signed)
+	if wantErr != nil || gotErr != nil || want != got {
+		return grant, protocol.Reject(protocol.PathInvalid, candidate.ID)
+	}
+	grantKey := "grant/" + candidate.ID
+	if err := tx.vacant(grantKey); err != nil {
+		return grant, err
+	}
+	wire, err := protocol.MarshalCanonical(grant)
+	if err != nil {
+		return grant, err
+	}
+	// Simulate the candidate write while checking the complete ancestry in the
+	// current transaction. The actual write occurs only after validation.
+	get := func(key string) ([]byte, error) {
+		if key == grantKey {
+			return wire, nil
+		}
+		return tx.stub.GetState(key)
+	}
+	_, err = protocol.ReadChainSnapshot(get, candidate.ID, tx.at)
+	return grant, err
+}
+
+func (tx *transaction) registerGrant(input protocol.GrantInput) error {
+	grant, err := tx.checkNewGrant(input)
+	if err != nil {
+		return err
+	}
+	return tx.write("grant", grant.ID, grant.Status, grant)
+}
+
+func (tx *transaction) grantStatus(method string, input protocol.Mutation) error {
+	grant, err := read[protocol.Grant](tx.stub, "grant/"+input.ID)
+	if err != nil {
+		return err
+	}
+	if tx.caller.MSP == "TMsp" {
+		return protocol.Reject(protocol.Unauthorized, input.ID)
+	}
+	issuer, err := read[protocol.Identity](tx.stub, "identity/"+grant.Issuer)
+	if err != nil {
+		return err
+	}
+	if method != "RevokeGrant" && tx.caller != issuer.Manager {
+		return protocol.Reject(protocol.Unauthorized, input.ID)
+	}
+	status := protocol.Revoked
+	switch method {
+	case "SuspendGrant":
+		status = protocol.Suspended
+		if grant.Status != protocol.Active {
+			return protocol.Reject(protocol.StateConflict, input.ID)
+		}
+	case "ResumeGrant":
+		status = protocol.Active
+		if grant.Status != protocol.Suspended || !grant.Window.Current(tx.at) {
+			return protocol.Reject(protocol.StateConflict, input.ID)
+		}
+	case "RevokeGrant":
+		if tx.caller != issuer.Manager && !tx.canRevoke(grant) {
+			return protocol.Reject(protocol.Unauthorized, input.ID)
+		}
+	}
+	if err := changeState(&grant.State, input.ExpectedRevision, status, input.ID); err != nil {
+		return err
+	}
+	return tx.write("grant", grant.ID, grant.Status, grant)
+}
+
+func (tx *transaction) canRevoke(grant protocol.Grant) bool {
+	task, err := read[protocol.Task](tx.stub, "task/"+grant.TaskID)
+	if err != nil {
+		return false
+	}
+	eligible := []string{grant.Subject, grant.Issuer, task.ResourceOwner}
+	for i := 0; grant.ParentID != "" && i < protocol.MaxDepth; i++ {
+		parent, err := read[protocol.Grant](tx.stub, "grant/"+grant.ParentID)
+		if err != nil {
+			return false
+		}
+		eligible = append(eligible, parent.Issuer)
+		grant.ParentID = parent.ParentID
+	}
+	for _, id := range eligible {
+		subject, err := read[protocol.Identity](tx.stub, "identity/"+id)
+		if err == nil && subject.Manager == tx.caller {
+			return true
+		}
+	}
+	return false
+}
+
+func (tx *transaction) replaceGrant(input protocol.ReplaceGrantInput) error {
+	old, err := read[protocol.Grant](tx.stub, "grant/"+input.ID)
+	if err != nil {
+		return err
+	}
+	next := input.Replacement.Claims
+	if next.Issuer != old.Issuer || next.ParentID != old.ParentID || next.TaskID != old.TaskID ||
+		next.Subject == old.Subject || next.IssuerCredential != old.IssuerCredential {
+		return protocol.Reject(protocol.PathInvalid, input.ID)
+	}
+	grant, err := tx.checkNewGrant(input.Replacement)
+	if err != nil {
+		return err
+	}
+	if err := changeState(&old.State, input.ExpectedRevision, protocol.Revoked, input.ID); err != nil {
+		return err
+	}
+	if err := tx.write("grant", old.ID, old.Status, old); err != nil {
+		return err
+	}
+	return tx.write("grant", grant.ID, grant.Status, grant)
+}

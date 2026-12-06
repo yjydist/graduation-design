@@ -1,41 +1,21 @@
 # AGENTS.md
 
-## 仓库结构与六模块架构
+## 仓库结构与包依赖
 
-| 路径 | 说明 |
+仓库使用根目录 `go.mod`. `cmd/grad` 装配应用与运行环境, `cmd/chaincode` 启动 Fabric CCaaS 链码.
+
+| 路径 | 职责 |
 | --- | --- |
-| `README.md`, `TODO.md`, `毕设要求.md` | 项目入口, 进度清单及需求边界. |
-| `go.work`, `go.work.sum`, `mise.toml` | Go 1.27 六模块工作区, 校验和及公开任务. |
-| `protocol/` | `grad/protocol`, 通用编解码, 密码学, 凭证与委托验证. |
-| `chaincode/` | `grad/chaincode`, Fabric 登记链码 `authregistry`. |
-| `framework/` | `grad/framework`, 通用跨域认证与委托, 固定高度状态, 网关, 钱包及 `fwctl`. |
-| `apps/procurement/` | `grad/procurement`, 三域采购示范, REST, MCP, 业务存储与 `procurement-node`. |
-| `agent/` | `grad/agent`, 独立 MCP 客户端, 模型调用与 `grad-agent`. |
-| `experiments/` | `grad/experiments`, 对照基线, 四组核心实验与 `exp`. |
-| `web/`, `infra/` | 共用工作台及同源代理, Fabric 和演示编排及验收记录. |
-| `docs/`, `openspec/`, `paper/` | 设计与契约, 规范与变更, 论文写作工作区. |
+| `internal/protocol/` | 签名材料, 登记记录, 委托范围与持有者绑定. |
+| `internal/chaincode/`, `internal/fabric/` | 登记合约, Fabric Gateway 与事件缓存. |
+| `internal/service/`, `internal/mcp/` | 三域采购, 隔离钱包和标准 MCP. |
+| `internal/store/`, `internal/policy/` | 本地 SQLite 与 OPA/Rego. |
+| `internal/lifecycle/`, `infra/fabric/` | 隔离实例, Fabric 通道与 CCaaS 部署. |
+| `internal/exp/`, `experiments/` | 实验运行代码与实验使用文档. |
 
-各模块的 `AGENTS.md` 说明内部边界, 子目录继承最近的父级指引. 本仓 Go 模块依赖如下.
-
-```mermaid
-flowchart TB
-    Chaincode["grad/chaincode"] --> Registry["grad/protocol/registry"]
-    Framework["grad/framework"] --> Protocol["grad/protocol"]
-    Procurement["grad/procurement"] --> Framework
-    Procurement --> Protocol
-    Experiments["grad/experiments"] --> Protocol
-    Experiments --> Framework
-    Experiments --> Procurement
-    Experiments --> Agent["grad/agent"]
-    Agent -. "MCP" .-> Procurement
-```
-
-- `grad/protocol/registry` 仅依赖 Go 标准库. 协议, 链码和框架保持业务无关, 禁止导入 MCP 或 LLM SDK.
-- 框架领域模块定义类型与端口. 存储与传输适配器向内依赖领域, 在进程入口装配.
-- 采购应用通过框架公开接口注册动作与业务策略, 自行提供 REST 和 MCP. 只有独立 Agent 负责模型推理, 通过标准 MCP 访问业务工具, 零本仓 Go 模块依赖.
-- 实验仅调用公开 API, CLI 或网络契约. 项目侧维护通用观测接口, 实验侧维护场景, 配置, 采样, 分析与原始证据. 禁止直接导入链码, 其他模块的内部包, PostgreSQL 或 Fabric Protobuf 驱动.
-
-常用入口见 [仓库首页](README.md) 和 [实验索引](experiments/README.md). `mise run test:arch` 检查模块依赖与领域边界. `mise run test` 执行离线验证. PostgreSQL 与 Fabric 集成测试使用各自独立入口和隔离实例.
+- 协议核仅依赖 Go 标准库与 go-jose. 链码仅依赖协议核与 Fabric 链码 SDK. 服务以窄接口声明账本与持久化需求, MCP 适配器调用服务公开操作.
+- `mise run build` 构建主程序与链码. `mise run test` 执行离线单测及架构守卫. `mise tasks` 显示公开任务.
+- 真实 Fabric 验证使用 `grad up --ephemeral`, 实验默认使用独立临时实例. 仅清理本次创建的隔离实例, 保留用户的命名实例和历史验收材料.
 
 ## 软件设计与工程准则
 
@@ -48,7 +28,7 @@ flowchart TB
 ### 宏观架构与依赖规则
 
 - **单向内向依赖原则 (The Dependency Rule)**: 结合本仓模块依赖规则与同心圆整洁架构边界 (Entities -> Use Cases -> Interface Adapters -> Frameworks & Drivers), 源代码依赖必须严格单向指向更内层, 更稳定的抽象; 内核绝不能提及外层的概念, 传输细节或具体实现类名.
-- **业务与机制彻底解耦 (Independence of Mechanism)**: 核心业务逻辑 (协议核 `grad/protocol`, 实体规则与领域用例) 严禁直接依赖 UI 框架, 持久层数据库实现, RPC/HTTP 通信协议或第三方库. 所有底层机制必须作为外围插件 (Plugins), 通过接口依赖反转 (DIP) 被内核调用.
+- **业务与机制彻底解耦 (Independence of Mechanism)**: 核心业务逻辑 (协议核 `grad/internal/protocol`, 实体规则与领域用例) 严禁直接依赖 UI 框架, 持久层数据库实现, RPC/HTTP 通信协议或第三方库. 所有底层机制必须作为外围插件 (Plugins), 通过接口依赖反转 (DIP) 被内核调用.
 - **组件内聚与闭包原则 (Common Closure Principle - CCP)**: 将由于相同原因, 在相同时间发生变化的代码归入同一模块; 将因不同原因发生变动的逻辑彻底物理隔离.
 - **稳定依赖与稳定抽象原则 (SDP & SAP)**: 依赖流向必须朝向更稳定的方向; 越是处于架构核心, 被大量依赖的组件, 其抽象程度应当越高 (通过纯抽象接口表达), 确保核心稳定且具备多态可扩展性.
 
@@ -98,6 +78,6 @@ flowchart TB
 ## 文档, OpenSpec 与论文规范
 
 - **格式与标点**: 项目文档使用 Markdown (`.md`), 直接阅读和编辑, 不生成文档 PDF 或维护文档构建脚本; 不写文档版本号或创建/更新/修订日期等维护元信息 (论文版本, 依赖版本, 任务期限和实验时间等正文事实按需保留). 文档间使用相对链接指向 `.md` 源文件; 需要引用章节编号的标题显式保留编号并同步更新引用. 所有文档正文与代码统一使用 ASCII 半角标点 (顿号用半角逗号加空格替代, 句末用半角句号, 引号用半角双引号; 引用他人原文按原样保留并标注出处). 图形优先使用 Mermaid 源码 (`flowchart TB` 方向) 放在 `mermaid` 围栏代码块中.
-- **内容边界**: 机制由 [docs/DESIGN.md](docs/DESIGN.md) 定义 (内置 R1-R5 需求追踪总表), 契约与测试向量由 [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) 维护, 仅在设计或契约变化时更新, 不记录阶段状态, 排期或运行日志, 不得链接 TODO, 变更任务, 核验记录, 证据索引或含进度内容的模块 README (任务和核验记录可引用 `docs/`). `README.md` 维护阅读与运行入口, `TODO.md` 与 `experiments/TODO.md` 维护进度与退出条件; 运行时证据目录保留历史原始材料和失败样本.
+- **内容边界**: 机制由 [docs/DESIGN.md](docs/DESIGN.md) 定义 (内置 R1-R5 需求追踪总表), 契约与测试向量由 [docs/IMPLEMENTATION.md](docs/IMPLEMENTATION.md) 维护, 仅在设计或契约变化时更新, 不记录阶段状态, 排期或运行日志, 不得链接 TODO, 变更任务, 核验记录, 证据索引或含进度内容的模块 README (任务和核验记录可引用 `docs/`). `README.md` 维护阅读与运行入口, `TODO.md` 维护进度与退出条件; 运行时证据目录保留历史原始材料和失败样本.
 - **OpenSpec 工作流**: 项目契约或实验规范变化时走 OpenSpec. 所有 OpenSpec 制品与 `openspec-verify-change` 检验报告必须使用简体中文和 ASCII 标点符号. 活动变更制品随规划, 实施和核验更新, `openspec/changes/archive/` 历史归档保留当时的任务与结论, 不随当前进度改写.
 - **论文工作区与原创要求**: `paper/` 仅保留单文件论文草稿 (`thesis.md`), 稳定编号的参考文献元信息表 (`references.md`) 与工作区入口 (`README.md`), 不在仓库内保存参考论文 PDF. 论文文字复制比必须小于等于 10%.

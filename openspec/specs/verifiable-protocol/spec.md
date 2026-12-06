@@ -6,122 +6,44 @@
 
 ## Requirements
 
-### Requirement: 规范编码与静态向量复算
-协议实现 SHALL 严格解析 UTF-8 JSON, 拒绝重复键, 未知字段 (含已移除的 `schemaVersion`), 超安全整数与超 256 KiB 输入, 按 RFC 8785 JCS 计算 SHA-256 摘要, 按固定规则校验 P-256 公钥与 43 字符无填充 base64url `nonce`, 移除 `grad-auth-v1` / `-v1` 等冗余版本标识与采购资源硬编码, 仅接受合法规范资源 URI 并复算最新静态向量.
+### Requirement: 精简规范编码, 账号承诺与挑战 nonce
+协议核 SHALL 提供确定性规范 JSON 摘要 (SHA-256 小写 hex), 256 KiB 请求体上限, P-256/ES256 公私钥编码, 32 字节无填充 base64url 随机挑战 `nonce` 校验以及带盐账号承诺 (`SHA256(domainId, localAccountId, salt)`), 保持原账号与盐值不出域.
 
-#### Scenario: 复算静态编码与签名测试向量
+#### Scenario: 带盐账号承诺确定性与非法 nonce 拒绝
+- **WHEN** 域内注册计算账号承诺或服务端校验挑战 `nonce`
+- **THEN** 相同输入生成一致摘要, 非法编码或长度不符的 `nonce` 返回 `INVALID_SCHEMA`
 
-- **WHEN** 对编码契约中的 DID 文档, 连续 32 字节 `nonce`, 通用规范化 `taskSpec`, 通用 `AccessRequest` (携带业务 `payload`) 及部署绑定管理双证明运行复算
-- **THEN** 计算出的 `didDocumentDigest`, `appPublicKey`, JWK 指纹, 43 字符 `nonce`, `taskSpecDigest`, `requestHash`, `deploymentId`, `challengeSha256` 及双证明验签结果与发布向量逐字一致
-- **AND** 修改挑战中的 `deploymentId` 或 `nonce` 后, 管理证明与应用证明验证均失败
+### Requirement: 固定凭证上下文与 did:web 摘要解析
+协议核 SHALL 内置固定 W3C VC v2 `@context` 并仅依赖抽象 `DIDResolver` 接口, 不耦合具体 HTTP/TLS 传输. 验证端 SHALL 核对 DID 文档规范摘要与链上 `didDocumentDigest` 一致, 提取登记 `appKeyId` 的 P-256 公钥并检查 `authentication`/`assertionMethod` 用途; T 根 DID 文档 SHALL 从预置本地副本加载并核对摘要.
 
-#### Scenario: 拒绝非规范 JSON 与非法挑战 nonce
+#### Scenario: DID 文档摘要不匹配或密钥用途非法被拒绝
+- **WHEN** 解析到的 DID 文档与链上 `didDocumentDigest` 不一致或密钥不具备所需用途
+- **THEN** 协议核拒绝验证并返回 `DID_DOCUMENT_MISMATCH` 或 `DID_KEY_PURPOSE_INVALID`
 
-- **WHEN** 输入包含重复 JSON 键, 未知字段 (含历史废弃的 `schemaVersion`), 重复集合元素, 带 `=` 填充的 `nonce`, 非 base64url 字符, 或重编码不相等的 43 字符末位变形 (如末字符 `8` 改为 `9`)
-- **THEN** 解析器直接返回规范 schema 校验错误码, 不自动修正或宽松接受非规范字节
+### Requirement: 三类核心协议材料签发与验签
+协议核 SHALL 使用 ES256 签发并核验三类协议材料: T 签发的 `DomainAuthorityCredential` (`typ="vc+jwt"`), 域身份机构签发的 `EnterpriseIdentityCredential` (`typ="vc+sd-jwt"` 按需披露) 与签发者签发的 `Grant` (`typ="grad-delegation+jwt"`). 身份凭证链上锚定摘要仅覆盖 `issuer-signed compact JWT`, 不包含可变披露与 `KB-JWT`.
 
-#### Scenario: 拒绝历史资源短别名
+#### Scenario: 同一身份凭证不同披露共享链上锚点
+- **WHEN** 持有者对同一份已登记身份凭证选择不同可选属性生成两次 SD-JWT 出示
+- **THEN** 两次出示均匹配同一链上凭证摘要并通过验签
 
-- **WHEN** 访问请求使用空资源, 通配符或历史资源短别名 (如 `"quotes"` 或 `"urn:grad:resource:quotes"`) 而非合法规范资源 URI
-- **THEN** 请求校验直接返回规范 schema 校验错误码, 不接受历史别名
+### Requirement: 证据包逐跳单调收缩与持有者绑定核验
+协议核 SHALL 验证包含请求, 任务规格, `challengeId`, 叶子 SD-JWT (`KB-JWT`), 祖先凭证, 委托链与域认证的访问证据包, 校验 `KB-JWT` 对 `nonce`, `aud`, `requestHash` 与 `chainHash` 的持有者绑定, 并验证委托逐跳单调收缩 (`resources`/`actions`/`audiences` 子集, 通用 `constraints` 的 `max`/`min`/`in`/`eq` 单调收紧, 时间窗口收缩与剩余深度递减).
 
-### Requirement: 本地上下文固定与 did:web 解析
+#### Scenario: 委托逐跳收缩通过与权限扩张拒绝
+- **WHEN** `G2` 满足相对 `G1` 的全部单调收缩条件且 `KB-JWT` 有效
+- **THEN** 协议核判定通过; 若 `G2` 扩大金额上限, 动作集合或有效时间窗口, 返回 `DELEGATION_EXPANSION`
 
-系统 SHALL 内置固定顺序的凭证 `@context` 数组 `["https://www.w3.org/ns/credentials/v2", {"@vocab": "https://grad-auth.example.test/vocab#"}]` 与固定 SHA-256 摘要的本地 VC v2 基础副本, 初始化时缓存离线校验结果. 纯协议核 SHALL 仅依赖抽象 `DIDResolver` 接口与并发安全的归档解析契约, 不内置网络服务器, `TestCA` 或测试域名路由. `did:web` 解析适配 SHALL 通过受信 CA 校验 TLS 和主机名, 要求 `application/did+json`, 按 JCS 复算并核对 `didDocumentDigest`. 解析适配 SHALL 仅提取登记 `appKeyId` 的 P-256 `publicKeyJwk`, 核验密钥用途并拒绝悬空 `authentication`/`assertionMethod` 引用. T 根 DID 文档 SHALL 从预置本地副本加载并核对摘要, 支持同规则在线核验.
+### Requirement: 有界静态验签缓存与披露范围隔离
+协议核 SHALL 提供并发安全且容量有界的静态验签缓存, 键绑定材料摘要, 算法, `appKeyId` 与密钥版本. 缓存命中 SHALL 仅跳过椭圆曲线签名计算, 不得跳过链上动态状态, 密钥版本或实际披露声明范围检查; 域资格收缩后, 隐藏已移除可选属性的出示通过, 披露该属性返回 `ISSUER_SCOPE_INVALID`.
 
-#### Scenario: 通过测试 CA 解析并核验 did:web 文档
+#### Scenario: 域资格收缩后隐藏与披露判定隔离
+- **WHEN** T 在同密钥下从域资格移除可选属性 `department`
+- **THEN** 仅披露 `domain` 与 `role` 的出示验证通过, 披露 `department` 的出示返回 `ISSUER_SCOPE_INVALID`
 
-- **WHEN** 解析器使用预置受信 CA 访问受控 `did:web` HTTPS 主机获取主体 DID 文档, 或加载预置 T 根 DID 文档副本
-- **THEN** TLS 证书链与主机名校验通过, 文档 JCS 摘要与链上 `RootRecord` 或 `IdentityRecord` 的 `didDocumentDigest` 一致
-- **AND** 解析出的 `appKeyId`, `controller`, P-256 公钥坐标及方法用途与链上登记的 `appPublicKey` 和 `appKeyVersion` 完全匹配
+### Requirement: 单模块纯协议核与精简规范错误码
+纯协议包 (`internal/protocol`) SHALL 零外部机制依赖 (禁止导入 Fabric, SQLite, HTTP, OPA 或 MCP 包), 统一定义线协议结构与约 15 个清晰规范领域错误码, 供链码, 网关, 钱包与实验共享.
 
-#### Scenario: 拒绝不可信 TLS, 篡改文档或非法凭证上下文
-
-- **WHEN** `did:web` 端点使用非受信 CA 证书, 主机名不匹配, 明文 HTTP, 篡改后的 DID JSON, 缺失或指向不存在 `verificationMethod` 的悬空密钥用途引用, 非 `did:web:` 主体标识, 或凭证携带不相等的 `@context` 及被篡改的本地基础上下文副本
-- **THEN** 验证立即失败并返回对应错误码, 不跟随外部密钥引用且不发起外部网络下载
-
-#### Scenario: 纯协议校验器通过抽象接口运行且归档解析并发安全
-
-- **WHEN** 验证端注入自定义 `DIDResolver` (含空归档映射或并发读写的预置解析器) 执行证据包核验
-- **THEN** 验证流程不发生 nil 指针崩溃或并发 map 竞争, 缺文档时返回规范 `DID_DOCUMENT_MISMATCH` 或解析错误码
-
-### Requirement: 访问证据包与持有者绑定核验
-访问出示 SHALL 组装包含通用 `request` (`resource`, `action`, `idempotencyKey`, `payload`), 规范化 `taskSpec` JSON, `challengeId`, `leafPresentation`, `ancestorCredentials`, `grants` 和 `trustPaths` 的 `AccessEvidencePackage`. 叶子持有者 SHALL 用当前 `authentication` 密钥签发 `KB-JWT`, 验证端 SHALL 在同一固定高度快照上核对信任路径, 授权模式规则, 逐跳单调收缩 `Constraints`, `taskSpecDigest` 与持有者绑定.
-
-#### Scenario: 在固定高度快照上核验完整访问出示
-
-- **WHEN** 持有者基于当前部署的已登记夹具, 有效挑战 `nonce` 和固定高度快照构造通用 `AccessEvidencePackage` 与 `KB-JWT`
-- **THEN** 验证端复算的 `requestHash`, `chainHash`, `evidenceHash` 和 `sd_hash` 与 `KB-JWT` 完全一致, T 根, 域认证, 祖先与叶子凭证, 任务摘要及委托链在同一快照高度上全部核验通过
-
-#### Scenario: 在固定高度快照上核验 RP 与 BM 两级委托访问出示
-
-- **WHEN** 采购示范应用叶子主体 `B1` 分别在 `RESOURCE_PREAUTH` (采购 RP) 与 `DOMAIN_AUTHORITY` (采购 BM) 模式下, 基于携带通用 `Constraints` (`amountMinor: max 100000`, 剩余深度 `2 -> 1 -> 0`) 的多跳委托链构造 `AccessEvidencePackage` 与 `KB-JWT`
-- **THEN** 验证端复算的绑定摘要与 `KB-JWT` 完全一致, T 根, 三域认证, 对应模式根签发者, 祖先/叶子凭证, 任务摘要及委托链在同一快照高度上全部核验通过
-
-#### Scenario: 拒绝越权收缩, 兄弟拼接, 模式混用或非法根签发者
-
-- **WHEN** 请求分别提交子授权 `Constraints`/动作/资源/期限扩张或深度未递减的委托链, 拼接兄弟分支凭证, 混用不同授权模式, 或使用不符合目标模式规则的身份签发 `G0`
-- **THEN** 验证端确定性返回 `DELEGATION_EXPANSION`, `PATH_INVALID`, `AUTHORIZATION_MODE_MISMATCH` 或 `ROOT_AUTHORITY_INVALID` 并拒绝整次出示
-
-#### Scenario: 篡改证据包或绑定摘要任一字段必被拒绝
-
-- **WHEN** 分别篡改 `request` 载荷, `taskSpec`, `challengeId`, `nonce`, `leafPresentation` 披露或签名, `ancestorCredentials` 顺序或内容, `grants` 字节, `trustPaths` 认证字节, 或跨部署复用旧证据包
-- **THEN** 每次篡改均被签名校验, 摘要绑定或链上锚点比对确定性拒绝
-
-### Requirement: 静态验签缓存与动态状态及披露范围隔离
-
-协议验证器 SHALL 支持并发安全且容量有界的静态验签缓存, 键绑定 `(SHA256(rawMaterialBytes), alg, appKeyId, appKeyVersion)`, 达上限时确定性淘汰旧条目防止内存无界增长. 缓存命中 SHALL 仅跳过椭圆曲线签名计算, 不得跳过动态状态, 密钥版本, 域资格或声明范围核验. T 同钥收缩 `claimNames` 后, 隐藏未获准可选声明且含必需声明的出示 SHALL 通过, 披露已移除声明返回 `403 ISSUER_SCOPE_INVALID`, 且不推断未披露属性名.
-
-缓存 SHALL 禁止保存动态校验结论.
-
-#### Scenario: 命中静态验签缓存但密钥已轮换时返回 KEY_VERSION_STALE
-
-- **WHEN** `B1` 凭证在密钥版本 `1` 下已完成一次静态验签缓存填充, 随后 `B1` 在链上轮换应用密钥 (`appKeyVersion` 升至 `2`) 或 `IB` 换钥但请求仍携带旧版本材料触发静态缓存
-- **THEN** 启用静态验签缓存的验证端在固定高度采用新块后命中旧材料摘要仍确定性返回 `403 KEY_VERSION_STALE` 或 `403 DOMAIN_CERTIFICATION_INVALID`, 绝不沿用缓存绕过状态或密钥版本检查
-- **AND** 更换为匹配新密钥版本与重签材料后验证通过并记录缓存命中与未命中统计
-- **AND** 每次请求仍必须在当前固定高度快照 `h` 上核对目标主体与签发者的 `Identity.Status == ACTIVE`, `Identity.KeyVersion == cachedKeyVersion` (不匹配返回 `403 KEY_VERSION_STALE`), `Domain.CurrentCertificationID` 以及有效区间
-
-#### Scenario: 静态验签缓存达到容量上限时有界淘汰
-
-- **WHEN** 持续向静态验签缓存写入超过配置上限的不同合法签名条目
-- **THEN** 缓存占用条目数始终不超过容量上限, 被淘汰条目在后续访问时重新执行真实 ECDSA 验签并保持统计准确
-
-#### Scenario: T 同钥收缩声明范围后隐藏与披露属性的边界判定
-
-- **WHEN** 原 `B1` SD-JWT 凭证合法包含合成属性 `department` 与必需声明 `domain`/`role`, 随后 T 同钥续发域认证仅移除 `department` 声明资格, 保持原凭证, `G2` 与 `Q800` 不变, 并分别以隐藏 `department`, 披露 `department` 和省略 `role` 提交访问
-- **THEN** 携当前域认证重签 `KB-JWT` 且仅披露 `domain`/`role` 的隐藏出示核验通过, 披露 `department` 时返回 `403 ISSUER_SCOPE_INVALID`, 省略必需声明 `role` 时返回 `400 INVALID_DISCLOSURE` 或 `INVALID_SCHEMA`
-- **AND** 隐藏 `department` 通过核验时未披露摘要不推断属性名, 且策略输入中不包含未披露声明名
-
-### Requirement: 协议纯核共享线协议契约与规范错误语义
-协议核 (`grad/protocol` 及零第三方依赖子包 `grad/protocol/registry`) SHALL 作为跨边界通用框架线协议 DTO (挑战, 通用执行请求/响应, 通用核账回执) 与规范常量的唯一事实源, 不含采购 DTO 与冗余 `-v1` 后缀. 协议错误采用单层规范错误码, 证据包组装失败保持入参不可变, 注册与恢复双证明共享统一签验原语与有效窗校验.
-
-#### Scenario: 跨层共享唯一线协议与规范常量定义
-
-- **WHEN** 框架网关, 钱包, 持久化层或链码编解码挑战, 通用执行结果, 通用核账回执或校验角色与实体类型
-- **THEN** 各层直接引用 `grad/protocol` 或 `grad/protocol/registry` 中的唯一通用类型与常量定义, 不含采购业务 DTO 或冗余版本字段
-- **AND** `grad/protocol/registry` 的传递依赖保持 100% Go 标准库, 无任何第三方库引入
-
-#### Scenario: 组装失败不污染入参且错误文案无重复包装
-
-- **WHEN** `AccessEvidencePackage` 组装因绑定计算或 `KB-JWT` 签名失败而中止, 或委托链与证据包校验命中任一规范拒绝码
-- **THEN** 调用方传入的原始请求与切片保持未修改状态且不含中间占位值
-- **AND** 返回错误通过 `CodeOf`/`HasCode` 可确定性判定规范错误码, 错误文本不出现重复拼接
-
-#### Scenario: 注册与恢复双证明遵守一致的时间窗与密码学核验
-
-- **WHEN** 分别核验身份注册双证明 (`purpose="identity-registration"`) 与管理账户恢复双证明 (`purpose="identity-recovery"`), 且注入 `ExpiresAt <= IssuedAt`, 超出最大窗口期限, 错误证书指纹或非法 P-256 签名
-- **THEN** 两类双证明复用同一基础验证规则并确定性拒绝所有非法输入
-
-### Requirement: 域认证, 身份凭证与通用委托签名核验
-系统 SHALL 使用 ES256 和登记的 `appKeyId` 签发并核验三类通用协议材料: T 签发的 `DomainAuthorityCredential` (`typ="vc+jwt"`), 域身份机构签发的 `EnterpriseIdentityCredential` (`typ="vc+sd-jwt"`), 以及签发者签发的通用 `Grant` (`typ="grad-delegation+jwt"`, 携带通用 `constraints` 映射而非采购字段). 域认证与委托链上锚定摘要为原始 compact JWS 的 SHA-256, 身份凭证锚定摘要覆盖 `issuer-signed compact JWT`.
-
-#### Scenario: 签发并核验绑定当前部署的三类通用签名材料
-
-- **WHEN** 基于当前部署的 `deploymentId` 和真实角色私钥签发域认证, 主体身份凭证及携带通用 `Constraints` 的多跳委托, 并将其锚定摘要登记上链
-- **THEN** 链上登记的 `Certification`, `Credential` 和 `Grant` 摘要与链下签名材料计算的锚定摘要完全一致
-- **AND** 验证端使用同一高度快照与解析出的签发者 `assertionMethod` 公钥验签通过, 正确还原披露的 `domain` 与 `role`
-
-#### Scenario: 拒绝披露不匹配, 锚定摘要失配或越界签发
-
-- **WHEN** SD-JWT 缺失必需的 `domain`/`role` 披露, 包含重复或未被引用的披露, 篡改任一披露盐或声明值, 改变 compact JWS 字节导致与链上摘要不符, 或引用非当前有效版本与越界声明范围
-- **THEN** 签名或锚点核验拒绝该材料, 不产生有效身份或委托结论
+#### Scenario: 纯协议包独立编译与错误语义一致
+- **WHEN** 单独执行 `go test ./internal/protocol/...`
+- **THEN** 零外部驱动依赖即可通过全部测试, 跨组件共享同一套规范错误码

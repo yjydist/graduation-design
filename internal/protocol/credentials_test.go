@@ -1,0 +1,148 @@
+package protocol
+
+import (
+	"crypto/ecdsa"
+	"strings"
+	"testing"
+)
+
+func fixtureKey(t *testing.T, name string) (*ecdsa.PrivateKey, ApplicationKey, []byte) {
+	t.Helper()
+	key, err := GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	did := "did:web:127.0.0.1%3A18100:subjects:" + name
+	kid := did + "#key-1"
+	doc, err := NewDIDDocument(did, kid, &key.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := MarshalCanonical(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := EncodePublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key, ApplicationKey{did, kid, 1, DigestBytes(raw), pub}, raw
+}
+
+func TestDIDPurposeAndDigest(t *testing.T) {
+	key, record, doc := fixtureKey(t, "root")
+	if pub, err := VerifyDIDDocument(doc, record, AssertionMethod); err != nil || !key.PublicKey.Equal(pub) {
+		t.Fatalf("assertion method: %v", err)
+	}
+	if _, err := VerifyDIDDocument([]byte("{}"), record, AssertionMethod); CodeOf(err) != DIDDocumentMismatch {
+		t.Fatalf("tampered document: %v", err)
+	}
+	if _, err := VerifyDIDDocument(doc, record, "keyAgreement"); CodeOf(err) != DIDKeyPurposeInvalid {
+		t.Fatalf("wrong purpose: %v", err)
+	}
+	endpoint, err := DIDWebURL(record.DID)
+	if err != nil || endpoint.String() != "https://127.0.0.1:18100/subjects/root/did.json" {
+		t.Fatalf("DID endpoint = %v, %v", endpoint, err)
+	}
+}
+
+func TestIdentityDisclosureAfterCertificationNarrowing(t *testing.T) {
+	issuer, anchor, _ := fixtureKey(t, "issuer")
+	holder, subject, _ := fixtureKey(t, "agent")
+	jwk, err := JWK(&holder.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims := IdentityClaims{ID: "cred", Issuer: anchor.DID, Subject: subject.DID, SubjectVersion: 1,
+		IssuerVersion: 1, Window: Window{1, 100}, Confirmation: Confirmation{JWK: jwk}}
+	material, err := SignIdentity(issuer, anchor.KeyID, claims, map[string]string{"domain": "B", "role": "agent", "department": "purchasing"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, err := material.Present("department", "role", "domain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	minimal, err := material.Present("role", "domain")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if IssuerJWT(full) != IssuerJWT(minimal) {
+		t.Fatal("disclosure changed anchor")
+	}
+	cache := NewSignatureCache(1)
+	all := IssuerScope{anchor.DID, 1, []string{"domain", "role", "department"}}
+	if _, err := VerifyIdentity(full, anchor, &issuer.PublicKey, all, cache); err != nil {
+		t.Fatal(err)
+	}
+	all.Claims = []string{"domain", "role"}
+	if _, err := VerifyIdentity(full, anchor, &issuer.PublicKey, all, cache); CodeOf(err) != IssuerScopeInvalid {
+		t.Fatalf("cached verification bypassed scope: %v", err)
+	}
+	binding := BindingClaims{Nonce: GenerateNonce(), Audience: "C", ChallengeID: "challenge", RequestHash: "request", ChainHash: "chain", IssuedAt: 5}
+	bound, err := BindPresentation(minimal, holder, subject.KeyID, binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verified, err := VerifyIdentity(bound, anchor, &issuer.PublicKey, all, cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verified.VerifyBinding(subject, &holder.PublicKey, binding, Window{4, 9}, 5); err != nil {
+		t.Fatal(err)
+	}
+	binding.ChainHash = "another"
+	if err := verified.VerifyBinding(subject, &holder.PublicKey, binding, Window{4, 9}, 5); CodeOf(err) != Unauthorized {
+		t.Fatalf("tampered binding: %v", err)
+	}
+	tampered := strings.Replace(minimal, material.Disclosures["role"], material.Disclosures["domain"], 1)
+	if _, err := VerifyIdentity(tampered, anchor, &issuer.PublicKey, all, cache); err == nil {
+		t.Fatal("accepted tampered disclosure")
+	}
+	other, _, _ := fixtureKey(t, "other")
+	anchor.PublicKey, _ = EncodePublicKey(&other.PublicKey)
+	if _, err := VerifyIdentity(minimal, anchor, &other.PublicKey, all, cache); CodeOf(err) != Unauthorized {
+		t.Fatalf("cache reused across public keys: %v", err)
+	}
+	if cache.recency.Len() != 1 {
+		t.Fatal("signature cache exceeded capacity")
+	}
+}
+
+func TestGrantAttenuation(t *testing.T) {
+	cap := int64(100000)
+	expanded := int64(120000)
+	role := "buyer"
+	parent := Grant{GrantClaims: GrantClaims{ID: "p", Subject: "A", SubjectCredential: "cred", TaskID: "task",
+		TaskDigest: DigestBytes([]byte("task")), Depth: 2, Window: Window{1, 99},
+		Rights: Rights{[]string{"one", "two"}, []string{QuoteRead, OrderCreate}, []string{"C"},
+			map[string]Constraint{"amount": {Max: &cap}, "role": {In: []string{role, "delegate"}}}}},
+		Digest: DigestBytes([]byte("p"))}
+	child := parent.GrantClaims
+	child.ID, child.ParentID, child.ParentDigest = "child", parent.ID, parent.Digest
+	child.Issuer, child.IssuerCredential, child.Depth = parent.Subject, parent.SubjectCredential, 1
+	child.Rights = Rights{[]string{"one"}, []string{OrderCreate}, []string{"C"},
+		map[string]Constraint{"amount": {Max: &cap}, "role": {Equal: &role}}}
+	if err := child.CheckParent(parent); err != nil {
+		t.Fatal(err)
+	}
+	child.Rights.Constraints["amount"] = Constraint{Max: &expanded}
+	if err := child.CheckParent(parent); CodeOf(err) != DelegationExpansion {
+		t.Fatalf("expanded cap: %v", err)
+	}
+	child.Rights.Constraints["amount"] = Constraint{Max: &cap}
+	child.Window.Expires = parent.Window.Expires + 1
+	if err := child.CheckParent(parent); CodeOf(err) != DelegationExpansion {
+		t.Fatalf("expanded window: %v", err)
+	}
+	child.Window = parent.Window
+	child.Rights.Actions = []string{QuoteRead, OrderCreate, "risk.set"}
+	if err := child.CheckParent(parent); CodeOf(err) != DelegationExpansion {
+		t.Fatalf("expanded actions: %v", err)
+	}
+	child.Rights.Actions = []string{OrderCreate}
+	child.ParentDigest = DigestBytes([]byte("another"))
+	if err := child.CheckParent(parent); CodeOf(err) != PathInvalid {
+		t.Fatalf("spliced path: %v", err)
+	}
+}

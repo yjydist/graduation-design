@@ -2,7 +2,7 @@
 
 ## Purpose
 
-为采购智能体 `A1` 与协作智能体 `B1` 提供基于标准 MCP 协议的确定性钱包与协议工具服务, 持久化意图防重放锁, 以及支持 OpenAI 与 Anthropic 双官方 SDK 的可控推理调用闭环.
+为采购智能体 `A1` 与协作智能体 `B1` 提供标准 MCP 采购工具与隔离钱包, 通过角色范围令牌约束工具调用, 并在实验中支持可选的 OpenAI 兼容模型接入.
 
 ## Requirements
 
@@ -18,8 +18,8 @@ A 域与 B 域服务 SHALL 在本地明文 HTTP (`http://127.0.0.1:<port>/mcp`) 
 - **THEN** MCP 服务端在工具裁剪与调用鉴权阶段均予以拒绝并返回 `UNAUTHORIZED`
 
 ### Requirement: 单一 go.mod 深模块单向依赖边界
-单一 `go.mod` 仓库 SHALL 保持清晰的单向内向依赖边界: `internal/protocol` 禁止导入 Fabric, SQLite, HTTP, OPA 或 MCP 包; `internal/chaincode` 仅依赖 `internal/protocol` 与链码 SDK; `internal/service` 通过窄接口调用账本与存储, 不直接依赖底层驱动或 MCP SDK; 边界由轻量 Go 架构单元测试静态守卫.
+单一 `go.mod` 仓库 SHALL 保持清晰的单向内向依赖边界: `internal/protocol` 禁止导入 Fabric, SQLite, HTTP, OPA 或 MCP 包; `internal/chaincode` 仅依赖 `internal/protocol` 与链码 SDK; `internal/fabric` 仅依赖 `internal/protocol`, Fabric Gateway SDK, Fabric Protos 与 gRPC; `internal/service` 通过窄接口 (`WalletStore`, `GatewayStore`, `Ledger`, `Policy`, `VerificationState`) 调用账本, 存储与策略, 不直接依赖底层驱动或 MCP SDK; 边界由轻量 Go 架构单元测试静态守卫.
 
 #### Scenario: Go 架构单测守卫单向包依赖
 - **WHEN** 执行 `go test ./...` 中的依赖守卫测试
-- **THEN** 验证 `internal/protocol`, `internal/chaincode` 与 `internal/service` 全部符合单向依赖规则
+- **THEN** 验证 `internal/protocol`, `internal/chaincode`, `internal/fabric`, `internal/service`, `internal/policy`, `internal/store` 与 `internal/mcp` 全部符合单向依赖规则

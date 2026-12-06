@@ -23,6 +23,8 @@ mise run demo
 
 `up` 和 `down` 默认使用 `demo`, 支持用 `--name` 指定其他实例. 实例数据和 `mcp.json` 位于 `.local/instances/<name>/`. `down` 保留账本和钱包, `destroy --name <name>` 销毁指定实例. 验证请使用 `./build/grad up --ephemeral`, 完成后清理临时实例.
 
+持久化实例启动后, 打开 `grad up` 输出的控制台地址 (默认 `http://127.0.0.1:18104`). 控制台实时显示信任层级, 委托树, 任务风控, MCP/Fabric 活动和 C 网关审计, 并提供委托和风控管控操作. 采购操作可通过外部 MCP 客户端或 `grad scenario run` 发起. 控制台显示可复制的 `mcp.json` 路径和 MCP 端点, 临时实验实例跳过控制台监听.
+
 ```sh
 mise run clean -- --ephemeral
 mise run exp -- --suite all --out .local/exp-verify

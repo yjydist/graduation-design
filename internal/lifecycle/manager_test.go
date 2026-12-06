@@ -2,14 +2,19 @@ package lifecycle
 
 import (
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"grad/internal/protocol"
+	"grad/internal/service"
 )
 
 func TestAllocationAndIdempotentMetadata(t *testing.T) {
@@ -30,6 +35,22 @@ func TestAllocationAndIdempotentMetadata(t *testing.T) {
 	if err != nil || second.FabricBase == third.FabricBase || second.HTTPBase == third.HTTPBase {
 		t.Fatalf("third = %+v %v", third, err)
 	}
+	for _, instances := range [][2]Instance{{first, second}, {first, third}, {second, third}} {
+		left, right := instances[0], instances[1]
+		if left.HTTPBase <= right.ConsolePort() && right.HTTPBase <= left.ConsolePort() {
+			t.Fatalf("reserved HTTP ranges overlap: %+v, %+v", left, right)
+		}
+	}
+	for _, instance := range []Instance{first, second, third} {
+		if len(instance.Ports()) != 4 || instance.ConsolePort() != instance.HTTPBase+4 {
+			t.Fatalf("incorrect protocol or console ports: %+v", instance)
+		}
+		resolver := service.LocalDIDs{Ports: instance.Ports()}
+		did := "did:web:127.0.0.1%3A" + strconv.Itoa(instance.ConsolePort())
+		if _, err := resolver.ResolveDID(t.Context(), did); protocol.CodeOf(err) != protocol.Unauthorized {
+			t.Fatalf("LocalDIDs accepted a console port: %v", err)
+		}
+	}
 	if err := manager.networkEnv(second, "shared:abc"); err != nil {
 		t.Fatal(err)
 	}
@@ -43,6 +64,49 @@ func TestAllocationAndIdempotentMetadata(t *testing.T) {
 		}
 	}
 }
+func TestReadinessChecksConsoleOnlyForPersistentInstances(t *testing.T) {
+	manager := Manager{Root: t.TempDir()}
+	instance, err := manager.reserve("readiness", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listen := func(port int, name string) {
+		t.Helper()
+		ln, err := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(port))
+		if err != nil {
+			t.Fatal(err)
+		}
+		server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/health" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("X-Grad-Instance", name)
+			w.WriteHeader(http.StatusOK)
+		})}
+		t.Cleanup(func() {
+			server.Close()
+			ln.Close()
+		})
+		go server.Serve(ln)
+	}
+	for _, port := range instance.Ports() {
+		listen(port, instance.Name)
+	}
+	if manager.ready(t.Context(), instance) {
+		t.Fatal("persistent instance ready without its console")
+	}
+	temporary := instance
+	temporary.Ephemeral = true
+	if !manager.ready(t.Context(), temporary) {
+		t.Fatal("temporary instance requires a console")
+	}
+	listen(instance.ConsolePort(), "another-instance")
+	if manager.ready(t.Context(), instance) {
+		t.Fatal("persistent instance accepted another instance's console")
+	}
+}
+
 func TestExternalPortAndClientRendering(t *testing.T) {
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {

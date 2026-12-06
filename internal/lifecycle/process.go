@@ -15,22 +15,31 @@ import (
 )
 
 func (m Manager) ready(ctx context.Context, i Instance) bool {
-	client := http.Client{Timeout: 500 * time.Millisecond}
+	return protocolsReady(ctx, i) && (i.Ephemeral || portReady(ctx, i.Name, i.ConsolePort()))
+}
+
+func protocolsReady(ctx context.Context, i Instance) bool {
 	for _, port := range i.Ports() {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:"+strconv.Itoa(port)+"/health", nil)
-		if err != nil {
-			return false
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			return false
-		}
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Grad-Instance") != i.Name {
+		if !portReady(ctx, i.Name, port) {
 			return false
 		}
 	}
 	return true
+}
+
+func portReady(ctx context.Context, name string, port int) bool {
+	client := http.Client{Timeout: 500 * time.Millisecond,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:"+strconv.Itoa(port)+"/health", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return false
+	}
+	resp.Body.Close()
+	return resp.StatusCode == http.StatusOK && resp.Header.Get("X-Grad-Instance") == name
 }
 
 func (m Manager) startService(ctx context.Context, i Instance) error {

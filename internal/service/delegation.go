@@ -393,17 +393,34 @@ func (c *Cluster) RevokeDelegation(ctx context.Context, name, id string) error {
 
 // GrantTree reads ledger status for each locally issued or delivered grant.
 func (c *Cluster) GrantTree(ctx context.Context, task string) ([]protocol.Grant, error) {
+	if task == "" {
+		return []protocol.Grant{}, nil
+	}
+	trees, err := c.readGrantTrees(ctx, task)
+	if err != nil {
+		return nil, err
+	}
+	if grants := trees[task]; grants != nil {
+		return grants, nil
+	}
+	return []protocol.Grant{}, nil
+}
+
+// readGrantTrees uses the local index to find committed grants, including grants
+// that no longer have an assigned path. An empty task selects all trees.
+func (c *Cluster) readGrantTrees(ctx context.Context, task string) (map[string][]protocol.Grant, error) {
 	keys, err := c.Stores["A"].MaterialKeys(ctx, "grant/")
 	if err != nil {
 		return nil, err
 	}
-	grants := make([]protocol.Grant, 0)
+	grants := make(map[string][]protocol.Grant)
 	for _, key := range keys {
 		material, err := loadMaterial[protocol.GrantInput](ctx, c.Stores["A"], key)
 		if err != nil {
-			return nil, err
+			return grants, err
 		}
-		if material.Claims.TaskID != task {
+		taskID := material.Claims.TaskID
+		if task != "" && taskID != task {
 			continue
 		}
 		grant, err := getLedger[protocol.Grant](ctx, c, key)
@@ -411,9 +428,9 @@ func (c *Cluster) GrantTree(ctx context.Context, task string) ([]protocol.Grant,
 			continue
 		}
 		if err != nil {
-			return nil, err
+			return grants, err
 		}
-		grants = append(grants, grant)
+		grants[taskID] = append(grants[taskID], grant)
 	}
 	return grants, nil
 }

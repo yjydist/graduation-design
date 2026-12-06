@@ -28,6 +28,7 @@ func TestArchitecture(t *testing.T) {
 		{"policy", []string{"grad/internal/protocol", "grad/internal/service", "github.com/open-policy-agent/opa/v1/rego"}},
 		{"store", []string{"grad/internal/protocol", "grad/internal/service", "modernc.org/sqlite"}},
 		{"mcp", []string{"grad/internal/protocol", "grad/internal/service", "github.com/modelcontextprotocol/go-sdk/mcp"}},
+		{"web", []string{"grad/internal/protocol", "grad/internal/service"}},
 	}
 	for _, boundary := range boundaries {
 		root := filepath.Join("..", boundary.directory)

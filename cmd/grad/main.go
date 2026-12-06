@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -49,12 +50,7 @@ func command(manager lifecycle.Manager) *cobra.Command {
 			}
 			return err
 		}
-		fmt.Fprintf(cmd.OutOrStdout(), "实例 %s | %s | Fabric %d-%d\n", i.Name, i.Channel, i.FabricBase, i.FabricBase+7)
-		for _, domain := range []string{"T", "A", "B", "C"} {
-			fmt.Fprintf(cmd.OutOrStdout(), "%s  http://127.0.0.1:%d\n", domain, i.Ports()[domain])
-		}
-		fmt.Fprintf(cmd.OutOrStdout(), "MCP 配置 %s\n演练 grad scenario run --name %s\n日志 %s\n",
-			filepath.Join(manager.Dir(i.Name), "mcp.json"), i.Name, filepath.Join(manager.Dir(i.Name), "serve.log"))
+		writeUpSummary(cmd.OutOrStdout(), manager, i)
 		return nil
 	}
 	root.AddCommand(up, withName("down", "停止实例并保留数据", manager.Down),
@@ -130,7 +126,7 @@ func command(manager lifecycle.Manager) *cobra.Command {
 	}))
 	risk.AddCommand(appCommand(manager, "set <taskId> <NORMAL|ELEVATED|BLOCKED>", "设置风控等级", cobra.ExactArgs(2),
 		func(cmd *cobra.Command, app *lifecycle.App, args []string) error {
-			return app.Cluster.GatewayStore.SetRisk(cmd.Context(), args[0], args[1])
+			return app.SetRisk(cmd.Context(), args[0], args[1])
 		}))
 	root.AddCommand(grant, risk)
 	options := exp.Options{}
@@ -227,4 +223,16 @@ func inspect(cmd *cobra.Command, app *lifecycle.App, _ []string) error {
 
 func runScenario(cmd *cobra.Command, app *lifecycle.App, _ []string) error {
 	return exp.Demonstrate(cmd.Context(), app, cmd.OutOrStdout())
+}
+
+func writeUpSummary(out io.Writer, manager lifecycle.Manager, i lifecycle.Instance) {
+	fmt.Fprintf(out, "实例 %s | %s | Fabric %d-%d\n", i.Name, i.Channel, i.FabricBase, i.FabricBase+7)
+	for _, domain := range []string{"T", "A", "B", "C"} {
+		fmt.Fprintf(out, "%s  http://127.0.0.1:%d\n", domain, i.Ports()[domain])
+	}
+	if !i.Ephemeral {
+		fmt.Fprintf(out, "控制台 http://127.0.0.1:%d\n", i.ConsolePort())
+	}
+	fmt.Fprintf(out, "MCP 配置 %s\n演练 grad scenario run --name %s\n日志 %s\n",
+		filepath.Join(manager.Dir(i.Name), "mcp.json"), i.Name, filepath.Join(manager.Dir(i.Name), "serve.log"))
 }

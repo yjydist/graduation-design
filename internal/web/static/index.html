@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#152836">
+  <title>跨域采购控制台</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="wrap">
+      <div class="masthead-top">
+        <div>
+          <p class="instance" id="instance">实例连接中</p>
+          <h1>跨域采购控制台</h1>
+        </div>
+        <div class="connection" id="connection" role="status" data-connected="false">正在连接活动流</div>
+      </div>
+      <div class="connections">
+        <div>
+          <span class="caption">协议域端口</span>
+          <div class="endpoints" id="ports"></div>
+        </div>
+        <div>
+          <span class="caption">外部 MCP 端点</span>
+          <div class="endpoints" id="endpoints"></div>
+        </div>
+        <div class="config">
+          <span class="caption">MCP 配置路径</span>
+          <div class="config-path">
+            <code id="config">待加载</code>
+            <button class="button copy" type="button" id="copy-config" disabled>复制路径</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap dashboard">
+    <p id="state-warning" class="warning" role="status" hidden></p>
+    <div class="workbench">
+      <section class="panel" aria-labelledby="trust-title">
+        <h2 id="trust-title">信任层级与委托</h2>
+        <div id="trust-tree" class="trust-tree"></div>
+        <div class="subheading">
+          <h3>委托树</h3>
+          <div class="toolbar">
+            <select id="tree-task" aria-label="选择要查看的委托任务" disabled></select>
+            <button id="replace-task" class="button" type="button" disabled>原子改派</button>
+          </div>
+        </div>
+        <div class="graph" id="grant-tree"></div>
+      </section>
+
+      <div class="operations">
+        <section class="panel" aria-labelledby="risk-title">
+          <div class="subheading">
+            <h2 id="risk-title">任务风控</h2>
+            <button id="new-task" class="button primary" type="button" disabled>新建任务</button>
+          </div>
+          <ul class="risk-list" id="risk-list"></ul>
+        </section>
+
+        <section class="panel activity-panel" aria-labelledby="activity-title">
+          <h2 id="activity-title">实时活动</h2>
+          <ol class="feed" id="activity-feed" aria-label="近期 MCP 和 Fabric 活动"></ol>
+          <details id="event-history" class="event-history">
+            <summary>Fabric 登记事件 <span id="event-count"></span></summary>
+            <ol class="feed" id="fabric-feed"></ol>
+          </details>
+        </section>
+      </div>
+    </div>
+
+    <div class="panel audit">
+      <section aria-labelledby="audit-title">
+        <div class="subheading">
+          <h2 id="audit-title">C 网关决策审计</h2>
+          <ul class="legend" aria-label="耗时图例">
+            <li class="state-time">状态读取</li>
+            <li class="crypto-time">证据验证</li>
+            <li class="txn-time">最终事务</li>
+          </ul>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>时间</th><th>任务 / 主体</th><th>操作</th><th>决策</th><th>区块 / 缓存</th><th>耗时 (ms)</th><th>证据</th></tr></thead>
+            <tbody id="decisions"></tbody>
+          </table>
+        </div>
+      </section>
+      <section class="order-audit" aria-labelledby="orders-title">
+        <h2 id="orders-title">成交订单</h2>
+        <div class="table-scroll">
+          <table>
+            <thead><tr><th>成交时间</th><th>订单</th><th>任务 / 主体</th><th>报价</th><th>金额 (分)</th></tr></thead>
+            <tbody id="orders"></tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <dialog id="create-dialog" aria-labelledby="create-title">
+    <form id="create-form" method="dialog">
+      <h2 id="create-title">新建演示任务</h2>
+      <label>任务 ID <input name="id" maxlength="256" required></label>
+      <label>根授权模式
+        <select name="mode">
+          <option value="RESOURCE_PREAUTH">资源预授权</option>
+          <option value="DOMAIN_AUTHORITY">采购方权威授权</option>
+        </select>
+      </label>
+      <div class="form-pair">
+        <label>金额上限 (分) <input name="maxCents" type="number" min="1" max="9007199254740991" value="100000" required></label>
+        <label>委托路径长度 <input name="depth" type="number" min="2" max="8" value="3" required></label>
+      </div>
+      <label>接收主体 <select name="target"><option>B1</option><option>B2</option></select></label>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" class="button" formnovalidate>取消</button>
+        <button type="submit" value="save" class="button primary">创建任务</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="replace-dialog" aria-labelledby="replace-title">
+    <form id="replace-form" method="dialog">
+      <h2 id="replace-title">原子改派</h2>
+      <p id="replace-task-id"></p>
+      <div class="form-pair">
+        <label>原主体 <select name="oldActor"><option>B1</option><option>B2</option></select></label>
+        <label>新主体 <output id="replace-target">B2</output></label>
+      </div>
+      <label>金额上限 (分) <input name="maxCents" type="number" min="1" max="9007199254740991" required></label>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" class="button" formnovalidate>取消</button>
+        <button type="submit" value="save" class="button primary">确认改派</button>
+      </div>
+    </form>
+  </dialog>
+
+  <p class="toast" id="toast" role="status" hidden></p>
+</body>
+</html>

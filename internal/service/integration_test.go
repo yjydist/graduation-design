@@ -6,9 +6,11 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -70,6 +72,12 @@ func (m *memoryLedger) Submit(_ context.Context, caller protocol.Management, met
 func (m *memoryLedger) Verify(_ context.Context, leaf string, now int64) (service.VerificationResult, error) {
 	view, err := protocol.ReadChainSnapshot(m.GetState, leaf, now)
 	return service.VerificationResult{Snapshot: view, ObservedBlock: 42}, err
+}
+
+type unavailableLedger struct{ service.Ledger }
+
+func (unavailableLedger) Read(context.Context, string) ([]byte, error) {
+	return nil, errors.New("peer connection failed")
 }
 
 type localDocuments struct{ cluster *service.Cluster }
@@ -251,6 +259,38 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 	if err != nil || len(orders) != 2 {
 		t.Fatalf("order count %d: %v", len(orders), err)
 	}
+
+	t.Run("console observation preserves local audit during a ledger outage", func(t *testing.T) {
+		view, err := cluster.Observe(ctx)
+		if err != nil || len(view.Issues) != 0 || len(view.Domains) != 4 || len(view.Actors) != 10 || len(view.Tasks) != 3 {
+			t.Fatalf("invalid observation: domains=%d actors=%d tasks=%d issues=%v err=%v",
+				len(view.Domains), len(view.Actors), len(view.Tasks), view.Issues, err)
+		}
+		if !slices.ContainsFunc(view.Actors, func(actor service.ActorSummary) bool {
+			return actor.Name == "B1" && actor.KeyVersion == 2 && actor.DID != ""
+		}) {
+			t.Fatal("observation omitted rotated actor")
+		}
+		if !slices.ContainsFunc(view.Tasks, func(task service.TaskSummary) bool {
+			return task.ID == service.ResourceTask && task.Risk == service.Blocked && len(task.Grants) == 3 &&
+				slices.ContainsFunc(task.Grants, func(grant protocol.Grant) bool {
+					return grant.ParentID != "" && grant.Rights.Constraints["amount"].Max != nil
+				})
+		}) {
+			t.Fatal("observation omitted task risk or grant topology")
+		}
+		if len(view.Orders) != len(orders) || len(view.Decisions) == 0 {
+			t.Fatal("observation omitted gateway audit")
+		}
+
+		cluster.Ledger = unavailableLedger{ledger}
+		defer func() { cluster.Ledger = ledger }()
+		degraded, err := cluster.Observe(ctx)
+		if err != nil || len(degraded.Issues) == 0 || degraded.Issues[0].Code != protocol.StateUnavailable ||
+			len(degraded.Tasks) != len(view.Tasks) || len(degraded.Orders) != len(orders) || len(degraded.Decisions) != len(view.Decisions) {
+			t.Fatalf("observation lost local state during ledger outage: %v, %v", degraded.Issues, err)
+		}
+	})
 
 	// Verify A1 Delegate and Replace operate solely with A1's own issued hops and key.
 	// Issue a fresh credential for B1 since B1 rotated its key above.

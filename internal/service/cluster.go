@@ -141,11 +141,7 @@ func (c *Cluster) Prepare(ctx context.Context) (protocol.Root, []byte, error) {
 		if !manager.Valid() || c.Ports[profile.domain] == 0 {
 			return protocol.Root{}, nil, fmt.Errorf("missing manager or HTTP port for %s", profile.name)
 		}
-		did := c.did(profile.domain)
-		if profile.role != "issuer" && profile.role != "root" {
-			did += ":subjects:" + profile.name
-		}
-		actor, err := newWalletActor(profile, manager, did, 1, "")
+		actor, err := newWalletActor(profile, manager, c.actorDID(profile), 1, "")
 		if err != nil {
 			return protocol.Root{}, nil, err
 		}
@@ -192,6 +188,14 @@ func newWalletActor(profile actorProfile, manager protocol.Management, did strin
 	identity := protocol.Identity{ApplicationKey: protocol.ApplicationKey{DID: did, KeyID: kid, KeyVersion: version,
 		DocumentDigest: digest, PublicKey: public}, Domain: profile.domain, Role: profile.role, Manager: manager, AccountCommitment: commitment}
 	return walletActor{identity, doc, private}, nil
+}
+
+func (c *Cluster) actorDID(profile actorProfile) string {
+	did := c.did(profile.domain)
+	if profile.role != "issuer" && profile.role != "root" {
+		did += ":subjects:" + profile.name
+	}
+	return did
 }
 
 func (c *Cluster) did(domain string) string {

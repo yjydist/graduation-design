@@ -173,3 +173,31 @@ func TestInspectTrustChainGrantTreeAndDecisions(t *testing.T) {
 		t.Fatalf("inspect output did not cap decision table at 10 rows:\n%s", rendered)
 	}
 }
+
+func TestWriteUpSummaryIncludesConsoleOnlyForPersistentInstances(t *testing.T) {
+	manager := lifecycle.Manager{Root: "/workspace"}
+	persistent := lifecycle.Instance{Name: "demo", Channel: protocol.Channel, FabricBase: 17000, HTTPBase: 18100}
+	var persistentOut bytes.Buffer
+	writeUpSummary(&persistentOut, manager, persistent)
+	for _, want := range []string{
+		"实例 demo | authchannel | Fabric 17000-17007\n",
+		"T  http://127.0.0.1:18100\n",
+		"C  http://127.0.0.1:18103\n",
+		"控制台 http://127.0.0.1:18104\n",
+		"MCP 配置 /workspace/.local/instances/demo/mcp.json\n",
+	} {
+		if !strings.Contains(persistentOut.String(), want) {
+			t.Fatalf("persistent summary missing %q:\n%s", want, persistentOut.String())
+		}
+	}
+
+	ephemeral := lifecycle.Instance{Name: "verify-a1", Ephemeral: true, Channel: protocol.Channel, FabricBase: 17200, HTTPBase: 18300}
+	var ephemeralOut bytes.Buffer
+	writeUpSummary(&ephemeralOut, manager, ephemeral)
+	if strings.Contains(ephemeralOut.String(), "控制台 ") {
+		t.Fatalf("ephemeral summary must omit console URL:\n%s", ephemeralOut.String())
+	}
+	if !strings.Contains(ephemeralOut.String(), "MCP 配置 /workspace/.local/instances/verify-a1/mcp.json\n") {
+		t.Fatalf("ephemeral summary missing MCP config path:\n%s", ephemeralOut.String())
+	}
+}

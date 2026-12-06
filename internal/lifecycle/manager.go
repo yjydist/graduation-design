@@ -35,9 +35,15 @@ type Instance struct {
 	CreatedAt  time.Time `json:"createdAt"`
 }
 
+const instanceHTTPPorts = 5
+
+// Ports lists the protocol domains and doubles as the local DID allowlist.
 func (i Instance) Ports() map[string]int {
 	return map[string]int{"T": i.HTTPBase, "A": i.HTTPBase + 1, "B": i.HTTPBase + 2, "C": i.HTTPBase + 3}
 }
+
+// ConsolePort is reserved separately from the protocol domain ports.
+func (i Instance) ConsolePort() int { return i.HTTPBase + instanceHTTPPorts - 1 }
 
 type Manager struct {
 	Root     string
@@ -162,7 +168,7 @@ func (m Manager) reserve(name string, temporary bool) (Instance, error) {
 		for p := i.FabricBase; p < i.FabricBase+8; p++ {
 			used[p] = true
 		}
-		for p := i.HTTPBase; p < i.HTTPBase+4; p++ {
+		for p := i.HTTPBase; p <= i.ConsolePort(); p++ {
 			used[p] = true
 		}
 	}
@@ -177,7 +183,7 @@ func (m Manager) reserve(name string, temporary bool) (Instance, error) {
 	for p := fabricBase; p < fabricBase+8; p++ {
 		used[p] = true
 	}
-	httpBase, err = freeRange(httpBase, 4, used)
+	httpBase, err = freeRange(httpBase, instanceHTTPPorts, used)
 	if err != nil {
 		return Instance{}, err
 	}
@@ -304,6 +310,20 @@ func (m Manager) Up(ctx context.Context, name string, temporary bool) (Instance,
 	}
 	if m.ready(ctx, i) {
 		return i, nil
+	}
+	if !i.Ephemeral && protocolsReady(ctx, i) {
+		// A running service from before the console was added can be replaced
+		// without reinitializing Fabric or rewriting wallet configuration.
+		port := i.ConsolePort()
+		listener, err := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(port))
+		if err != nil {
+			return i, fmt.Errorf("console port %d unavailable: %w", port, err)
+		}
+		listener.Close()
+		if err := m.stopService(ctx, i.Name); err != nil {
+			return i, err
+		}
+		return i, m.startService(ctx, i)
 	}
 	packageID := ""
 	if raw, readErr := os.ReadFile(filepath.Join(m.Dir(name), "registry", "package.id")); readErr == nil {

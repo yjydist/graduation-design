@@ -120,3 +120,14 @@ type PolicyInput struct {
 type Policy interface {
 	Authorize(context.Context, PolicyInput) error
 }
+
+// SetTaskRisk changes the gateway risk for a registered task.
+func (c *Cluster) SetTaskRisk(ctx context.Context, task, risk string) error {
+	if !protocol.ValidRecordID(task) || (risk != Normal && risk != Elevated && risk != Blocked) {
+		return protocol.Reject(protocol.InvalidSchema, task)
+	}
+	if _, err := getLedger[protocol.Task](ctx, c, "task/"+task); err != nil {
+		return err
+	}
+	return c.GatewayStore.SetRisk(ctx, task, risk)
+}

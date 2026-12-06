@@ -22,6 +22,7 @@ import (
 	"grad/internal/protocol"
 	"grad/internal/service"
 	"grad/internal/store"
+	"grad/internal/web"
 )
 
 type App struct {
@@ -33,6 +34,7 @@ type App struct {
 	dir         string
 	connections map[protocol.Management]*fabric.Client
 	databases   []*store.DB
+	adminToken  string
 	Logger      *slog.Logger
 }
 
@@ -265,12 +267,24 @@ func (app *App) Token(name string) (string, error) {
 	return keys[name], nil
 }
 
+// SetRisk uses the running persistent gateway so external CLI changes also
+// produce console activity. Offline and experimental callers use the local store.
+func (app *App) SetRisk(ctx context.Context, task, risk string) error {
+	if app.Instance.Ephemeral || app.adminToken == "" {
+		return app.Cluster.GatewayStore.SetRisk(ctx, task, risk)
+	}
+	client := service.HTTPAccess{Base: app.URL("C"), Client: service.LocalHTTPClient()}
+	defer client.Client.CloseIdleConnections()
+	return client.SetRisk(ctx, task, risk, app.adminToken)
+}
+
 func (app *App) enableDelivery(keys tokens) {
+	app.adminToken = keys["ADMIN"]
 	app.Cluster.Delivery = service.HTTPGrantDelivery{Base: map[string]string{"B": app.URL("B"), "C": app.URL("C")},
 		Token: keys["ADMIN"], Client: service.LocalHTTPClient()}
 }
 
-// Serve binds all four HTTP listeners before returning a readiness response.
+// Serve binds all instance listeners before allowing any readiness responses.
 func (app *App) Serve(ctx context.Context) error {
 	keys, err := app.readTokens()
 	if err != nil {
@@ -280,16 +294,44 @@ func (app *App) Serve(ctx context.Context) error {
 	cache := fabric.NewCachedRegistry(app.Registry, 128, app.Gateway.Verifier.Cache.Clear)
 	app.Gateway.State = cachedRegistry{cache}
 	app.Gateway.EventLog = cachedRegistry{cache}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	statuses := make(chan error, 4)
-	type listener struct {
-		net.Listener
-		server *http.Server
+	logger := app.Logger
+	var hub *web.Hub
+	if !app.Instance.Ephemeral {
+		hub = web.NewHub()
+		defer hub.Close()
+		logger = slog.New(consoleLogHandler{Handler: logger.Handler(), hub: hub})
 	}
-	listeners := make([]listener, 0, 4)
-	for _, domain := range []string{"T", "A", "B", "C"} {
-		address := net.JoinHostPort("127.0.0.1", strconv.Itoa(app.Instance.Ports()[domain]))
+	app.Gateway.Logger = logger
+	listeners, err := app.listenHTTP(keys, logger, hub)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	var eventDone sync.WaitGroup
+	eventDone.Go(func() {
+		cache.Listen(ctx, app.Registry, func(notice fabric.ChangeNotice) {
+			logger.InfoContext(ctx, "[FABRIC-EV]", "tx", notice.TxID, "block", notice.Block,
+				"kind", notice.Change.Kind, "id", notice.Change.ID, "status", notice.Change.Status, "observed_unix_ns", notice.Received.UnixNano())
+		})
+	})
+	defer func() {
+		cancel()
+		eventDone.Wait()
+	}()
+	return serveHTTP(ctx, listeners, hub)
+}
+
+type httpListener struct {
+	net.Listener
+	server *http.Server
+}
+
+// listenHTTP releases all earlier binds if any port in the instance is unavailable.
+func (app *App) listenHTTP(keys tokens, logger *slog.Logger, hub *web.Hub) ([]httpListener, error) {
+	listeners := make([]httpListener, 0, instanceHTTPPorts)
+	bind := func(port int, srv *http.Server) error {
+		address := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 		ln, err := net.Listen("tcp4", address)
 		if err != nil {
 			for _, bound := range listeners {
@@ -297,27 +339,44 @@ func (app *App) Serve(ctx context.Context) error {
 			}
 			return err
 		}
+		listeners = append(listeners, httpListener{ln, srv})
+		return nil
+	}
+	ports := app.Instance.Ports()
+	for _, domain := range []string{"T", "A", "B", "C"} {
 		var tools http.Handler
 		if domain == "A" || domain == "B" {
-			tools = tool.Handler(domain, app.Cluster, app.Logger)
+			tools = tool.Handler(domain, app.Cluster, logger)
 		}
 		handler := service.HTTPDomain(domain, app.Cluster, &app.Gateway, keys["ADMIN"], tools)
-		l := listener{ln, &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Grad-Instance", app.Instance.Name)
 			handler.ServeHTTP(w, r)
-		}), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second}}
-		listeners = append(listeners, l)
+		}), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second}
+		if err := bind(ports[domain], srv); err != nil {
+			return nil, err
+		}
 	}
-	var eventDone sync.WaitGroup
-	eventDone.Go(func() {
-		cache.Listen(ctx, app.Registry, func(notice fabric.ChangeNotice) {
-			app.Logger.InfoContext(ctx, "[FABRIC-EV]", "tx", notice.TxID, "block", notice.Block,
-				"kind", notice.Change.Kind, "id", notice.Change.ID, "status", notice.Change.Status, "observed_unix_ns", notice.Received.UnixNano())
-		})
-	})
+	if !app.Instance.Ephemeral {
+		view := web.InstanceView{
+			Name: app.Instance.Name, Channel: app.Instance.Channel, Ports: ports, MCPConfig: filepath.Join(app.dir, "mcp.json"),
+			Endpoints: map[string]string{"A1": app.URL("A") + "/mcp", "B1": app.URL("B") + "/mcp", "B2": app.URL("B") + "/mcp"},
+		}
+		srv := &http.Server{Handler: web.Handler(app.Cluster, view, app.Gateway.EventLog, hub),
+			ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, WriteTimeout: 0}
+		if err := bind(app.Instance.ConsolePort(), srv); err != nil {
+			return nil, fmt.Errorf("console port %d: %w", app.Instance.ConsolePort(), err)
+		}
+	}
+	return listeners, nil
+}
+
+func serveHTTP(ctx context.Context, listeners []httpListener, hub *web.Hub) error {
+	statuses := make(chan error, len(listeners))
 	for _, bound := range listeners {
 		go func() { statuses <- bound.server.Serve(bound.Listener) }()
 	}
+	var err error
 	select {
 	case <-ctx.Done():
 	case err = <-statuses:
@@ -325,12 +384,15 @@ func (app *App) Serve(ctx context.Context) error {
 			err = nil
 		}
 	}
-	cancel()
+	if hub != nil {
+		hub.Close()
+	}
 	shutdown, end := context.WithTimeout(context.Background(), 5*time.Second)
 	defer end()
 	for _, bound := range listeners {
-		err = errors.Join(err, bound.server.Shutdown(shutdown))
+		if shutdownErr := bound.server.Shutdown(shutdown); shutdownErr != nil {
+			err = errors.Join(err, shutdownErr, bound.server.Close())
+		}
 	}
-	eventDone.Wait()
 	return err
 }

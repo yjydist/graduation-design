@@ -4,7 +4,7 @@
 
 ## 1 技术栈与模块边界
 
-根 `go.mod` 使用 Go 1.27. `cmd/grad` 装配 Fabric Gateway, SQLite 存储, OPA 策略和 HTTP/MCP. `cmd/chaincode` 为 Linux arm64 CCaaS 服务入口. `internal/protocol` 只依赖标准库和 go-jose, 定义规则及线协议. `internal/chaincode` 消费协议类型与 Fabric shim. `internal/service` 通过窄接口访问持久化, 账本及策略, 适配器向内引用领域类型.
+根 `go.mod` 使用 Go 1.27. `cmd/grad` 装配 Fabric Gateway, SQLite 存储, OPA 策略和 HTTP/MCP. `cmd/chaincode` 为 Linux arm64 CCaaS 服务入口. `internal/protocol` 只依赖标准库和 go-jose, 定义规则及线协议. `internal/chaincode` 消费协议类型与 Fabric shim. `internal/service` 通过窄接口访问持久化, 账本及策略, 适配器向内引用领域类型. `internal/web` 仅依赖标准库, `internal/protocol` 和 `internal/service`.
 
 许可通道 `authchannel` 由 `AMsp`, `BMsp`, `CMsp` 各运行一个 Peer. `TMsp` 提供 T 的客户端身份. `OrdererAMsp` 至 `OrdererDMsp` 构成 4 节点 SmartBFT. 三 Peer 安装相同 CCaaS 包并连接 `chaincode:9999`, 普通事务按 `OutOf(2)` 业务组织背书. Peer 与 Orderer 启用 TLS, 共享 CCaaS 位于实例私有网络.
 
@@ -82,3 +82,21 @@ SQLite 文件按域分开, 启用 WAL, busy timeout 和 `BEGIN IMMEDIATE`. 锁�
 `GET /events` 中每个元素包含交易 ID `txId`, Fabric 区块号 `block`, 对象类型 `kind`, 对象 ID `id`, 状态 `status` 和 C 网关完成缓存失效时的 Unix 纳秒时间 `observedUnixNs`. 缓冲保存在 C 进程内, 事件流重连时可能再次观测到同一交易.
 
 拒绝响应只返回规范码及可公开的失败对象标识. 工具调用流程和角色详见 [MCP 接入](AGENT.md).
+
+### 5.1 本地演示控制台
+
+实例预留 5 个连续 HTTP 端口. `Instance.Ports()` 仅包含 T/A/B/C 四个协议域. 持久化实例使用 `127.0.0.1:<HTTPBase+4>` 提供控制台, `grad up` 核对 `GET /health` 返回的 `X-Grad-Instance` 并输出可访问地址. 临时实例跳过控制台探活和监听.
+
+| 接口 | 入参与响应 |
+| --- | --- |
+| `GET /`, `GET /static/app.css`, `GET /static/app.js` | Go 二进制内嵌的原生页面和静态资源. |
+| `GET /api/state` | 实例连接信息, 域与主体, 任务与委托树, 近期决策和订单, Fabric 事件及活动. 读取失败的分区通过 `issues` 标明, 可用分区仍返回. |
+| `GET /api/stream` | SSE `activity` 事件, 最近 64 条活动及后续广播. 每 20 秒发送心跳. 服务退出时主动断流. |
+| `POST /api/grants/{id}/status` | `status` 取 `ACTIVE`, `SUSPENDED` 或 `REVOKED`. |
+| `POST /api/tasks` | `id`, `mode`, `maxCents`, `depth` 和 `target`. |
+| `POST /api/tasks/{id}/replace` | A1 原子改派, 入参为 `oldActor`, `target` 和 `maxCents`. |
+| `POST /api/tasks/{id}/risk` | `risk` 取 `NORMAL`, `ELEVATED` 或 `BLOCKED`. |
+| `POST /api/domains/{id}/status` | 设置已登记业务域的 `status`. |
+| `POST /api/actors/{id}/rotate` | 请求体为 `{}`, 使用登记主体的管理身份轮换应用密钥. T 使用预置根密钥. |
+
+写操作要求 `application/json`. 若请求带有 `Origin` 或 `Sec-Fetch-Site`, 其值须分别为当前回环服务源和 `same-origin`. 跨站来源返回 HTTP 403 和 `UNAUTHORIZED`. 管控成功返回 `code: ALLOW`, 新建或改派返回对应 `grantId`. 活动流使用公开日志字段, MCP 接入信息限于 `mcp.json` 路径和 A1/B1/B2 端点.

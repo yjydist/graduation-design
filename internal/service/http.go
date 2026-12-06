@@ -104,16 +104,18 @@ func HTTPDomain(domain string, c *Cluster, g *Gateway, admin string, mcp http.Ha
 		writeJSON(w, http.StatusOK, map[string]string{"risk": risk})
 	}))
 	mux.HandleFunc("PUT /risk/{task}", protected(func(w http.ResponseWriter, r *http.Request) {
-		var request struct {
-			Risk string `json:"risk"`
-		}
+		var request riskUpdate
 		if err := readJSON(w, r, &request); err != nil {
 			writeError(w, err)
 			return
 		}
-		if err := g.Store.SetRisk(r.Context(), r.PathValue("task"), request.Risk); err != nil {
+		task := r.PathValue("task")
+		if err := g.Store.SetRisk(r.Context(), task, request.Risk); err != nil {
 			writeError(w, err)
 			return
+		}
+		if g.Logger != nil {
+			g.Logger.InfoContext(r.Context(), "[C-GATEWAY]", "action", "task.risk", "task", task, "risk", request.Risk)
 		}
 		writeJSON(w, http.StatusOK, request)
 	}))
@@ -190,6 +192,10 @@ func constantTokenEqual(left, right string) bool {
 	return subtle.ConstantTimeCompare([]byte(left), []byte(right)) == 1
 }
 
+type riskUpdate struct {
+	Risk string `json:"risk"`
+}
+
 type HTTPAccess struct {
 	Base   string
 	Client *http.Client
@@ -210,16 +216,38 @@ func (h HTTPAccess) Execute(ctx context.Context, evidence protocol.AccessEvidenc
 	return response, err
 }
 
+// SetRisk updates C's local policy state through the instance admin endpoint.
+func (h HTTPAccess) SetRisk(ctx context.Context, task, risk, admin string) error {
+	request, err := newJSONRequest(ctx, http.MethodPut, h.Base+"/risk/"+url.PathEscape(task), riskUpdate{Risk: risk})
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Authorization", "Bearer "+admin)
+	return h.exchange(request, nil)
+}
+
 func (h HTTPAccess) call(ctx context.Context, path string, value, out any) error {
+	request, err := newJSONRequest(ctx, http.MethodPost, h.Base+path, value)
+	if err != nil {
+		return err
+	}
+	return h.exchange(request, out)
+}
+
+func newJSONRequest(ctx context.Context, method, endpoint string, value any) (*http.Request, error) {
 	wire, err := protocol.MarshalCanonical(value)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, h.Base+path, bytes.NewReader(wire))
+	request, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(wire))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	request.Header.Set("Content-Type", "application/json")
+	return request, nil
+}
+
+func (h HTTPAccess) exchange(request *http.Request, out any) error {
 	resp, err := h.Client.Do(request)
 	if err != nil {
 		return err
@@ -230,6 +258,9 @@ func (h HTTPAccess) call(ctx context.Context, path string, value, out any) error
 		return err
 	}
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		if out == nil {
+			return nil
+		}
 		return protocol.Decode(raw, out)
 	}
 	var rejection protocol.Error
@@ -299,16 +330,10 @@ func (h HTTPGrantDelivery) DeliverGrant(ctx context.Context, domain string, gran
 	if endpoint == "" {
 		return protocol.Reject(protocol.InvalidSchema, domain)
 	}
-	raw, err := protocol.MarshalCanonical(grant)
+	request, err := newJSONRequest(ctx, http.MethodPut, endpoint+"/materials/grants/"+url.PathEscape(grant.Claims.ID), grant)
 	if err != nil {
 		return err
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPut,
-		endpoint+"/materials/grants/"+url.PathEscape(grant.Claims.ID), bytes.NewReader(raw))
-	if err != nil {
-		return err
-	}
-	request.Header.Set("Content-Type", "application/json")
 	request.Header.Set("Authorization", "Bearer "+h.Token)
 	response, err := h.Client.Do(request)
 	if err != nil {
@@ -319,7 +344,7 @@ func (h HTTPGrantDelivery) DeliverGrant(ctx context.Context, domain string, gran
 		return nil
 	}
 	var rejection protocol.Error
-	raw, err = io.ReadAll(io.LimitReader(response.Body, protocol.MaxJSONBytes+1))
+	raw, err := io.ReadAll(io.LimitReader(response.Body, protocol.MaxJSONBytes+1))
 	if err == nil && protocol.Decode(raw, &rejection) == nil && rejection.Code != "" {
 		return &rejection
 	}

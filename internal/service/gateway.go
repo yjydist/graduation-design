@@ -9,13 +9,36 @@ import (
 	"grad/internal/protocol"
 )
 
+// VerificationResult carries the ledger snapshot and its cache observations.
+type VerificationResult struct {
+	Snapshot      protocol.VerifiedChainSnapshot
+	CacheHit      bool
+	ObservedBlock uint64
+}
+
 type VerificationState interface {
-	Verify(context.Context, string, int64) (protocol.VerifiedChainSnapshot, bool, error)
+	Verify(context.Context, string, int64) (VerificationResult, error)
+}
+
+// EventNotice describes a registry change observed after cache invalidation.
+type EventNotice struct {
+	TxID           string `json:"txId"`
+	Block          uint64 `json:"block"`
+	Kind           string `json:"kind"`
+	ID             string `json:"id"`
+	Status         string `json:"status"`
+	ObservedUnixNs int64  `json:"observedUnixNs"`
+}
+
+// EventLog provides a read-only snapshot of recent registry changes.
+type EventLog interface {
+	Events(context.Context) []EventNotice
 }
 
 type Gateway struct {
-	Store    Store
+	Store    GatewayStore
 	State    VerificationState
+	EventLog EventLog
 	Verifier protocol.EvidenceVerifier
 	Policy   Policy
 	Audience string
@@ -61,16 +84,14 @@ func (g Gateway) Execute(ctx context.Context, evidence protocol.AccessEvidence) 
 		return g.deny(ctx, decision, protocol.Reject(protocol.Unauthorized, evidence.ChallengeID))
 	}
 	stateStart := time.Now()
-	view, hit, err := g.State.Verify(ctx, evidence.LeafID, now)
-	decision.CacheHit, decision.StateMillis = hit, elapsedMS(stateStart)
-	if marker, ok := g.State.(interface{ ObservedBlock() uint64 }); ok {
-		decision.BlockNumber = marker.ObservedBlock()
-	}
+	verification, err := g.State.Verify(ctx, evidence.LeafID, now)
+	decision.CacheHit, decision.StateMillis = verification.CacheHit, elapsedMS(stateStart)
+	decision.BlockNumber = verification.ObservedBlock
 	if err != nil {
 		return g.deny(ctx, decision, err)
 	}
 	cryptoStart := time.Now()
-	verified, err := g.Verifier.Verify(ctx, evidence, challenge, view, now)
+	verified, err := g.Verifier.Verify(ctx, evidence, challenge, verification.Snapshot, now)
 	decision.CryptoMillis = elapsedMS(cryptoStart)
 	if err != nil {
 		return g.deny(ctx, decision, err)
@@ -88,7 +109,8 @@ func (g Gateway) Execute(ctx context.Context, evidence protocol.AccessEvidence) 
 				Product: request.Product, Quantity: request.Quantity, Total: price * request.Quantity}
 		}
 	}
-	final := Finalization{Request: request, Challenge: challenge, Decision: decision, Quote: quote, GrantExpires: verified.ValidUntil}
+	final := Finalization{Request: request, Challenge: challenge, Decision: decision, Quote: quote,
+		GrantExpires: verified.ValidUntil, Clock: g.Clock}
 	execution, err := g.Store.Finalize(ctx, final, func(facts DecisionFacts) error {
 		return g.authorize(ctx, request.Action, verified, facts)
 	})
@@ -117,14 +139,11 @@ func (g Gateway) authorize(ctx context.Context, action string, verified protocol
 			if constraint.Max != nil {
 				maximum = *constraint.Max
 			}
-			// The amount ceiling applies to purchase orders. Quotations
-			// bind the catalog total for subsequent authorization.
-			allowed = action == protocol.QuoteRead || constraint.AllowsNumber(facts.Quote.Total)
-			if !allowed && constraint.Max != nil && facts.Quote.Total > *constraint.Max {
-				// OPA distinguishes excess amount from higher-priority
-				// risk and responsibility denials.
-				allowed = true
-			}
+			// Quotations bind the price. For orders, the amount must have a
+			// numeric bound, with OPA applying the ceiling after risk and role.
+			allowed = action == protocol.QuoteRead || constraint.Equal == nil &&
+				(constraint.Min != nil || constraint.Max != nil) &&
+				(constraint.Min == nil || facts.Quote.Total >= *constraint.Min)
 		case "product":
 			allowed = constraint.AllowsString(facts.Quote.Product)
 		case "quantity":

@@ -3,10 +3,9 @@ package exp
 import (
 	"context"
 	"fmt"
-	"os"
-	"path/filepath"
+	"io"
+	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"grad/internal/lifecycle"
@@ -14,7 +13,14 @@ import (
 	"grad/internal/service"
 )
 
-func dynamic(ctx context.Context, app *lifecycle.App, instanceDir, out string) (suiteReport, error) {
+func dynamic(ctx context.Context, app *lifecycle.App, out string) (suiteReport, error) {
+	token, err := app.Token("ADMIN")
+	if err != nil {
+		return suiteReport{}, err
+	}
+	events := eventObserver{url: app.URL("C") + "/events", token: token, client: service.LocalHTTPClient()}
+	defer events.client.CloseIdleConnections()
+
 	steps := [][]string{{"step", "actor", "expected", "observed"}}
 	record := func(step, actor, want string, err error) error {
 		got := protocol.CodeOf(err)
@@ -34,7 +40,7 @@ func dynamic(ctx context.Context, app *lifecycle.App, instanceDir, out string) (
 		if err := app.Cluster.GrantStatus(ctx, parent, action.state); err != nil {
 			return suiteReport{}, err
 		}
-		if _, err := waitEvent(ctx, instanceDir, parent, action.state, submitted); err != nil {
+		if _, err := events.waitEvent(ctx, parent, action.state, submitted); err != nil {
 			return suiteReport{}, err
 		}
 		_, err := app.Cluster.Quote(ctx, "B1", task, "P1", 1)
@@ -42,11 +48,12 @@ func dynamic(ctx context.Context, app *lifecycle.App, instanceDir, out string) (
 			return suiteReport{}, err
 		}
 	}
+	submitted := time.Now()
 	reassigned, err := app.Cluster.Replace(ctx, "A1", task, "B1", "B2", 100000)
 	if err != nil {
 		return suiteReport{}, err
 	}
-	if _, err := waitEvent(ctx, instanceDir, reassigned, protocol.Active, time.Time{}); err != nil {
+	if _, err := events.waitEvent(ctx, reassigned, protocol.Active, submitted); err != nil {
 		return suiteReport{}, err
 	}
 	_, err = app.Cluster.Quote(ctx, "B1", task, "P1", 1)
@@ -62,7 +69,7 @@ func dynamic(ctx context.Context, app *lifecycle.App, instanceDir, out string) (
 		{service.Blocked, protocol.PolicyDenied, protocol.PolicyDenied},
 		{service.Normal, "ALLOW", "ALLOW"},
 	} {
-		if err := app.Cluster.Stores["C"].SetRisk(ctx, task, risk.level); err != nil {
+		if err := app.Cluster.GatewayStore.SetRisk(ctx, task, risk.level); err != nil {
 			return suiteReport{}, err
 		}
 		_, err := app.Cluster.Quote(ctx, "B2", task, "P1", 1)
@@ -100,7 +107,7 @@ func dynamic(ctx context.Context, app *lifecycle.App, instanceDir, out string) (
 			return suiteReport{}, err
 		}
 		committed := time.Now()
-		event, err := waitEvent(ctx, instanceDir, id+"-G1", protocol.Revoked, start)
+		event, err := events.waitEvent(ctx, id+"-G1", protocol.Revoked, start)
 		if err != nil {
 			return suiteReport{}, err
 		}
@@ -109,8 +116,9 @@ func dynamic(ctx context.Context, app *lifecycle.App, instanceDir, out string) (
 		if protocol.CodeOf(err) != protocol.AncestorInactive || access.Order != nil {
 			return suiteReport{}, fmt.Errorf("unexpected post-event result %s: %w", access.Decision.Code, err)
 		}
-		latencies = append(latencies, []string{strconv.Itoa(round), millis(committed.Sub(start)), millis(event.at.Sub(start)),
-			millis(event.at.Sub(committed)), millis(denied.Sub(start)), access.Decision.Code, strconv.FormatUint(event.block, 10), "0"})
+		observed := time.Unix(0, event.ObservedUnixNs)
+		latencies = append(latencies, []string{strconv.Itoa(round), millis(committed.Sub(start)), millis(observed.Sub(start)),
+			millis(observed.Sub(committed)), millis(denied.Sub(start)), access.Decision.Code, strconv.FormatUint(event.Block, 10), "0"})
 	}
 	if err := saveCSV(out, "dynamic.csv", steps); err != nil {
 		return suiteReport{}, err
@@ -131,42 +139,58 @@ func waitUntilWithTimeout(ctx context.Context, timeout time.Duration, check func
 	return waitUntil(wait, func() bool { return check(wait) })
 }
 
-type committedEvent struct {
-	at    time.Time
-	block uint64
+type eventObserver struct {
+	url    string
+	token  string
+	client *http.Client
 }
 
-func waitEvent(ctx context.Context, dir, id, status string, since time.Time) (committedEvent, error) {
-	var found committedEvent
-	err := waitUntilWithTimeout(ctx, 12*time.Second, func(context.Context) bool {
-		raw, err := os.ReadFile(filepath.Join(dir, "serve.log"))
-		if err != nil {
+// waitEvent returns C's observation of a change after submission began.
+func (o eventObserver) waitEvent(ctx context.Context, id, status string, since time.Time) (service.EventNotice, error) {
+	var found service.EventNotice
+	var pollErr error
+	err := waitUntilWithTimeout(ctx, 12*time.Second, func(wait context.Context) bool {
+		var notices []service.EventNotice
+		notices, pollErr = o.fetch(wait)
+		if pollErr != nil {
 			return false
 		}
-		for _, line := range strings.Split(string(raw), "\n") {
-			if !strings.Contains(line, "[FABRIC-EV]") || !strings.Contains(line, " id="+id+" status="+status+" ") {
-				continue
-			}
-			var block uint64
-			var clock int64
-			for _, field := range strings.Fields(line) {
-				if v, ok := strings.CutPrefix(field, "block="); ok {
-					block, _ = strconv.ParseUint(v, 10, 64)
-				}
-				if v, ok := strings.CutPrefix(field, "observed_unix_ns="); ok {
-					clock, _ = strconv.ParseInt(v, 10, 64)
-				}
-			}
-			timestamp := time.Unix(0, clock)
-			if clock > 0 && timestamp.After(since) {
-				found = committedEvent{timestamp, block}
+		for _, notice := range notices {
+			if notice.Kind == "grant" && notice.ID == id && notice.Status == status && notice.ObservedUnixNs > since.UnixNano() {
+				found = notice
 				return true
 			}
 		}
 		return false
 	})
 	if err != nil {
+		if pollErr != nil {
+			return found, fmt.Errorf("await %s %s event: %w (last GET /events: %v)", id, status, err, pollErr)
+		}
 		return found, fmt.Errorf("await %s %s event: %w", id, status, err)
 	}
 	return found, nil
+}
+
+func (o eventObserver) fetch(ctx context.Context) ([]service.EventNotice, error) {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, o.url, nil)
+	if err != nil {
+		return nil, err
+	}
+	request.Header.Set("Authorization", "Bearer "+o.token)
+	response, err := o.client.Do(request)
+	if err != nil {
+		return nil, err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("GET /events returned HTTP %d", response.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(response.Body, protocol.MaxJSONBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	var notices []service.EventNotice
+	err = protocol.Decode(raw, &notices)
+	return notices, err
 }

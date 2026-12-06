@@ -5,7 +5,10 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -64,6 +67,66 @@ func TestExternalPortAndClientRendering(t *testing.T) {
 	repeated, _, err := chaincodePackage()
 	if err != nil || id != repeated {
 		t.Fatalf("non-deterministic package %s %s %v", id, repeated, err)
+	}
+}
+
+func TestInstanceLockRejectsRetiredInode(t *testing.T) {
+	manager := Manager{Root: t.TempDir()}
+	old, err := manager.lockInstance("rebuild")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	waiter, err := os.OpenFile(old.Name(), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer waiter.Close()
+	if err := os.Remove(old.Name()); err != nil {
+		t.Fatal(err)
+	}
+	if err := old.Close(); err != nil {
+		t.Fatal(err)
+	}
+	current, err := manager.lockInstance("rebuild")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer current.Close()
+	if matched, err := lockCurrentFile(waiter); err != nil || matched {
+		t.Fatalf("retired inode check = %v, %v", matched, err)
+	}
+}
+
+func TestInstanceLockSerializesConcurrentRebuild(t *testing.T) {
+	manager := Manager{Root: t.TempDir()}
+	var active atomic.Int32
+	var workers sync.WaitGroup
+	start := make(chan struct{})
+	for range 20 {
+		workers.Go(func() {
+			<-start
+			lock, err := manager.lockInstance("rebuild")
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer lock.Close()
+			if active.Add(1) != 1 {
+				t.Error("concurrent critical sections for the same instance")
+			}
+			runtime.Gosched()
+			active.Add(-1)
+			// Mirror Destroy's final step to exercise waiters across inode changes.
+			if err := os.Remove(lock.Name()); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	close(start)
+	workers.Wait()
+	if _, err := os.Stat(filepath.Join(manager.Root, ".local", "locks", "instance-rebuild")); !os.IsNotExist(err) {
+		t.Fatalf("instance lock remained after concurrent cleanup: %v", err)
 	}
 }
 
@@ -213,6 +276,11 @@ esac
 	}
 	if _, err := os.Stat(manager.Dir("verify-live")); !os.IsNotExist(err) {
 		t.Fatalf("ephemeral directory remained: %v", err)
+	}
+	for _, name := range []string{"verify-live", "verify-orphan"} {
+		if _, err := os.Stat(filepath.Join(root, ".local", "locks", "instance-"+name)); !os.IsNotExist(err) {
+			t.Fatalf("%s lock remained after cleanup: %v", name, err)
+		}
 	}
 	rows, err = manager.List(ctx)
 	if err != nil {

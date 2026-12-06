@@ -74,8 +74,11 @@ SQLite 文件按域分开, 启用 WAL, busy timeout 和 `BEGIN IMMEDIATE`. 锁�
 | `POST /access/execute` | 请求, 任务, 挑战 ID, 叶子出示, 祖先凭证, 签名授权路径及域认证. 返回决策, 允许时附报价或订单. |
 | `GET /risk/{task}`, `PUT /risk/{task}` | 通过实例管理令牌读取或提交 `{"risk":"ELEVATED"}` 等等级. |
 | `GET /decisions`, `GET /orders` | 通过实例管理令牌读取决策与订单. |
+| `GET /events` | C 域只读接口. 使用实例 `ADMIN` Bearer 令牌, 返回按观测顺序排列的最近 256 条登记变更 JSON 数组. 无观测时返回 `[]`. 令牌缺失或无效时返回 HTTP 403 和 `UNAUTHORIZED`. |
 | `GET /.well-known/did.json`, `GET /subjects/{actor}/did.json` | 公开 DID 文档. |
 | `PUT /materials/grants/{grant}` | 实例管理令牌保护的委托材料交付. 接收域核对签名原文与账本摘要后写入本地钱包. |
 | `POST /mcp` | A/B 标准 Streamable HTTP 入口和角色 Bearer 鉴权. |
+
+`GET /events` 中每个元素包含交易 ID `txId`, Fabric 区块号 `block`, 对象类型 `kind`, 对象 ID `id`, 状态 `status` 和 C 网关完成缓存失效时的 Unix 纳秒时间 `observedUnixNs`. 缓冲保存在 C 进程内, 事件流重连时可能再次观测到同一交易.
 
 拒绝响应只返回规范码及可公开的失败对象标识. 工具调用流程和角色详见 [MCP 接入](AGENT.md).

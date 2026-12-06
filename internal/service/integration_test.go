@@ -67,9 +67,9 @@ func (m *memoryLedger) Submit(_ context.Context, caller protocol.Management, met
 	}
 	return reply.Payload, nil
 }
-func (m *memoryLedger) Verify(_ context.Context, leaf string, now int64) (protocol.VerifiedChainSnapshot, bool, error) {
+func (m *memoryLedger) Verify(_ context.Context, leaf string, now int64) (service.VerificationResult, error) {
 	view, err := protocol.ReadChainSnapshot(m.GetState, leaf, now)
-	return view, false, err
+	return service.VerificationResult{Snapshot: view, ObservedBlock: 42}, err
 }
 
 type localDocuments struct{ cluster *service.Cluster }
@@ -94,15 +94,22 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 	ctx := t.Context()
 	now := time.Unix(10000, 0)
 	ledger := &memoryLedger{state: make(map[string][]byte), creators: make(map[protocol.Management][]byte), now: now}
-	cluster := &service.Cluster{Stores: make(map[string]service.Store), Ports: map[string]int{"T": 18100, "A": 18101, "B": 18102, "C": 18103},
+	cluster := &service.Cluster{Stores: make(map[string]service.WalletStore), Ports: map[string]int{"T": 18100, "A": 18101, "B": 18102, "C": 18103},
 		Managers: make(map[string]protocol.Management), Ledger: ledger, Clock: func() time.Time { return now }}
 	for _, domain := range []string{"T", "A", "B", "C"} {
-		db, err := store.Open(":memory:")
+		open := store.OpenWallet
+		if domain == "C" {
+			open = store.Open
+		}
+		db, err := open(":memory:")
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { db.Close() })
 		cluster.Stores[domain] = db
+		if domain == "C" {
+			cluster.GatewayStore = db
+		}
 	}
 	for actor, domain := range map[string]string{"T": "T", "IA": "A", "IB": "B", "IC": "C", "A0": "A", "A1": "A", "B0": "B", "B1": "B", "B2": "B", "C0": "C"} {
 		key, err := protocol.GenerateKey()
@@ -121,9 +128,6 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 		}
 		cluster.Managers[actor], ledger.creators[manager] = manager, raw
 	}
-	// The access transaction reads wall-clock time after obtaining its lock.
-	now = time.Now()
-	ledger.now = now
 	root, doc, err := cluster.Prepare(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -133,7 +137,7 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	gateway := service.Gateway{Store: cluster.Stores["C"], State: ledger, Policy: rules, Audience: "C", Clock: cluster.Clock,
+	gateway := service.Gateway{Store: cluster.GatewayStore, State: ledger, Policy: rules, Audience: "C", Clock: cluster.Clock,
 		Verifier: protocol.EvidenceVerifier{RootDocument: doc, DIDs: localDocuments{cluster}, Cache: protocol.NewSignatureCache(64)}}
 	cluster.Access = gateway
 	if err := cluster.Bootstrap(ctx); err != nil {
@@ -177,6 +181,9 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 			quotation, err := cluster.Quote(ctx, "B1", task, product, 1)
 			if err != nil || quotation.Quote == nil {
 				t.Fatalf("%s %s quote: %v", task, product, err)
+			}
+			if quotation.Decision.BlockNumber != 42 || quotation.Decision.CreatedAt != now.Unix() || quotation.Quote.Expires != now.Unix()+30 {
+				t.Fatalf("quote did not use gateway clock and verification marker: %+v", quotation)
 			}
 			output, err := cluster.Order(ctx, "B1", task, quotation.Quote.ID)
 			if product == "P1" {
@@ -224,23 +231,23 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 	check(protocol.AncestorInactive, err)
 	check("ALLOW", cluster.GrantStatus(ctx, g1, protocol.Active))
 	// SG5 uses the quote owner, not the caller's claimed price.
-	quote, err := cluster.Quote(ctx, "B1", service.ResourceTask, "P1", 1)
+	quote, err := cluster.Quote(ctx, "B1", service.ResourceTask, "P2", 1)
 	check("ALLOW", err)
 	_, err = cluster.Order(ctx, "B1", service.ResourceTask, "altered")
 	check(protocol.Unauthorized, err)
 	// SG6 evaluates the latest C risk before committing.
-	check("ALLOW", cluster.Stores["C"].SetRisk(ctx, service.ResourceTask, service.Elevated))
+	check("ALLOW", cluster.GatewayStore.SetRisk(ctx, service.ResourceTask, service.Elevated))
 	_, err = cluster.Order(ctx, "B1", service.ResourceTask, quote.Quote.ID)
 	check(protocol.PolicyDenied, err)
 	_, err = cluster.Quote(ctx, "B1", service.ResourceTask, "P1", 1)
 	check("ALLOW", err)
-	check("ALLOW", cluster.Stores["C"].SetRisk(ctx, service.ResourceTask, service.Blocked))
+	check("ALLOW", cluster.GatewayStore.SetRisk(ctx, service.ResourceTask, service.Blocked))
 	_, err = cluster.Quote(ctx, "B1", service.ResourceTask, "P1", 1)
 	check(protocol.PolicyDenied, err)
 	check("ALLOW", cluster.Rotate(ctx, "B1"))
 	_, err = gateway.Execute(ctx, proof())
 	check(protocol.KeyVersionStale, err)
-	orders, err := cluster.Stores["C"].Orders(ctx, "")
+	orders, err := cluster.GatewayStore.Orders(ctx, "")
 	if err != nil || len(orders) != 2 {
 		t.Fatalf("order count %d: %v", len(orders), err)
 	}

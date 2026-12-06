@@ -27,14 +27,15 @@ type GrantDelivery interface {
 }
 
 type Cluster struct {
-	Delivery GrantDelivery
-	Stores   map[string]Store
-	Ports    map[string]int
-	Managers map[string]protocol.Management
-	Ledger   Ledger
-	Access   Access
-	Logger   *slog.Logger
-	Clock    func() time.Time
+	Delivery     GrantDelivery
+	Stores       map[string]WalletStore
+	GatewayStore GatewayStore
+	Ports        map[string]int
+	Managers     map[string]protocol.Management
+	Ledger       Ledger
+	Access       Access
+	Logger       *slog.Logger
+	Clock        func() time.Time
 }
 
 type actorProfile struct {
@@ -99,7 +100,7 @@ func getLedger[T any](ctx context.Context, c *Cluster, key string) (T, error) {
 	}, key)
 }
 
-func loadMaterial[T any](ctx context.Context, store Store, key string) (T, error) {
+func loadMaterial[T any](ctx context.Context, store WalletStore, key string) (T, error) {
 	var material T
 	raw, err := store.Material(ctx, key)
 	if err != nil {
@@ -109,7 +110,7 @@ func loadMaterial[T any](ctx context.Context, store Store, key string) (T, error
 	return material, err
 }
 
-func saveMaterial(ctx context.Context, store Store, key string, value any) error {
+func saveMaterial(ctx context.Context, store WalletStore, key string, value any) error {
 	raw, err := protocol.MarshalCanonical(value)
 	if err != nil {
 		return err

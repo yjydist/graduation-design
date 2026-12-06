@@ -41,6 +41,24 @@ type ledgerClients struct {
 	signers map[protocol.Management]*fabric.Client
 }
 
+// cachedRegistry adapts Fabric verification and events to the gateway ports.
+type cachedRegistry struct{ *fabric.CachedRegistry }
+
+func (v cachedRegistry) Verify(ctx context.Context, leaf string, now int64) (service.VerificationResult, error) {
+	verification, err := v.CachedRegistry.Verify(ctx, leaf, now)
+	return service.VerificationResult(verification), err
+}
+
+func (v cachedRegistry) Events(context.Context) []service.EventNotice {
+	changes := v.CachedRegistry.Events()
+	notices := make([]service.EventNotice, len(changes))
+	for i, change := range changes {
+		notices[i] = service.EventNotice{TxID: change.TxID, Block: change.Block, Kind: change.Change.Kind,
+			ID: change.Change.ID, Status: change.Change.Status, ObservedUnixNs: change.Received.UnixNano()}
+	}
+	return notices
+}
+
 func (l ledgerClients) Read(ctx context.Context, key string) ([]byte, error) {
 	return l.reader.Read(ctx, key)
 }
@@ -61,16 +79,23 @@ var fabricUsers = []struct{ actor, org, user string }{
 func (m Manager) Open(ctx context.Context, i Instance) (*App, error) {
 	app := &App{Instance: i, dir: m.Dir(i.Name), Logger: slog.New(slog.NewTextHandler(os.Stderr, nil)),
 		connections: make(map[protocol.Management]*fabric.Client)}
-	cluster := &service.Cluster{Stores: make(map[string]service.Store), Ports: i.Ports(), Managers: make(map[string]protocol.Management),
+	cluster := &service.Cluster{Stores: make(map[string]service.WalletStore), Ports: i.Ports(), Managers: make(map[string]protocol.Management),
 		Logger: app.Logger, Access: service.HTTPAccess{Base: app.URL("C"), Client: service.LocalHTTPClient()}}
 	app.Cluster = cluster
 	fail := func(err error) (*App, error) { return nil, errors.Join(err, app.Close()) }
 	for _, domain := range []string{"A", "B", "C", "T"} {
-		db, err := store.Open(filepath.Join(app.dir, "data", strings.ToLower(domain)+".db"))
+		open := store.OpenWallet
+		if domain == "C" {
+			open = store.Open
+		}
+		db, err := open(filepath.Join(app.dir, "data", strings.ToLower(domain)+".db"))
 		if err != nil {
 			return fail(err)
 		}
 		cluster.Stores[domain] = db
+		if domain == "C" {
+			cluster.GatewayStore = db
+		}
 		app.databases = append(app.databases, db)
 	}
 	for _, user := range fabricUsers {
@@ -91,7 +116,7 @@ func (m Manager) Open(ctx context.Context, i Instance) (*App, error) {
 	if err != nil {
 		return fail(err)
 	}
-	app.Gateway = service.Gateway{Store: cluster.Stores["C"], Policy: engine, Audience: "C", Logger: app.Logger,
+	app.Gateway = service.Gateway{Store: cluster.GatewayStore, Policy: engine, Audience: "C", Logger: app.Logger,
 		Verifier: protocol.EvidenceVerifier{DIDs: service.LocalDIDs{Ports: i.Ports(), Client: service.LocalHTTPClient()},
 			RootDocument: document, Cache: protocol.NewSignatureCache(512)}}
 	if m.ready(ctx, i) {
@@ -253,7 +278,8 @@ func (app *App) Serve(ctx context.Context) error {
 	}
 	app.enableDelivery(keys)
 	cache := fabric.NewCachedRegistry(app.Registry, 128, app.Gateway.Verifier.Cache.Clear)
-	app.Gateway.State = cache
+	app.Gateway.State = cachedRegistry{cache}
+	app.Gateway.EventLog = cachedRegistry{cache}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	statuses := make(chan error, 4)

@@ -74,19 +74,26 @@ func TestInspectTrustChainGrantTreeAndDecisions(t *testing.T) {
 	now := time.Now()
 	ledger := &memoryLedger{state: make(map[string][]byte), creators: make(map[protocol.Management][]byte), now: now}
 	cluster := &service.Cluster{
-		Stores:   make(map[string]service.Store),
+		Stores:   make(map[string]service.WalletStore),
 		Ports:    map[string]int{"T": 18100, "A": 18101, "B": 18102, "C": 18103},
 		Managers: make(map[string]protocol.Management),
 		Ledger:   ledger,
 		Clock:    func() time.Time { return now },
 	}
 	for _, domain := range []string{"T", "A", "B", "C"} {
-		db, err := store.Open(":memory:")
+		open := store.OpenWallet
+		if domain == "C" {
+			open = store.Open
+		}
+		db, err := open(":memory:")
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { db.Close() })
 		cluster.Stores[domain] = db
+		if domain == "C" {
+			cluster.GatewayStore = db
+		}
 	}
 	for actor, domain := range map[string]string{
 		"T": "T", "IA": "A", "IB": "B", "IC": "C",
@@ -121,7 +128,7 @@ func TestInspectTrustChainGrantTreeAndDecisions(t *testing.T) {
 		if i == 11 {
 			code = protocol.AmountLimitExceeded
 		}
-		if err := cluster.Stores["C"].RecordDecision(ctx, service.Decision{
+		if err := cluster.GatewayStore.RecordDecision(ctx, service.Decision{
 			ID:        fmt.Sprintf("dec-%02d", i),
 			Actor:     fmt.Sprintf("actor-%02d", i),
 			TaskID:    service.ResourceTask,

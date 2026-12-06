@@ -45,11 +45,11 @@ func TestEventInvalidationAndDisconnect(t *testing.T) {
 		}, func(change ChangeNotice) { notices <- change }, time.Millisecond)
 	}()
 	await(t, cache.Live)
-	if _, hit, err := cache.Verify(ctx, "G2", 10); err != nil || hit {
-		t.Fatalf("first read: hit=%v err=%v", hit, err)
+	if verification, err := cache.Verify(ctx, "G2", 10); err != nil || verification.CacheHit {
+		t.Fatalf("first read: hit=%v err=%v", verification.CacheHit, err)
 	}
-	if _, hit, err := cache.Verify(ctx, "G2", 10); err != nil || !hit || queries.Load() != 1 {
-		t.Fatalf("cached read: hit=%v err=%v calls=%d", hit, err, queries.Load())
+	if verification, err := cache.Verify(ctx, "G2", 10); err != nil || !verification.CacheHit || queries.Load() != 1 {
+		t.Fatalf("cached read: hit=%v err=%v calls=%d", verification.CacheHit, err, queries.Load())
 	}
 	revoked.Store(true)
 	events <- &client.ChaincodeEvent{EventName: protocol.RegistryChanged, BlockNumber: 3, TransactionID: "tx",
@@ -59,24 +59,51 @@ func TestEventInvalidationAndDisconnect(t *testing.T) {
 		if got.Change.ID != "G1" || got.Block != 3 {
 			t.Fatalf("notice = %+v", got)
 		}
+		if recent := cache.Events(); len(recent) != 1 || recent[0] != got {
+			t.Fatalf("event not published with invalidation: %+v", recent)
+		}
 	case <-time.After(time.Second):
 		t.Fatal("event was not processed")
 	}
-	if _, hit, err := cache.Verify(ctx, "G2", 10); protocol.CodeOf(err) != protocol.AncestorInactive || hit {
-		t.Fatalf("revoked read: hit=%v err=%v", hit, err)
+	if verification, err := cache.Verify(ctx, "G2", 10); protocol.CodeOf(err) != protocol.AncestorInactive || verification.CacheHit || verification.ObservedBlock != 3 {
+		t.Fatalf("revoked read: hit=%v err=%v", verification.CacheHit, err)
 	}
 	revoked.Store(false)
-	if _, hit, err := cache.Verify(ctx, "G2", 10); err != nil || hit {
-		t.Fatalf("refill: hit=%v err=%v", hit, err)
+	if verification, err := cache.Verify(ctx, "G2", 10); err != nil || verification.CacheHit {
+		t.Fatalf("refill: hit=%v err=%v", verification.CacheHit, err)
 	}
 	close(events)
 	await(t, func() bool { return !cache.Live() })
+	if len(cache.Events()) != 1 {
+		t.Fatal("disconnect discarded event observations")
+	}
 	revoked.Store(true)
-	if _, hit, err := cache.Verify(ctx, "G2", 10); protocol.CodeOf(err) != protocol.AncestorInactive || hit || resets.Load() < 3 {
-		t.Fatalf("disconnected read: hit=%v err=%v resets=%d", hit, err, resets.Load())
+	if verification, err := cache.Verify(ctx, "G2", 10); protocol.CodeOf(err) != protocol.AncestorInactive || verification.CacheHit || resets.Load() < 3 {
+		t.Fatalf("disconnected read: hit=%v err=%v resets=%d", verification.CacheHit, err, resets.Load())
 	}
 	cancel()
 	<-stopped
+}
+
+func TestRecentChangesAreBoundedSnapshots(t *testing.T) {
+	cache := NewCachedRegistry(nil, 1, nil)
+	for block := uint64(1); block <= recentChangeLimit+2; block++ {
+		cache.observe(&client.ChaincodeEvent{BlockNumber: block, TransactionID: "tx",
+			Payload: []byte(`{"changes":[{"kind":"grant","id":"G1","status":"REVOKED"}]}`)})
+	}
+	notices := cache.Events()
+	if len(notices) != recentChangeLimit {
+		t.Fatalf("retained %d notices, want %d", len(notices), recentChangeLimit)
+	}
+	for i, notice := range notices {
+		if notice.Block != uint64(i+3) || notice.Received.IsZero() {
+			t.Fatalf("notice %d = %+v", i, notice)
+		}
+	}
+	notices[0].Block = 0
+	if cache.Events()[0].Block != 3 {
+		t.Fatal("mutating a snapshot changed the event log")
+	}
 }
 
 func TestInvalidationDuringSnapshotDoesNotRefillCache(t *testing.T) {
@@ -101,10 +128,10 @@ func TestInvalidationDuringSnapshotDoesNotRefillCache(t *testing.T) {
 	cache.reset(true)
 	close(release)
 	<-finished
-	if _, hit, err := cache.Verify(t.Context(), "G2", 5); err != nil || hit || queries.Load() != 2 {
-		t.Fatalf("cache refilled across invalidation: hit=%v err=%v calls=%d", hit, err, queries.Load())
+	if verification, err := cache.Verify(t.Context(), "G2", 5); err != nil || verification.CacheHit || queries.Load() != 2 {
+		t.Fatalf("cache refilled across invalidation: hit=%v err=%v calls=%d", verification.CacheHit, err, queries.Load())
 	}
-	if _, hit, _ := cache.Verify(t.Context(), "G2", 100); hit {
+	if verification, _ := cache.Verify(t.Context(), "G2", 100); verification.CacheHit {
 		t.Fatal("snapshot hit at its expiration")
 	}
 }

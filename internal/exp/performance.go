@@ -2,6 +2,8 @@ package exp
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -17,23 +19,76 @@ import (
 
 type uncached struct{ fabric.SnapshotSource }
 
-func (v uncached) Verify(ctx context.Context, leaf string, now int64) (protocol.VerifiedChainSnapshot, bool, error) {
+func (v uncached) Verify(ctx context.Context, leaf string, now int64) (service.VerificationResult, error) {
 	view, err := v.Snapshot(ctx, leaf, now)
-	return view, false, err
+	return service.VerificationResult{Snapshot: view}, err
+}
+
+type cached struct{ *fabric.CachedRegistry }
+
+func (v cached) Verify(ctx context.Context, leaf string, now int64) (service.VerificationResult, error) {
+	verification, err := v.CachedRegistry.Verify(ctx, leaf, now)
+	return service.VerificationResult(verification), err
 }
 
 type byKey struct{ client *fabric.Client }
 
-func (v byKey) Verify(ctx context.Context, leaf string, now int64) (protocol.VerifiedChainSnapshot, bool, error) {
+func (v byKey) Verify(ctx context.Context, leaf string, now int64) (service.VerificationResult, error) {
 	view, err := protocol.ReadChainSnapshot(func(key string) ([]byte, error) { return v.client.Read(ctx, key) }, leaf, now)
-	return view, false, err
+	return service.VerificationResult{Snapshot: view}, err
 }
 
-type centralized struct{ db *store.DB }
+type centralized struct{ db *sql.DB }
 
-func (v centralized) Verify(ctx context.Context, leaf string, now int64) (protocol.VerifiedChainSnapshot, bool, error) {
-	view, err := v.db.BaselineSnapshot(ctx, leaf, now)
-	return view, false, err
+// openCentralized seeds a private, immutable SQLite registry for the C0 run.
+func openCentralized(ctx context.Context, records map[string][]byte) (centralized, error) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		return centralized{}, err
+	}
+	db.SetMaxOpenConns(1)
+	baseline := centralized{db: db}
+	if err := baseline.seed(ctx, records); err != nil {
+		return centralized{}, errors.Join(err, db.Close())
+	}
+	return baseline, nil
+}
+
+func (v centralized) seed(ctx context.Context, records map[string][]byte) error {
+	tx, err := v.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "CREATE TABLE baseline_registry (key TEXT PRIMARY KEY, record BLOB NOT NULL)"); err != nil {
+		return err
+	}
+	for key, raw := range records {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO baseline_registry VALUES (?, ?)", key, raw); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (v centralized) Verify(ctx context.Context, leaf string, now int64) (service.VerificationResult, error) {
+	tx, err := v.db.BeginTx(ctx, nil)
+	if err != nil {
+		return service.VerificationResult{}, err
+	}
+	defer tx.Rollback()
+	view, err := protocol.ReadChainSnapshot(func(key string) ([]byte, error) {
+		var raw []byte
+		err := tx.QueryRowContext(ctx, "SELECT record FROM baseline_registry WHERE key=?", key).Scan(&raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return raw, err
+	}, leaf, now)
+	if err != nil {
+		return service.VerificationResult{}, err
+	}
+	return service.VerificationResult{Snapshot: view}, tx.Commit()
 }
 
 type measurement struct {
@@ -56,14 +111,11 @@ func performance(ctx context.Context, app *lifecycle.App, out string) (suiteRepo
 	if err != nil {
 		return suiteReport{}, err
 	}
-	baseline, err := store.Open(":memory:")
+	baseline, err := openCentralized(ctx, records)
 	if err != nil {
 		return suiteReport{}, err
 	}
-	defer baseline.Close()
-	if err := baseline.SeedBaseline(ctx, records); err != nil {
-		return suiteReport{}, err
-	}
+	defer baseline.db.Close()
 	signatures := protocol.NewSignatureCache(128)
 	cache := fabric.NewCachedRegistry(app.Registry, 64, signatures.Clear)
 	stream, cancel := context.WithCancel(ctx)
@@ -81,7 +133,7 @@ func performance(ctx context.Context, app *lifecycle.App, out string) (suiteRepo
 		state service.VerificationState
 		cache *protocol.SignatureCache
 	}{
-		{"C0", centralized{baseline}, nil}, {"B0", byKey{app.Registry}, nil}, {"B1", uncached{app.Registry}, nil}, {"B2", cache, signatures},
+		{"C0", baseline, nil}, {"B0", byKey{app.Registry}, nil}, {"B1", uncached{app.Registry}, nil}, {"B2", cached{cache}, signatures},
 	} {
 		db, err := store.Open(":memory:")
 		if err != nil {
@@ -170,7 +222,7 @@ func performance(ctx context.Context, app *lifecycle.App, out string) (suiteRepo
 	return suiteReport{"Exp-4", len(raw) + len(depths) - 2, files}, nil
 }
 
-func paired(ctx context.Context, app *lifecycle.App, task, name string, state service.VerificationState, cache *protocol.SignatureCache, db service.Store) ([]measurement, error) {
+func paired(ctx context.Context, app *lifecycle.App, task, name string, state service.VerificationState, cache *protocol.SignatureCache, db service.GatewayStore) ([]measurement, error) {
 	gateway := app.Gateway
 	gateway.Logger = nil
 	gateway.State, gateway.Store, gateway.Verifier.Cache = state, db, cache

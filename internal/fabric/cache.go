@@ -22,21 +22,33 @@ type ChangeNotice struct {
 	Change   protocol.RegistryChange
 }
 
+const recentChangeLimit = 256
+
 type cachedSnapshot struct {
 	leaf string
 	view protocol.VerifiedChainSnapshot
 }
 
+// Verification includes the latest event block observed when the read began.
+type Verification struct {
+	Snapshot      protocol.VerifiedChainSnapshot
+	CacheHit      bool
+	ObservedBlock uint64
+}
+
 type CachedRegistry struct {
-	source     SnapshotSource
-	capacity   int
-	mu         sync.Mutex
-	live       bool
-	generation uint64
-	block      uint64
-	items      map[string]*list.Element
-	order      list.List
-	onReset    func()
+	source      SnapshotSource
+	capacity    int
+	mu          sync.Mutex
+	live        bool
+	generation  uint64
+	block       uint64
+	items       map[string]*list.Element
+	order       list.List
+	onReset     func()
+	changes     [recentChangeLimit]ChangeNotice
+	nextChange  int
+	changeCount int
 }
 
 func NewCachedRegistry(source SnapshotSource, capacity int, onReset func()) *CachedRegistry {
@@ -44,16 +56,17 @@ func NewCachedRegistry(source SnapshotSource, capacity int, onReset func()) *Cac
 }
 
 // Verify serves immutable snapshots only while subscribed and within the
-// ledger-derived validity window. The boolean reports a snapshot cache hit.
-func (c *CachedRegistry) Verify(ctx context.Context, leaf string, now int64) (protocol.VerifiedChainSnapshot, bool, error) {
+// ledger-derived validity window.
+func (c *CachedRegistry) Verify(ctx context.Context, leaf string, now int64) (Verification, error) {
 	c.mu.Lock()
 	generation := c.generation
+	observedBlock := c.block
 	if entry := c.items[leaf]; c.live && entry != nil {
 		view := entry.Value.(cachedSnapshot).view
 		if now >= view.ValidFrom && now < view.ValidUntil {
 			c.order.MoveToFront(entry)
 			c.mu.Unlock()
-			return view, true, nil
+			return Verification{Snapshot: view, CacheHit: true, ObservedBlock: observedBlock}, nil
 		}
 		delete(c.items, leaf)
 		c.order.Remove(entry)
@@ -61,8 +74,9 @@ func (c *CachedRegistry) Verify(ctx context.Context, leaf string, now int64) (pr
 	c.mu.Unlock()
 
 	view, err := c.source.Snapshot(ctx, leaf, now)
+	verification := Verification{Snapshot: view, ObservedBlock: observedBlock}
 	if err != nil {
-		return view, false, err
+		return verification, err
 	}
 	c.mu.Lock()
 	if c.live && generation == c.generation && c.capacity > 0 {
@@ -75,7 +89,7 @@ func (c *CachedRegistry) Verify(ctx context.Context, leaf string, now int64) (pr
 		}
 	}
 	c.mu.Unlock()
-	return view, false, nil
+	return verification, nil
 }
 
 func (c *CachedRegistry) reset(live bool) {
@@ -100,11 +114,36 @@ func (c *CachedRegistry) Live() bool {
 	return c.live
 }
 
-// ObservedBlock is the latest registry event block seen by this listener.
-func (c *CachedRegistry) ObservedBlock() uint64 {
+// Events returns a copy of the most recent changes in observation order.
+func (c *CachedRegistry) Events() []ChangeNotice {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.block
+	notices := make([]ChangeNotice, c.changeCount)
+	first := (c.nextChange + recentChangeLimit - c.changeCount) % recentChangeLimit
+	copied := copy(notices, c.changes[first:])
+	copy(notices[copied:], c.changes[:c.nextChange])
+	return notices
+}
+
+func (c *CachedRegistry) observe(event *client.ChaincodeEvent) []ChangeNotice {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.block = max(c.block, event.BlockNumber)
+	c.resetLocked(true)
+	received := time.Now()
+	var payload protocol.RegistryEvent
+	if protocol.Decode(event.Payload, &payload) != nil {
+		return nil
+	}
+	notices := make([]ChangeNotice, 0, len(payload.Changes))
+	for _, change := range payload.Changes {
+		notice := ChangeNotice{TxID: event.TransactionID, Block: event.BlockNumber, Received: received, Change: change}
+		c.changes[c.nextChange] = notice
+		c.nextChange = (c.nextChange + 1) % recentChangeLimit
+		c.changeCount = min(c.changeCount+1, recentChangeLimit)
+		notices = append(notices, notice)
+	}
+	return notices
 }
 
 type subscribe func(context.Context, uint64) (<-chan *client.ChaincodeEvent, error)
@@ -137,17 +176,10 @@ func (c *CachedRegistry) listen(ctx context.Context, open subscribe, notify func
 					if event.EventName != protocol.RegistryChanged {
 						continue
 					}
-					c.mu.Lock()
-					c.block = max(c.block, event.BlockNumber)
-					c.resetLocked(true)
-					c.mu.Unlock()
+					notices := c.observe(event)
 					if notify != nil {
-						var payload protocol.RegistryEvent
-						if protocol.Decode(event.Payload, &payload) == nil {
-							received := time.Now()
-							for _, change := range payload.Changes {
-								notify(ChangeNotice{event.TransactionID, event.BlockNumber, received, change})
-							}
+						for _, notice := range notices {
+							notify(notice)
 						}
 					}
 				}

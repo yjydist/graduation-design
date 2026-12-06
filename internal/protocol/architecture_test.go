@@ -22,6 +22,8 @@ func TestArchitecture(t *testing.T) {
 		{"chaincode", []string{"grad/internal/protocol", "github.com/hyperledger/fabric-chaincode-go/v2",
 			// The shim.Chaincode interface uses the peer response type directly.
 			"github.com/hyperledger/fabric-protos-go-apiv2/peer"}},
+		{"fabric", []string{"grad/internal/protocol", "github.com/hyperledger/fabric-gateway",
+			"github.com/hyperledger/fabric-protos-go-apiv2", "google.golang.org/grpc"}},
 		{"service", []string{"grad/internal/protocol"}},
 		{"policy", []string{"grad/internal/protocol", "grad/internal/service", "github.com/open-policy-agent/opa/v1/rego"}},
 		{"store", []string{"grad/internal/protocol", "grad/internal/service", "modernc.org/sqlite"}},

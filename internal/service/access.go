@@ -159,5 +159,5 @@ func (c *Cluster) Decisions(ctx context.Context, name string) ([]Decision, error
 	if err != nil {
 		return nil, err
 	}
-	return c.Stores["C"].Decisions(ctx, wallet.Identity.DID)
+	return c.GatewayStore.Decisions(ctx, wallet.Identity.DID)
 }

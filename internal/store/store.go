@@ -9,7 +9,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"time"
 
 	"grad/internal/protocol"
 	"grad/internal/service"
@@ -17,10 +16,13 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schema = `
+const walletSchema = `
 CREATE TABLE IF NOT EXISTS wallet_materials (id TEXT PRIMARY KEY, material BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS mcp_tokens (hash TEXT PRIMARY KEY, domain TEXT NOT NULL, actor TEXT NOT NULL, did TEXT NOT NULL, role TEXT NOT NULL, expires INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS tasks_local (id TEXT PRIMARY KEY, task BLOB NOT NULL);
+`
+
+const gatewaySchema = `
 CREATE TABLE IF NOT EXISTS challenges (id TEXT PRIMARY KEY, challenge BLOB NOT NULL, expires INTEGER NOT NULL, consumed INTEGER);
 CREATE TABLE IF NOT EXISTS quotes (id TEXT PRIMARY KEY, actor TEXT NOT NULL, task_id TEXT NOT NULL, product TEXT NOT NULL, quantity INTEGER NOT NULL, total INTEGER NOT NULL, expires INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS orders (
@@ -31,15 +33,23 @@ CREATE TABLE IF NOT EXISTS orders (
 CREATE TABLE IF NOT EXISTS risk_contexts (task_id TEXT PRIMARY KEY, risk TEXT NOT NULL CHECK(risk IN ('NORMAL', 'ELEVATED', 'BLOCKED')));
 CREATE TABLE IF NOT EXISTS decisions (id TEXT PRIMARY KEY, actor TEXT NOT NULL, created INTEGER NOT NULL, decision BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS decisions_by_actor ON decisions(actor, created DESC);
-CREATE TABLE IF NOT EXISTS baseline_registry (key TEXT PRIMARY KEY, record BLOB NOT NULL);
 `
 
 type DB struct {
 	conn *sql.DB
-	now  func() time.Time
 }
 
+// Open initializes a C-domain database with wallet and gateway tables.
 func Open(path string) (*DB, error) {
+	return open(path, walletSchema+gatewaySchema)
+}
+
+// OpenWallet initializes only the wallet tables for a T, A or B domain.
+func OpenWallet(path string) (*DB, error) {
+	return open(path, walletSchema)
+}
+
+func open(path, schema string) (*DB, error) {
 	dsn := ":memory:"
 	if path != ":memory:" {
 		absolute, err := filepath.Abs(path)
@@ -70,7 +80,7 @@ func Open(path string) (*DB, error) {
 		conn.Close()
 		return nil, err
 	}
-	return &DB{conn: conn, now: time.Now}, nil
+	return &DB{conn: conn}, nil
 }
 
 func (d *DB) Close() error { return d.conn.Close() }
@@ -230,44 +240,6 @@ func missing(err error, code, id string) error {
 		return protocol.Reject(code, id)
 	}
 	return err
-}
-
-// SeedBaseline replaces the centralized registration snapshot atomically.
-func (d *DB) SeedBaseline(ctx context.Context, records map[string][]byte) error {
-	tx, err := d.conn.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, "DELETE FROM baseline_registry"); err != nil {
-		return err
-	}
-	for key, raw := range records {
-		if _, err := tx.ExecContext(ctx, "INSERT INTO baseline_registry VALUES(?,?)", key, raw); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
-}
-
-func (d *DB) BaselineSnapshot(ctx context.Context, leaf string, now int64) (protocol.VerifiedChainSnapshot, error) {
-	tx, err := d.conn.BeginTx(ctx, nil)
-	if err != nil {
-		return protocol.VerifiedChainSnapshot{}, err
-	}
-	defer tx.Rollback()
-	snapshot, err := protocol.ReadChainSnapshot(func(key string) ([]byte, error) {
-		var raw []byte
-		err := tx.QueryRowContext(ctx, `SELECT record FROM baseline_registry WHERE key=?`, key).Scan(&raw)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nil
-		}
-		return raw, err
-	}, leaf, now)
-	if err != nil {
-		return snapshot, err
-	}
-	return snapshot, tx.Commit()
 }
 
 func (d *DB) MaterialKeys(ctx context.Context, prefix string) ([]string, error) {

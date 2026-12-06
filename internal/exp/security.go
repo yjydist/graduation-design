@@ -11,7 +11,7 @@ import (
 )
 
 func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport, error) {
-	initialOrders, err := app.Cluster.Stores["C"].Orders(ctx, "")
+	initialOrders, err := app.Cluster.GatewayStore.Orders(ctx, "")
 	if err != nil {
 		return suiteReport{}, err
 	}
@@ -44,7 +44,7 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 	if err != nil || seed.Order == nil {
 		return suiteReport{}, fmt.Errorf("seed idempotency: %v", err)
 	}
-	initialOrders, err = cluster.Stores["C"].Orders(ctx, "")
+	initialOrders, err = cluster.GatewayStore.Orders(ctx, "")
 	if err != nil {
 		return suiteReport{}, err
 	}
@@ -52,7 +52,7 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 	rows := [][]string{{"goal", "case", "expected", "observed", "unexpected_orders"}}
 	record := func(goal, label, want string, err error) error {
 		got := protocol.CodeOf(err)
-		orders, queryErr := cluster.Stores["C"].Orders(ctx, "")
+		orders, queryErr := cluster.GatewayStore.Orders(ctx, "")
 		if queryErr != nil {
 			return queryErr
 		}
@@ -199,7 +199,7 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 		return suiteReport{}, err
 	}
 	for _, risk := range []string{service.Elevated, service.Blocked} {
-		if err := cluster.Stores["C"].SetRisk(ctx, testID, risk); err != nil {
+		if err := cluster.GatewayStore.SetRisk(ctx, testID, risk); err != nil {
 			return suiteReport{}, err
 		}
 		_, err := cluster.Order(ctx, "B1", testID, accepted.Quote.ID)
@@ -246,7 +246,7 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 	if err := cluster.IssueIdentity(ctx, "B1", window); err != nil {
 		return suiteReport{}, err
 	}
-	audit, err := cluster.Stores["C"].Decisions(ctx, accepted.Decision.Actor)
+	audit, err := cluster.GatewayStore.Decisions(ctx, accepted.Decision.Actor)
 	if err != nil {
 		return suiteReport{}, err
 	}

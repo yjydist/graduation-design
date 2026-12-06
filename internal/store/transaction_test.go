@@ -16,7 +16,6 @@ func TestFinalizeIdempotencyAndExpiry(t *testing.T) {
 	}
 	defer db.Close()
 	var now int64 = 10
-	db.now = func() time.Time { return time.Unix(now, 0) }
 	ctx := t.Context()
 	check := func(service.DecisionFacts) error { return nil }
 	makeAttempt := func(req protocol.AccessRequest) service.Finalization {
@@ -32,6 +31,7 @@ func TestFinalizeIdempotencyAndExpiry(t *testing.T) {
 			t.Fatal(err)
 		}
 		return service.Finalization{Request: req, Challenge: challenge, GrantExpires: 200,
+			Clock:    func() time.Time { return time.Unix(now, 0) },
 			Decision: service.Decision{ID: protocol.GenerateNonce(), Actor: req.Actor, TaskID: req.TaskID, Action: req.Action}}
 	}
 	quoteReq := protocol.AccessRequest{Actor: "B1", TaskID: "task", Audience: "C", Action: protocol.QuoteRead, Product: "P1", Quantity: 1}

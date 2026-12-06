@@ -79,7 +79,7 @@ func Run(ctx context.Context, manager lifecycle.Manager, options Options) (runEr
 		case "Exp-2":
 			suite, err = security(ctx, app, out)
 		case "Exp-3":
-			suite, err = dynamic(ctx, app, manager.Dir(instance.Name), out)
+			suite, err = dynamic(ctx, app, out)
 		case "Exp-4":
 			suite, err = performance(ctx, app, out)
 		}

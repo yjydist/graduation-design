@@ -133,6 +133,16 @@ func HTTPDomain(domain string, c *Cluster, g *Gateway, admin string, mcp http.Ha
 		}
 		writeJSON(w, http.StatusOK, rows)
 	}))
+	mux.HandleFunc("GET /events", protected(func(w http.ResponseWriter, r *http.Request) {
+		var notices []EventNotice
+		if g.EventLog != nil {
+			notices = g.EventLog.Events(r.Context())
+		}
+		if notices == nil {
+			notices = []EventNotice{}
+		}
+		writeJSON(w, http.StatusOK, notices)
+	}))
 	return mux
 }
 

@@ -79,23 +79,56 @@ func (m Manager) Load(name string) (Instance, error) {
 	return i, err
 }
 
-func (m Manager) lock(key string) (func(), error) {
+// lock returns the locked file at key. The caller releases the lock by closing it.
+func (m Manager) lock(key string) (*os.File, error) {
 	dir := filepath.Join(m.Root, ".local", "locks")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	file, err := os.OpenFile(filepath.Join(dir, key), os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, err
+	path := filepath.Join(dir, key)
+	for {
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			return nil, err
+		}
+		current, err := lockCurrentFile(file)
+		if err == nil && current {
+			return file, nil
+		}
+		if err := errors.Join(err, file.Close()); err != nil {
+			return nil, err
+		}
 	}
-	if err := unix.Flock(int(file.Fd()), unix.LOCK_EX); err != nil {
-		file.Close()
-		return nil, err
-	}
-	return func() { file.Close() }, nil
 }
 
-func (m Manager) lockInstance(name string) (func(), error) {
+// lockCurrentFile checks the inode after acquiring flock, since a destroy
+// operation may have unlinked the file while this caller waited for it.
+func lockCurrentFile(file *os.File) (bool, error) {
+	for {
+		err := unix.Flock(int(file.Fd()), unix.LOCK_EX)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		break
+	}
+	locked, err := file.Stat()
+	if err != nil {
+		return false, err
+	}
+	current, err := os.Stat(file.Name())
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return os.SameFile(locked, current), nil
+}
+
+func (m Manager) lockInstance(name string) (*os.File, error) {
 	if !instanceName.MatchString(name) {
 		return nil, fmt.Errorf("invalid instance name %q", name)
 	}
@@ -103,11 +136,11 @@ func (m Manager) lockInstance(name string) (func(), error) {
 }
 
 func (m Manager) reserve(name string, temporary bool) (Instance, error) {
-	unlock, err := m.lock("allocation")
+	lock, err := m.lock("allocation")
 	if err != nil {
 		return Instance{}, err
 	}
-	defer unlock()
+	defer lock.Close()
 	if i, err := m.Load(name); err == nil {
 		return i, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -257,11 +290,11 @@ func (m Manager) Up(ctx context.Context, name string, temporary bool) (Instance,
 			name = "verify-" + hex.EncodeToString([]byte(nonce[:6]))
 		}
 	}
-	unlock, err := m.lockInstance(name)
+	lock, err := m.lockInstance(name)
 	if err != nil {
 		return Instance{}, err
 	}
-	defer unlock()
+	defer lock.Close()
 	i, err := m.reserve(name, temporary)
 	if err != nil {
 		return i, err
@@ -368,11 +401,11 @@ func (m Manager) List(ctx context.Context) ([]Status, error) {
 }
 
 func (m Manager) Down(ctx context.Context, name string) error {
-	unlock, err := m.lockInstance(name)
+	lock, err := m.lockInstance(name)
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	defer lock.Close()
 	i, err := m.Load(name)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -388,11 +421,11 @@ func (m Manager) Down(ctx context.Context, name string) error {
 }
 
 func (m Manager) Destroy(ctx context.Context, name string) error {
-	unlock, err := m.lockInstance(name)
+	lock, err := m.lockInstance(name)
 	if err != nil {
 		return err
 	}
-	defer unlock()
+	defer lock.Close()
 	if err := m.stopService(ctx, name); err != nil {
 		return err
 	}
@@ -413,7 +446,16 @@ func (m Manager) Destroy(ctx context.Context, name string) error {
 			}
 		}
 	}
-	return os.RemoveAll(m.Dir(name))
+	if err := os.RemoveAll(m.Dir(name)); err != nil {
+		return err
+	}
+	// Unlink only after all instance operations finish. Waiters on the old
+	// inode will recheck its path and acquire the current lock instead.
+	err = os.Remove(lock.Name())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 func (m Manager) Clean(ctx context.Context, all bool) error {

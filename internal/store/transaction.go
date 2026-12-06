@@ -17,7 +17,11 @@ func (d *DB) Finalize(ctx context.Context, attempt service.Finalization, check f
 		return service.Execution{}, err
 	}
 	defer tx.Rollback()
-	now := d.now().Unix()
+	clock := attempt.Clock
+	if clock == nil {
+		clock = time.Now
+	}
+	now := clock().Unix()
 	execution := service.Execution{Decision: attempt.Decision}
 	execution.Decision.CreatedAt = now
 	rejection := finalize(ctx, tx, &execution, attempt, now, check)

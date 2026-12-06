@@ -122,7 +122,7 @@ func command(manager lifecycle.Manager) *cobra.Command {
 		}))
 	risk := &cobra.Command{Use: "risk", Short: "查询和调整任务风控"}
 	risk.AddCommand(appCommand(manager, "get <taskId>", "查询风控等级", cobra.ExactArgs(1), func(cmd *cobra.Command, app *lifecycle.App, args []string) error {
-		level, err := app.Cluster.Stores["C"].Risk(cmd.Context(), args[0])
+		level, err := app.Cluster.GatewayStore.Risk(cmd.Context(), args[0])
 		if err == nil {
 			fmt.Fprintln(cmd.OutOrStdout(), args[0], level)
 		}
@@ -130,7 +130,7 @@ func command(manager lifecycle.Manager) *cobra.Command {
 	}))
 	risk.AddCommand(appCommand(manager, "set <taskId> <NORMAL|ELEVATED|BLOCKED>", "设置风控等级", cobra.ExactArgs(2),
 		func(cmd *cobra.Command, app *lifecycle.App, args []string) error {
-			return app.Cluster.Stores["C"].SetRisk(cmd.Context(), args[0], args[1])
+			return app.Cluster.GatewayStore.SetRisk(cmd.Context(), args[0], args[1])
 		}))
 	root.AddCommand(grant, risk)
 	options := exp.Options{}
@@ -211,7 +211,7 @@ func inspect(cmd *cobra.Command, app *lifecycle.App, _ []string) error {
 		branch("", "")
 
 	}
-	decisions, err := app.Cluster.Stores["C"].Decisions(ctx, "")
+	decisions, err := app.Cluster.GatewayStore.Decisions(ctx, "")
 	if err != nil {
 		return err
 	}

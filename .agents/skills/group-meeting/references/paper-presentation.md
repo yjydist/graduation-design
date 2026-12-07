@@ -1,22 +1,27 @@
-# Paper Presentation Structure
+# Paper Presentations
 
-Use these four parts in order for a group meeting talk centered on a paper. Allocate slides after the opening page according to the method's complexity and the available time.
+Use the bundled [paper presentation PPTX](../assets/paper-presentation-reference.pptx) as the default reference for structure and slide composition. Its eight slides show the opening (1), problem-to-approach overview (2), method and evaluation (3-7), and takeaways (8). Replace the example paper, figures, and sample notes with material relevant to the current paper. Allocate slides to the four parts below according to the paper and the available time.
 
-## 1. Opening slide
+## 1. Paper information
 
-+ Show the paper's title and authors. Preserve the published title and list the authors in the paper's order.
++ Open with the published title, authors in the paper's order, and the venue and year when known. Borrow the reference's simple cover hierarchy: a prominent title, authors immediately below, and a smaller venue and year line.
 
-## 2. Research problem and proposed approach
+## 2. Research problem and approach
 
-+ State the problem, the setting in which it arises, and the gap the authors address.
-+ Explain the central idea of the authors' approach and how it addresses that gap. Save the mechanics for the next part.
++ Name the problem and the setting in which it matters. Pair each important gap in existing methods with the specific idea in the paper that addresses it.
++ Show those pairings in a side-by-side diagram or a single annotated overview figure. Use short labels or arrows to make the correspondence visible. Introduce the central idea here and save the mechanics for the next part.
 
-## 3. How the approach works
+## 3. Method and evidence
 
-+ Walk through the method in order. Identify its starting point, the key steps and their purpose, and what the method produces. For a theoretical paper, trace how the main assumptions and intermediate results lead to the conclusion.
-+ Use a figure from the paper or a Mermaid diagram when it helps explain the sequence or dependencies. Cite the relevant section, figure, or algorithm.
++ Explain the mechanism with a pipeline, architecture diagram, or worked example that shows the inputs, key steps, and outputs. Carry the same example across slides if it helps explain what changes at each step. For theoretical work, show how the main assumptions and intermediate results support the conclusion.
++ Where the paper evaluates the method, show the main evidence alongside the baseline, metric, and conditions needed to interpret it. Highlight the relevant bars, curves, or cells and state the finding in a short caption.
 
-## 4. Opportunities for improvement
+## 4. Takeaways
 
-+ Connect each opportunity to a specific limitation, assumption, or gap in the evaluation. Describe a concrete change and how its benefit could be checked.
-+ Attribute limitations acknowledged in the paper to the authors. Present the speaker's own suggestions as proposals.
++ Identify what the presenter learned and ground it in a specific idea, result, or limitation in the paper.
++ When the presenter's research context is available, explain where the idea could help and what would need adapting. A new research idea can name the assumption it tests and a concrete first experiment or check. Mark the presenter's ideas as proposals, and frame connections as discussion questions when the research context is unknown.
+
+## Make the visual explain the point
+
++ On content slides with a process, example, or result to explain, give one visual most of the space. Use the title to make the slide's point and use brief labels or a caption to tell the audience what to look at. Put implementation details and longer explanations in speaker notes.
++ Choose the original paper figure when it is legible and directly supports the point. If the full figure is too dense, crop to the relevant panels with their labels or redraw the key relationships faithfully. Use Mermaid to draft flows or dependencies and cite the original figure, table, or section on the slide or in its notes.

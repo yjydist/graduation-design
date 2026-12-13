@@ -26,3 +26,40 @@
 #### Scenario: 四配置输出一致准入语义与分阶段延迟 CSV
 - **WHEN** 执行 `grad exp --suite Exp-4 --out .local/exp4`
 - **THEN** 四组配置对相同输入产生一致允许/拒绝结果, 并输出包含 P50/P95/均值分阶段延迟的 `comparison.csv` 与 1/2/4/8 跳 `depth.csv`
+
+### Requirement: 撤权异常轮次可追溯
+
+Exp-3 SHALL 保存已观测的撤权轮次, 包括异常放行, 并以实际结果计算汇总. `request_to_result_ms` 记录客户端收到下一次下单结果的时刻与发起撤销之间的间隔.
+
+#### Scenario: 撤权事件后意外放行
+
+- **WHEN** 撤权事件已观测但样本返回放行
+- **THEN** 明细和汇总记录该结果, 实验命令返回失败.
+
+### Requirement: Exp-1 采购结果断言
+
+Exp-1 的确定性客户端和模型客户端 SHALL 核对 P1 与 P2 的商品及报价金额, P1 对应报价的成交回执, 以及 P2 的 `AMOUNT_LIMIT_EXCEEDED` 拒绝原因.
+
+#### Scenario: 工具返回空回执或其他拒绝原因
+- **WHEN** P1 缺少成交回执或 P2 返回其他拒绝原因
+- **THEN** Exp-1 报告失败
+
+### Requirement: 采购样本与模型工具回传
+
+Exp-4 配对样本与演示命令 SHALL 核对 P1 和 P2 报价, P1 成交回执及 P2 超额拒单原因. Exp-1 模型客户端 SHALL 校验并保留函数工具类型和调用 ID.
+
+#### Scenario: 过期报价
+- **WHEN** P2 返回 QUOTE_EXPIRED
+- **THEN** 判定失败, 排除该样本.
+
+#### Scenario: 回传询价结果
+- **WHEN** 模型以 function 类型调用询价
+- **THEN** 下一轮保留原类型和调用 ID, 工具响应引用同一 ID.
+
+### Requirement: 风险拒绝与深度采样校验
+
+实验 SHALL 校验风险拒绝的具体原因, 深度预热和计时样本 SHALL 校验 B1 的 P1 单件报价和任务.
+
+#### Scenario: 错误证据
+- **WHEN** 风险测试因报价过期而拒绝或深度采样返回空报价
+- **THEN** 实验失败并给出原因.

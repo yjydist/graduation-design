@@ -15,19 +15,19 @@ import (
 )
 
 func (m Manager) ready(ctx context.Context, i Instance) bool {
-	return protocolsReady(ctx, i) && (i.Ephemeral || portReady(ctx, i.Name, i.ConsolePort()))
+	return protocolsReady(ctx, i) && (i.Ephemeral || portHealth(ctx, i, i.ConsolePort(), true))
 }
 
 func protocolsReady(ctx context.Context, i Instance) bool {
 	for _, port := range i.Ports() {
-		if !portReady(ctx, i.Name, port) {
+		if !portHealth(ctx, i, port, true) {
 			return false
 		}
 	}
 	return true
 }
 
-func portReady(ctx context.Context, name string, port int) bool {
+func portHealth(ctx context.Context, i Instance, port int, requireReady bool) bool {
 	client := http.Client{Timeout: 500 * time.Millisecond,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:"+strconv.Itoa(port)+"/health", nil)
@@ -39,10 +39,17 @@ func portReady(ctx context.Context, name string, port int) bool {
 		return false
 	}
 	resp.Body.Close()
-	return resp.StatusCode == http.StatusOK && resp.Header.Get("X-Grad-Instance") == name
+	return resp.Header.Get("X-Grad-Allocation") == i.AllocationID() && (!requireReady || resp.StatusCode == http.StatusOK)
 }
 
 func (m Manager) startService(ctx context.Context, i Instance) error {
+	existing, err := m.servicePID(ctx, i)
+	if err != nil {
+		return err
+	}
+	if existing != 0 {
+		return m.waitReady(ctx, i)
+	}
 	executable, err := os.Executable()
 	if err != nil {
 		return err
@@ -52,7 +59,7 @@ func (m Manager) startService(ctx context.Context, i Instance) error {
 		return err
 	}
 	defer logfile.Close()
-	cmd := exec.Command(executable, "serve", "--name", i.Name)
+	cmd := exec.Command(executable, "serve", "--name", i.Name, "--allocation", i.AllocationID())
 	cmd.Dir = m.Root
 	cmd.Stdout, cmd.Stderr = logfile, logfile
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -65,43 +72,79 @@ func (m Manager) startService(ctx context.Context, i Instance) error {
 		cmd.Process.Signal(syscall.SIGTERM)
 		return err
 	}
-	wait, cancel := context.WithTimeout(ctx, 20*time.Second)
+	if err := m.waitReady(ctx, i); err != nil {
+		cmd.Process.Signal(syscall.SIGTERM)
+		return err
+	}
+	return nil
+}
+
+func (m Manager) waitReady(ctx context.Context, i Instance) error {
+	wait, cancel := context.WithTimeout(ctx, 150*time.Second)
 	defer cancel()
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for !m.ready(wait, i) {
 		select {
 		case <-wait.Done():
-			cmd.Process.Signal(syscall.SIGTERM)
-			return fmt.Errorf("service did not become ready, see %s: %w", logfile.Name(), wait.Err())
+			return fmt.Errorf("service did not become ready, see %s: %w", filepath.Join(m.Dir(i.Name), "serve.log"), wait.Err())
 		case <-ticker.C:
 		}
 	}
 	return nil
 }
 
-func (m Manager) stopService(ctx context.Context, name string) error {
-	path := filepath.Join(m.Dir(name), "serve.pid")
+// stopInstanceService also guards against foreground processes started by an older binary.
+func (m Manager) stopInstanceService(ctx context.Context, i Instance) error {
+	if err := m.requireNoForeground(i); err != nil {
+		return err
+	}
+	if err := m.stopService(ctx, i); err != nil {
+		return err
+	}
+	for port := i.HTTPBase; port <= i.ConsolePort(); port++ {
+		if portHealth(ctx, i, port, false) {
+			return fmt.Errorf("stop foreground domain processes for instance %s first", i.Name)
+		}
+	}
+	return ctx.Err()
+}
+
+// servicePID verifies allocation ownership independently of HTTP or Fabric health.
+func (m Manager) servicePID(ctx context.Context, i Instance) (int, error) {
+	path := filepath.Join(m.Dir(i.Name), "serve.pid")
 	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		return 0, nil
 	}
 	if err != nil {
-		return err
+		return 0, err
 	}
 	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
 	if err != nil || pid < 2 {
-		return fmt.Errorf("invalid service PID for %s", name)
+		return 0, fmt.Errorf("invalid service PID for %s", i.Name)
 	}
+	running, err := m.serviceMatches(ctx, i, pid)
+	if err != nil {
+		return 0, err
+	}
+	if !running {
+		return 0, os.Remove(path)
+	}
+	return pid, nil
+}
+
+func (m Manager) stopService(ctx context.Context, i Instance) error {
+	pid, err := m.servicePID(ctx, i)
+	if err != nil || pid == 0 {
+		return err
+	}
+	path := filepath.Join(m.Dir(i.Name), "serve.pid")
 	process, err := os.FindProcess(pid)
 	if err != nil {
 		return err
 	}
 	defer process.Release()
-	current, err := m.run(ctx, "ps", []string{"-p", strconv.Itoa(pid), "-o", "command="})
-	if err != nil || !strings.HasSuffix(strings.TrimSpace(string(current)), " serve --name "+name) {
-		return os.Remove(path)
-	}
 	if err = process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
 		return err
 	}
@@ -110,8 +153,11 @@ func (m Manager) stopService(ctx context.Context, name string) error {
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		current, err = m.run(wait, "ps", []string{"-p", strconv.Itoa(pid), "-o", "command="})
-		if err != nil || !strings.HasSuffix(strings.TrimSpace(string(current)), " serve --name "+name) {
+		running, err := m.serviceMatches(wait, i, pid)
+		if err != nil {
+			return err
+		}
+		if !running {
 			return os.Remove(path)
 		}
 		select {
@@ -120,4 +166,21 @@ func (m Manager) stopService(ctx context.Context, name string) error {
 		case <-ticker.C:
 		}
 	}
+}
+
+// serviceMatches treats an empty ps result with exit status 1 as a missing process.
+func (m Manager) serviceMatches(ctx context.Context, i Instance, pid int) (bool, error) {
+	raw, err := m.run(ctx, "ps", []string{"-ww", "-p", strconv.Itoa(pid), "-o", "command="})
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	command := strings.TrimSpace(string(raw))
+	if err != nil {
+		var exit *exec.ExitError
+		if errors.As(err, &exit) && exit.ExitCode() == 1 && command == "" {
+			return false, nil
+		}
+		return false, err
+	}
+	return strings.HasSuffix(command, " serve --name "+i.Name+" --allocation "+i.AllocationID()), nil
 }

@@ -56,24 +56,32 @@ func chaincodePackage() (string, []byte, error) {
 	return packageLabel + ":" + protocol.DigestBytes(pkg), pkg, nil
 }
 
-func (m Manager) prepareChaincode(ctx context.Context, i Instance, app *App) error {
+// stageChaincodeBinary guards against running a newer host binary with an older contract.
+func (m Manager) stageChaincodeBinary(i Instance, upgrade bool) error {
 	dir := filepath.Join(m.Dir(i.Name), "registry")
+	built, err := os.ReadFile(filepath.Join(m.Root, "build", "authregistry"))
+	if err != nil {
+		return fmt.Errorf("build/authregistry: %w", err)
+	}
+	bin := filepath.Join(dir, "authregistry")
+	deployed, err := os.ReadFile(bin)
+	switch {
+	case err == nil && bytes.Equal(built, deployed):
+		return nil
+	case err == nil && !upgrade:
+		return fmt.Errorf("chaincode differs for %s, stop it with grad down --name %s and run grad up --name %s --upgrade-chaincode", i.Name, i.Name, i.Name)
+	case err != nil && !os.IsNotExist(err):
+		return err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
+	return writeFile(bin, built, 0o755)
+}
+
+func (m Manager) prepareChaincode(ctx context.Context, i Instance, app *App, recreate bool) error {
+	dir := filepath.Join(m.Dir(i.Name), "registry")
 	if err := writeJSON(filepath.Join(dir, "root.json"), app.Root); err != nil {
-		return err
-	}
-	bin := filepath.Join(dir, "authregistry")
-	if _, err := os.Stat(bin); os.IsNotExist(err) {
-		raw, err := os.ReadFile(filepath.Join(m.Root, "build", "authregistry"))
-		if err != nil {
-			return fmt.Errorf("build/authregistry: %w", err)
-		}
-		if err := writeFile(bin, raw, 0o755); err != nil {
-			return err
-		}
-	} else if err != nil {
 		return err
 	}
 	packageID, pkg, err := chaincodePackage()
@@ -94,7 +102,11 @@ func (m Manager) prepareChaincode(ctx context.Context, i Instance, app *App) err
 	if _, err := m.fabric(ctx, i, "up"); err != nil {
 		return err
 	}
-	if _, err := m.fabric(ctx, i, "compose", "--profile", "registry", "up", "-d", "--wait", "--wait-timeout", "30", "chaincode"); err != nil {
+	start := []string{"compose", "--profile", "registry", "up", "-d", "--wait", "--wait-timeout", "30"}
+	if recreate {
+		start = append(start, "--force-recreate")
+	}
+	if _, err := m.fabric(ctx, i, append(start, "chaincode")...); err != nil {
 		return err
 	}
 	m.say("[" + i.Name + "] 安装并提交共享 CCaaS")

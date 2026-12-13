@@ -1,8 +1,15 @@
 package lifecycle
 
 import (
+	"bytes"
 	"context"
+	"crypto/subtle"
+	"grad/internal/procurement"
+	"grad/internal/protocol"
+	"io"
 	"log/slog"
+	"net/http"
+	"time"
 
 	"grad/internal/web"
 )
@@ -11,7 +18,7 @@ import (
 // public fields from recognized activity records enter the console stream.
 type consoleLogHandler struct {
 	slog.Handler
-	hub *web.Hub
+	publish func(web.Activity)
 }
 
 func (h consoleLogHandler) Handle(ctx context.Context, record slog.Record) error {
@@ -40,14 +47,54 @@ func (h consoleLogHandler) Handle(ctx context.Context, record slog.Record) error
 		}
 		return true
 	})
-	h.hub.Publish(event)
+	h.publish(event)
 	return err
 }
 
 func (h consoleLogHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return consoleLogHandler{Handler: h.Handler.WithAttrs(attrs), hub: h.hub}
+	return consoleLogHandler{Handler: h.Handler.WithAttrs(attrs), publish: h.publish}
 }
 
 func (h consoleLogHandler) WithGroup(name string) slog.Handler {
-	return consoleLogHandler{Handler: h.Handler.WithGroup(name), hub: h.hub}
+	return consoleLogHandler{Handler: h.Handler.WithGroup(name), publish: h.publish}
+}
+
+// remoteActivity bridges only public MCP activity to the console owned by C.
+func remoteActivity(endpoint, token string) func(web.Activity) {
+	client := procurement.LocalHTTPClient()
+	client.Timeout = time.Second
+	return func(event web.Activity) {
+		wire, err := protocol.MarshalCanonical(event)
+		if err != nil {
+			return
+		}
+		req, err := http.NewRequest(http.MethodPost, endpoint+"/internal/activity", bytes.NewReader(wire))
+		if err != nil {
+			return
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		if resp, err := client.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}
+}
+
+func consoleActivity(next http.Handler, hub *web.Hub, token string) http.Handler {
+	mux := http.NewServeMux()
+	mux.Handle("/", next)
+	mux.HandleFunc("POST /internal/activity", func(w http.ResponseWriter, r *http.Request) {
+		if token == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+token)) != 1 {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		wire, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
+		var event web.Activity
+		if err != nil || protocol.Decode(wire, &event) != nil || (event.Source != "A-MCP" && event.Source != "B-MCP") {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		hub.Publish(event)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	return mux
 }

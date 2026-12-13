@@ -2,6 +2,7 @@
 package lifecycle
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -18,7 +19,6 @@ import (
 	"strings"
 	"time"
 
-	"grad/internal/fabric"
 	"grad/internal/protocol"
 
 	"golang.org/x/sys/unix"
@@ -28,6 +28,7 @@ var instanceName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 
 type Instance struct {
 	Name       string    `json:"name"`
+	Workspace  string    `json:"workspace"`
 	Ephemeral  bool      `json:"ephemeral"`
 	FabricBase int       `json:"fabricBase"`
 	HTTPBase   int       `json:"httpBase"`
@@ -45,6 +46,11 @@ func (i Instance) Ports() map[string]int {
 // ConsolePort is reserved separately from the protocol domain ports.
 func (i Instance) ConsolePort() int { return i.HTTPBase + instanceHTTPPorts - 1 }
 
+// AllocationID identifies this workspace's particular allocation of an instance name.
+func (i Instance) AllocationID() string {
+	return protocol.DigestBytes([]byte(i.Workspace + "/" + i.Name + "/" + i.CreatedAt.UTC().Format(time.RFC3339Nano)))
+}
+
 type Manager struct {
 	Root     string
 	Progress io.Writer
@@ -57,7 +63,7 @@ func FindRoot(start string) (string, error) {
 	}
 	for {
 		if _, err := os.Stat(filepath.Join(path, "infra", "fabric", "compose.yaml")); err == nil {
-			return path, nil
+			return filepath.EvalSymlinks(path)
 		}
 		parent := filepath.Dir(path)
 		if parent == path {
@@ -68,6 +74,17 @@ func FindRoot(start string) (string, error) {
 }
 
 func (m Manager) Dir(name string) string { return filepath.Join(m.Root, ".local", "instances", name) }
+
+func (m Manager) workspace() string {
+	return protocol.DigestBytes([]byte(m.Root))[:20]
+}
+
+func (m Manager) checkOwner(i Instance) error {
+	if i.Workspace != m.workspace() || i.CreatedAt.IsZero() {
+		return fmt.Errorf("instance %s has no matching workspace ownership, use its original workspace and CLI or choose a new name", i.Name)
+	}
+	return nil
+}
 
 func (m Manager) Load(name string) (Instance, error) {
 	var i Instance
@@ -141,17 +158,47 @@ func (m Manager) lockInstance(name string) (*os.File, error) {
 	return m.lock("instance-" + name)
 }
 
+// foregroundLock is acquired under the instance lock. A foreground server holds
+// its shared lock until its listeners and wallet have closed.
+func (m Manager) foregroundLock(i Instance, mode int) (*os.File, error) {
+	file, err := os.OpenFile(filepath.Join(m.Dir(i.Name), "foreground.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	for {
+		err = unix.Flock(int(file.Fd()), mode|unix.LOCK_NB)
+		if !errors.Is(err, unix.EINTR) {
+			break
+		}
+	}
+	if err != nil {
+		file.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return nil, fmt.Errorf("stop foreground domain processes for instance %s first", i.Name)
+		}
+		return nil, err
+	}
+	return file, nil
+}
+
+func (m Manager) requireNoForeground(i Instance) error {
+	file, err := m.foregroundLock(i, unix.LOCK_EX)
+	if err != nil {
+		return err
+	}
+	return file.Close()
+}
+
+// reserve claims a new directory. Missing metadata never proves ownership of existing files.
 func (m Manager) reserve(name string, temporary bool) (Instance, error) {
+	if !instanceName.MatchString(name) {
+		return Instance{}, fmt.Errorf("invalid instance name %q", name)
+	}
 	lock, err := m.lock("allocation")
 	if err != nil {
 		return Instance{}, err
 	}
 	defer lock.Close()
-	if i, err := m.Load(name); err == nil {
-		return i, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return i, err
-	}
 	used := make(map[int]bool)
 	dirs, err := os.ReadDir(m.Dir(""))
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -187,11 +234,18 @@ func (m Manager) reserve(name string, temporary bool) (Instance, error) {
 	if err != nil {
 		return Instance{}, err
 	}
-	i := Instance{Name: name, Ephemeral: temporary, FabricBase: fabricBase, HTTPBase: httpBase, Channel: protocol.Channel, CreatedAt: time.Now().UTC()}
-	if err := os.MkdirAll(m.Dir(name), 0o700); err != nil {
-		return i, err
+	i := Instance{Name: name, Workspace: m.workspace(), Ephemeral: temporary, FabricBase: fabricBase, HTTPBase: httpBase, Channel: protocol.Channel, CreatedAt: time.Now().UTC()}
+	if err := os.MkdirAll(m.Dir(""), 0o700); err != nil {
+		return Instance{}, err
 	}
-	return i, writeJSON(filepath.Join(m.Dir(name), "instance.json"), i)
+	dir := m.Dir(name)
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		return Instance{}, fmt.Errorf("cannot claim new instance directory: %w", err)
+	}
+	if err := writeJSON(filepath.Join(dir, "instance.json"), i); err != nil {
+		return Instance{}, errors.Join(err, os.Remove(dir))
+	}
+	return i, nil
 }
 
 func freeRange(first, size int, used map[int]bool) (int, error) {
@@ -244,9 +298,12 @@ func writeAndClose(file *os.File, raw []byte) error {
 }
 
 func (m Manager) networkEnv(i Instance, packageID string) error {
+	allocation := i.AllocationID()
 	lines := []string{
-		"COMPOSE_PROJECT_NAME=grad-" + i.Name,
+		"COMPOSE_PROJECT_NAME=grad-" + i.Workspace + "-" + allocation[:12] + "-" + i.Name,
 		"GRAD_INSTANCE=" + i.Name,
+		"GRAD_WORKSPACE=" + i.Workspace,
+		"GRAD_ALLOCATION=" + allocation,
 		"GRAD_EPHEMERAL=" + strconv.FormatBool(i.Ephemeral),
 		"GRAD_PACKAGE_ID=" + packageID,
 	}
@@ -268,17 +325,10 @@ func (m Manager) run(ctx context.Context, program string, args []string, env ...
 }
 
 func (m Manager) fabric(ctx context.Context, i Instance, args ...string) ([]byte, error) {
-	return m.run(ctx, "sh", append([]string{"infra/fabric/network.sh"}, args...), "FABRIC_INSTANCE="+m.Dir(i.Name))
-}
-
-// Compose runs a docker compose subcommand scoped to the named Fabric instance.
-func (m Manager) Compose(ctx context.Context, name string, args ...string) error {
-	i, err := m.Load(name)
-	if err != nil {
-		return err
+	if err := m.checkOwner(i); err != nil {
+		return nil, err
 	}
-	_, err = m.fabric(ctx, i, append([]string{"compose"}, args...)...)
-	return err
+	return m.run(ctx, "sh", append([]string{"infra/fabric/network.sh"}, args...), "FABRIC_INSTANCE="+m.Dir(i.Name))
 }
 
 func (m Manager) say(message string) {
@@ -287,8 +337,9 @@ func (m Manager) say(message string) {
 	}
 }
 
-// Up provisions the named instance and returns after its application service is ready.
-func (m Manager) Up(ctx context.Context, name string, temporary bool) (Instance, error) {
+// Up provisions the named instance and reports whether this call allocated its metadata.
+func (m Manager) Up(ctx context.Context, name string, temporary, upgradeChaincode bool) (Instance, bool, error) {
+	generated := temporary && name == ""
 	if name == "" {
 		name = "demo"
 		if temporary {
@@ -298,70 +349,111 @@ func (m Manager) Up(ctx context.Context, name string, temporary bool) (Instance,
 	}
 	lock, err := m.lockInstance(name)
 	if err != nil {
-		return Instance{}, err
+		return Instance{}, false, err
 	}
 	defer lock.Close()
-	i, err := m.reserve(name, temporary)
+	i, err := m.Load(name)
+	created := errors.Is(err, os.ErrNotExist)
+	if created {
+		i, err = m.reserve(name, temporary)
+	}
 	if err != nil {
-		return i, err
+		return i, false, err
+	}
+	if generated && !created {
+		return Instance{}, false, fmt.Errorf("temporary instance %s already exists", name)
 	}
 	if temporary && !i.Ephemeral {
-		return i, fmt.Errorf("%s is a persistent instance", name)
+		return i, created, fmt.Errorf("%s is a persistent instance", name)
 	}
-	if m.ready(ctx, i) {
-		return i, nil
+	if err := m.checkOwner(i); err != nil {
+		return i, created, err
 	}
-	if !i.Ephemeral && protocolsReady(ctx, i) {
+	if err := m.requireNoForeground(i); err != nil {
+		return i, created, err
+	}
+	if upgradeChaincode {
+		// A separately launched domain may be listening even when the whole instance is not ready.
+		for port := i.HTTPBase; port <= i.ConsolePort(); port++ {
+			listener, err := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(port))
+			if err != nil {
+				return i, created, fmt.Errorf("stop instance %s before upgrading chaincode: %w", name, err)
+			}
+			listener.Close()
+		}
+		args := append([]string{"ps", "-q"}, m.allocationFilters(i.Name, i.AllocationID())...)
+		running, err := m.run(ctx, "docker", args)
+		if err != nil {
+			return i, created, err
+		}
+		if len(bytes.TrimSpace(running)) != 0 {
+			return i, created, fmt.Errorf("stop Fabric for instance %s with grad down before upgrading chaincode", name)
+		}
+	}
+	if err := m.stageChaincodeBinary(i, upgradeChaincode); err != nil {
+		return i, created, err
+	}
+	if !upgradeChaincode && m.ready(ctx, i) {
+		return i, created, nil
+	}
+	if !upgradeChaincode && !i.Ephemeral && protocolsReady(ctx, i) {
 		// A running service from before the console was added can be replaced
 		// without reinitializing Fabric or rewriting wallet configuration.
 		port := i.ConsolePort()
 		listener, err := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(port))
 		if err != nil {
-			return i, fmt.Errorf("console port %d unavailable: %w", port, err)
+			return i, created, fmt.Errorf("console port %d unavailable: %w", port, err)
 		}
 		listener.Close()
-		if err := m.stopService(ctx, i.Name); err != nil {
-			return i, err
+		if err := m.stopService(ctx, i); err != nil {
+			return i, created, err
 		}
-		return i, m.startService(ctx, i)
+		return i, created, m.startService(ctx, i)
 	}
 	packageID := ""
 	if raw, readErr := os.ReadFile(filepath.Join(m.Dir(name), "registry", "package.id")); readErr == nil {
 		packageID = strings.TrimSpace(string(raw))
 	}
 	if err = m.networkEnv(i, packageID); err != nil {
-		return i, err
+		return i, created, err
 	}
 	m.say("[" + name + "] 准备 Fabric 身份与通道")
 	if _, err = m.fabric(ctx, i, "init"); err != nil {
-		return i, err
+		return i, created, err
 	}
-	app, err := m.Open(ctx, i)
+	app, err := m.openDomain(ctx, i, "T")
 	if err != nil {
-		return i, err
+		return i, created, err
 	}
 	defer app.Close()
-	if err = m.prepareChaincode(ctx, i, app); err != nil {
-		return i, err
+	if err = m.prepareChaincode(ctx, i, app, upgradeChaincode); err != nil {
+		return i, created, err
 	}
 	m.say("[" + name + "] 引导根信任与 A/B/C 钱包")
-	if err = bootstrap(ctx, app); err != nil {
-		return i, err
-	}
-	if err = app.issueTokens(ctx); err != nil {
-		return i, err
+	if err = m.issueTokens(i); err != nil {
+		return i, created, err
 	}
 	if err = m.startService(ctx, i); err != nil {
-		return i, err
+		return i, created, err
 	}
-	return i, nil
+	return i, created, nil
 }
 
 type Status struct {
-	Name       string `json:"name"`
-	Ephemeral  bool   `json:"ephemeral"`
-	State      string `json:"state"`
-	Containers int    `json:"containers"`
+	Name             string `json:"name"`
+	Ephemeral        bool   `json:"ephemeral"`
+	State            string `json:"state"`
+	Containers       int    `json:"containers"`
+	createdAt        time.Time
+	orphanAllocation string
+}
+
+func (m Manager) dockerFilters() []string {
+	return []string{"--filter", "label=io.grad.managed=true", "--filter", "label=io.grad.workspace=" + m.workspace()}
+}
+
+func (m Manager) allocationFilters(name, allocation string) []string {
+	return append(m.dockerFilters(), "--filter", "label=io.grad.instance="+name, "--filter", "label=io.grad.allocation="+allocation)
 }
 
 func (m Manager) List(ctx context.Context) ([]Status, error) {
@@ -375,17 +467,19 @@ func (m Manager) List(ctx context.Context) ([]Status, error) {
 		if err != nil {
 			continue
 		}
-		row := Status{Name: i.Name, Ephemeral: i.Ephemeral, State: "stopped"}
-		if m.ready(ctx, i) {
+		row := Status{Name: i.Name, Ephemeral: i.Ephemeral, State: "stopped", createdAt: i.CreatedAt}
+		if m.checkOwner(i) != nil {
+			row.State = "unowned"
+		} else if m.ready(ctx, i) {
 			row.State = "running"
 		}
-		instances[row.Name] = row
+		instances[row.Name+"/"+i.AllocationID()] = row
 	}
-	filters := []string{"--filter", "label=io.grad.managed=true"}
+	filters := m.dockerFilters()
 	sources := [][]string{
-		{"ps", "-a", "--format", `{{.Label "io.grad.instance"}} {{.Label "io.grad.ephemeral"}} {{.State}}`},
-		{"network", "ls", "--format", `{{.Label "io.grad.instance"}} {{.Label "io.grad.ephemeral"}} network`},
-		{"volume", "ls", "--format", `{{.Label "io.grad.instance"}} {{.Label "io.grad.ephemeral"}} volume`},
+		{"ps", "-a", "--format", `{{.Label "io.grad.instance"}} {{.Label "io.grad.ephemeral"}} {{.State}} {{.Label "io.grad.allocation"}}`},
+		{"network", "ls", "--format", `{{.Label "io.grad.instance"}} {{.Label "io.grad.ephemeral"}} network {{.Label "io.grad.allocation"}}`},
+		{"volume", "ls", "--format", `{{.Label "io.grad.instance"}} {{.Label "io.grad.ephemeral"}} volume {{.Label "io.grad.allocation"}}`},
 	}
 	for _, args := range sources {
 		raw, err := m.run(ctx, "docker", append(args, filters...))
@@ -394,18 +488,18 @@ func (m Manager) List(ctx context.Context) ([]Status, error) {
 		}
 		for _, line := range strings.Split(string(raw), "\n") {
 			fields := strings.Fields(line)
-			if len(fields) != 3 || !instanceName.MatchString(fields[0]) {
+			if len(fields) != 4 || !instanceName.MatchString(fields[0]) || !protocol.ValidDigest(fields[3]) {
 				continue
 			}
-			name := fields[0]
-			row, ok := instances[name]
+			key := fields[0] + "/" + fields[3]
+			row, ok := instances[key]
 			if !ok {
-				row = Status{Name: name, Ephemeral: fields[1] == "true", State: "orphaned"}
+				row = Status{Name: fields[0], Ephemeral: fields[1] == "true", State: "orphaned", orphanAllocation: fields[3]}
 			}
 			if fields[2] != "network" && fields[2] != "volume" {
 				row.Containers++
 			}
-			instances[name] = row
+			instances[key] = row
 		}
 	}
 	names := make([]string, 0, len(instances))
@@ -433,7 +527,10 @@ func (m Manager) Down(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	if err = m.stopService(ctx, name); err != nil {
+	if err = m.checkOwner(i); err != nil {
+		return err
+	}
+	if err = m.stopInstanceService(ctx, i); err != nil {
 		return err
 	}
 	_, err = m.fabric(ctx, i, "compose", "--profile", "registry", "stop")
@@ -441,15 +538,82 @@ func (m Manager) Down(ctx context.Context, name string) error {
 }
 
 func (m Manager) Destroy(ctx context.Context, name string) error {
+	return m.destroy(ctx, name, nil, false)
+}
+
+// DestroyCreated removes a temporary allocation only while its original metadata still owns the name.
+func (m Manager) DestroyCreated(ctx context.Context, i Instance) error {
+	if !i.Ephemeral || i.CreatedAt.IsZero() {
+		return nil
+	}
+	return m.destroy(ctx, i.Name, &Status{createdAt: i.CreatedAt}, true)
+}
+
+// destroy rechecks a cleanup candidate under the instance lock before touching its resources.
+func (m Manager) destroy(ctx context.Context, name string, candidate *Status, temporaryOnly bool) error {
 	lock, err := m.lockInstance(name)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
-	if err := m.stopService(ctx, name); err != nil {
+	current, loadErr := m.Load(name)
+	orphan := errors.Is(loadErr, os.ErrNotExist)
+	if loadErr != nil && !orphan {
+		return loadErr
+	}
+	// A detached allocation has no ownership of a same-named service or directory.
+	if candidate != nil && candidate.orphanAllocation != "" {
+		if !orphan && current.AllocationID() == candidate.orphanAllocation {
+			return nil
+		}
+		filters := m.allocationFilters(name, candidate.orphanAllocation)
+		if temporaryOnly {
+			filters = append(filters, "--filter", "label=io.grad.ephemeral=true")
+		}
+		if err := m.removeResources(ctx, filters); err != nil {
+			return err
+		}
+		if orphan {
+			return removeLock(lock)
+		}
+		return nil
+	}
+	if candidate != nil && (!current.CreatedAt.Equal(candidate.createdAt) || (temporaryOnly && !orphan && !current.Ephemeral)) {
+		return nil
+	}
+	if !orphan {
+		if err := m.checkOwner(current); err != nil {
+			return err
+		}
+		if err := m.stopInstanceService(ctx, current); err != nil {
+			return err
+		}
+	}
+	tokenLock, err := m.lock("tokens-" + name)
+	if err != nil {
 		return err
 	}
-	filters := []string{"--filter", "label=io.grad.managed=true", "--filter", "label=io.grad.instance=" + name}
+	defer tokenLock.Close()
+	filters := append(m.dockerFilters(), "--filter", "label=io.grad.instance="+name)
+	if !orphan {
+		filters = m.allocationFilters(name, current.AllocationID())
+	}
+	if temporaryOnly {
+		filters = append(filters, "--filter", "label=io.grad.ephemeral=true")
+	}
+	if err := m.removeResources(ctx, filters); err != nil {
+		return err
+	}
+	if !orphan {
+		if err := os.RemoveAll(m.Dir(name)); err != nil {
+			return err
+		}
+	}
+	// Waiters on an unlinked inode recheck the path and acquire the current lock.
+	return errors.Join(removeLock(tokenLock), removeLock(lock))
+}
+
+func (m Manager) removeResources(ctx context.Context, filters []string) error {
 	for _, resources := range []struct{ list, remove []string }{
 		{[]string{"ps", "-aq"}, []string{"rm", "-f"}},
 		{[]string{"network", "ls", "-q"}, []string{"network", "rm"}},
@@ -466,12 +630,11 @@ func (m Manager) Destroy(ctx context.Context, name string) error {
 			}
 		}
 	}
-	if err := os.RemoveAll(m.Dir(name)); err != nil {
-		return err
-	}
-	// Unlink only after all instance operations finish. Waiters on the old
-	// inode will recheck its path and acquire the current lock instead.
-	err = os.Remove(lock.Name())
+	return nil
+}
+
+func removeLock(lock *os.File) error {
+	err := os.Remove(lock.Name())
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -484,27 +647,9 @@ func (m Manager) Clean(ctx context.Context, all bool) error {
 		return err
 	}
 	for _, row := range rows {
-		if all || row.Ephemeral {
-			err = errors.Join(err, m.Destroy(ctx, row.Name))
+		if row.State != "unowned" && (all || row.Ephemeral) {
+			err = errors.Join(err, m.destroy(ctx, row.Name, &row, !all))
 		}
 	}
 	return err
-}
-
-func bootstrap(ctx context.Context, app *App) error {
-	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
-	defer cancel()
-	for {
-		err := app.Cluster.Bootstrap(ctx)
-		if err == nil || !fabric.DiscoveryPending(err) {
-			return err
-		}
-		timer := time.NewTimer(time.Second)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return errors.Join(err, ctx.Err())
-		case <-timer.C:
-		}
-	}
 }

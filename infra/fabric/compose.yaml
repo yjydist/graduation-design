@@ -1,6 +1,8 @@
 x-labels: &labels
   io.grad.managed: "true"
   io.grad.instance: ${GRAD_INSTANCE}
+  io.grad.workspace: ${GRAD_WORKSPACE}
+  io.grad.allocation: ${GRAD_ALLOCATION}
   io.grad.ephemeral: ${GRAD_EPHEMERAL}
 x-peer: &peer
   labels: *labels

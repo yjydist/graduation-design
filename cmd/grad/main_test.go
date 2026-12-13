@@ -9,14 +9,16 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
 	"grad/internal/chaincode"
+	"grad/internal/framework"
 	"grad/internal/lifecycle"
+	"grad/internal/procurement"
 	"grad/internal/protocol"
-	"grad/internal/service"
 	"grad/internal/store"
 
 	"github.com/hyperledger/fabric-chaincode-go/v2/shim"
@@ -52,6 +54,9 @@ func (m *memoryLedger) Read(_ context.Context, key string) ([]byte, error) {
 	}
 	return nil, protocol.Reject(protocol.PathInvalid, key)
 }
+func (m *memoryLedger) Snapshot(_ context.Context, leaf string, now int64) (protocol.VerifiedChainSnapshot, error) {
+	return protocol.ReadChainSnapshot(m.GetState, leaf, now)
+}
 func (m *memoryLedger) Submit(_ context.Context, caller protocol.Management, method string, input any) ([]byte, error) {
 	m.current, m.method, m.args = m.creators[caller], method, nil
 	if input != nil {
@@ -73,13 +78,9 @@ func TestInspectTrustChainGrantTreeAndDecisions(t *testing.T) {
 	ctx := t.Context()
 	now := time.Now()
 	ledger := &memoryLedger{state: make(map[string][]byte), creators: make(map[protocol.Management][]byte), now: now}
-	cluster := &service.Cluster{
-		Stores:   make(map[string]service.WalletStore),
-		Ports:    map[string]int{"T": 18100, "A": 18101, "B": 18102, "C": 18103},
-		Managers: make(map[string]protocol.Management),
-		Ledger:   ledger,
-		Clock:    func() time.Time { return now },
-	}
+	nodes := map[string]*procurement.Scene{}
+	ports := map[string]int{"T": 18100, "A": 18101, "B": 18102, "C": 18103}
+	peers := &procurement.DomainHTTP{Token: protocol.GenerateNonce(), Base: map[string]string{}, Client: procurement.LocalHTTPClient()}
 	for _, domain := range []string{"T", "A", "B", "C"} {
 		open := store.OpenWallet
 		if domain == "C" {
@@ -90,9 +91,13 @@ func TestInspectTrustChainGrantTreeAndDecisions(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { db.Close() })
-		cluster.Stores[domain] = db
+		cluster := &procurement.Scene{Local: framework.Node{Capabilities: procurement.DomainCapabilities(domain), Domain: domain, Wallet: db, Registry: ledger}, Ports: ports, Ledger: ledger, Managers: map[string]protocol.Management{}, Peers: peers, Clock: func() time.Time { return now }}
+		nodes[domain] = cluster
 		if domain == "C" {
-			cluster.GatewayStore = db
+			cluster.GatewayStore, err = procurement.NewCommerce(ctx, db)
+			if err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	for actor, domain := range map[string]string{
@@ -113,28 +118,49 @@ func TestInspectTrustChainGrantTreeAndDecisions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cluster.Managers[actor], ledger.creators[manager] = manager, raw
+		nodes[domain].Managers[actor], ledger.creators[manager] = manager, raw
 	}
-	root, _, err := cluster.Prepare(ctx)
+	cluster := nodes["C"]
+	for _, domain := range []string{"A", "B", "C"} {
+		if _, _, err := nodes[domain].Prepare(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root, _, err := nodes["T"].Prepare(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ledger.registry = chaincode.Registry{Root: root}
-	if err := cluster.Bootstrap(ctx); err != nil {
+	for domain, node := range nodes {
+		server := httptest.NewServer(procurement.HTTPDomain(domain, node, nil, peers.Token, nil))
+		t.Cleanup(server.Close)
+		peers.Base[domain] = server.URL
+	}
+	if err := nodes["T"].BootstrapNodes(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for i := range 12 {
-		code := "ALLOW"
-		if i == 11 {
-			code = protocol.AmountLimitExceeded
+	// The task catalog exceeds one protocol response, even in this short listing.
+	for i := range 42 {
+		if err := nodes["A"].Local.Wallet.PutTask(ctx, protocol.Task{
+			ID: fmt.Sprintf("more-%02d", i), Mode: protocol.ResourcePreauth,
+			Rights: protocol.Rights{Resources: []string{strings.Repeat("x", 8192)}},
+		}); err != nil {
+			t.Fatal(err)
 		}
-		if err := cluster.GatewayStore.RecordDecision(ctx, service.Decision{
-			ID:        fmt.Sprintf("dec-%02d", i),
-			Actor:     fmt.Sprintf("actor-%02d", i),
-			TaskID:    service.ResourceTask,
-			Action:    protocol.OrderCreate,
-			Allow:     code == "ALLOW",
-			Code:      code,
+	}
+	for i := range 12 {
+		code, reason := "ALLOW", ""
+		if i == 11 {
+			code, reason = protocol.PolicyDenied, procurement.AmountLimitExceeded
+		}
+		if err := cluster.GatewayStore.RecordDecision(ctx, framework.Decision{
+			ID:          fmt.Sprintf("dec-%02d", i),
+			Actor:       fmt.Sprintf("actor-%02d", i),
+			RequestHash: protocol.DigestBytes([]byte(fmt.Sprint(i))),
+			TaskID:      procurement.ResourceTask,
+			Action:      procurement.OrderCreate,
+			Allow:       code == "ALLOW",
+			Code:        code, Reason: reason,
 			CreatedAt: now.Unix() + int64(i),
 		}); err != nil {
 			t.Fatal(err)
@@ -145,7 +171,7 @@ func TestInspectTrustChainGrantTreeAndDecisions(t *testing.T) {
 	cmd := &cobra.Command{}
 	cmd.SetOut(&out)
 	cmd.SetContext(ctx)
-	if err := inspect(cmd, &lifecycle.App{Cluster: cluster}, nil); err != nil {
+	if err := inspect(cmd, &lifecycle.App{Scene: cluster}, nil); err != nil {
 		t.Fatal(err)
 	}
 	rendered := out.String()
@@ -158,11 +184,13 @@ func TestInspectTrustChainGrantTreeAndDecisions(t *testing.T) {
 		"|   +-- C0 did:web:127.0.0.1%3A18103:subjects:C0\n",
 		"procurement-resource RESOURCE_PREAUTH\n",
 		"procurement-authority DOMAIN_AUTHORITY\n",
+		"more-00 RESOURCE_PREAUTH\n",
+		"more-41 RESOURCE_PREAUTH\n",
 		"+-- procurement-resource-G0 ACTIVE rev=1 ",
 		"    +-- procurement-resource-G1 ACTIVE rev=1 ",
 		"        +-- procurement-resource-G2 ACTIVE rev=1 ",
-		"ACTOR\tACTION\tCODE\n",
-		"actor-11\torder.create\tAMOUNT_LIMIT_EXCEEDED\n",
+		"ACTOR\tACTION\tCODE\tREASON\n",
+		"actor-11\torder.create\tPOLICY_DENIED\tAMOUNT_LIMIT_EXCEEDED\n",
 	} {
 		if !strings.Contains(rendered, want) {
 			t.Fatalf("inspect output missing %q:\n%s", want, rendered)
@@ -184,6 +212,7 @@ func TestWriteUpSummaryIncludesConsoleOnlyForPersistentInstances(t *testing.T) {
 		"T  http://127.0.0.1:18100\n",
 		"C  http://127.0.0.1:18103\n",
 		"控制台 http://127.0.0.1:18104\n",
+		"控制台操作会话 grad console --name demo\n",
 		"MCP 配置 /workspace/.local/instances/demo/mcp.json\n",
 	} {
 		if !strings.Contains(persistentOut.String(), want) {
@@ -199,5 +228,26 @@ func TestWriteUpSummaryIncludesConsoleOnlyForPersistentInstances(t *testing.T) {
 	}
 	if !strings.Contains(ephemeralOut.String(), "MCP 配置 /workspace/.local/instances/verify-a1/mcp.json\n") {
 		t.Fatalf("ephemeral summary missing MCP config path:\n%s", ephemeralOut.String())
+	}
+}
+
+func TestExperimentSamplingFlags(t *testing.T) {
+	manager := lifecycle.Manager{Root: t.TempDir()}
+	experiment, _, err := command(manager).Find([]string{"exp"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]int{"samples": 20, "revocation-rounds": 10} {
+		got, err := experiment.Flags().GetInt(name)
+		if err != nil || got != want {
+			t.Fatalf("--%s defaults to %d, %v, want %d", name, got, err, want)
+		}
+		for _, value := range []string{"0", "-1"} {
+			root := command(manager)
+			root.SetArgs([]string{"exp", "--" + name + "=" + value})
+			if err := root.ExecuteContext(t.Context()); err == nil || !strings.Contains(err.Error(), "--"+name+" must be at least 1") {
+				t.Fatalf("--%s=%s returned %v", name, value, err)
+			}
+		}
 	}
 }

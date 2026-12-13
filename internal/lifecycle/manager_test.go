@@ -1,6 +1,8 @@
 package lifecycle
 
 import (
+	"context"
+	"errors"
 	"net"
 	"net/http"
 	"os"
@@ -12,9 +14,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"grad/internal/procurement"
 	"grad/internal/protocol"
-	"grad/internal/service"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestAllocationAndIdempotentMetadata(t *testing.T) {
@@ -23,7 +28,7 @@ func TestAllocationAndIdempotentMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	again, err := manager.reserve("demo", false)
+	again, err := manager.Load("demo")
 	if err != nil || !reflect.DeepEqual(first, again) {
 		t.Fatalf("reopen = %+v %v", again, err)
 	}
@@ -45,7 +50,7 @@ func TestAllocationAndIdempotentMetadata(t *testing.T) {
 		if len(instance.Ports()) != 4 || instance.ConsolePort() != instance.HTTPBase+4 {
 			t.Fatalf("incorrect protocol or console ports: %+v", instance)
 		}
-		resolver := service.LocalDIDs{Ports: instance.Ports()}
+		resolver := procurement.LocalDIDs{Ports: instance.Ports()}
 		did := "did:web:127.0.0.1%3A" + strconv.Itoa(instance.ConsolePort())
 		if _, err := resolver.ResolveDID(t.Context(), did); protocol.CodeOf(err) != protocol.Unauthorized {
 			t.Fatalf("LocalDIDs accepted a console port: %v", err)
@@ -58,19 +63,216 @@ func TestAllocationAndIdempotentMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, value := range []string{"COMPOSE_PROJECT_NAME=grad-verify-demo\n", "GRAD_INSTANCE=verify-demo\n", "GRAD_EPHEMERAL=true\n", "GRAD_PACKAGE_ID=shared:abc\n"} {
+	for _, value := range []string{
+		"COMPOSE_PROJECT_NAME=grad-" + second.Workspace + "-" + second.AllocationID()[:12] + "-verify-demo\n",
+		"GRAD_WORKSPACE=" + second.Workspace + "\n", "GRAD_ALLOCATION=" + second.AllocationID() + "\n",
+		"GRAD_INSTANCE=verify-demo\n", "GRAD_EPHEMERAL=true\n", "GRAD_PACKAGE_ID=shared:abc\n",
+	} {
 		if !strings.Contains(string(raw), value) {
 			t.Errorf("missing %q from network configuration", value)
 		}
 	}
 }
+func TestMissingMetadataNeverClaimsExistingDirectory(t *testing.T) {
+	manager := Manager{Root: t.TempDir()}
+	wallet := filepath.Join(manager.Dir("interrupted"), "data", "b.db")
+	if err := os.MkdirAll(filepath.Dir(wallet), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(wallet, []byte("existing"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, temporary := range []bool{true, false} {
+		if _, created, err := manager.Up(t.Context(), "interrupted", temporary, false); created || !errors.Is(err, os.ErrExist) {
+			t.Fatalf("created=%t, err=%v", created, err)
+		}
+		if _, err := manager.Load("interrupted"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unexpected metadata: %v", err)
+		}
+		if raw, err := os.ReadFile(wallet); err != nil || string(raw) != "existing" {
+			t.Fatalf("existing wallet changed: %v", err)
+		}
+	}
+}
+
+func TestFailedRestartKeepsExistingAllocation(t *testing.T) {
+	manager := Manager{Root: t.TempDir()}
+	original, err := manager.reserve("retained", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// This temporary root has no Fabric scripts, so Up fails after loading the instance.
+	reopened, created, err := manager.Up(t.Context(), original.Name, false, false)
+	if err == nil || created || !reopened.CreatedAt.Equal(original.CreatedAt) {
+		t.Fatalf("restart ownership: created=%t err=%v", created, err)
+	}
+	stale := original
+	stale.CreatedAt = original.CreatedAt.Add(-time.Minute)
+	if err := manager.DestroyCreated(t.Context(), stale); err != nil {
+		t.Fatal(err)
+	}
+	if kept, err := manager.Load(original.Name); err != nil || !kept.CreatedAt.Equal(original.CreatedAt) {
+		t.Fatalf("stale cleanup affected the current allocation: %v", err)
+	}
+}
+
+func TestCleanupRechecksAllocationUnderLock(t *testing.T) {
+	manager := Manager{Root: t.TempDir()}
+	current, err := manager.reserve("retained", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, seen := range []Status{{}, {createdAt: current.CreatedAt.Add(-time.Second)}, {createdAt: current.CreatedAt}} {
+		if err := manager.destroy(t.Context(), current.Name, &seen, true); err != nil {
+			t.Fatal(err)
+		}
+		if kept, err := manager.Load(current.Name); err != nil || kept.Ephemeral || !kept.CreatedAt.Equal(current.CreatedAt) {
+			t.Fatalf("persistent allocation changed: %+v, %v", kept, err)
+		}
+	}
+}
+
+func TestUnownedInstanceMetadataIsPreserved(t *testing.T) {
+	manager := Manager{Root: t.TempDir()}
+	instance, err := manager.reserve("legacy", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.issueTokens(instance); err != nil {
+		t.Fatal(err)
+	}
+	instance.Workspace = ""
+	if err := writeJSON(filepath.Join(manager.Dir(instance.Name), "instance.json"), instance); err != nil {
+		t.Fatal(err)
+	}
+	if app, err := manager.Open(t.Context(), instance); err == nil {
+		app.Close()
+		t.Fatal("opened unowned instance")
+	}
+	if err := manager.SyncTokenConfig(instance); err == nil {
+		t.Fatal("published unowned tokens")
+	}
+	if _, _, err := manager.Up(t.Context(), instance.Name, false, false); err == nil {
+		t.Fatal("started an instance without workspace ownership")
+	}
+	if err := manager.Down(t.Context(), instance.Name); err == nil {
+		t.Fatal("stopped an instance without workspace ownership")
+	}
+	if err := manager.Destroy(t.Context(), instance.Name); err == nil {
+		t.Fatal("destroyed an instance without workspace ownership")
+	}
+	if saved, err := manager.Load(instance.Name); err != nil || saved.Workspace != "" {
+		t.Fatalf("unowned metadata changed: %+v, %v", saved, err)
+	}
+}
+
+func TestFaultProbeRejectsStaleAllocation(t *testing.T) {
+	manager := Manager{Root: t.TempDir()}
+	instance, err := manager.reserve("replacement", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	instance.CreatedAt = instance.CreatedAt.Add(-time.Minute)
+	err = manager.WithFaultProbe(t.Context(), instance, nil)
+	if err == nil || !strings.Contains(err.Error(), "allocation changed") {
+		t.Fatalf("stale fault probe: %v", err)
+	}
+}
+
+func TestStopPreservesPIDWhenInspectionFails(t *testing.T) {
+	manager := Manager{Root: t.TempDir()}
+	instance, err := manager.reserve("retained", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(manager.Dir(instance.Name), "serve.pid")
+	pid := []byte(strconv.Itoa(os.Getpid()))
+	if err := os.WriteFile(path, pid, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := manager.stopService(ctx, instance); !errors.Is(err, context.Canceled) {
+		t.Fatalf("stop returned %v", err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	if err := manager.stopService(t.Context(), instance); err == nil {
+		t.Fatal("stop accepted a missing ps binary")
+	}
+	if saved, err := os.ReadFile(path); err != nil || string(saved) != string(pid) {
+		t.Fatalf("PID file changed: %q, %v", saved, err)
+	}
+}
+
+func TestLifecycleRejectsActiveForegroundDomains(t *testing.T) {
+	manager := Manager{Root: t.TempDir()}
+	instance, err := manager.reserve("foreground", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foreground, err := manager.foregroundLock(instance, unix.LOCK_SH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { foreground.Close() })
+	other, err := manager.foregroundLock(instance, unix.LOCK_SH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other.Close()
+	_, _, upgradeErr := manager.Up(t.Context(), instance.Name, false, true)
+	for _, err := range []error{upgradeErr, manager.Down(t.Context(), instance.Name), manager.Destroy(t.Context(), instance.Name)} {
+		if err == nil || !strings.Contains(err.Error(), "stop foreground domain processes") {
+			t.Fatalf("lifecycle action passed foreground guard: %v", err)
+		}
+	}
+	if _, err := manager.Load(instance.Name); err != nil {
+		t.Fatalf("active instance metadata disappeared: %v", err)
+	}
+	if err := foreground.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.requireNoForeground(instance); err != nil {
+		t.Fatalf("foreground guard remained after process exit: %v", err)
+	}
+}
+
+func TestChaincodeChangeRequiresExplicitUpdate(t *testing.T) {
+	manager := Manager{Root: t.TempDir()}
+	instance, err := manager.reserve("retained", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := filepath.Join(manager.Root, "build")
+	if err := os.Mkdir(build, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, step := range []struct {
+		binary  string
+		upgrade bool
+		want    string
+	}{{"old", false, "old"}, {"new", false, "old"}, {"new", true, "new"}} {
+		if err := os.WriteFile(filepath.Join(build, "authregistry"), []byte(step.binary), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		err := manager.stageChaincodeBinary(instance, step.upgrade)
+		if (err != nil) != (step.binary != step.want) {
+			t.Fatalf("unexpected staging result for %+v: %v", step, err)
+		}
+		saved, err := os.ReadFile(filepath.Join(manager.Dir(instance.Name), "registry", "authregistry"))
+		if err != nil || string(saved) != step.want {
+			t.Fatalf("deployed binary = %q, %v", saved, err)
+		}
+	}
+}
+
 func TestReadinessChecksConsoleOnlyForPersistentInstances(t *testing.T) {
 	manager := Manager{Root: t.TempDir()}
 	instance, err := manager.reserve("readiness", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	listen := func(port int, name string) {
+	listen := func(port int, allocation string) {
 		t.Helper()
 		ln, err := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(port))
 		if err != nil {
@@ -81,7 +283,8 @@ func TestReadinessChecksConsoleOnlyForPersistentInstances(t *testing.T) {
 				http.NotFound(w, r)
 				return
 			}
-			w.Header().Set("X-Grad-Instance", name)
+			w.Header().Set("X-Grad-Instance", instance.Name)
+			w.Header().Set("X-Grad-Allocation", allocation)
 			w.WriteHeader(http.StatusOK)
 		})}
 		t.Cleanup(func() {
@@ -91,7 +294,7 @@ func TestReadinessChecksConsoleOnlyForPersistentInstances(t *testing.T) {
 		go server.Serve(ln)
 	}
 	for _, port := range instance.Ports() {
-		listen(port, instance.Name)
+		listen(port, instance.AllocationID())
 	}
 	if manager.ready(t.Context(), instance) {
 		t.Fatal("persistent instance ready without its console")
@@ -101,7 +304,27 @@ func TestReadinessChecksConsoleOnlyForPersistentInstances(t *testing.T) {
 	if !manager.ready(t.Context(), temporary) {
 		t.Fatal("temporary instance requires a console")
 	}
-	listen(instance.ConsolePort(), "another-instance")
+	t.Run("recover existing service without overwriting its PID", func(t *testing.T) {
+		bin := t.TempDir()
+		ps := "#!/bin/sh\necho grad serve --name " + temporary.Name + " --allocation " + temporary.AllocationID() + "\n"
+		if err := os.WriteFile(filepath.Join(bin, "ps"), []byte(ps), 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", bin)
+		path := filepath.Join(manager.Dir(instance.Name), "serve.pid")
+		if err := os.WriteFile(path, []byte("12345"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := manager.startService(t.Context(), temporary); err != nil {
+			t.Fatal(err)
+		}
+		if saved, err := os.ReadFile(path); err != nil || string(saved) != "12345" {
+			t.Fatalf("PID changed: %q %v", saved, err)
+		}
+	})
+	foreign := instance
+	foreign.Workspace = "other-workspace"
+	listen(instance.ConsolePort(), foreign.AllocationID())
 	if manager.ready(t.Context(), instance) {
 		t.Fatal("persistent instance accepted another instance's console")
 	}
@@ -197,10 +420,12 @@ func TestInstanceLockSerializesConcurrentRebuild(t *testing.T) {
 func TestListAndCleanEphemeralResources(t *testing.T) {
 	root := t.TempDir()
 	manager := Manager{Root: root}
-	if _, err := manager.reserve("demo", false); err != nil {
+	demo, err := manager.reserve("demo", false)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := manager.reserve("verify-live", true); err != nil {
+	live, err := manager.reserve("verify-live", true)
+	if err != nil {
 		t.Fatal(err)
 	}
 
@@ -212,9 +437,13 @@ func TestListAndCleanEphemeralResources(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	seed("containers", "c-demo demo false running\nc-live verify-live true exited\nc-orphan verify-orphan true exited\n")
-	seed("networks", "n-demo demo false network\nn-live verify-live true network\n")
-	seed("volumes", "v-demo demo false volume\nv-live verify-live true volume\nv-orphan verify-orphan true volume\n")
+	demoOwner := demo.Workspace + " " + demo.AllocationID()
+	liveOwner := live.Workspace + " " + live.AllocationID()
+	orphanID := strings.Repeat("f", 64)
+	orphanOwner := manager.workspace() + " " + orphanID
+	seed("containers", "c-demo demo false running "+demoOwner+"\nc-live verify-live true exited "+liveOwner+"\nc-stale demo true exited "+orphanOwner+"\nc-orphan verify-orphan true exited "+orphanOwner+"\nc-foreign demo true running foreign foreign-allocation\n")
+	seed("networks", "n-demo demo false network "+demoOwner+"\nn-live verify-live true network "+liveOwner+"\n")
+	seed("volumes", "v-demo demo false volume "+demoOwner+"\nv-live verify-live true volume "+liveOwner+"\nv-orphan verify-orphan true volume "+orphanOwner+"\nv-foreign verify-orphan true volume foreign foreign-allocation\n")
 
 	binDir := t.TempDir()
 	script := `#!/bin/sh
@@ -224,24 +453,33 @@ log="$state/calls.log"
 printf '%s\n' "$*" >> "$log"
 
 filter_instance=""
+filter_workspace=""
+filter_temporary=""
+filter_allocation=""
 for arg in "$@"; do
   case "$arg" in
     label=io.grad.instance=*) filter_instance="${arg#label=io.grad.instance=}" ;;
+    label=io.grad.workspace=*) filter_workspace="${arg#label=io.grad.workspace=}" ;;
+    label=io.grad.ephemeral=*) filter_temporary="${arg#label=io.grad.ephemeral=}" ;;
+    label=io.grad.allocation=*) filter_allocation="${arg#label=io.grad.allocation=}" ;;
   esac
 done
 
 list_file() {
   file="$state/$1"
   mode="$2"
-  while IFS=' ' read -r id inst eph st; do
+  while IFS=' ' read -r id inst eph st workspace allocation; do
     [ -n "$id" ] || continue
     if [ -n "$filter_instance" ] && [ "$inst" != "$filter_instance" ]; then
       continue
     fi
+    [ -z "$filter_workspace" ] || [ "$workspace" = "$filter_workspace" ] || continue
+    [ -z "$filter_temporary" ] || [ "$eph" = "$filter_temporary" ] || continue
+    [ -z "$filter_allocation" ] || [ "$allocation" = "$filter_allocation" ] || continue
     if [ "$mode" = "id" ]; then
       printf '%s\n' "$id"
     else
-      printf '%s %s %s\n' "$inst" "$eph" "$st"
+      printf '%s %s %s %s\n' "$inst" "$eph" "$st" "$allocation"
     fi
   done < "$file"
 }
@@ -251,7 +489,7 @@ remove_ids() {
   shift
   tmp="$file.tmp"
   : > "$tmp"
-  while IFS=' ' read -r id inst eph st; do
+  while IFS=' ' read -r id inst eph st workspace allocation; do
     [ -n "$id" ] || continue
     drop=0
     for target in "$@"; do
@@ -261,7 +499,7 @@ remove_ids() {
       fi
     done
     if [ "$drop" -eq 0 ]; then
-      printf '%s %s %s %s\n' "$id" "$inst" "$eph" "$st" >> "$tmp"
+      printf '%s %s %s %s %s %s\n' "$id" "$inst" "$eph" "$st" "$workspace" "$allocation" >> "$tmp"
     fi
   done < "$file"
   mv "$tmp" "$file"
@@ -324,9 +562,10 @@ esac
 		t.Fatal(err)
 	}
 	wantBefore := []Status{
-		{Name: "demo", Ephemeral: false, State: "stopped", Containers: 1},
-		{Name: "verify-live", Ephemeral: true, State: "stopped", Containers: 1},
-		{Name: "verify-orphan", Ephemeral: true, State: "orphaned", Containers: 1},
+		{Name: "demo", Ephemeral: false, State: "stopped", Containers: 1, createdAt: demo.CreatedAt},
+		{Name: "demo", Ephemeral: true, State: "orphaned", Containers: 1, orphanAllocation: orphanID},
+		{Name: "verify-live", Ephemeral: true, State: "stopped", Containers: 1, createdAt: live.CreatedAt},
+		{Name: "verify-orphan", Ephemeral: true, State: "orphaned", Containers: 1, orphanAllocation: orphanID},
 	}
 	if !reflect.DeepEqual(rows, wantBefore) {
 		t.Fatalf("list before clean = %+v, want %+v", rows, wantBefore)
@@ -350,7 +589,7 @@ esac
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantAfterEphemeral := []Status{{Name: "demo", Ephemeral: false, State: "stopped", Containers: 1}}
+	wantAfterEphemeral := []Status{{Name: "demo", Ephemeral: false, State: "stopped", Containers: 1, createdAt: demo.CreatedAt}}
 	if !reflect.DeepEqual(rows, wantAfterEphemeral) {
 		t.Fatalf("list after ephemeral clean = %+v, want %+v", rows, wantAfterEphemeral)
 	}
@@ -367,5 +606,11 @@ esac
 	}
 	if _, err := os.Stat(manager.Dir("demo")); !os.IsNotExist(err) {
 		t.Fatalf("demo directory remained after full clean: %v", err)
+	}
+	for _, file := range []string{"containers", "volumes"} {
+		raw, err := os.ReadFile(filepath.Join(stateDir, file))
+		if err != nil || !strings.Contains(string(raw), "foreign") {
+			t.Fatalf("foreign %s removed: %q, %v", file, raw, err)
+		}
 	}
 }

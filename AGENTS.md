@@ -1,5 +1,10 @@
 # AGENTS.md
 
+## 最高工程准则
+
+- **核心框架与上层业务及底层底座双解耦**. 协议与域节点只表达认证, 委托和准入. 场景装配负责选择业务处理器, 策略, 账本和存储实现, 并指定域拓扑.
+- **本科毕设精简原则**. 使用单一 `go.mod`, 优先选择职责清晰的深模块. 按当前用例定义窄接口, 保持实现可独立阅读和验证.
+
 ## 仓库结构与包依赖
 
 仓库使用根目录 `go.mod`. `cmd/grad` 装配应用与运行环境, `cmd/chaincode` 启动 Fabric CCaaS 链码.
@@ -8,12 +13,15 @@
 | --- | --- |
 | `internal/protocol/` | 签名材料, 登记记录, 委托范围与持有者绑定. |
 | `internal/chaincode/`, `internal/fabric/` | 登记合约, Fabric Gateway 与事件缓存. |
-| `internal/service/`, `internal/mcp/` | 三域采购, 隔离钱包和标准 MCP. |
+| `internal/framework/` | 通用域节点, 隔离钱包, 准入流程与适配器接口. |
+| `internal/accesshttp/` | 通用挑战与准入 HTTP 端点, 协议错误响应. |
+| `internal/procurement/` | 商品目录, 报价与幂等下单. |
+| `internal/mcp/`, `internal/web/` | 标准 MCP 工具与演示控制台. |
 | `internal/store/`, `internal/policy/` | 本地 SQLite 与 OPA/Rego. |
 | `internal/lifecycle/`, `infra/fabric/` | 隔离实例, Fabric 通道与 CCaaS 部署. |
 | `internal/exp/`, `experiments/` | 实验运行代码与实验使用文档. |
 
-- 协议核仅依赖 Go 标准库与 go-jose. 链码仅依赖协议核与 Fabric 链码 SDK. 服务以窄接口声明账本与持久化需求, MCP 适配器调用服务公开操作.
+- 协议核仅依赖 Go 标准库与 go-jose. 链码仅依赖协议核与 Fabric 链码 SDK. 框架仅依赖标准库与协议核, 通过 Ledger, Store, PolicyEvaluator 与 BusinessHandler 调用外部能力.
 - `mise run build` 构建主程序与链码. `mise run test` 执行离线单测及架构守卫. `mise tasks` 显示公开任务.
 - 真实 Fabric 验证使用 `grad up --ephemeral`, 实验默认使用独立临时实例. 仅清理本次创建的隔离实例, 保留用户的命名实例和历史验收材料.
 

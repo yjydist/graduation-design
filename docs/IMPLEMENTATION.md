@@ -4,7 +4,7 @@
 
 ## 1 技术栈与模块边界
 
-根 `go.mod` 使用 Go 1.27. `cmd/grad` 装配 Fabric Gateway, SQLite 存储, OPA 策略和 HTTP/MCP. `cmd/chaincode` 为 Linux arm64 CCaaS 服务入口. `internal/protocol` 只依赖标准库和 go-jose, 定义规则及线协议. `internal/chaincode` 消费协议类型与 Fabric shim. `internal/service` 通过窄接口访问持久化, 账本及策略, 适配器向内引用领域类型. `internal/web` 仅依赖标准库, `internal/protocol` 和 `internal/service`.
+根 `go.mod` 使用 Go 1.27. `cmd/grad` 装配 Fabric Gateway, SQLite 存储, OPA 策略和 HTTP/MCP. `cmd/chaincode` 为 Linux arm64 CCaaS 服务入口. `internal/protocol` 只依赖标准库和 go-jose, 定义规则及线协议. `internal/chaincode` 消费协议类型与 Fabric shim. `internal/framework` 定义域钱包, 账本, 存储事务与策略端口. `internal/procurement` 提供商品, 报价和订单操作. `internal/fabric` 与 `internal/store` 实现底座端口.
 
 许可通道 `authchannel` 由 `AMsp`, `BMsp`, `CMsp` 各运行一个 Peer. `TMsp` 提供 T 的客户端身份. `OrdererAMsp` 至 `OrdererDMsp` 构成 4 节点 SmartBFT. 三 Peer 安装相同 CCaaS 包并连接 `chaincode:9999`, 普通事务按 `OutOf(2)` 业务组织背书. Peer 与 Orderer 启用 TLS, 共享 CCaaS 位于实例私有网络.
 
@@ -14,23 +14,27 @@
 
 | 操作 | 资格与状态 |
 | --- | --- |
-| `RegisterDomain`, `CertifyDomain`, `RevokeCertification`, `SetDomainStatus` | T 登记域, 管理当前域认证及域状态. 认证内的签发者及版本须已登记. |
+| `RegisterDomain`, `CertifyDomain`, `RevokeCertification`, `SetDomainStatus` | T 提交 `{domain, registrarIdentity}` 原子登记域与初始注册机构, 后续身份登记核验该机构及所属域的活跃态. T 管理当前域认证及域状态. 认证内的签发者及版本须已登记. |
 | `SetDomainAuthority` | 本域管理员为采购作用域绑定已登记且有效的本域主体. |
-| `RegisterIdentity`, `SetIdentityStatus`, `RotateKey` | 本域注册机构登记与更新身份状态, 绑定的管理证书发起换钥, 应用密钥版本递增 1. |
-| `ProposeIdentityLink`, `ApproveIdentityLink` | 源域和目标域注册机构分别批准同一关联摘要. 读取时再检查两端版本, 状态与期限. |
+| `RegisterIdentity`, `SetIdentityStatus`, `RotateKey` | 本域注册机构登记与更新身份状态, 自暂停返回 `STATE_CONFLICT`, 绑定的管理证书发起换钥, 应用密钥版本递增 1. |
+| `ProposeIdentityLink`, `ApproveIdentityLink`, `RevokeIdentityLink` | 源域和目标域注册机构分别批准同一关联摘要. 读取时再检查两端版本, 状态, 域认证及期限. 任一端的活跃管理员或注册机构可撤销关联. |
 | `RegisterCredential`, `RevokeCredential` | 域身份签发机构登记签发 JWT 的摘要, 主体及签发者版本与期限. |
 | `RegisterTask`, `CancelTask` | A 域管理员登记任务, C 的资源所有者来自当前作用域配置. |
 | `RegisterGrant` | 签发者提交 ES256 签名, 账本核对根规则, 祖先约束及状态. |
 | `SuspendGrant`, `ResumeGrant`, `ReplaceGrant` | 原签发者按修订号更新. 改派在一个交易中撤销原记录并登记新记录. |
 | `RevokeGrant` | 签发者, 受托者, 根签发者或资源所有者. |
 
-变更用 `expectedRevision` 校验竞争覆盖, 提交时还由 Fabric MVCC 校验读集版本. 公开读取 `Read(key)` 允许 `root`, `domain/`, `certification/`, `identity/`, `credential/`, `task/`, `grant/`, `link/`. `GetHistoryForKey(key)` 输出交易 ID, 时间, 值与删除标志. 所有变更事务发送 `RegistryChanged` 及变更对象列表. Gateway 同步提交写事务并等待提交确认.
+变更用 `expectedRevision` 校验竞争覆盖, 提交时还由 Fabric MVCC 校验读集版本. 公开读取 `Read(key)` 允许 `root`, `domain/`, `certification/`, `identity/`, `credential/`, `task/`, `grant/`, `link/`. 仅根记录可省略 ID, 非根登记空 ID 返回 `INVALID_SCHEMA`. 账本读故障返回 `STATE_UNAVAILABLE`. `GetHistoryForKey(key)` 按交易提交先后输出交易 ID, 时间, 值与删除标志. 所有变更事务发送 `RegistryChanged` 及变更对象列表. Gateway 同步提交写事务并等待提交确认.
 
 ## 3 协议材料与测试向量
 
+启动时将钱包私钥对应的公钥, DID 文档摘要和管理身份与已登记身份核对. T 在链码启动前使用实例保存的根记录核对. 钱包备份与登记不匹配时拒绝启动.
+
+域钱包先在同一条本地记录中保存当前密钥和候选密钥, 再提交 `RotateKey`. 提交结果未知时重读登记身份. 启动或读取待切换的钱包时也会核对登记的版本, 公钥和 DID 文档摘要. 登记仍对应当前密钥时继续使用它, 后续重试复用候选密钥. 登记与候选记录完全匹配后以条件更新启用该密钥. 两者均不匹配时返回 `STATE_CONFLICT`.
+
 协议载荷上限 256 KiB. JSON 摘要使用去除空白, 顺序固定且保留整数精度的规范字节, SHA-256 输出 64 个小写十六进制字符. 应用公钥为 P-256 SEC 1 未压缩点小写十六进制, DID 文档可公开其 EC JWK. 私钥以 P-256 定宽标量保存于域内. 账号承诺对 `purpose=account-commitment`, `domainId`, `localAccountId`, `salt` 的规范 JSON 求摘要, 盐至少 16 字节, 只有承诺上链.
 
-did:web 验证解析结果的摘要, 文档 ID, 应用密钥 ID, P-256 公钥及对应的 `assertionMethod` 或 `authentication` 用途. 本机端点以 `127.0.0.1%3A<port>` 表示带端口的 DID 主机. T 根从预置副本加载. 其余域和主体使用 `/.well-known/did.json` 或 `/subjects/<actor>/did.json`.
+did:web 验证解析结果的摘要, 文档 ID, 应用密钥 ID, P-256 公钥及对应的 `assertionMethod` 或 `authentication` 用途. 本机端点以 `127.0.0.1%3A<port>` 表示带端口的 DID 主机. T 根从预置副本加载. HTTP 解析器将 401 和 403 映射为 `UNAUTHORIZED`, 将 503 映射为 `STATE_UNAVAILABLE`. 其余域和主体使用 `/.well-known/did.json` 或 `/subjects/<actor>/did.json`.
 
 | 材料 | 签名类型与锚定 |
 | --- | --- |
@@ -56,47 +60,77 @@ did:web 验证解析结果的摘要, 文档 ID, 应用密钥 ID, P-256 公钥及
 
 ### 4.1 原生协同核验
 
-C 使用 `EvaluateTransaction("VerifyChainState", leafGrantID, nowUnix)` 读取一次交易模拟快照. 合约由叶子沿父路径读取并返回按根到叶排序的委托, 关联任务, 身份/凭证, 域资格和 T 根. 区间采用 `[nbf, exp)`. 父路径无效返回 `ANCESTOR_INACTIVE` 和失败对象 ID, 旧密钥版本返回 `KEY_VERSION_STALE`.
+C 使用 `EvaluateTransaction("VerifyChainState", leafGrantID, nowUnix)` 读取一次交易模拟快照. 合约由叶子沿父路径读取并返回按根到叶排序的委托, 关联任务, 身份/凭证, 域资格和 T 根. 区间采用 `[nbf, exp)`. 已取消的任务返回 `TASK_CANCELLED`. 委托要求签发者与受托者不同. 父路径无效返回 `ANCESTOR_INACTIVE` 和失败对象 ID, 旧密钥版本返回 `KEY_VERSION_STALE`. 底层读失败返回 `STATE_UNAVAILABLE`, 缺失或无效的域和凭证按对应拒绝码处理.
 
-后台监听 C Peer 的 `ChaincodeEvents`. 收到有效提交的登记事件后清空状态和验签缓存. 断流清空并直查, 重连从最后观察到的区块重读. 验签缓存只跳过已核对 ES256 的静态计算, 实际披露, 路径和时点仍重新核验.
+后台监听 C Peer 的 `ChaincodeEvents`. 收到登记事件后清空状态, 验签及以 DID 和文档摘要为键的文档缓存. 文档缓存按密钥 ID 复用已解析的 P-256 公钥. 每次命中仍核对当前登记公钥和本次请求的用途. 断流清空并直查, 重连从最后观察到的区块重读. 验签缓存只跳过已核对 ES256 的静态计算, 实际披露, 路径和时点仍重新核验.
 
 ### 4.2 最终事务与审计
 
-SQLite 文件按域分开, 启用 WAL, busy timeout 和 `BEGIN IMMEDIATE`. 锁内读取可信时钟和任务风险, 核对未消费挑战, 评估证据有效期与原报价, 用嵌入式 Rego 定案. 锁定报价来自 P1 80000 分, P2 120000 分, 有效期 30 秒. `ELEVATED` 只询价, `BLOCKED` 禁止询价和下单. 同次事务记录挑战消费, 订单或报价和决策. 唯一键 `(actor, task_id, action, idempotency_key)` 令相同摘要复用订单, 同键异摘要返回 `IDEMPOTENCY_CONFLICT`.
+SQLite 文件按域分开, 启用 WAL, busy timeout 和 `BEGIN IMMEDIATE`. 锁内读取可信时钟和任务风险, 核对未消费挑战, 评估证据有效期与原报价, 由框架调用策略和约束检查. SQLite 适配器通过 `WithBusiness` 把本次事务绑定给业务处理器. 框架只接收业务事实和一次写入操作. 插件在锁内准备业务事实, 框架裁决通过后才执行写入. 通用回执与挑战, 决策及业务写入同时提交. 锁定报价来自 P1 80000 分, P2 120000 分, 有效期 30 秒. `ELEVATED` 只询价, `BLOCKED` 禁止询价和下单. 同次事务记录挑战消费, 订单或报价和决策. 唯一键 `(actor, task_id, action, idempotency_key)` 令相同摘要复用订单, 同键异摘要返回 `IDEMPOTENCY_CONFLICT`. 新挑战下的同键同摘要重试先返回原回执, 即使随后升高风控或报价过期. 报价 ID 的唯一索引保证一张报价只产生一笔订单.
 
-决策保存主体, 任务, 动作, 放行码与失败对象, 委托 ID, 请求和路径摘要, 风险及授权金额, 缓存命中与阶段耗时. `blockNumber` 为缓存监听器在读取时最近观测到的登记事件区块, 直查路径可能没有该字段. 订单详情和报价凭证可经各自授权边界复核.
+委托签名覆盖约束键的来源前缀. `request.quantity` 读取请求属性, `disclosed.department` 读取叶子身份凭证的已验签披露, `business.amount` 读取实际支出金额. 任一来源缺值或值类型不匹配均拒绝. 询价支出为零, 下单金额来自原报价.
+
+通过凭证与持有者绑定验证后才记录 `actor`. 未验证的拒绝仅供管理端查看, 旧拒绝缺少 `requestHash` 时也不归入买家审计. 决策保存主体, 任务, 动作, 规范码与失败对象, 委托 ID, 请求和路径摘要, 风险及插件提供的 `business` 事实, 缓存命中与阶段耗时. `verifiedDisclosures` 记录验签和持有者绑定通过后的披露字段名. 早期拒绝和已有历史记录可能没有该字段的值. `blockNumber` 为缓存监听器在读取时最近观测到的登记事件区块, 直查路径可能没有该字段. 采购审计中的 `business.total` 记录报价总额, 单位为分. 审计省略超长标识与原因. 决策列表至多返回 128 KiB 的记录, 历史页超出体积预算时保留下一页游标. 单条历史记录的可选业务事实或披露字段超出整页预算时, 只省略可选字段, 存储原文仍保留. 订单历史以独立的只读查询读取.
+
+钱包在申请挑战前确认采购路径存在. 远端出示仍由持有者域从本地钱包重新加载路径, 挑战由执行本次请求的网关签发. 采购挑战凭据仅由可信域服务使用. 密钥为 `SHA-256("grad-challenge" || 0x00 || ADMIN)`, 凭据为该密钥对 actor DID 的 HMAC-SHA256, 采用无填充 base64url. 挑战申请时凭据不匹配返回 `UNAUTHORIZED`. 每主体最多保留 64 个未消费挑战, 全局上限为 1024, 超限返回 `STATE_CONFLICT`. 消费后立即释放配额, 保留 ID 和消费标记至过期以识别重放.
 
 ## 5 HTTP 接口
 
+`internal/accesshttp.Register` 将同一对挑战和准入路由挂到场景的 HTTP 服务. 通用网关返回 `decision` 和成功时的 `receipt`. 采购适配器把回执编码为 `quote` 或 `order`. 两种端点均用协议错误码确定 HTTP 状态并返回已提交的拒绝决策.
+
 | 接口 | 入参与响应 |
 | --- | --- |
-| `POST /auth/challenges` | `actor`, `taskId`, `aud`, `requestHash`. 生成 30 秒有效的 `challengeId` 和 32 字节 nonce. |
+| `POST /auth/challenges` | `actor`, `taskId`, `aud`, `requestHash`. 采购场景要求主体专用 Bearer 凭据. 生成 30 秒有效的 `challengeId` 和 32 字节 nonce. |
 | `POST /access/execute` | 请求, 任务, 挑战 ID, 叶子出示, 祖先凭证, 签名授权路径及域认证. 返回决策, 允许时附报价或订单. |
 | `GET /risk/{task}`, `PUT /risk/{task}` | 通过实例管理令牌读取或提交 `{"risk":"ELEVATED"}` 等等级. |
-| `GET /decisions`, `GET /orders` | 通过实例管理令牌读取决策与订单. |
+| `GET /decisions`, `GET /orders` | 通过实例管理令牌读取决策与订单. 只读令牌 `AUDIT_B` 仅可携 `actor` 查询该主体决策. |
 | `GET /events` | C 域只读接口. 使用实例 `ADMIN` Bearer 令牌, 返回按观测顺序排列的最近 256 条登记变更 JSON 数组. 无观测时返回 `[]`. 令牌缺失或无效时返回 HTTP 403 和 `UNAUTHORIZED`. |
 | `GET /.well-known/did.json`, `GET /subjects/{actor}/did.json` | 公开 DID 文档. |
 | `PUT /materials/grants/{grant}` | 实例管理令牌保护的委托材料交付. 接收域核对签名原文与账本摘要后写入本地钱包. |
+| `POST /materials/path` | 实例管理令牌保护的路径交付. 携带目标账号, 任务, 新叶委托及预期的现有叶委托 ID. |
+| `GET /scene/tasks?before=<cursor>` | 实例管理令牌保护的 A 域任务索引. 每页最多 20 项 ID 和模式, `before` 指向下一页. |
+| `POST /scene/task-reservations` | B 在登记直达任务前向 A 提交完整创建参数, 由 A 原子绑定任务 ID. 需要实例管理令牌. |
+| `GET /scene/task?taskId=<id>` | 实例管理令牌保护的 C 域任务及风险, 查询参数保留已有任务的字面标识. |
+| `GET /scene/grants?task=<id>&after=<id>` | A 按委托 ID 升序返回 `grants`, 每页最多 64 条且限制总字节. 有后续页时将 `next` 作为下次的 `after`. 终端与控制台汇总各页. |
 | `POST /mcp` | A/B 标准 Streamable HTTP 入口和角色 Bearer 鉴权. |
 
 `GET /events` 中每个元素包含交易 ID `txId`, Fabric 区块号 `block`, 对象类型 `kind`, 对象 ID `id`, 状态 `status` 和 C 网关完成缓存失效时的 Unix 纳秒时间 `observedUnixNs`. 缓冲保存在 C 进程内, 事件流重连时可能再次观测到同一交易.
 
-拒绝响应只返回规范码及可公开的失败对象标识. 工具调用流程和角色详见 [MCP 接入](AGENT.md).
+采购策略拒绝使用 `code=POLICY_DENIED`, 并在 `reason` 提供 `AMOUNT_LIMIT_EXCEEDED`, `QUOTE_EXPIRED`, `TASK_RISK_ELEVATED` 或 `TASK_RISK_BLOCKED` 等原因. 委托状态拦截使用 `ANCESTOR_INACTIVE`, 失败对象为对应委托, 原因是其链上状态. Fabric 链码错误文本以 `CODE: OBJECT: REASON` 传递带原因的拒绝. 工具调用流程和角色详见 [MCP 接入](AGENT.md).
 
 ### 5.1 本地演示控制台
 
-实例预留 5 个连续 HTTP 端口. `Instance.Ports()` 仅包含 T/A/B/C 四个协议域. 持久化实例使用 `127.0.0.1:<HTTPBase+4>` 提供控制台, `grad up` 核对 `GET /health` 返回的 `X-Grad-Instance` 并输出可访问地址. 临时实例跳过控制台探活和监听.
+实例预留 5 个连续 HTTP 端口. `Instance.Ports()` 仅包含 T/A/B/C 四个协议域. 持久化实例使用 `127.0.0.1:<HTTPBase+4>` 提供控制台. `grad up` 核对 `GET /health` 返回的 `X-Grad-Allocation`, 其摘要绑定工作区, 实例名及创建时间. 临时实例跳过控制台探活和监听. Compose 项目与资源标签绑定工作区及实例分配. 操作端在读取令牌及同步配置前核对工作区与实例分配. 盘点按实例名与分配 ID 分组. 批量清理在实例锁内复核分配与临时属性, 同名残留分配只按其 Docker 标签清理.
+
+`grad up` 对未就绪实例恢复 Fabric 后, 通过 PID 和进程命令中的实例名及分配标识核验所属服务. 已有服务仍存活时等待其恢复就绪.
+
+`grad serve --domain <T|A|B|C>` 仅打开本域 SQLite, 本组织管理身份及本地监听端口. 前台服务在钱包和监听器存续期间持有实例共享锁, 管理命令修改实例前先排除前台服务. 持久化实例的控制台由 C 托管, 通过受控 HTTP 读取域观测和审计, 将委托与改派请求送往签发域. 功能, 安全及动态实验经受控 HTTP/MCP 访问服务. 性能实验使用未登记为业务主体的 C 组织 User4 读取账本, 使用独立磁盘 WAL SQLite 数据库提交测量请求.
+
+首次引导时, 受实例管理令牌保护的 `GET /bootstrap/live` 表示端口已监听. 此时 `GET /health` 返回 503. T 从各域 `GET /bootstrap/registrar` 获取注册机构公开身份, 原子登记域并提交认证. 域节点使用本域钱包完成身份登记与凭证签发. 接收方通过 `POST /materials/identity` 校验认证摘要或最小披露出示, 通过 `PUT /materials/grants/{id}` 校验委托锚点. A/B/C 核对本地两个初始任务, 委托和凭证材料, B 另核对已分配路径. T 收齐三个就绪确认后核对两条链上叶委托. 各域完成核对后持久化就绪标记, 健康检查返回 200. 持久标记允许重启时复用已签发材料. 活跃域的健康检查同时核对当前认证与凭证的到期时间. 签发者换钥待重签时, `GET /health` 返回 200 和 `reissueRequired` 主体名以保留管理入口, 采购仍需有效认证. 本地按签发者密钥版本记录重签进度, 直到全部持有者凭证交付成功才清除提示. T 协调域节点续签到期材料, 保留现有声明范围和撤销状态. 新委托读取发布完成的当前凭证 ID, 既有委托继续绑定原凭证. 过期的既有任务需要创建新任务. 自动清理仅处理本次创建且仍由该次分配持有的临时实例.
+
+引导重试也会续签已到期的域认证与凭证. 未登记的过期签名草稿可在确认账本缺少记录后替换. 同一认证 ID 重试必须匹配原域, 签发者, 密钥版本和声明集合, 否则返回 `STATE_CONFLICT`. 如果旧域认证草稿随后提交成功, 交付使用账本摘要对应的原签名. 演示任务已过期时, T 按原任务到期时间派生新任务 ID, 重新签发路径并核对新任务的交付情况. 注册域与接收域的钱包均保存账本确认后的任务状态与修订号.
+
+登记前由 A 钱包按任务 ID 原子保存创建请求, 包含模式, 金额, 跳数, 买家和附加约束. 单跳任务由 B 登记, 其余由 A 登记. 同一 ID 异参重试返回 `STATE_CONFLICT`. 出示仅加载委托链涉及的主体域, 任务发起域和资源域的认证. 单跳 C0 到 B1 只需 B 与 C 的认证.
+
+`list_tasks` 每页最多查询 20 条当前登记状态, 按本地收录时间倒序. 编码预算为 256 KiB, 超出时从首条未返回任务继续, 响应 `next` 用作下一次请求的 `after`. `delegate_grant` 在查询远端钱包前绑定限额, 目标与父委托, 同一任务与操作 ID 不可变更参数.
+
+改派命令为 `grad grant replace <taskId> <oldActor> <newActor> <maxCents> <operationId>`. A 钱包按任务和改派操作 ID 固定首次请求参数及源委托修订号. 异参重试返回 `STATE_CONFLICT`. 签发节点在提交委托或改派前, 按待签发的叶委托 ID 保存目标钱包的预期路径. 委托 ID 由任务 ID, 主体名和 `operationId` 的 SHA-256 十六进制摘要前 16 位组成, 以 `-` 连接. 新签发使用 A1, 改派使用目标买家. 各操作独立保存签名和路径预期. 接收节点从账本验证完整路径, 从本地材料重建签名链. 钱包在预期叶委托仍匹配时原子写入新路径. 相同路径重复交付幂等, 不同的当前路径返回 `STATE_CONFLICT`. 改派提交后暂时交付失败返回 `DELIVERY_PENDING`, `failedObject` 为新委托 ID, `reason` 为交付错误码. 重发相同改派可以恢复交付. 委托, 绑定凭证, 身份或域被永久撤销, 任务取消, 永久过期或密钥版本过旧时返回 `STATE_CONFLICT`, 携带原错误码和已提交 ID. 暂停允许恢复后重试. 钱包已安装其他路径时返回 `STATE_CONFLICT`, 原因为 `WALLET_PATH_CHANGED`, 并携带已提交的委托 ID.
 
 | 接口 | 入参与响应 |
 | --- | --- |
 | `GET /`, `GET /static/app.css`, `GET /static/app.js` | Go 二进制内嵌的原生页面和静态资源. |
-| `GET /api/state` | 实例连接信息, 域与主体, 任务与委托树, 近期决策和订单, Fabric 事件及活动. 读取失败的分区通过 `issues` 标明, 可用分区仍返回. |
+| `GET /api/state?before=<cursor>` | 实例连接信息, 商品目录 (单价为分), 域与主体, 最多 20 条任务摘要 (ID, 模式, 状态, 修订号, 风控和 `maxCents`), 最近各最多 40 条决策和订单, Fabric 事件及活动. 用 `tasksBefore` 翻任务页. 有更早审计记录时附带 `decisionsBefore` 或 `ordersBefore`. 决策含 `verifiedDisclosures` 与公开证据. 完整约束按任务详情读取. 读取失败的分区由 `issues` 标明, 事件失败时标记 `events` 并保留上次事件. |
+| `GET /api/tasks?taskId=<id>`, `GET /api/tasks/{id}` | 读取单个任务的账本状态, 风控和委托树. 查询参数支持读取已有的点路径标识. |
+| `GET /api/history/{section}?before=<cursor>` | `section` 为 `decisions` 或 `orders`. 传入快照或上一响应提供的游标, 返回最多 40 条对应记录. 响应的 `before` 指向下一页, 无更早记录时省略. |
 | `GET /api/stream` | SSE `activity` 事件, 最近 64 条活动及后续广播. 每 20 秒发送心跳. 服务退出时主动断流. |
 | `POST /api/grants/{id}/status` | `status` 取 `ACTIVE`, `SUSPENDED` 或 `REVOKED`. |
-| `POST /api/tasks` | `id`, `mode`, `maxCents`, `depth` 和 `target`. |
-| `POST /api/tasks/{id}/replace` | A1 原子改派, 入参为 `oldActor`, `target` 和 `maxCents`. |
+| `POST /api/tasks` | `id`, `mode`, `maxCents`, `depth` 和 `target`. 任务 ID 最多 236 个 UTF-8 字节, 超长以及 `.` 或 `..` 返回 `INVALID_SCHEMA`. 同 ID 的不同额度或不同路径返回 `STATE_CONFLICT`. `DOMAIN_AUTHORITY` 至少两跳. |
+| `POST /api/tasks/{id}/replace` | A1 原子改派, 入参为 `oldActor`, `target`, `maxCents` 和 `operationId`. 同一浏览器会话在交付待定或响应丢失时复用原操作 ID. |
 | `POST /api/tasks/{id}/risk` | `risk` 取 `NORMAL`, `ELEVATED` 或 `BLOCKED`. |
 | `POST /api/domains/{id}/status` | 设置已登记业务域的 `status`. |
 | `POST /api/actors/{id}/rotate` | 请求体为 `{}`, 使用登记主体的管理身份轮换应用密钥. T 使用预置根密钥. |
+| `POST /api/actors/{id}/reissue` | 请求体为 `{}`. 持有者由所属域重签. 对域签发者, T 按原有披露范围认证当前签发密钥, 所属域重签各持有者凭证. 凭证 ID 保留持有者密钥版本, 签发者版本大于 1 时追加 `-issuer-<版本>`. 同密钥版本下对过期凭证续签时, 新 ID 追加原凭证到期时间. |
+| `POST /api/demo/quote` | `actor`, `taskId`, `productId`, `quantity`. 成功返回 `decision` 与 `quote`, 其中 `expiresAt` 为报价到期的 Unix 秒. |
+| `POST /api/demo/order` | `actor`, `taskId`, `quoteId`. 成功返回 `decision` 与 `order`. 询价或下单被网关拒绝时, 已写入审计的拒绝随 HTTP 错误返回 `decision`. |
 
-写操作要求 `application/json`. 若请求带有 `Origin` 或 `Sec-Fetch-Site`, 其值须分别为当前回环服务源和 `same-origin`. 跨站来源返回 HTTP 403 和 `UNAUTHORIZED`. 管控成功返回 `code: ALLOW`, 新建或改派返回对应 `grantId`. 活动流使用公开日志字段, MCP 接入信息限于 `mcp.json` 路径和 A1/B1/B2 端点.
+写操作要求 `application/json` 和控制台专用 Bearer 凭据. 通过 `grad console --name <name>` 获得会话地址, 浏览器读取并移除地址片段后在会话内提交凭据. 若请求带有 `Origin` 或 `Sec-Fetch-Site`, 其值须分别为当前回环服务源和 `same-origin`. 凭据缺失, 无效和跨站来源均返回 HTTP 403 和 `UNAUTHORIZED`. 管控成功返回 `code: ALLOW`, 新建或改派返回对应 `grantId`. 活动流使用公开日志字段, MCP 接入信息限于 `mcp.json` 路径和 A1/B1/B2 端点.

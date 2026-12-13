@@ -142,3 +142,24 @@ func TestConstraintOperatorPairs(t *testing.T) {
 		}
 	}
 }
+
+func TestRootRulesRequireBothCodeAndChannelApproval(t *testing.T) {
+	task := Task{ResourceOwner: "owner", AuthorityScope: "scope"}
+	principal := Domain{Authorities: map[string]string{"scope": "admin"}}
+	resource := Domain{Authorities: map[string]string{"scope": "owner"}}
+	root := Root{Modes: RootModes()}
+	for mode, want := range map[string]string{ResourcePreauth: "owner", DomainAuthority: "admin"} {
+		task.Mode = mode
+		if got := root.AuthorizedIssuer(task, principal, resource); got != want {
+			t.Fatalf("%s: got %q", mode, got)
+		}
+	}
+	root.Modes = []string{"unknown"}
+	if root.AuthorizedIssuer(task, principal, resource) != "" {
+		t.Fatal("accepted disabled mode")
+	}
+	task.Mode = "unknown"
+	if root.AuthorizedIssuer(task, principal, resource) != "" {
+		t.Fatal("accepted unknown mode")
+	}
+}

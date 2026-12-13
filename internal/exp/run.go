@@ -47,6 +47,12 @@ type summary struct {
 }
 
 func Run(ctx context.Context, manager lifecycle.Manager, options Options) (runErr error) {
+	if (options.Endpoint == "") != (options.Model == "") {
+		return errors.New("--openai-endpoint and --model must be used together")
+	}
+	if options.Endpoint != "" && options.Suite != "all" && options.Suite != "Exp-1" {
+		return errors.New("--model only applies to Exp-1 or all")
+	}
 	if options.Samples < 1 {
 		return errors.New("--samples must be at least 1")
 	}

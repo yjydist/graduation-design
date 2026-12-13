@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"slices"
 	"strings"
 )
 
@@ -144,15 +145,42 @@ func (t Task) Digest() (string, error) {
 	return Digest(t)
 }
 
-// RootIssuer applies the fixed root signing rule using current domain authority.
-func (t Task) RootIssuer(domain Domain) string {
-	switch t.Mode {
-	case ResourcePreauth:
-		return t.ResourceOwner
-	case DomainAuthority:
-		return domain.Authorities[t.AuthorityScope]
+// Root rules are pure functions of registered facts. Their order is part of
+// the initial ledger record. A new rule must also be enabled by that record.
+var rootRules = [...]struct {
+	mode   string
+	issuer func(Task, Domain) string
+}{
+	{ResourcePreauth, func(t Task, _ Domain) string { return t.ResourceOwner }},
+	{DomainAuthority, func(t Task, principal Domain) string { return principal.Authorities[t.AuthorityScope] }},
+}
+
+// RootModes returns a fresh, deterministic list for channel initialization.
+func RootModes() []string {
+	modes := make([]string, len(rootRules))
+	for i, rule := range rootRules {
+		modes[i] = rule.mode
+	}
+	return modes
+}
+
+// RootIssuer selects the signing DID. An empty result never authorizes a grant.
+func (t Task) RootIssuer(principal Domain) string {
+	for _, rule := range rootRules {
+		if t.Mode == rule.mode {
+			return rule.issuer(t, principal)
+		}
 	}
 	return ""
+}
+
+// AuthorizedIssuer checks both the channel's rules and the current resource owner.
+func (r Root) AuthorizedIssuer(t Task, principal, resource Domain) string {
+	if !slices.Contains(r.Modes, t.Mode) || t.ResourceOwner == "" ||
+		resource.Authorities[t.AuthorityScope] != t.ResourceOwner {
+		return ""
+	}
+	return t.RootIssuer(principal)
 }
 
 type GrantClaims struct {

@@ -264,7 +264,7 @@ func (tx *transaction) initialize() error {
 	if !tx.root.ApplicationKey.Valid() || tx.root.KeyVersion != 1 {
 		return protocol.Reject(protocol.InvalidSchema, "")
 	}
-	tx.root.Modes = []string{protocol.ResourcePreauth, protocol.DomainAuthority}
+	tx.root.Modes = protocol.RootModes()
 	if err := tx.write(protocol.RootKey, "", protocol.Active, tx.root); err != nil {
 		return err
 	}

@@ -2,170 +2,93 @@ package main
 
 import (
 	"bytes"
-	"context"
-	"crypto/rand"
-	"crypto/x509"
-	"crypto/x509/pkix"
-	"encoding/pem"
+	"encoding/json"
 	"fmt"
-	"math/big"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
-	"time"
 
-	"grad/internal/chaincode"
 	"grad/internal/framework"
 	"grad/internal/lifecycle"
 	"grad/internal/procurement"
 	"grad/internal/protocol"
 	"grad/internal/store"
 
-	"github.com/hyperledger/fabric-chaincode-go/v2/shim"
-	"github.com/hyperledger/fabric-protos-go-apiv2/msp"
 	"github.com/spf13/cobra"
-	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
-type memoryLedger struct {
-	shim.ChaincodeStubInterface
-	registry chaincode.Registry
-	state    map[string][]byte
-	creators map[protocol.Management][]byte
-	current  []byte
-	method   string
-	args     []string
-	now      time.Time
-}
-
-func (m *memoryLedger) GetChannelID() string                         { return protocol.Channel }
-func (m *memoryLedger) GetFunctionAndParameters() (string, []string) { return m.method, m.args }
-func (m *memoryLedger) GetCreator() ([]byte, error)                  { return m.current, nil }
-func (m *memoryLedger) GetTxTimestamp() (*timestamppb.Timestamp, error) {
-	return timestamppb.New(m.now), nil
-}
-func (m *memoryLedger) GetState(key string) ([]byte, error)   { return m.state[key], nil }
-func (m *memoryLedger) PutState(key string, raw []byte) error { m.state[key] = raw; return nil }
-func (m *memoryLedger) SetEvent(string, []byte) error         { return nil }
-func (m *memoryLedger) Read(_ context.Context, key string) ([]byte, error) {
-	if raw, ok := m.state[key]; ok {
-		return raw, nil
-	}
-	return nil, protocol.Reject(protocol.PathInvalid, key)
-}
-func (m *memoryLedger) Snapshot(_ context.Context, leaf string, now int64) (protocol.VerifiedChainSnapshot, error) {
-	return protocol.ReadChainSnapshot(m.GetState, leaf, now)
-}
-func (m *memoryLedger) Submit(_ context.Context, caller protocol.Management, method string, input any) ([]byte, error) {
-	m.current, m.method, m.args = m.creators[caller], method, nil
-	if input != nil {
-		wire, err := protocol.MarshalCanonical(input)
-		if err != nil {
-			return nil, err
+func TestRejectIncompleteCommandsBeforeSetup(t *testing.T) {
+	manager := lifecycle.Manager{Root: t.TempDir()}
+	for _, args := range [][]string{
+		{"destroy"}, {"destroy", "--name="},
+		{"exp", "--model=m"}, {"exp", "--openai-endpoint=http://localhost"},
+		{"exp", "--model=m", "--openai-endpoint=http://localhost", "--suite=Exp-4"},
+	} {
+		root := command(manager)
+		root.SetArgs(args)
+		if err := root.ExecuteContext(t.Context()); err == nil || !strings.Contains(err.Error(), "--") {
+			t.Fatalf("%v: %v", args, err)
 		}
-		m.args = []string{string(wire)}
 	}
-	reply := m.registry.Invoke(m)
-	if reply.Status != shim.OK {
-		code, object, _ := strings.Cut(reply.Message, ": ")
-		return nil, protocol.Reject(code, object)
-	}
-	return reply.Payload, nil
 }
 
 func TestInspectTrustChainGrantTreeAndDecisions(t *testing.T) {
 	ctx := t.Context()
-	now := time.Now()
-	ledger := &memoryLedger{state: make(map[string][]byte), creators: make(map[protocol.Management][]byte), now: now}
-	nodes := map[string]*procurement.Scene{}
-	ports := map[string]int{"T": 18100, "A": 18101, "B": 18102, "C": 18103}
-	peers := &procurement.DomainHTTP{Token: protocol.GenerateNonce(), Base: map[string]string{}, Client: procurement.LocalHTTPClient()}
-	for _, domain := range []string{"T", "A", "B", "C"} {
-		open := store.OpenWallet
-		if domain == "C" {
-			open = store.Open
-		}
-		db, err := open(":memory:")
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { db.Close() })
-		cluster := &procurement.Scene{Local: framework.Node{Capabilities: procurement.DomainCapabilities(domain), Domain: domain, Wallet: db, Registry: ledger}, Ports: ports, Ledger: ledger, Managers: map[string]protocol.Management{}, Peers: peers, Clock: func() time.Time { return now }}
-		nodes[domain] = cluster
-		if domain == "C" {
-			cluster.GatewayStore, err = procurement.NewCommerce(ctx, db)
-			if err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	for actor, domain := range map[string]string{
-		"T": "T", "IA": "A", "IB": "B", "IC": "C",
-		"A0": "A", "A1": "A", "B0": "B", "B1": "B", "B2": "B", "C0": "C",
-	} {
-		key, err := protocol.GenerateKey()
-		if err != nil {
-			t.Fatal(err)
-		}
-		cert := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: actor}}
-		der, err := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		manager := protocol.Management{MSP: domain + "Msp", Fingerprint: protocol.DigestBytes(der)}
-		raw, err := proto.Marshal(&msp.SerializedIdentity{Mspid: manager.MSP, IdBytes: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})})
-		if err != nil {
-			t.Fatal(err)
-		}
-		nodes[domain].Managers[actor], ledger.creators[manager] = manager, raw
-	}
-	cluster := nodes["C"]
-	for _, domain := range []string{"A", "B", "C"} {
-		if _, _, err := nodes[domain].Prepare(ctx); err != nil {
-			t.Fatal(err)
-		}
-	}
-	root, _, err := nodes["T"].Prepare(ctx)
+	wallet, err := store.OpenWallet(":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
-	ledger.registry = chaincode.Registry{Root: root}
-	for domain, node := range nodes {
-		server := httptest.NewServer(procurement.HTTPDomain(domain, node, nil, peers.Token, nil))
-		t.Cleanup(server.Close)
-		peers.Base[domain] = server.URL
-	}
-	if err := nodes["T"].BootstrapNodes(ctx); err != nil {
-		t.Fatal(err)
+	t.Cleanup(func() { wallet.Close() })
+	for _, task := range []protocol.Task{
+		{ID: procurement.ResourceTask, Mode: protocol.ResourcePreauth},
+		{ID: procurement.AuthorityTask, Mode: protocol.DomainAuthority},
+	} {
+		if err := wallet.PutTask(ctx, task); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// The task catalog exceeds one protocol response, even in this short listing.
 	for i := range 42 {
-		if err := nodes["A"].Local.Wallet.PutTask(ctx, protocol.Task{
+		if err := wallet.PutTask(ctx, protocol.Task{
 			ID: fmt.Sprintf("more-%02d", i), Mode: protocol.ResourcePreauth,
 			Rights: protocol.Rights{Resources: []string{strings.Repeat("x", 8192)}},
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	for i := range 12 {
-		code, reason := "ALLOW", ""
-		if i == 11 {
-			code, reason = protocol.PolicyDenied, procurement.AmountLimitExceeded
+	// Exercise real wallet pagination. The remaining endpoints supply public projections only.
+	peers := &procurement.DomainHTTP{Token: protocol.GenerateNonce(), Client: procurement.LocalHTTPClient()}
+	a := &procurement.Scene{Local: framework.Node{Domain: "A", Wallet: wallet}, Peers: peers}
+	mux := http.NewServeMux()
+	mux.Handle("/scene/tasks", procurement.HTTPDomain("A", a, nil, peers.Token, nil))
+	mux.HandleFunc("/scene/grants", func(w http.ResponseWriter, r *http.Request) {
+		var page framework.GrantPage
+		if r.URL.Query().Get("task") == procurement.ResourceTask {
+			parent := ""
+			for i := range 3 {
+				id := fmt.Sprintf("%s-G%d", procurement.ResourceTask, i)
+				page.Grants = append(page.Grants, protocol.Grant{
+					GrantClaims: protocol.GrantClaims{ID: id, ParentID: parent},
+					State:       protocol.State{Status: protocol.Active, Revision: 1},
+				})
+				parent = id
+			}
 		}
-		if err := cluster.GatewayStore.RecordDecision(ctx, framework.Decision{
-			ID:          fmt.Sprintf("dec-%02d", i),
-			Actor:       fmt.Sprintf("actor-%02d", i),
-			RequestHash: protocol.DigestBytes([]byte(fmt.Sprint(i))),
-			TaskID:      procurement.ResourceTask,
-			Action:      procurement.OrderCreate,
-			Allow:       code == "ALLOW",
-			Code:        code, Reason: reason,
-			CreatedAt: now.Unix() + int64(i),
-		}); err != nil {
-			t.Fatal(err)
+		json.NewEncoder(w).Encode(page)
+	})
+	mux.HandleFunc("/decisions", func(w http.ResponseWriter, _ *http.Request) {
+		var rows []framework.Decision
+		for i := 11; i >= 0; i-- {
+			rows = append(rows, framework.Decision{Actor: fmt.Sprintf("actor-%02d", i), Action: procurement.OrderCreate, Code: "ALLOW"})
 		}
-	}
+		rows[0].Code, rows[0].Reason = protocol.PolicyDenied, procurement.AmountLimitExceeded
+		json.NewEncoder(w).Encode(rows)
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	peers.Base = map[string]string{"A": server.URL, "C": server.URL}
+	cluster := &procurement.Scene{Peers: peers, Ports: map[string]int{"A": 18101, "B": 18102, "C": 18103}}
 
 	var out bytes.Buffer
 	cmd := &cobra.Command{}

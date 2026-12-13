@@ -733,9 +733,9 @@ type httpListener struct {
 	server *http.Server
 }
 
-// listenHTTP releases all earlier binds if any port in the instance is unavailable.
+// listenHTTP owns one domain port and, for persistent C, the console port.
 func (app *App) listenHTTP(keys tokens, logger *slog.Logger, hub *web.Hub) ([]httpListener, error) {
-	listeners := make([]httpListener, 0, instanceHTTPPorts)
+	var listeners []httpListener
 	bind := func(port int, srv *http.Server) error {
 		address := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 		ln, err := net.Listen("tcp4", address)
@@ -757,32 +757,26 @@ func (app *App) listenHTTP(keys tokens, logger *slog.Logger, hub *web.Hub) ([]ht
 			handler.ServeHTTP(w, r)
 		})
 	}
-	for _, domain := range []string{"T", "A", "B", "C"} {
-		if app.domain != "" && app.domain != domain {
-			continue
-		}
-		var tools http.Handler
-		if app.Scene.Local.WalletClient {
-			tools = tool.Handler(domain, app.Scene, logger)
-		}
-		handler := procurement.HTTPDomain(domain, app.Scene, &app.Gateway, keys["ADMIN"], tools)
-		srv := &http.Server{Handler: owned(handler), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second}
-		if err := bind(ports[domain], srv); err != nil {
-			return nil, err
-		}
+	port, ok := ports[app.domain]
+	if !ok {
+		return nil, fmt.Errorf("unknown domain %q", app.domain)
 	}
-	if !app.Instance.Ephemeral && (app.domain == "" || app.domain == "C") {
+	var tools http.Handler
+	if app.Scene.Local.WalletClient {
+		tools = tool.Handler(app.domain, app.Scene, logger)
+	}
+	handler := procurement.HTTPDomain(app.domain, app.Scene, &app.Gateway, keys["ADMIN"], tools)
+	srv := &http.Server{Handler: owned(handler), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second}
+	if err := bind(port, srv); err != nil {
+		return nil, err
+	}
+	if !app.Instance.Ephemeral && app.domain == "C" {
 		view := web.InstanceView{
 			Name: app.Instance.Name, Channel: app.Instance.Channel, Ports: ports, MCPConfig: filepath.Join(app.dir, "mcp.json"),
 			Endpoints: map[string]string{"A1": app.URL("A") + "/mcp", "B1": app.URL("B") + "/mcp", "B2": app.URL("B") + "/mcp"},
 		}
-		var console web.Console = app.Scene
-		var events framework.EventLog = app.Gateway.EventLog
-		if app.Scene.Peers != nil {
-			console = &procurement.Scene{Peers: app.Scene.Peers, Ports: ports, Access: app.Scene.Access}
-			events = app.Scene.Peers
-		}
-		srv := &http.Server{Handler: owned(consoleActivity(web.Handler(console, view, events, hub, consoleToken(keys["ADMIN"])), hub, keys["ADMIN"])),
+		console := &procurement.Scene{Peers: app.Scene.Peers, Ports: ports, Access: app.Scene.Access}
+		srv := &http.Server{Handler: owned(consoleActivity(web.Handler(console, view, app.Scene.Peers, hub, consoleToken(keys["ADMIN"])), hub, keys["ADMIN"])),
 			ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, WriteTimeout: 0}
 		if err := bind(app.Instance.ConsolePort(), srv); err != nil {
 			return nil, fmt.Errorf("console port %d: %w", app.Instance.ConsolePort(), err)

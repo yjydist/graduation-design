@@ -34,9 +34,6 @@ type modelMessage struct {
 }
 
 func functionalModel(ctx context.Context, session *sdk.ClientSession, tasks []string, out string, options Options) (suiteReport, error) {
-	if options.Model == "" {
-		return suiteReport{}, fmt.Errorf("--model is required with --openai-endpoint")
-	}
 	list, err := session.ListTools(ctx, nil)
 	if err != nil {
 		return suiteReport{}, err

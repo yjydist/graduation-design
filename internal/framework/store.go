@@ -67,7 +67,7 @@ type WalletStore interface {
 	// GrantKeys returns ordered wallet keys strictly after a grant ID. A zero limit reads all.
 	GrantKeys(ctx context.Context, task, after string, limit int) ([]string, error)
 	PutTask(context.Context, protocol.Task) error
-	Tasks(context.Context) ([]protocol.Task, error)
+	Task(context.Context, string) (protocol.Task, error)
 	TaskPage(ctx context.Context, before int64, limit int) (TaskPage, error)
 	PutToken(context.Context, string, TokenScope, int64) error
 	Token(context.Context, string, int64) (TokenScope, error)

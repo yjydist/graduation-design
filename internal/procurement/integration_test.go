@@ -547,11 +547,9 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 		id := strings.Repeat("a", limit)
 		_, err := cluster.CreatePath(ctx, id, protocol.ResourcePreauth, 100000, 2, "B1")
 		check("ALLOW", err)
-		tasks, err := nodes["A"].Local.Wallet.Tasks(ctx)
+		stored, err := nodes["A"].Local.Wallet.Task(ctx, id)
 		check("ALLOW", err)
-		if !slices.ContainsFunc(tasks, func(task protocol.Task) bool {
-			return task.ID == id && task.Status == protocol.Active && task.Revision == 1
-		}) {
+		if stored.ID != id || stored.Status != protocol.Active || stored.Revision != 1 {
 			t.Fatal("registering wallet lost the committed state")
 		}
 		grantID, err := cluster.Delegate(ctx, "A1", id, "B2", 90000, "issue")
@@ -683,9 +681,12 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 		if protocol.CodeOf(err) != protocol.PathInvalid {
 			t.Fatalf("previous authority path: %v", err)
 		}
+		if err := peers.IssueRootGrant(ctx, procurement.AuthorityTask, "old-authority", "A0", "A1", 2); protocol.CodeOf(err) != protocol.PathInvalid {
+			t.Fatalf("old signer: %v", err)
+		}
 		_, err = cluster.CreatePath(ctx, "previous-authority-issuance", protocol.DomainAuthority, 100000, 3, "B1")
 		if protocol.CodeOf(err) != protocol.PathInvalid {
-			t.Fatalf("previous authority issuance: %v", err)
+			t.Fatalf("authority cannot delegate to itself: %v", err)
 		}
 	})
 	t.Run("resource authority withdrawal", func(t *testing.T) {
@@ -991,6 +992,32 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 		var delivered string
 		if err != nil || protocol.Decode(raw, &delivered) != nil || delivered != original {
 			t.Fatalf("wallet did not receive the anchored signature: %v", err)
+		}
+	})
+
+	t.Run("restoring registered accounts requires the original salt", func(t *testing.T) {
+		buyer := nodes["B"]
+		db := buyer.Local.Wallet.(*store.DB)
+		for _, query := range []string{
+			"UPDATE account_salts SET salt=zeroblob(0)",
+			"UPDATE account_salts SET salt=zeroblob(15)",
+			"UPDATE account_salts SET salt=zeroblob(32)",
+			"DELETE FROM account_salts",
+		} {
+			if err := db.WithTx(ctx, func(tx *sql.Tx) error {
+				_, err := tx.ExecContext(ctx, query+" WHERE domain='B' AND account='B1'")
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+			_, _, err := buyer.Prepare(ctx)
+			var conflict *protocol.Error
+			if !errors.As(err, &conflict) || conflict.Code != protocol.StateConflict || conflict.Object != "B1" {
+				t.Errorf("%s: want STATE_CONFLICT for B1, got %v", query, err)
+			}
+		}
+		if _, err := db.VerifyAccountCommitment(ctx, "B", "B1", ""); protocol.CodeOf(err) != protocol.PathInvalid {
+			t.Fatalf("missing salt replaced: %v", err)
 		}
 	})
 

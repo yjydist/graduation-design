@@ -211,7 +211,16 @@ func (c *Scene) checkRestoredActor(ctx context.Context, p actorProfile, actor wa
 	if err != nil {
 		return err
 	}
-	if current.ApplicationKey != identity.ApplicationKey || current.Manager != identity.Manager {
+	// A missing or malformed salt conflicts with the registration. Never replace it on restore.
+	matches, err := c.Local.Wallet.VerifyAccountCommitment(ctx, p.domain, p.name, current.AccountCommitment)
+	if err != nil {
+		if code := protocol.CodeOf(err); code == protocol.PathInvalid || code == protocol.InvalidSchema {
+			return protocol.Reject(protocol.StateConflict, p.name)
+		}
+		return err
+	}
+	if !matches || identity.AccountCommitment != current.AccountCommitment ||
+		current.ApplicationKey != identity.ApplicationKey || current.Manager != identity.Manager {
 		return protocol.Reject(protocol.StateConflict, p.name)
 	}
 	return nil
@@ -370,7 +379,13 @@ func (c *Scene) bootstrapTrust(ctx context.Context) error {
 			return err
 		}
 	}
-	return c.Peers.post(ctx, "A", "/bootstrap/association", window, nil)
+	err := c.Peers.post(ctx, "A", "/bootstrap/association", window, nil)
+	// A late bootstrap retry may renew credentials, never an expired bilateral link.
+	// Procurement authority is independent of this historical association.
+	if protocol.CodeOf(err) == protocol.GrantExpired {
+		return nil
+	}
+	return err
 }
 
 func (c *Scene) bootstrapIdentities(ctx context.Context, domain string, window protocol.Window) error {
@@ -812,8 +827,15 @@ func (c *Scene) Associate(ctx context.Context, source, target string, window pro
 	} else if err != nil {
 		return err
 	}
-	if link.Status != protocol.Pending {
+	if !link.Window.Current(c.now().Unix()) {
+		return protocol.Reject(protocol.GrantExpired, id)
+	}
+	switch link.Status {
+	case protocol.Active:
 		return nil
+	case protocol.Pending:
+	default:
+		return protocol.Reject(protocol.StateConflict, id)
 	}
 	approval := protocol.LinkApproval{
 		Mutation: protocol.Mutation{ID: id, ExpectedRevision: link.Revision}, Digest: link.ProposalDigest,

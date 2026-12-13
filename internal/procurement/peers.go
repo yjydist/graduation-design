@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"slices"
 
 	"grad/internal/accesshttp"
 	"grad/internal/framework"
@@ -410,10 +409,6 @@ func (c *Scene) completeBootstrap(ctx context.Context, fixtures []string) error 
 			return err
 		}
 	}
-	tasks, err := wallet.Tasks(ctx)
-	if err != nil {
-		return err
-	}
 	for _, id := range fixtures {
 		if !protocol.ValidRecordID(id) {
 			return protocol.Reject(protocol.InvalidSchema, id)
@@ -425,7 +420,11 @@ func (c *Scene) completeBootstrap(ctx context.Context, fixtures []string) error 
 			}
 			continue
 		}
-		if !slices.ContainsFunc(tasks, func(t protocol.Task) bool { return t.ID == id }) {
+		task, err := wallet.Task(ctx, id)
+		if err != nil {
+			return err
+		}
+		if task.ID != id {
 			return protocol.Reject(protocol.PathInvalid, id)
 		}
 		for _, hop := range []string{"-G0", "-G1", "-G2"} {

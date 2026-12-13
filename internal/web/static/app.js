@@ -84,13 +84,14 @@ async function request(path, body) {
   return reply;
 }
 
-async function mutate(path, body, control) {
+async function mutate(path, body, control, onSuccess) {
   if (busy) return false;
   setBusy(true);
   control.disabled = true;
   try {
     const reply = await request(path, body);
-    notice(reply.grantId ? `已提交 ${reply.grantId}` : "已提交");
+    if (onSuccess) onSuccess(reply);
+    else notice(reply.grantId ? `已提交 ${reply.grantId}` : "已提交");
     return true;
   } catch (error) {
     notice(error.message, true);
@@ -208,10 +209,17 @@ function grantRows(grants) {
   return rows;
 }
 
+function taskExpired(task, now = Date.now()) {
+  return task?.exp * 1000 <= now;
+}
+
 function renderGrantTree() {
   const task = taskDetails.get($("tree-task").value);
   const rows = grantRows(task?.grants || []);
-  $("replace-task").disabled = rows.length === 0;
+  const expired = taskExpired(task);
+  const deadline = task?.exp ? new Date(task.exp * 1000).toLocaleString("zh-CN", { hour12: false }) : "";
+  $("task-validity").textContent = deadline && (expired ? "任务已于 " + deadline + " 过期, 请新建任务" : "任务到期时间 " + deadline);
+  $("replace-task").disabled = rows.length === 0 || expired;
   if (!rows.length) {
     $("grant-tree").replaceChildren(element("p", "暂无可用委托", "empty"));
     return;
@@ -558,7 +566,17 @@ for (const step of ["quote", "order", "run"]) {
   $("demo-" + step).addEventListener("click", () => runDemo(step));
 }
 demoForm.addEventListener("submit", (event) => { event.preventDefault(); runDemo("create"); });
-setInterval(renderCountdown, 1000);
+
+// Expiry emits no ledger event. Only redraw controls whose task crossed its deadline.
+let lastTick = Date.now();
+setInterval(() => {
+  renderCountdown();
+  const now = Date.now();
+  const changed = task => taskExpired(task, lastTick) !== taskExpired(task, now);
+  if (changed(taskDetails.get($("tree-task").value))) renderGrantTree();
+  if (changed(taskDetails.get(demo?.taskId))) renderInterventions();
+  lastTick = now;
+}, 1000);
 
 function pathToLeaf(task, leafId) {
   const grants = new Map(task?.grants?.map((grant) => [grant.id, grant]));
@@ -603,24 +621,11 @@ function renderInterventions() {
       if (!await mutate(`/api/tasks/${encodeURIComponent(task.id)}/risk`, { risk: risk.value }, risk)) risk.value = task.risk;
     });
     group("任务风控", risk);
-    const target = demo.actor === "B1" ? "B2" : "B1";
-    const replace = element("button", `改派给 ${target}`, "button");
-    const active = demo;
-    replace.addEventListener("click", async () => {
-      if (busy) return;
-      setBusy(true);
-      try {
-        const maxCents = path.at(-1)?.rights.constraints?.["business.amount"]?.max;
-        const reply = await request(`/api/tasks/${encodeURIComponent(task.id)}/replace`,
-          { oldActor: active.actor, target, maxCents });
-        active.actor = target;
-        active.leafId = reply.grantId;
-        notice(`已改派给 ${target}, 已持有的报价仍由原代理提交`);
-        renderDemoControls();
-      } catch (error) { notice(error.message, true); }
-      finally { setBusy(false); scheduleRefresh(); }
-    });
-    replace.disabled = !path.length;
+    const oldActor = demo.actor;
+    const replace = element("button", "改派给 " + replaceTarget(oldActor), "button");
+    replace.addEventListener("click", () => replaceBuyer(task.id, oldActor,
+      path.at(-1)?.rights.constraints?.["business.amount"]?.max, replace));
+    replace.disabled = !path.length || taskExpired(task);
     group("代理", replace);
   }
   const domain = snapshot?.domains.find((item) => item.id === "B");
@@ -830,7 +835,10 @@ async function refresh() {
   }
 }
 
-$("tree-task").addEventListener("change", scheduleRefresh);
+$("tree-task").addEventListener("change", () => {
+  renderGrantTree();
+  scheduleRefresh();
+});
 $("task-workbench").addEventListener("toggle", scheduleRefresh);
 $("tasks-older").addEventListener("click", () => {
   if (refreshing || !snapshot?.tasksBefore) return;
@@ -877,23 +885,43 @@ handleForm("create-form", (body, button) => {
 });
 
 const replaceForm = $("replace-form");
-function replaceTarget() {
-  return replaceForm.elements.oldActor.value === "B1" ? "B2" : "B1";
+function replaceTarget(actor) {
+  return actor === "B1" ? "B2" : "B1";
 }
-replaceForm.elements.oldActor.addEventListener("change", () => { $("replace-target").textContent = replaceTarget(); });
+
+// Only future quotes move to the new buyer. A saved quote stays bound to its signer.
+function replaceBuyer(taskId, oldActor, maxCents, control) {
+  // A dialog opened while valid may still be on screen when the task expires.
+  if (taskExpired(taskDetails.get(taskId))) {
+    notice("任务已过期, 请新建任务", true);
+    return false;
+  }
+  const target = replaceTarget(oldActor);
+  return mutate("/api/tasks/" + encodeURIComponent(taskId) + "/replace", { oldActor, target, maxCents }, control, ({ grantId }) => {
+    if (demo?.taskId === taskId && demo.actor === oldActor) {
+      demo.actor = target;
+      demo.leafId = grantId;
+    }
+    notice("已改派给 " + target + ", 已持有的报价仍由原代理提交");
+  });
+}
+
+function showReplaceTarget() {
+  $("replace-target").textContent = replaceTarget(replaceForm.elements.oldActor.value);
+}
+replaceForm.elements.oldActor.addEventListener("change", showReplaceTarget);
 $("replace-task").addEventListener("click", () => {
   const task = snapshot.tasks.find(({ id }) => id === $("tree-task").value);
   if (!task) return;
   replaceForm.reset();
   replaceForm.elements.maxCents.value = task.maxCents ?? 100000;
   $("replace-task-id").textContent = task.id;
-  $("replace-target").textContent = replaceTarget();
+  if (task.id === demo?.taskId) replaceForm.elements.oldActor.value = demo.actor;
+  showReplaceTarget();
   $("replace-dialog").showModal();
 });
-handleForm("replace-form", (body, button) => {
-  body.target = replaceTarget();
-  return mutate(`/api/tasks/${encodeURIComponent($("replace-task-id").textContent)}/replace`, body, button);
-});
+handleForm("replace-form", (body, button) =>
+  replaceBuyer($("replace-task-id").textContent, body.oldActor, body.maxCents, button));
 
 const stream = new EventSource("/api/stream");
 const connection = $("connection");

@@ -32,7 +32,7 @@ func TestEphemeralServiceLeavesConsolePortUnbound(t *testing.T) {
 	}
 	defer reserved.Close()
 
-	app := &App{Instance: instance, Scene: &procurement.Scene{}}
+	app := &App{domain: "C", Instance: instance, Scene: &procurement.Scene{}}
 	listeners, err := app.listenHTTP(nil, slog.New(slog.DiscardHandler), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -42,7 +42,7 @@ func TestEphemeralServiceLeavesConsolePortUnbound(t *testing.T) {
 			listener.Close()
 		}
 	}()
-	if len(listeners) != 4 {
+	if len(listeners) != 1 {
 		t.Fatalf("ephemeral service bound %d ports", len(listeners))
 	}
 }
@@ -97,7 +97,7 @@ func TestPersistentConsoleBridgesActivityAndClosesBeforeShutdown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	app := &App{Instance: instance, Scene: &procurement.Scene{}}
+	app := &App{domain: "C", Instance: instance, Scene: &procurement.Scene{}}
 	hub := web.NewHub()
 	defer hub.Close()
 	var logs bytes.Buffer
@@ -106,7 +106,7 @@ func TestPersistentConsoleBridgesActivityAndClosesBeforeShutdown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(listeners) != 5 {
+	if len(listeners) != 2 {
 		t.Fatalf("persistent service bound %d ports", len(listeners))
 	}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -114,8 +114,8 @@ func TestPersistentConsoleBridgesActivityAndClosesBeforeShutdown(t *testing.T) {
 	finished := make(chan error, 1)
 	go func() { finished <- serveHTTP(ctx, listeners, hub) }()
 
-	if !manager.ready(ctx, instance) {
-		t.Fatal("persistent instance is not ready")
+	if !portHealth(ctx, instance, instance.Ports()["C"], true) || !portHealth(ctx, instance, instance.ConsolePort(), true) {
+		t.Fatal("C domain or console is not ready")
 	}
 	client := &http.Client{Timeout: 3 * time.Second}
 	base := "http://127.0.0.1:" + strconv.Itoa(instance.ConsolePort())

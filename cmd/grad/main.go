@@ -72,7 +72,17 @@ func command(manager lifecycle.Manager) *cobra.Command {
 	serve.Flags().StringVar(&serveDomain, "domain", "", "仅运行指定域节点 T/A/B/C")
 	serve.Flags().StringVar(&allocation, "allocation", "", "托管进程所属的实例分配")
 	_ = serve.Flags().MarkHidden("allocation")
-	root.AddCommand(up, serve, withName("down", "停止实例并保留数据", manager.Down), withName("destroy", "删除指定实例及其托管资源", manager.Destroy))
+	// Destructive operations must never inherit the default demo target.
+	var target string
+	destroy := &cobra.Command{Use: "destroy", Short: "删除指定实例及其托管资源", Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if target == "" {
+				return errors.New("destroy 需要显式指定 --name <instance>")
+			}
+			return manager.Destroy(cmd.Context(), target)
+		}}
+	destroy.Flags().StringVar(&target, "name", "", "要删除的实例名 (必填)")
+	root.AddCommand(up, serve, withName("down", "停止实例并保留数据", manager.Down), destroy)
 	syncMCP := withName("sync-mcp", "更新操作端 MCP 配置", func(_ context.Context, name string) error {
 		i, err := manager.Load(name)
 		if err != nil {

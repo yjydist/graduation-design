@@ -18,9 +18,12 @@ func (tx *transaction) registerTask(task protocol.Task) error {
 	if err != nil {
 		return err
 	}
+	issuer := tx.root.AuthorizedIssuer(task, principal, resource)
+	if issuer != "" && issuer == task.Delegate {
+		return protocol.Reject(protocol.PathInvalid, task.ID)
+	}
 	if resource.Status != protocol.Active || delegate.Status != protocol.Active || delegate.Domain != principal.ID ||
-		task.ResourceOwner == "" || resource.Authorities[task.AuthorityScope] != task.ResourceOwner ||
-		task.RootIssuer(principal) == "" || !task.Window.Valid() || !task.Window.Current(tx.at) || !task.Rights.Valid() {
+		issuer == "" || !task.Window.Valid() || !task.Window.Current(tx.at) || !task.Rights.Valid() {
 		return protocol.Reject(protocol.InvalidSchema, task.ID)
 	}
 	if err := tx.vacant("task/" + task.ID); err != nil {

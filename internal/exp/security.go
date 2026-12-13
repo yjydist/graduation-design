@@ -375,7 +375,7 @@ func securityAuthority(ctx context.Context, scene *procurement.Scene, events *ev
 		return err
 	}
 	// The fixture's original signer A0 can no longer anchor a new root grant.
-	_, err = scene.CreatePath(ctx, task+"-untrusted", protocol.DomainAuthority, 100000, 3, "B1")
+	err = scene.Peers.IssueRootGrant(ctx, task, task+"-untrusted", "A0", "A1", 2)
 	return record("SG1", "authority-root-issuance-denied", protocol.PathInvalid, err)
 }
 

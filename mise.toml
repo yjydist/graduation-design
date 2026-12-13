@@ -8,7 +8,7 @@ CGO_ENABLED = "0"
 description = "构建 grad 命令和 Fabric CCaaS 链码"
 run = [
   "go build -o build/grad ./cmd/grad",
-  "GOOS=linux GOARCH=arm64 go build -o build/authregistry ./cmd/chaincode",
+  "GOOS=linux GOARCH=arm64 go build -buildvcs=false -o build/authregistry ./cmd/chaincode",
 ]
 
 [tasks.test]

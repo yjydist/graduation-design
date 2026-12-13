@@ -175,8 +175,15 @@ func (d *DB) PutTask(ctx context.Context, task protocol.Task) error {
 	return err
 }
 
-func (d *DB) Tasks(ctx context.Context) ([]protocol.Task, error) {
-	return listJSON[protocol.Task](ctx, d.conn, `SELECT task FROM tasks_local ORDER BY id`)
+// Task loads one wallet record without decoding unrelated tasks.
+func (d *DB) Task(ctx context.Context, id string) (protocol.Task, error) {
+	var task protocol.Task
+	var raw []byte
+	if err := d.conn.QueryRowContext(ctx, "SELECT task FROM tasks_local WHERE id=?", id).Scan(&raw); err != nil {
+		return task, missing(err, protocol.PathInvalid, id)
+	}
+	err := protocol.Decode(raw, &task)
+	return task, err
 }
 
 func (d *DB) TaskPage(ctx context.Context, before int64, limit int) (framework.TaskPage, error) {
@@ -378,27 +385,6 @@ func (d *DB) readDecisions(ctx context.Context, limit int, query string, args ..
 		decisions = append(decisions, decision)
 	}
 	return decisions, 0, rows.Err()
-}
-
-func listJSON[T any](ctx context.Context, db *sql.DB, query string, args ...any) ([]T, error) {
-	rows, err := db.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	values := make([]T, 0)
-	for rows.Next() {
-		var raw []byte
-		if err := rows.Scan(&raw); err != nil {
-			return nil, err
-		}
-		var value T
-		if err := protocol.Decode(raw, &value); err != nil {
-			return nil, err
-		}
-		values = append(values, value)
-	}
-	return values, rows.Err()
 }
 
 func missing(err error, code, id string) error {

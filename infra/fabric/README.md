@@ -8,7 +8,7 @@
 ./build/grad up --ephemeral
 ./build/grad ps
 ./build/grad scenario run --name <instance>
-./build/grad clean --ephemeral
+./build/grad destroy --name <instance>
 ```
 
 三个业务组织各自批准同一 CCaaS 连接包 ID 后提交定义. `grad down` 保持账本卷, `grad up` 可从实例目录恢复. 停机后可用 `grad up --name <instance> --upgrade-chaincode` 更新实例内二进制并重建链码容器. `grad destroy --name <instance>` 删除当前工作区内该实例的容器, 网络, 卷和目录. 宿主服务日志位于实例的 `serve.log`. 查询 Fabric 组件日志时同时使用实例目录 `network.env` 中对应的 `io.grad.workspace` 和 `io.grad.instance` 标签.

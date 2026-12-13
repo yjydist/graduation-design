@@ -240,3 +240,97 @@ func TestRejectRestoredStaleKey(t *testing.T) {
 		t.Fatalf("accepted stale key: %v", err)
 	}
 }
+
+func TestRevokedAssociationIsNotRestored(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(10000, 0)
+	net := bootstrapNetwork(t, &now)
+	a := net.nodes["A"]
+	id := "link-A1-1-B1-1"
+	if _, err := net.ledger.Submit(ctx, a.Managers["IA"], "RevokeIdentityLink", protocol.Mutation{ID: id, ExpectedRevision: 2}); err != nil {
+		t.Fatal(err)
+	}
+	window := protocol.Window{NotBefore: now.Unix(), Expires: now.Unix() + 3600}
+	if err := a.Associate(ctx, "A1", "B1", window); protocol.CodeOf(err) != protocol.StateConflict {
+		t.Fatalf("revoked link: %v", err)
+	}
+}
+
+func TestInterruptedReplacementAfterKeyRotation(t *testing.T) {
+	for _, actor := range []string{"A1", "B2"} {
+		t.Run(actor, func(t *testing.T) {
+			ctx := t.Context()
+			now := time.Unix(10000, 0)
+			net := bootstrapNetwork(t, &now)
+			a, operator := net.nodes["A"], net.nodes["C"]
+			replace := func(operation string) (string, error) {
+				return operator.Replace(ctx, "A1", procurement.ResourceTask, "B1", "B2", 100000, operation)
+			}
+			var pending any
+			a.Ledger = interruptedIssuance{Ledger: net.ledger, method: "ReplaceGrant", pending: &pending}
+			if _, err := replace("move"); protocol.CodeOf(err) != protocol.StateUnavailable {
+				t.Fatalf("interruption: %v", err)
+			}
+			a.Ledger = net.ledger
+			draft := pending.(protocol.ReplaceGrantInput).Replacement
+			if err := operator.Rotate(ctx, actor); err != nil {
+				t.Fatal(err)
+			}
+			if err := operator.ReissueIdentity(ctx, actor); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				id, err := replace("move")
+				var conflict *protocol.Error
+				if id != "" || !errors.As(err, &conflict) || conflict.Code != protocol.StateConflict || conflict.Object != "move" {
+					t.Fatalf("stale signature: %q %v", id, err)
+				}
+				if net.ledger.state["grant/"+draft.Claims.ID] != nil {
+					t.Fatal("stale replacement was registered")
+				}
+			}
+			// Only a recipient rotation leaves the issuer's original path usable.
+			if actor == "B2" {
+				if id, err := replace("fresh"); id == "" || id == draft.Claims.ID || err != nil {
+					t.Fatalf("new operation: %q %v", id, err)
+				}
+			}
+		})
+	}
+}
+
+func TestRejectedReplacementWithoutRotation(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(10000, 0)
+	net := bootstrapNetwork(t, &now)
+	a := net.nodes["A"]
+	replace := func() error {
+		_, err := a.Replace(ctx, "A1", procurement.ResourceTask, "B1", "B2", 100000, "move")
+		return err
+	}
+	var pending any
+	a.Ledger = interruptedIssuance{Ledger: net.ledger, method: "ReplaceGrant", pending: &pending}
+	if err := replace(); protocol.CodeOf(err) != protocol.StateUnavailable {
+		t.Fatal(err)
+	}
+	a.Ledger = net.ledger
+	draft := pending.(protocol.ReplaceGrantInput).Replacement
+	key, err := protocol.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	draft.Token, err = protocol.SignGrant(key, "unrelated", draft.Claims)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := protocol.MarshalCanonical(draft)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Local.Wallet.PutMaterial(ctx, "issued/"+draft.Claims.ID, raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := replace(); protocol.CodeOf(err) != protocol.Unauthorized {
+		t.Fatalf("bad signature misclassified as key rotation: %v", err)
+	}
+}

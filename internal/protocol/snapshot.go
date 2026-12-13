@@ -1,7 +1,6 @@
 package protocol
 
 import (
-	"slices"
 	"strings"
 )
 
@@ -117,10 +116,8 @@ func (s *snapshotReader) load(leafID string) error {
 	if err != nil {
 		return err
 	}
-	if !slices.Contains(s.Root.Modes, task.Mode) || resource.Authorities[task.AuthorityScope] != task.ResourceOwner {
-		return Reject(PathInvalid, rootGrant.ID)
-	}
-	if rootGrant.Issuer != task.RootIssuer(principal) || rootGrant.Subject != task.Delegate {
+	issuer := s.Root.AuthorizedIssuer(task, principal, resource)
+	if issuer == "" || rootGrant.Issuer != issuer || rootGrant.Subject != task.Delegate {
 		return Reject(PathInvalid, rootGrant.ID)
 	}
 	for _, grant := range s.Grants {

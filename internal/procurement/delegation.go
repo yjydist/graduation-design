@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"net/url"
+	"slices"
 	"time"
 
 	"grad/internal/framework"
@@ -56,7 +57,7 @@ func (request pathRequest) rights() (protocol.Rights, error) {
 	id, mode, limit, depth, target := request.ID, request.Mode, request.Limit, request.Depth, request.Target
 	_, overridesLimit := request.Constraints["business.amount"]
 	if !protocol.ValidRecordID(id) || id == "." || id == ".." || len(id) > MaxTaskIDBytes || limit <= 0 || depth < 1 || depth > protocol.MaxDepth ||
-		(mode != protocol.ResourcePreauth && mode != protocol.DomainAuthority) || (depth == 1 && mode == protocol.DomainAuthority) || overridesLimit {
+		!slices.Contains(protocol.RootModes(), mode) || (depth == 1 && mode != protocol.ResourcePreauth) || overridesLimit {
 		return protocol.Rights{}, protocol.Reject(protocol.InvalidSchema, id)
 	}
 	profile, ok := actorProfileOf(target)
@@ -130,11 +131,15 @@ func (c *Scene) createPath(ctx context.Context, request pathRequest) (string, er
 			return "", err
 		}
 	}
-	first := "C0"
-	if mode == protocol.DomainAuthority {
-		first = "A0"
+	domain, err := getLedger[protocol.Domain](ctx, c, "domain/"+principal)
+	if err != nil {
+		return "", err
 	}
-	from := first
+	first, err := c.profileForDID(task.RootIssuer(domain))
+	if err != nil {
+		return "", err
+	}
+	from := first.name
 	var leaf string
 	var parent protocol.GrantInput
 	for i := range depth {
@@ -326,6 +331,27 @@ func (c *Scene) replacementSource(ctx context.Context, request assignmentRequest
 	return intent.Source, nil
 }
 
+// A rotated issuer fails signature verification before the registry checks
+// credential versions. Confirm rotation from the pinned credential, never from an unverified kid.
+func (c *Scene) staleReplacement(ctx context.Context, claims protocol.GrantClaims, cause error) bool {
+	var rejection *protocol.Error
+	if !errors.As(cause, &rejection) {
+		return false
+	}
+	if rejection.Code == protocol.KeyVersionStale {
+		return true
+	}
+	if rejection.Code != protocol.Unauthorized || rejection.Object != claims.Issuer {
+		return false
+	}
+	credential, err := getLedger[protocol.Credential](ctx, c, "credential/"+claims.IssuerCredential)
+	if err != nil || credential.Subject != claims.Issuer {
+		return false
+	}
+	issuer, err := getLedger[protocol.Identity](ctx, c, "identity/"+claims.Issuer)
+	return err == nil && credential.SubjectVersion < issuer.KeyVersion
+}
+
 // Replace returns the committed ID even if the wallet delivery fails or is superseded.
 func (c *Scene) Replace(ctx context.Context, actor, taskID, oldActor, target string, limit int64, operationID string) (string, error) {
 	request := assignmentRequest{Actor: actor, Task: taskID, Old: oldActor, Target: target, Limit: limit, Operation: operationID}
@@ -374,6 +400,9 @@ func (c *Scene) Replace(ctx context.Context, actor, taskID, oldActor, target str
 	}); err != nil {
 		// A lost acknowledgement may follow a successful Fabric commit.
 		committed, readErr := getLedger[protocol.Grant](ctx, c, "grant/"+id)
+		if protocol.CodeOf(readErr) == protocol.PathInvalid && c.staleReplacement(ctx, next.Claims, err) {
+			return "", protocol.Reject(protocol.StateConflict, operationID)
+		}
 		if readErr != nil || committed.Digest != protocol.DigestBytes([]byte(next.Token)) {
 			return "", err
 		}

@@ -1,11 +1,12 @@
-package service
+package procurement
 
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/json"
-	"errors"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,20 +15,33 @@ import (
 	"strings"
 	"time"
 
+	"grad/internal/accesshttp"
+	"grad/internal/framework"
 	"grad/internal/protocol"
 )
 
 // HTTPDomain exposes loopback DID documents, scoped business endpoints and
 // challenge-based C access. The admin token is confined to local operations.
-func HTTPDomain(domain string, c *Cluster, g *Gateway, admin string, mcp http.Handler) http.Handler {
+func HTTPDomain(domain string, c *Scene, g *Gateway, admin string, mcp http.Handler) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"domain": domain})
+		health := map[string]string{"domain": domain}
+		if c != nil && c.Peers != nil {
+			issuer, err := c.readiness(r.Context())
+			if err != nil {
+				accesshttp.WriteError(w, protocol.Reject(protocol.StateUnavailable, domain))
+				return
+			}
+			if issuer != "" {
+				health["reissueRequired"] = issuer
+			}
+		}
+		accesshttp.WriteJSON(w, http.StatusOK, health)
 	})
 	did := func(w http.ResponseWriter, r *http.Request) {
 		raw, err := c.DIDDocument(r.Context(), domain, r.URL.Path)
 		if err != nil {
-			writeError(w, err)
+			accesshttp.WriteError(w, err)
 			return
 		}
 		w.Header().Set("Content-Type", "application/did+json")
@@ -41,150 +55,114 @@ func HTTPDomain(domain string, c *Cluster, g *Gateway, admin string, mcp http.Ha
 	protected := func(handler http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			if admin == "" || !constantTokenEqual(r.Header.Get("Authorization"), "Bearer "+admin) {
-				writeError(w, protocol.Reject(protocol.Unauthorized, ""))
+				accesshttp.WriteError(w, protocol.Reject(protocol.Unauthorized, ""))
 				return
 			}
 			handler(w, r)
 		}
 	}
-	if domain != "T" {
+	if c != nil && c.Peers != nil {
+		c.controlRoutes(mux, domain, protected)
+	}
+	if c != nil && c.Local.IssuerDelegator {
 		mux.HandleFunc("PUT /materials/grants/{grant}", protected(func(w http.ResponseWriter, r *http.Request) {
 			var input protocol.GrantInput
-			if err := readJSON(w, r, &input); err != nil {
-				writeError(w, err)
+			if err := accesshttp.ReadJSON(w, r, &input); err != nil {
+				accesshttp.WriteError(w, err)
 				return
 			}
 			if input.Claims.ID != r.PathValue("grant") {
-				writeError(w, protocol.Reject(protocol.InvalidSchema, ""))
+				accesshttp.WriteError(w, protocol.Reject(protocol.InvalidSchema, ""))
 				return
 			}
-			if err := c.ReceiveGrant(r.Context(), domain, input); err != nil {
-				writeError(w, err)
+			if err := c.Local.ReceiveGrant(r.Context(), input); err != nil {
+				accesshttp.WriteError(w, err)
 				return
 			}
 			w.WriteHeader(http.StatusNoContent)
 		}))
 	}
 
-	if domain != "C" || g == nil {
+	gatewayEnabled := domain == "C"
+	if c != nil && c.Local.Domain != "" {
+		gatewayEnabled = c.Local.AccessGateway
+	}
+	if !gatewayEnabled || g == nil {
 		return mux
 	}
-	mux.HandleFunc("POST /auth/challenges", func(w http.ResponseWriter, r *http.Request) {
-		var request protocol.ChallengeRequest
-		if err := readJSON(w, r, &request); err != nil {
-			writeError(w, err)
-			return
-		}
-		challenge, err := g.Challenge(r.Context(), request)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, http.StatusCreated, challenge)
-	})
-	mux.HandleFunc("POST /access/execute", func(w http.ResponseWriter, r *http.Request) {
-		var evidence protocol.AccessEvidence
-		if err := readJSON(w, r, &evidence); err != nil {
-			writeError(w, err)
-			return
-		}
-		execution, err := g.Execute(r.Context(), evidence)
-		if err != nil && execution.Decision.ID == "" {
-			writeError(w, err)
-			return
-		}
-		writeJSON(w, httpCode(err), execution)
+	tokenFor := ChallengeTokens(admin)
+	accesshttp.Register(mux, g, func(r *http.Request, actor string) bool {
+		return tokenFor != nil && constantTokenEqual(r.Header.Get("Authorization"), "Bearer "+tokenFor(actor))
 	})
 	mux.HandleFunc("GET /risk/{task}", protected(func(w http.ResponseWriter, r *http.Request) {
 		risk, err := g.Store.Risk(r.Context(), r.PathValue("task"))
 		if err != nil {
-			writeError(w, err)
+			accesshttp.WriteError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]string{"risk": risk})
+		accesshttp.WriteJSON(w, http.StatusOK, map[string]string{"risk": risk})
 	}))
 	mux.HandleFunc("PUT /risk/{task}", protected(func(w http.ResponseWriter, r *http.Request) {
 		var request riskUpdate
-		if err := readJSON(w, r, &request); err != nil {
-			writeError(w, err)
+		if err := accesshttp.ReadJSON(w, r, &request); err != nil {
+			accesshttp.WriteError(w, err)
 			return
 		}
 		task := r.PathValue("task")
-		if err := g.Store.SetRisk(r.Context(), task, request.Risk); err != nil {
-			writeError(w, err)
+		if err := c.SetTaskRisk(r.Context(), task, request.Risk); err != nil {
+			accesshttp.WriteError(w, err)
 			return
 		}
 		if g.Logger != nil {
 			g.Logger.InfoContext(r.Context(), "[C-GATEWAY]", "action", "task.risk", "task", task, "risk", request.Risk)
 		}
-		writeJSON(w, http.StatusOK, request)
+		accesshttp.WriteJSON(w, http.StatusOK, request)
 	}))
-	mux.HandleFunc("GET /decisions", protected(func(w http.ResponseWriter, r *http.Request) {
-		rows, err := g.Store.Decisions(r.Context(), "")
-		if err != nil {
-			writeError(w, err)
+	mux.HandleFunc("GET /decisions", func(w http.ResponseWriter, r *http.Request) {
+		actor := r.URL.Query().Get("actor")
+		token := r.Header.Get("Authorization")
+		adminAccess := admin != "" && constantTokenEqual(token, "Bearer "+admin)
+		auditAccess := c != nil && c.AuditReadToken != "" && protocol.ValidRecordID(actor) && constantTokenEqual(token, "Bearer "+c.AuditReadToken)
+		if !adminAccess && !auditAccess {
+			accesshttp.WriteError(w, protocol.Reject(protocol.Unauthorized, ""))
 			return
 		}
-		writeJSON(w, http.StatusOK, rows)
-	}))
-	mux.HandleFunc("GET /orders", protected(func(w http.ResponseWriter, r *http.Request) {
-		rows, err := g.Store.Orders(r.Context(), "")
+		rows, err := g.Store.Decisions(r.Context(), actor)
 		if err != nil {
-			writeError(w, err)
+			accesshttp.WriteError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, rows)
-	}))
+		accesshttp.WriteJSON(w, http.StatusOK, rows)
+	})
+	if c != nil && c.GatewayStore != nil {
+		mux.HandleFunc("GET /orders", protected(readResult(func(r *http.Request) ([]Order, error) { return c.GatewayStore.Orders(r.Context(), "") })))
+	}
 	mux.HandleFunc("GET /events", protected(func(w http.ResponseWriter, r *http.Request) {
-		var notices []EventNotice
+		var notices []framework.EventNotice
 		if g.EventLog != nil {
-			notices = g.EventLog.Events(r.Context())
+			var err error
+			notices, err = g.EventLog.Events(r.Context())
+			if err != nil {
+				accesshttp.WriteError(w, err)
+				return
+			}
 		}
 		if notices == nil {
-			notices = []EventNotice{}
+			notices = []framework.EventNotice{}
 		}
-		writeJSON(w, http.StatusOK, notices)
+		accesshttp.WriteJSON(w, http.StatusOK, notices)
 	}))
 	return mux
 }
 
-func readJSON(w http.ResponseWriter, r *http.Request, target any) error {
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, protocol.MaxJSONBytes))
-	if err != nil {
-		return protocol.Reject(protocol.InvalidSchema, "")
-	}
-	return protocol.Decode(raw, target)
-}
-
-func writeJSON(w http.ResponseWriter, status int, value any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(value)
-}
-
-func writeError(w http.ResponseWriter, err error) {
-	public := &protocol.Error{Code: protocol.CodeOf(err)}
-	var rejection *protocol.Error
-	if errors.As(err, &rejection) {
-		public.Object = rejection.Object
-	}
-	writeJSON(w, httpCode(err), public)
-}
-
-func httpCode(err error) int {
-	switch protocol.CodeOf(err) {
-	case "ALLOW":
-		return http.StatusOK
-	case protocol.InvalidSchema:
-		return http.StatusBadRequest
-	case protocol.Unauthorized:
-		return http.StatusForbidden
-	case protocol.StateConflict, protocol.IdempotencyConflict, protocol.ChallengeReplay:
-		return http.StatusConflict
-	case protocol.StateUnavailable:
-		return http.StatusServiceUnavailable
-	default:
-		return http.StatusUnprocessableEntity
+func readResult[T any](read func(*http.Request) (T, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		value, err := read(r)
+		if err != nil {
+			accesshttp.WriteError(w, err)
+			return
+		}
+		accesshttp.WriteJSON(w, http.StatusOK, value)
 	}
 }
 
@@ -196,24 +174,58 @@ type riskUpdate struct {
 	Risk string `json:"risk"`
 }
 
+// ChallengeTokens scopes the trusted domain's quota credential to one actor.
+// The holder still proves possession separately during execution.
+func ChallengeTokens(admin string) func(string) string {
+	if admin == "" {
+		return nil
+	}
+	key := sha256.Sum256([]byte("grad-challenge\x00" + admin))
+	return func(actor string) string {
+		mac := hmac.New(sha256.New, key[:])
+		mac.Write([]byte(actor))
+		return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	}
+}
+
 type HTTPAccess struct {
-	Base   string
-	Client *http.Client
+	ChallengeToken func(string) string
+	Base           string
+	Client         *http.Client
 }
 
 func (h HTTPAccess) Challenge(ctx context.Context, request protocol.ChallengeRequest) (protocol.Challenge, error) {
 	var response protocol.Challenge
-	err := h.call(ctx, "/auth/challenges", request, &response)
+	var token string
+	if h.ChallengeToken != nil {
+		token = h.ChallengeToken(request.Actor)
+	}
+	err := h.call(ctx, "/auth/challenges", token, request, &response)
 	return response, err
 }
 
 func (h HTTPAccess) Execute(ctx context.Context, evidence protocol.AccessEvidence) (Execution, error) {
 	var response Execution
-	err := h.call(ctx, "/access/execute", evidence, &response)
+	err := h.call(ctx, "/access/execute", "", evidence, &response)
 	if err == nil && !response.Decision.Allow {
-		err = protocol.Reject(response.Decision.Code, response.Decision.FailedObject)
+		err = &protocol.Error{Code: response.Decision.Code, Object: response.Decision.FailedObject, Reason: response.Decision.Reason}
 	}
 	return response, err
+}
+
+// Decisions reads a single actor's audit from the gateway.
+func (h HTTPAccess) Decisions(ctx context.Context, actor, token string) ([]framework.Decision, error) {
+	if h.Client == nil || token == "" || !protocol.ValidRecordID(actor) {
+		return nil, protocol.Reject(protocol.Unauthorized, actor)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.Base+"/decisions?actor="+url.QueryEscape(actor), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	var rows []framework.Decision
+	err = h.exchange(req, &rows)
+	return rows, err
 }
 
 // SetRisk updates C's local policy state through the instance admin endpoint.
@@ -226,15 +238,21 @@ func (h HTTPAccess) SetRisk(ctx context.Context, task, risk, admin string) error
 	return h.exchange(request, nil)
 }
 
-func (h HTTPAccess) call(ctx context.Context, path string, value, out any) error {
+func (h HTTPAccess) call(ctx context.Context, path, token string, value, out any) error {
 	request, err := newJSONRequest(ctx, http.MethodPost, h.Base+path, value)
 	if err != nil {
 		return err
+	}
+	if token != "" {
+		request.Header.Set("Authorization", "Bearer "+token)
 	}
 	return h.exchange(request, out)
 }
 
 func newJSONRequest(ctx context.Context, method, endpoint string, value any) (*http.Request, error) {
+	if value == nil {
+		return http.NewRequestWithContext(ctx, method, endpoint, nil)
+	}
 	wire, err := protocol.MarshalCanonical(value)
 	if err != nil {
 		return nil, err
@@ -269,10 +287,10 @@ func (h HTTPAccess) exchange(request *http.Request, out any) error {
 	}
 	if execution, ok := out.(*Execution); ok {
 		if err := protocol.Decode(raw, execution); err == nil && execution.Decision.Code != "" {
-			return protocol.Reject(execution.Decision.Code, execution.Decision.FailedObject)
+			return &protocol.Error{Code: execution.Decision.Code, Object: execution.Decision.FailedObject, Reason: execution.Decision.Reason}
 		}
 	}
-	return protocol.Reject(protocol.StateUnavailable, "")
+	return fmt.Errorf("HTTP %d: %w", resp.StatusCode, protocol.Reject(protocol.StateUnavailable, ""))
 }
 
 // LocalDIDs resolves only documents belonging to the provisioned local domains.
@@ -307,6 +325,9 @@ func (r LocalDIDs) ResolveDID(ctx context.Context, did string) ([]byte, error) {
 		return nil, err
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden {
+		return nil, protocol.Reject(protocol.Unauthorized, did)
+	}
 	if response.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("DID endpoint returned %d", response.StatusCode)
 	}
@@ -319,34 +340,6 @@ func LocalHTTPClient() *http.Client {
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
-type HTTPGrantDelivery struct {
-	Base   map[string]string
-	Token  string
-	Client *http.Client
-}
-
-func (h HTTPGrantDelivery) DeliverGrant(ctx context.Context, domain string, grant protocol.GrantInput) error {
-	endpoint := h.Base[domain]
-	if endpoint == "" {
-		return protocol.Reject(protocol.InvalidSchema, domain)
-	}
-	request, err := newJSONRequest(ctx, http.MethodPut, endpoint+"/materials/grants/"+url.PathEscape(grant.Claims.ID), grant)
-	if err != nil {
-		return err
-	}
-	request.Header.Set("Authorization", "Bearer "+h.Token)
-	response, err := h.Client.Do(request)
-	if err != nil {
-		return err
-	}
-	defer response.Body.Close()
-	if response.StatusCode == http.StatusNoContent {
-		return nil
-	}
-	var rejection protocol.Error
-	raw, err := io.ReadAll(io.LimitReader(response.Body, protocol.MaxJSONBytes+1))
-	if err == nil && protocol.Decode(raw, &rejection) == nil && rejection.Code != "" {
-		return &rejection
-	}
-	return protocol.Reject(protocol.StateUnavailable, domain)
+func (h *DomainHTTP) DeliverGrant(ctx context.Context, domain string, grant protocol.GrantInput) error {
+	return h.exchange(ctx, domain, http.MethodPut, "/materials/grants/"+url.PathEscape(grant.Claims.ID), grant, nil)
 }

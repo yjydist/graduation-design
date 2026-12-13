@@ -4,7 +4,7 @@ import (
 	"context"
 	"net/http"
 
-	"grad/internal/service"
+	"grad/internal/procurement"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -22,7 +22,7 @@ func (t bearerTransport) RoundTrip(request *http.Request) (*http.Response, error
 
 // Connect opens a standard MCP session for one explicitly scoped token.
 func Connect(ctx context.Context, url, token string) (*sdk.ClientSession, error) {
-	httpClient := service.LocalHTTPClient()
+	httpClient := procurement.LocalHTTPClient()
 	httpClient.Transport = bearerTransport{next: httpClient.Transport, token: token}
 	client := sdk.NewClient(&sdk.Implementation{Name: "grad-client", Version: "1.0"}, nil)
 	return client.Connect(ctx, &sdk.StreamableClientTransport{Endpoint: url, HTTPClient: httpClient,

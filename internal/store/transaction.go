@@ -3,51 +3,67 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"time"
 
+	"grad/internal/framework"
 	"grad/internal/protocol"
-	"grad/internal/service"
 )
 
-func (d *DB) Finalize(ctx context.Context, attempt service.Finalization, check func(service.DecisionFacts) error) (service.Execution, error) {
-	start := time.Now()
-	tx, err := d.conn.BeginTx(ctx, nil)
-	if err != nil {
-		return service.Execution{}, err
-	}
-	defer tx.Rollback()
-	clock := attempt.Clock
-	if clock == nil {
-		clock = time.Now
-	}
-	now := clock().Unix()
-	execution := service.Execution{Decision: attempt.Decision}
-	execution.Decision.CreatedAt = now
-	rejection := finalize(ctx, tx, &execution, attempt, now, check)
-	var refusal *protocol.Error
-	if rejection != nil && !errors.As(rejection, &refusal) {
-		return service.Execution{}, rejection
-	}
-	execution.Decision.Code = protocol.CodeOf(rejection)
-	execution.Decision.Allow = rejection == nil
-	if refusal != nil {
-		execution.Decision.FailedObject = refusal.Object
-	}
-	execution.Decision.TransactionMillis = float64(time.Since(start)) / float64(time.Millisecond)
-	if err := putDecision(ctx, tx, execution.Decision); err != nil {
-		return service.Execution{}, err
-	}
-	if err := tx.Commit(); err != nil {
-		return service.Execution{}, err
-	}
-	return execution, rejection
+// WithBusiness binds each new access to a handler using the very same SQLite transaction.
+func (d *DB) WithBusiness(bind func(*sql.Tx) framework.BusinessHandler) framework.Store {
+	return accessStore{DB: d, bind: bind}
 }
 
-func finalize(ctx context.Context, tx *sql.Tx, execution *service.Execution, a service.Finalization, now int64, check func(service.DecisionFacts) error) error {
+type accessStore struct {
+	*DB
+	bind func(*sql.Tx) framework.BusinessHandler
+}
+
+func (d accessStore) CommitAccess(ctx context.Context, submitted protocol.Challenge, expires int64, decision framework.Decision, clock func() time.Time, key string, execute framework.AuthorizedWrite) (framework.Outcome, error) {
+	start := time.Now()
+	var refusal error
+	var receipt json.RawMessage
+	err := d.WithTx(ctx, func(tx *sql.Tx) error {
+		if clock == nil {
+			clock = time.Now
+		}
+		decision.CreatedAt = clock().Unix()
+		refusal = commitAccess(ctx, tx, submitted, expires, &decision, func() error {
+			var err error
+			receipt, err = applyOnce(ctx, tx, key, &decision, func() (json.RawMessage, error) {
+				return execute(d.bind(tx), &decision)
+			})
+			return err
+		})
+		var rejection *protocol.Error
+		if refusal != nil && !errors.As(refusal, &rejection) {
+			return refusal
+		}
+		decision.Allow = refusal == nil
+		decision.Code = protocol.CodeOf(refusal)
+		if rejection != nil {
+			decision.FailedObject, decision.Reason = rejection.Object, rejection.Reason
+		}
+		decision.BoundAuditFields()
+		decision.TransactionMillis = time.Since(start).Seconds() * 1000
+		return putDecision(ctx, tx, decision)
+	})
+	if err != nil {
+		return framework.Outcome{}, err
+	}
+	return framework.Outcome{
+		Decision: decision, Receipt: receipt,
+		CommittedTransactionMillis: time.Since(start).Seconds() * 1000,
+	}, refusal
+}
+
+func commitAccess(ctx context.Context, tx *sql.Tx, submitted protocol.Challenge, expires int64, decision *framework.Decision, execute func() error) error {
+	now := decision.CreatedAt
 	var stored []byte
 	var used sql.NullInt64
-	id := a.Challenge.ID
+	id := submitted.ID
 	err := tx.QueryRowContext(ctx, `SELECT challenge,consumed FROM challenges WHERE id=?`, id).Scan(&stored, &used)
 	if err != nil {
 		return missing(err, protocol.Unauthorized, id)
@@ -56,81 +72,63 @@ func finalize(ctx context.Context, tx *sql.Tx, execution *service.Execution, a s
 		return protocol.Reject(protocol.ChallengeReplay, id)
 	}
 	var challenge protocol.Challenge
-	if err := protocol.Decode(stored, &challenge); err != nil || challenge != a.Challenge || !challenge.Window.Current(now) {
+	if err := protocol.Decode(stored, &challenge); err != nil || challenge != submitted || !challenge.Window.Current(now) {
 		return protocol.Reject(protocol.Unauthorized, id)
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE challenges SET consumed=? WHERE id=?`, now, id); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE challenges SET consumed=?,challenge=X'' WHERE id=?`, now, id); err != nil {
 		return err
 	}
-	if now >= a.GrantExpires {
-		return protocol.Reject(protocol.GrantExpired, a.Request.TaskID)
+	if now >= expires {
+		return protocol.Reject(protocol.GrantExpired, challenge.TaskID)
 	}
-	risk, err := riskOf(ctx, tx, a.Request.TaskID)
+	risk, err := riskOf(ctx, tx, challenge.TaskID)
 	if err != nil {
 		return err
 	}
-	execution.Decision.Risk = risk
-	switch a.Request.Action {
-	case protocol.QuoteRead:
-		if a.Quote == nil {
-			return protocol.Reject(protocol.InvalidSchema, a.Request.Product)
-		}
-		quote := *a.Quote
-		quote.Expires = now + 30
-		execution.Decision.Amount = quote.Total
-		if err := check(service.DecisionFacts{Now: now, Risk: risk, Quote: quote}); err != nil {
-			return err
-		}
-		_, err := tx.ExecContext(ctx, `INSERT INTO quotes VALUES(?,?,?,?,?,?,?)`,
-			quote.ID, quote.Actor, quote.TaskID, quote.Product, quote.Quantity, quote.Total, quote.Expires)
-		if err == nil {
-			execution.Quote = &quote
+	decision.Risk = risk
+	// Denials are audited and consume the challenge. Roll back any partial
+	// business writes independently before committing that audit.
+	if _, err := tx.ExecContext(ctx, "SAVEPOINT business"); err != nil {
+		return err
+	}
+	if err := execute(); err != nil {
+		if _, rollbackErr := tx.ExecContext(ctx, "ROLLBACK TO business"); rollbackErr != nil {
+			return rollbackErr
 		}
 		return err
-	case protocol.OrderCreate:
-		return order(ctx, tx, execution, a.Request, now, risk, challenge.RequestHash, check)
-	default:
-		return protocol.Reject(protocol.InvalidSchema, "")
 	}
+	_, err = tx.ExecContext(ctx, "RELEASE business")
+	return err
 }
 
-func order(ctx context.Context, tx *sql.Tx, execution *service.Execution, req protocol.AccessRequest, now int64, risk, hash string, check func(service.DecisionFacts) error) error {
-	var prior service.Order
-	var priorHash string
-	err := tx.QueryRowContext(ctx, `SELECT id,quote,total,created,request_hash FROM orders WHERE actor=? AND task_id=? AND action=? AND idem=?`,
-		req.Actor, req.TaskID, req.Action, req.IdempotencyKey).Scan(&prior.ID, &prior.QuoteID, &prior.Total, &prior.CreatedAt, &priorHash)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
+// Only receipts previously committed by the gateway can skip a fresh policy decision.
+func applyOnce(ctx context.Context, tx *sql.Tx, key string, audit *framework.Decision, execute func() (json.RawMessage, error)) (json.RawMessage, error) {
+	if key == "" {
+		return execute()
 	}
-	if prior.ID != "" && priorHash != hash {
-		return protocol.Reject(protocol.IdempotencyConflict, req.TaskID)
-	}
-	var quote service.Quote
-	err = tx.QueryRowContext(ctx, `SELECT id,actor,task_id,product,quantity,total,expires FROM quotes WHERE id=?`, req.QuoteID).
-		Scan(&quote.ID, &quote.Actor, &quote.TaskID, &quote.Product, &quote.Quantity, &quote.Total, &quote.Expires)
-	if err != nil {
-		return missing(err, protocol.Unauthorized, req.QuoteID)
-	}
-	if quote.Actor != req.Actor || quote.TaskID != req.TaskID {
-		return protocol.Reject(protocol.Unauthorized, req.QuoteID)
-	}
-	execution.Decision.Amount = quote.Total
-	if now >= quote.Expires {
-		return protocol.Reject(protocol.QuoteExpired, req.QuoteID)
-	}
-	if err := check(service.DecisionFacts{Now: now, Risk: risk, Quote: quote}); err != nil {
-		return err
-	}
-	if prior.ID != "" {
-		prior.Actor, prior.TaskID = req.Actor, req.TaskID
-		execution.Order = &prior
-		return nil
-	}
-	created := service.Order{ID: protocol.GenerateNonce(), Actor: req.Actor, TaskID: req.TaskID, QuoteID: quote.ID, Total: quote.Total, CreatedAt: now}
-	_, err = tx.ExecContext(ctx, `INSERT INTO orders VALUES(?,?,?,?,?,?,?,?,?)`,
-		created.ID, created.Actor, created.TaskID, req.Action, req.IdempotencyKey, hash, quote.ID, quote.Total, now)
+	var hash string
+	var receipt, facts []byte
+	err := tx.QueryRowContext(ctx, "SELECT request_hash,receipt,facts FROM access_receipts WHERE actor=? AND task=? AND action=? AND idem=?", audit.Actor, audit.TaskID, audit.Action, key).Scan(&hash, &receipt, &facts)
 	if err == nil {
-		execution.Order = &created
+		if hash != audit.RequestHash {
+			return nil, protocol.Reject(protocol.IdempotencyConflict, audit.TaskID)
+		}
+		if err := json.Unmarshal(facts, &audit.Business); err != nil {
+			return nil, err
+		}
+		return receipt, nil
 	}
-	return err
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	receipt, err = execute()
+	if err != nil {
+		return nil, err
+	}
+	facts, err = json.Marshal(audit.Business)
+	if err != nil {
+		return nil, err
+	}
+	_, err = tx.ExecContext(ctx, "INSERT INTO access_receipts(actor,task,action,idem,request_hash,receipt,facts) VALUES(?,?,?,?,?,?,?)", audit.Actor, audit.TaskID, audit.Action, key, audit.RequestHash, receipt, facts)
+	return receipt, err
 }

@@ -10,28 +10,28 @@ import (
 	"os"
 	"path/filepath"
 
+	"grad/internal/framework"
 	"grad/internal/protocol"
-	"grad/internal/service"
 
 	_ "modernc.org/sqlite"
 )
 
 const walletSchema = `
+CREATE TABLE IF NOT EXISTS account_salts (domain TEXT NOT NULL, account TEXT NOT NULL, salt BLOB NOT NULL, PRIMARY KEY(domain, account));
 CREATE TABLE IF NOT EXISTS wallet_materials (id TEXT PRIMARY KEY, material BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS wallet_grants_by_task ON wallet_materials(json_extract(CAST(material AS TEXT), '$.claims.taskId'), id) WHERE id GLOB 'grant/*';
 CREATE TABLE IF NOT EXISTS mcp_tokens (hash TEXT PRIMARY KEY, domain TEXT NOT NULL, actor TEXT NOT NULL, did TEXT NOT NULL, role TEXT NOT NULL, expires INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS tasks_local (id TEXT PRIMARY KEY, task BLOB NOT NULL);
 `
 
 const gatewaySchema = `
+CREATE TABLE IF NOT EXISTS access_receipts (actor TEXT, task TEXT, action TEXT, idem TEXT, request_hash TEXT NOT NULL, receipt BLOB, facts BLOB NOT NULL, PRIMARY KEY(actor,task,action,idem));
 CREATE TABLE IF NOT EXISTS challenges (id TEXT PRIMARY KEY, challenge BLOB NOT NULL, expires INTEGER NOT NULL, consumed INTEGER);
-CREATE TABLE IF NOT EXISTS quotes (id TEXT PRIMARY KEY, actor TEXT NOT NULL, task_id TEXT NOT NULL, product TEXT NOT NULL, quantity INTEGER NOT NULL, total INTEGER NOT NULL, expires INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS orders (
-  id TEXT PRIMARY KEY, actor TEXT NOT NULL, task_id TEXT NOT NULL, action TEXT NOT NULL,
-  idem TEXT NOT NULL, request_hash TEXT NOT NULL, quote TEXT NOT NULL REFERENCES quotes(id),
-  total INTEGER NOT NULL, created INTEGER NOT NULL, UNIQUE(actor, task_id, action, idem)
-);
+CREATE INDEX IF NOT EXISTS challenges_by_expiry ON challenges(expires);
+CREATE INDEX IF NOT EXISTS pending_by_actor ON challenges(json_extract(CAST(challenge AS TEXT), '$.actor')) WHERE consumed IS NULL;
 CREATE TABLE IF NOT EXISTS risk_contexts (task_id TEXT PRIMARY KEY, risk TEXT NOT NULL CHECK(risk IN ('NORMAL', 'ELEVATED', 'BLOCKED')));
 CREATE TABLE IF NOT EXISTS decisions (id TEXT PRIMARY KEY, actor TEXT NOT NULL, created INTEGER NOT NULL, decision BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS decisions_by_time ON decisions(created);
 CREATE INDEX IF NOT EXISTS decisions_by_actor ON decisions(actor, created DESC);
 `
 
@@ -83,11 +83,81 @@ func open(path, schema string) (*DB, error) {
 	return &DB{conn: conn}, nil
 }
 
+// WithTx owns one SQLite connection and its immediate write transaction through commit.
+func (d *DB) WithTx(ctx context.Context, run func(*sql.Tx) error) error {
+	tx, err := d.conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := run(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// QueryContext runs a single read statement without reserving the SQLite write lock.
+func (d *DB) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	return d.conn.QueryContext(ctx, query, args...)
+}
+
+// AccountCommitment creates the private opening once, including on concurrent retries.
+func (d *DB) AccountCommitment(ctx context.Context, domain, account string) (string, error) {
+	var commitment string
+	err := d.WithTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO account_salts VALUES(?,?,?) ON CONFLICT(domain,account) DO NOTHING", domain, account, []byte(protocol.GenerateNonce())); err != nil {
+			return err
+		}
+		var err error
+		commitment, err = openedCommitment(ctx, tx, domain, account)
+		return err
+	})
+	return commitment, err
+}
+
+func openedCommitment(ctx context.Context, q querier, domain, account string) (string, error) {
+	var salt []byte
+	if err := q.QueryRowContext(ctx, "SELECT salt FROM account_salts WHERE domain=? AND account=?", domain, account).Scan(&salt); err != nil {
+		return "", missing(err, protocol.PathInvalid, account)
+	}
+	return protocol.AccountCommitment(domain, account, salt)
+}
+
+// VerifyAccountCommitment opens an existing local account without creating any new state.
+func (d *DB) VerifyAccountCommitment(ctx context.Context, domain, account, digest string) (bool, error) {
+	commitment, err := openedCommitment(ctx, d.conn, domain, account)
+	return err == nil && commitment == digest, err
+}
+
 func (d *DB) Close() error { return d.conn.Close() }
 
 func (d *DB) PutMaterial(ctx context.Context, id string, material json.RawMessage) error {
 	_, err := d.conn.ExecContext(ctx, `INSERT INTO wallet_materials VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET material=excluded.material`, id, []byte(material))
 	return err
+}
+
+func (d *DB) ReplaceMaterial(ctx context.Context, id string, expected, replacement json.RawMessage) error {
+	updated, err := d.conn.ExecContext(ctx, "UPDATE wallet_materials SET material=? WHERE id=? AND material IN (?,?)", []byte(replacement), id, []byte(expected), []byte(replacement))
+	if err != nil {
+		return err
+	}
+	n, err := updated.RowsAffected()
+	if err == nil && n == 0 {
+		return protocol.Reject(protocol.StateConflict, id)
+	}
+	return err
+}
+
+// KeepMaterial stores a newly issued value once and returns the winning bytes on concurrent retries.
+func (d *DB) KeepMaterial(ctx context.Context, id string, material json.RawMessage) (json.RawMessage, error) {
+	var kept []byte
+	err := d.WithTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO wallet_materials VALUES(?,?) ON CONFLICT(id) DO NOTHING", id, []byte(material)); err != nil {
+			return err
+		}
+		return tx.QueryRowContext(ctx, "SELECT material FROM wallet_materials WHERE id=?", id).Scan(&kept)
+	})
+	return kept, err
 }
 
 func (d *DB) Material(ctx context.Context, id string) (json.RawMessage, error) {
@@ -109,7 +179,33 @@ func (d *DB) Tasks(ctx context.Context) ([]protocol.Task, error) {
 	return listJSON[protocol.Task](ctx, d.conn, `SELECT task FROM tasks_local ORDER BY id`)
 }
 
-func (d *DB) PutToken(ctx context.Context, token string, scope service.TokenScope, expires int64) error {
+func (d *DB) TaskPage(ctx context.Context, before int64, limit int) (framework.TaskPage, error) {
+	var page framework.TaskPage
+	rows, err := d.conn.QueryContext(ctx, `SELECT rowid,task FROM tasks_local WHERE rowid<=? ORDER BY rowid DESC LIMIT ?`, before, limit+1)
+	if err != nil {
+		return page, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var row int64
+		var raw []byte
+		if err := rows.Scan(&row, &raw); err != nil {
+			return page, err
+		}
+		if len(page.Tasks) == limit {
+			page.Before = row
+			break
+		}
+		var task protocol.Task
+		if err := protocol.Decode(raw, &task); err != nil {
+			return page, err
+		}
+		page.Tasks = append(page.Tasks, framework.WalletTask{Task: task, Cursor: row})
+	}
+	return page, rows.Err()
+}
+
+func (d *DB) PutToken(ctx context.Context, token string, scope framework.TokenScope, expires int64) error {
 	if protocol.ValidateNonce(token) != nil || scope.Actor == "" || scope.Role == "" || scope.Domain == "" {
 		return protocol.Reject(protocol.InvalidSchema, "")
 	}
@@ -118,8 +214,16 @@ func (d *DB) PutToken(ctx context.Context, token string, scope service.TokenScop
 	return err
 }
 
-func (d *DB) Token(ctx context.Context, token string, now int64) (service.TokenScope, error) {
-	var scope service.TokenScope
+// TokenExpired distinguishes rotation from an explicit revocation or first issue.
+func (d *DB) TokenExpired(ctx context.Context, token string, now int64) (bool, error) {
+	var expired bool
+	err := d.conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM mcp_tokens WHERE hash=? AND revoked=0 AND expires<=?)`,
+		protocol.DigestBytes([]byte(token)), now).Scan(&expired)
+	return expired, err
+}
+
+func (d *DB) Token(ctx context.Context, token string, now int64) (framework.TokenScope, error) {
+	var scope framework.TokenScope
 	err := d.conn.QueryRowContext(ctx, `SELECT domain,actor,did,role FROM mcp_tokens WHERE hash=? AND revoked=0 AND expires>?`,
 		protocol.DigestBytes([]byte(token)), now).Scan(&scope.Domain, &scope.Actor, &scope.DID, &scope.Role)
 	return scope, missing(err, protocol.Unauthorized, "")
@@ -130,8 +234,23 @@ func (d *DB) PutChallenge(ctx context.Context, challenge protocol.Challenge) err
 	if err != nil {
 		return err
 	}
-	_, err = d.conn.ExecContext(ctx, `INSERT INTO challenges(id,challenge,expires) VALUES(?,?,?)`, challenge.ID, raw, challenge.Expires)
-	return err
+	return d.WithTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM challenges WHERE expires<=?", challenge.NotBefore); err != nil {
+			return err
+		}
+		// Replay markers live until expiry without reserving an outstanding slot.
+		var outstanding, personal int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*),
+            (SELECT COUNT(*) FROM challenges WHERE consumed IS NULL AND json_extract(CAST(challenge AS TEXT), '$.actor')=?)
+            FROM challenges WHERE consumed IS NULL`, challenge.Actor).Scan(&outstanding, &personal); err != nil {
+			return err
+		}
+		if outstanding >= 1024 || personal >= 64 {
+			return protocol.Reject(protocol.StateConflict, "challenges")
+		}
+		_, err := tx.ExecContext(ctx, "INSERT INTO challenges(id,challenge,expires) VALUES(?,?,?)", challenge.ID, raw, challenge.Expires)
+		return err
+	})
 }
 
 func (d *DB) Challenge(ctx context.Context, id string) (protocol.Challenge, error) {
@@ -150,7 +269,7 @@ func (d *DB) Challenge(ctx context.Context, id string) (protocol.Challenge, erro
 }
 
 func (d *DB) SetRisk(ctx context.Context, task, risk string) error {
-	if task == "" || (risk != service.Normal && risk != service.Elevated && risk != service.Blocked) {
+	if task == "" || (risk != framework.Normal && risk != framework.Elevated && risk != framework.Blocked) {
 		return protocol.Reject(protocol.InvalidSchema, task)
 	}
 	_, err := d.conn.ExecContext(ctx, `INSERT INTO risk_contexts VALUES(?,?) ON CONFLICT(task_id) DO UPDATE SET risk=excluded.risk`, task, risk)
@@ -165,7 +284,7 @@ func riskOf(ctx context.Context, q querier, task string) (string, error) {
 	var risk string
 	err := q.QueryRowContext(ctx, `SELECT risk FROM risk_contexts WHERE task_id=?`, task).Scan(&risk)
 	if errors.Is(err, sql.ErrNoRows) {
-		return service.Normal, nil
+		return framework.Normal, nil
 	}
 	return risk, err
 }
@@ -178,7 +297,7 @@ type writer interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }
 
-func putDecision(ctx context.Context, w writer, decision service.Decision) error {
+func putDecision(ctx context.Context, w writer, decision framework.Decision) error {
 	raw, err := protocol.MarshalCanonical(decision)
 	if err != nil {
 		return err
@@ -187,31 +306,78 @@ func putDecision(ctx context.Context, w writer, decision service.Decision) error
 	return err
 }
 
-func (d *DB) RecordDecision(ctx context.Context, decision service.Decision) error {
+func (d *DB) RecordDecision(ctx context.Context, decision framework.Decision) error {
 	return putDecision(ctx, d.conn, decision)
 }
 
-func (d *DB) Decisions(ctx context.Context, actor string) ([]service.Decision, error) {
-	return listJSON[service.Decision](ctx, d.conn,
-		`SELECT decision FROM decisions WHERE actor=? OR ?='' ORDER BY created DESC,rowid DESC LIMIT 200`, actor, actor)
+// Older denials could contain the unverified challenge actor. Only verified
+// requests reached the point where the gateway recorded a request hash.
+const actorDecisions = `SELECT rowid,decision FROM decisions WHERE actor=?
+    AND (json_extract(CAST(decision AS TEXT),'$.requestHash') <> '' OR json_extract(CAST(decision AS TEXT),'$.allow')=1)
+    ORDER BY created DESC,rowid DESC LIMIT 200`
+
+func (d *DB) Decisions(ctx context.Context, actor string) ([]framework.Decision, error) {
+	if actor == "" {
+		decisions, _, err := d.readDecisions(ctx, 200, `SELECT rowid,decision FROM decisions ORDER BY created DESC,rowid DESC LIMIT 200`)
+		return decisions, err
+	}
+	decisions, _, err := d.readDecisions(ctx, 200, actorDecisions, actor)
+	return decisions, err
 }
 
-func (d *DB) Orders(ctx context.Context, actor string) ([]service.Order, error) {
-	rows, err := d.conn.QueryContext(ctx, `SELECT id,actor,task_id,quote,total,created FROM orders
-		WHERE actor=? OR ?='' ORDER BY created DESC,rowid DESC LIMIT 200`, actor, actor)
+// DecisionHistory reads the console's audit in reverse commit order. The cursor
+// is the first unread row, so inserts do not shift older pages.
+func (d *DB) DecisionHistory(ctx context.Context, before int64, limit int) ([]framework.Decision, int64, error) {
+	return d.readDecisions(ctx, limit,
+		`SELECT rowid,decision FROM decisions WHERE rowid<=? ORDER BY rowid DESC LIMIT ?`, before, limit+1)
+}
+
+func (d *DB) readDecisions(ctx context.Context, limit int, query string, args ...any) ([]framework.Decision, int64, error) {
+	rows, err := d.conn.QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
-	orders := make([]service.Order, 0)
+	// The console also includes tasks and orders in the same bounded response.
+	const auditBytes = protocol.MaxJSONBytes / 2
+	decisions := make([]framework.Decision, 0, limit)
+	bytes := 2
 	for rows.Next() {
-		var order service.Order
-		if err := rows.Scan(&order.ID, &order.Actor, &order.TaskID, &order.QuoteID, &order.Total, &order.CreatedAt); err != nil {
-			return nil, err
+		var id int64
+		var raw []byte
+		if err := rows.Scan(&id, &raw); err != nil {
+			return nil, 0, err
 		}
-		orders = append(orders, order)
+		if len(decisions) == limit {
+			return decisions, id, nil
+		}
+		var decision framework.Decision
+		if err := protocol.Decode(raw, &decision); err != nil {
+			return nil, 0, err
+		}
+		if !decision.Allow && decision.RequestHash == "" {
+			decision.Actor = ""
+		}
+		decision.BoundAuditFields()
+		wire, err := json.Marshal(decision)
+		if err != nil {
+			return nil, 0, err
+		}
+		if len(wire)+3 > auditBytes {
+			// Preserve the decision and its provenance when older optional facts exceed a page.
+			decision.Business, decision.VerifiedDisclosures = nil, nil
+			wire, err = json.Marshal(decision)
+			if err != nil {
+				return nil, 0, err
+			}
+		}
+		bytes += len(wire) + 1
+		if bytes > auditBytes {
+			return decisions, id, nil
+		}
+		decisions = append(decisions, decision)
 	}
-	return orders, rows.Err()
+	return decisions, 0, rows.Err()
 }
 
 func listJSON[T any](ctx context.Context, db *sql.DB, query string, args ...any) ([]T, error) {
@@ -242,8 +408,20 @@ func missing(err error, code, id string) error {
 	return err
 }
 
-func (d *DB) MaterialKeys(ctx context.Context, prefix string) ([]string, error) {
-	rows, err := d.conn.QueryContext(ctx, "SELECT id FROM wallet_materials WHERE substr(id,1,length(?))=? ORDER BY id", prefix, prefix)
+func (d *DB) GrantKeys(ctx context.Context, task, after string, limit int) ([]string, error) {
+	query := `SELECT id FROM wallet_materials WHERE id GLOB 'grant/*'`
+	query += " AND id>?"
+	args := []any{"grant/" + after}
+	if task != "" {
+		query += ` AND json_extract(CAST(material AS TEXT), '$.claims.taskId')=?`
+		args = append(args, task)
+	}
+	query += " ORDER BY id"
+	if limit > 0 {
+		query += " LIMIT ?"
+		args = append(args, limit)
+	}
+	rows, err := d.conn.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

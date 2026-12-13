@@ -2,33 +2,44 @@ package grad.procurement
 
 import rego.v1
 
-default decision := "POLICY_DENIED"
+default decision := {"code": "POLICY_DENIED"}
 
 eligible if {
-    input.actorDomain == input.responsibleDomain
-    input.responsibleDomain == "B"
+    input.actorDomain == "B"
     input.role == "buyer"
-    input.total > 0
+    input.business.total > 0
 }
 
-decision := "ALLOW" if {
+decision := {"code": "ALLOW"} if {
     eligible
     input.action == "quote.read"
     input.risk in {"NORMAL", "ELEVATED"}
 }
 
-decision := "ALLOW" if {
+decision := {"code": "ALLOW"} if {
     eligible
     input.action == "order.create"
     input.risk == "NORMAL"
-    input.maximum > 0
-    input.total <= input.maximum
+    input.constraints["business.amount"].max > 0
+    input.business.total <= input.constraints["business.amount"].max
 }
 
-decision := "AMOUNT_LIMIT_EXCEEDED" if {
+decision := {"code": "POLICY_DENIED", "reason": "AMOUNT_LIMIT_EXCEEDED"} if {
     eligible
     input.action == "order.create"
     input.risk == "NORMAL"
-    input.maximum > 0
-    input.total > input.maximum
+    input.constraints["business.amount"].max > 0
+    input.business.total > input.constraints["business.amount"].max
+}
+
+decision := {"code": "POLICY_DENIED", "reason": "TASK_RISK_ELEVATED"} if {
+    eligible
+    input.action == "order.create"
+    input.risk == "ELEVATED"
+}
+
+decision := {"code": "POLICY_DENIED", "reason": "TASK_RISK_BLOCKED"} if {
+    eligible
+    input.action in {"quote.read", "order.create"}
+    input.risk == "BLOCKED"
 }

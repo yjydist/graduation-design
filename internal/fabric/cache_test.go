@@ -44,6 +44,7 @@ func TestEventInvalidationAndDisconnect(t *testing.T) {
 			return events, nil
 		}, func(change ChangeNotice) { notices <- change }, time.Millisecond)
 	}()
+	events <- &client.ChaincodeEvent{EventName: protocol.RegistryChanged, Payload: []byte(`{"changes":[]}`)}
 	await(t, cache.Live)
 	if verification, err := cache.Verify(ctx, "G2", 10); err != nil || verification.CacheHit {
 		t.Fatalf("first read: hit=%v err=%v", verification.CacheHit, err)
@@ -145,4 +146,44 @@ func await(t *testing.T, ready func() bool) {
 		}
 		time.Sleep(time.Millisecond)
 	}
+}
+
+func TestLRUAfterReconnect(t *testing.T) {
+	source := sourceFunc(func(context.Context, string, int64) (protocol.VerifiedChainSnapshot, error) {
+		return protocol.VerifiedChainSnapshot{ValidUntil: 99}, nil
+	})
+	cache := NewCachedRegistry(source, 2, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var attempts atomic.Int32
+	live := make(chan *client.ChaincodeEvent)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		cache.listen(ctx, func(context.Context, uint64) (<-chan *client.ChaincodeEvent, error) {
+			if attempts.Add(1) == 1 {
+				dead := make(chan *client.ChaincodeEvent)
+				close(dead)
+				return dead, nil
+			}
+			return live, nil
+		}, nil, time.Millisecond)
+	}()
+	await(t, func() bool { return attempts.Load() > 1 })
+	if cache.Live() {
+		t.Fatal("empty stream became live")
+	}
+	live <- &client.ChaincodeEvent{EventName: protocol.RegistryChanged, Payload: []byte(`{"changes":[]}`)}
+	await(t, cache.Live)
+	for _, step := range []struct {
+		id  string
+		hit bool
+	}{{"a", false}, {"b", false}, {"a", true}, {"c", false}, {"b", false}} {
+		read, err := cache.Verify(ctx, step.id, 10)
+		if err != nil || read.CacheHit != step.hit {
+			t.Fatalf("lookup %s: hit=%v err=%v", step.id, read.CacheHit, err)
+		}
+	}
+	cancel()
+	<-finished
 }

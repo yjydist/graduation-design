@@ -1,0 +1,323 @@
+package procurement_test
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"grad/internal/accesshttp"
+	"grad/internal/framework"
+	"grad/internal/procurement"
+	"grad/internal/protocol"
+	"grad/internal/store"
+)
+
+func TestConsoleHistoryKeepsOlderRowsReachableDuringNewWrites(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	commerce, err := procurement.NewCommerce(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scene := &procurement.Scene{Local: framework.Node{Domain: "C"}, GatewayStore: commerce}
+	add := func(first, last int) {
+		t.Helper()
+		err := db.WithTx(ctx, func(tx *sql.Tx) error {
+			for i := first; i <= last; i++ {
+				id := fmt.Sprintf("row-%d", i)
+				// All rows share a timestamp, and the stored decisions predate disclosure auditing.
+				if _, err := tx.ExecContext(ctx, `INSERT INTO decisions VALUES(?, 'B1', 1, ?)`, id, `{"decisionId":"`+id+`"}`); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO quotes VALUES(?, 'B1', 'task', 'P1', 1, 80000, 30)`, id); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO orders VALUES(?, 'B1', 'task', 'order.create', ?, 'hash', ?, 80000, 1)`, id, id, id); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	add(1, 205)
+	for _, section := range []string{"decisions", "orders"} {
+		before, want := "", 205
+		if section == "orders" {
+			want = 206
+		}
+		for {
+			page, err := scene.AuditHistory(ctx, section, before)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ids []string
+			for _, row := range page.Decisions {
+				ids = append(ids, row.ID)
+				if row.VerifiedDisclosures != nil {
+					t.Fatalf("legacy decision gained disclosure evidence: %+v", row)
+				}
+			}
+			for _, row := range page.Orders {
+				ids = append(ids, row.ID)
+			}
+			if len(ids) == 0 || len(ids) > 40 {
+				t.Fatalf("%s returned invalid page size %d", section, len(ids))
+			}
+			for _, id := range ids {
+				if id != fmt.Sprintf("row-%d", want) {
+					t.Fatalf("%s: got %s, want row-%d", section, id, want)
+				}
+				want--
+			}
+			if before == "" && section == "decisions" {
+				add(206, 206)
+			}
+			before = page.Before
+			if before == "" {
+				break
+			}
+		}
+		if want != 0 {
+			t.Fatalf("%s omitted %d older rows", section, want)
+		}
+	}
+}
+
+func TestOrderHistoryDoesNotWaitForWriter(t *testing.T) {
+	db, err := store.Open(filepath.Join(t.TempDir(), "gateway.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	commerce, err := procurement.NewCommerce(t.Context(), db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = db.WithTx(t.Context(), func(tx *sql.Tx) error {
+		if _, err := tx.Exec("INSERT INTO quotes VALUES('q','buyer','task','P1',1,80000,42)"); err != nil {
+			return err
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		_, err := commerce.Orders(ctx, "buyer")
+		return err
+	})
+	if err != nil {
+		t.Fatalf("order history waited for the writer: %v", err)
+	}
+}
+
+// Exercise fresh signed challenges through the same entry point used by the HTTP handler.
+func checkOrderRetries(t *testing.T, scene *procurement.Scene, gateway procurement.Gateway, now *time.Time) {
+	ctx := t.Context()
+	task := "retry-check"
+	if _, err := scene.CreatePath(ctx, task, protocol.ResourcePreauth, 100000, 3, "B1"); err != nil {
+		t.Fatal(err)
+	}
+	quote, err := scene.Quote(ctx, "B1", task, "P1", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := protocol.AccessRequest{TaskID: task, Action: procurement.OrderCreate, Attributes: protocol.Attributes{"quoteId": quote.Quote.ID}, IdempotencyKey: "one"}
+	proof := func() protocol.AccessEvidence {
+		t.Helper()
+		e, err := scene.Evidence(ctx, "B1", req, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	attempts := []protocol.AccessEvidence{proof(), proof()}
+	orders := make([]*procurement.Order, 2)
+	var wg sync.WaitGroup
+	for i, e := range attempts {
+		wg.Go(func() {
+			out, err := gateway.Execute(ctx, e)
+			if err != nil {
+				t.Error(err)
+			}
+			if out.Order == nil || !protocol.ValidDigest(out.Decision.RequestHash) || out.Order.RequestHash != out.Decision.RequestHash {
+				t.Errorf("order missing its audited request hash: %+v", out)
+			}
+			orders[i] = out.Order
+		})
+	}
+	wg.Wait()
+	if orders[0] == nil || orders[1] == nil || orders[0].ID != orders[1].ID {
+		t.Fatalf("order retries: %+v", orders)
+	}
+	expect := func(e protocol.AccessEvidence, code string) procurement.Execution {
+		t.Helper()
+		out, err := gateway.Execute(ctx, e)
+		if protocol.CodeOf(err) != code || out.Decision.Code != code {
+			t.Fatalf("want %s, got %+v, %v", code, out, err)
+		}
+		return out
+	}
+	expect(attempts[0], protocol.ChallengeReplay)
+	req.Attributes["quoteId"] = "changed"
+	expect(proof(), protocol.IdempotencyConflict)
+	req.Attributes["quoteId"], req.IdempotencyKey = quote.Quote.ID, "two"
+	expect(proof(), protocol.StateConflict)
+	*now = time.Unix(quote.Quote.Expires, 0)
+	if out := expect(proof(), protocol.PolicyDenied); out.Decision.Reason != procurement.QuoteExpired {
+		t.Fatal(out)
+	}
+	if err := scene.SetTaskRisk(ctx, task, framework.Blocked); err != nil {
+		t.Fatal(err)
+	}
+	req.IdempotencyKey = "one"
+	if out := expect(proof(), "ALLOW"); out.Order == nil || out.Order.ID != orders[0].ID {
+		t.Fatal(out)
+	}
+	rows, err := scene.GatewayStore.Orders(ctx, orders[0].Actor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, row := range rows {
+		if row.TaskID == task {
+			count++
+			if row.RequestHash != orders[0].RequestHash {
+				t.Fatalf("stored order request hash %q, want %q", row.RequestHash, orders[0].RequestHash)
+			}
+		}
+	}
+	if count != 1 {
+		t.Fatalf("orders for retry-check: %d", count)
+	}
+}
+
+// A different business handler still goes through the gateway's policy, constraints and audit.
+func checkGatewayContract(t *testing.T, scene *procurement.Scene, g framework.Gateway) {
+	ctx := t.Context()
+	task := "gateway-contract"
+	if _, err := scene.CreatePath(ctx, task, protocol.ResourcePreauth, 100000, 3, "B1"); err != nil {
+		t.Fatal(err)
+	}
+	req := protocol.AccessRequest{TaskID: task, Action: procurement.QuoteRead, Attributes: protocol.Attributes{"productId": "P1", "quantity": 1}}
+	db, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if err := db.WithTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, "CREATE TABLE deliveries (body TEXT)")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	amount := 100001
+	var refuseWrite bool
+	g.Store = db.WithBusiness(func(tx *sql.Tx) framework.BusinessHandler {
+		return func(ctx context.Context, req protocol.AccessRequest, audit framework.Decision) (framework.Operation, error) {
+			return framework.Operation{Facts: protocol.Attributes{"amount": amount}, Apply: func() (json.RawMessage, error) {
+				if _, err := tx.ExecContext(ctx, "INSERT INTO deliveries VALUES(?)", req.TaskID); err != nil {
+					return nil, err
+				}
+				if refuseWrite {
+					return nil, protocol.Deny("DELIVERY_REFUSED", req.TaskID)
+				}
+				return json.RawMessage(`"delivered"`), nil
+			}}, nil
+		}
+	})
+	g.Policy = policyFunc(func(_ context.Context, input map[string]any) error {
+		if input["risk"] == framework.Blocked {
+			return protocol.Reject(protocol.PolicyDenied, "risk")
+		}
+		return nil
+	})
+	mux := http.NewServeMux()
+	accesshttp.Register(mux, g, func(*http.Request, string) bool { return true })
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	wallet := *scene
+	wallet.Access = procurement.HTTPAccess{Base: server.URL, Client: server.Client()}
+	proof := func() protocol.AccessEvidence {
+		e, err := wallet.Evidence(ctx, "B1", req, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	expect := func(e protocol.AccessEvidence, code string) {
+		t.Helper()
+		raw, err := protocol.MarshalCanonical(e)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp := httptest.NewRecorder()
+		mux.ServeHTTP(resp, httptest.NewRequest(http.MethodPost, "/access/execute", bytes.NewReader(raw)))
+		var out framework.Outcome
+		if err := protocol.Decode(resp.Body.Bytes(), &out); err != nil || out.Decision.Code != code || !out.HasDecision() {
+			t.Fatalf("expected %s, got %s: %v", code, resp.Body, err)
+		}
+		if code == "ALLOW" && (resp.Code != http.StatusOK || string(out.Receipt) != `"delivered"`) {
+			t.Fatalf("receipt: %s", resp.Body)
+		}
+		if code != "ALLOW" && (resp.Code < 400 || len(out.Receipt) != 0) {
+			t.Fatalf("denial: %s", resp.Body)
+		}
+	}
+	e := proof()
+	expect(e, protocol.PolicyDenied)
+	expect(e, protocol.ChallengeReplay)
+	amount = 1
+	e = proof()
+	expect(e, "ALLOW")
+	expect(e, protocol.ChallengeReplay)
+	refuseWrite = true
+	e = proof()
+	expect(e, protocol.PolicyDenied)
+	expect(e, protocol.ChallengeReplay)
+	refuseWrite = false
+	if err := db.SetRisk(ctx, task, framework.Blocked); err != nil {
+		t.Fatal(err)
+	}
+	expect(proof(), protocol.PolicyDenied)
+	if err := db.WithTx(ctx, func(tx *sql.Tx) error {
+		var writes int
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM deliveries").Scan(&writes); err != nil {
+			return err
+		}
+		if writes != 1 {
+			t.Fatalf("committed business writes: %d", writes)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := g.Store.Decisions(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, d := range rows {
+		if d.TaskID == task {
+			count++
+		}
+	}
+	if count != 7 {
+		t.Fatalf("audited decisions: %d", count)
+	}
+}
+
+type policyFunc func(context.Context, map[string]any) error
+
+func (p policyFunc) Authorize(ctx context.Context, input map[string]any) error { return p(ctx, input) }

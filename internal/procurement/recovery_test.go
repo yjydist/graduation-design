@@ -1,0 +1,242 @@
+package procurement_test
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"grad/internal/procurement"
+	"grad/internal/protocol"
+)
+
+// Interrupt a single delivery route without changing the ledger or other wallet calls.
+func interruptRoute(t *testing.T, client *http.Client, path string) func() {
+	prior := client.Transport
+	client.Transport = testRoundTripper(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == path {
+			return nil, errors.New("wallet offline")
+		}
+		return prior.RoundTrip(req)
+	})
+	restore := func() { client.Transport = prior }
+	t.Cleanup(restore)
+	return restore
+}
+
+func TestRetryBindsOriginalAuthorization(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(10000, 0)
+	net := bootstrapNetwork(t, &now)
+	a, c, root := net.nodes["A"], net.nodes["C"], net.nodes["T"]
+	window := protocol.Window{NotBefore: now.Unix() - 1, Expires: now.Unix() + 3600}
+	claims := []string{"domain", "role", "department"}
+	root.Ledger = interruptedIssuance{Ledger: net.ledger, method: "CertifyDomain"}
+	if err := root.Certify(ctx, "B", "pending", window, claims); err == nil {
+		t.Fatal("expected certification interruption")
+	}
+	root.Ledger = net.ledger
+	if err := root.Certify(ctx, "B", "pending", window, claims[:2]); protocol.CodeOf(err) != protocol.StateConflict || net.ledger.state["certification/pending"] != nil {
+		t.Fatalf("changed certification: %v", err)
+	}
+	now = now.Add(2 * time.Hour)
+	net.ledger.now = now
+	window.Expires = now.Unix() + 3600
+	if err := root.Certify(ctx, "B", "pending", window, claims[:2]); protocol.CodeOf(err) != protocol.StateConflict {
+		t.Fatalf("changed scope on expired draft: %v", err)
+	}
+	if err := root.Certify(ctx, "B", "pending", window, claims); err != nil {
+		t.Fatal(err)
+	}
+	a.Ledger = interruptedIssuance{Ledger: net.ledger, method: "RegisterTask"}
+	if _, err := c.CreatePath(ctx, "reserved", protocol.ResourcePreauth, 100000, 3, "B1"); err == nil {
+		t.Fatal("expected registration interruption")
+	}
+	a.Ledger = net.ledger
+	if _, err := c.CreatePath(ctx, "reserved", protocol.ResourcePreauth, 70000, 1, "B2"); protocol.CodeOf(err) != protocol.StateConflict {
+		t.Fatalf("changed principal: %v", err)
+	}
+	if _, err := c.CreatePath(ctx, "reserved", protocol.ResourcePreauth, 100000, 3, "B1"); err != nil {
+		t.Fatal(err)
+	}
+	restore := interruptRoute(t, c.Peers.Client, "/scene/credential/B2")
+	delegate := func(limit int64) error {
+		_, err := c.Delegate(ctx, "A1", "reserved", "B2", limit, "operation")
+		return err
+	}
+	if err := delegate(70000); err == nil {
+		t.Fatal("expected credential lookup interruption")
+	}
+	restore()
+	if err := delegate(100000); protocol.CodeOf(err) != protocol.StateConflict {
+		t.Fatalf("changed limit: %v", err)
+	}
+	if err := delegate(70000); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Both principal domains compete for the same ID before either one can register it.
+func TestConcurrentTaskReservation(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(10000, 0)
+	net := bootstrapNetwork(t, &now)
+	start := make(chan struct{})
+	attempts := make(chan error, 2)
+	for _, depth := range []int{1, 3} {
+		go func() {
+			<-start
+			_, err := net.nodes["C"].CreatePath(ctx, "competing", protocol.ResourcePreauth, 100000, depth, "B1")
+			attempts <- err
+		}()
+	}
+	close(start)
+	codes := map[string]int{}
+	for range 2 {
+		codes[protocol.CodeOf(<-attempts)]++
+	}
+	if codes["ALLOW"] != 1 || codes[protocol.StateConflict] != 1 {
+		t.Fatalf("competing requests: %v", codes)
+	}
+}
+
+func TestReassignmentAfterRecipientRevocation(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(10000, 0)
+	net := bootstrapNetwork(t, &now)
+	c := net.nodes["C"]
+	net.ledger.eventErr = errors.New("event unavailable")
+	replace := func() (string, error) {
+		return c.Replace(ctx, "A1", procurement.ResourceTask, "B1", "B2", 100000, "move")
+	}
+	if _, err := replace(); protocol.CodeOf(err) != protocol.StateUnavailable {
+		t.Fatalf("failed commit: %v", err)
+	}
+	net.ledger.eventErr = nil
+	if _, err := c.Quote(ctx, "B1", procurement.ResourceTask, "P1", 1); err != nil {
+		t.Fatalf("failed replacement revoked original: %v", err)
+	}
+	restore := interruptRoute(t, c.Peers.Client, "/materials/path")
+	id, err := replace()
+	if id == "" || protocol.CodeOf(err) != protocol.DeliveryPending {
+		t.Fatalf("interrupted: %q %v", id, err)
+	}
+	restore()
+	var grant protocol.Grant
+	if err := protocol.Decode(net.ledger.state["grant/"+id], &grant); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := net.ledger.Submit(ctx, net.nodes["B"].Managers["IB"], "RevokeCredential", protocol.Mutation{ID: grant.SubjectCredential, ExpectedRevision: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := replace(); again != id || protocol.CodeOf(err) != protocol.StateConflict {
+		t.Fatalf("revoked: %q %v", again, err)
+	}
+}
+
+func TestDirectProofDuringUnrelatedCertification(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(10000, 0)
+	net := bootstrapNetwork(t, &now)
+	c := net.nodes["C"]
+	if _, err := c.CreatePath(ctx, "direct", protocol.ResourcePreauth, 100000, 1, "B1"); err != nil {
+		t.Fatal(err)
+	}
+	restore := interruptRoute(t, c.Peers.Client, "/materials/identity")
+	err := net.nodes["T"].Certify(ctx, "A", "pending-A", protocol.Window{NotBefore: now.Unix() - 1, Expires: now.Unix() + 3600}, []string{"domain", "role"})
+	if err == nil {
+		t.Fatal("expected publication interruption")
+	}
+	restore()
+	proof, err := c.Evidence(ctx, "B1", protocol.AccessRequest{TaskID: "direct", Action: procurement.QuoteRead, Attributes: protocol.Attributes{"productId": "P1", "quantity": 1}}, nil)
+	if err != nil || len(proof.Certifications) != 2 {
+		t.Fatalf("direct certifications: %d %v", len(proof.Certifications), err)
+	}
+	if _, err := net.gateway.Execute(ctx, proof); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBoundedTaskViews(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(10000, 0)
+	net := bootstrapNetwork(t, &now)
+	c := net.nodes["C"]
+	constraints := map[string]protocol.Constraint{"request.note": {In: []string{strings.Repeat("x", 20000)}}}
+	for i := range 14 {
+		if _, err := c.CreateConstrainedPath(ctx, fmt.Sprintf("big-%d", i), protocol.ResourcePreauth, 100000, 2, "B1", constraints); err != nil {
+			t.Fatal(err)
+		}
+	}
+	operator := &procurement.Scene{Peers: c.Peers}
+	overview, err := operator.Observe(ctx, "")
+	if err != nil || len(overview.Tasks) != 16 {
+		t.Fatalf("overview returned %d tasks: %v", len(overview.Tasks), err)
+	}
+	details, err := operator.ObserveTask(ctx, "big-1")
+	if err != nil || len(details.Rights.Constraints["request.note"].In) != 1 {
+		t.Fatalf("missing task detail: %v", err)
+	}
+	n := net.nodes["B"].Local
+	seen := map[string]bool{}
+	for after := ""; ; {
+		page, err := n.CurrentTasks(ctx, after)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := json.Marshal(page)
+		if err != nil || len(raw) > protocol.MaxJSONBytes || len(page.Tasks) == 0 {
+			t.Fatalf("invalid task page: %d bytes, %v", len(raw), err)
+		}
+		for _, task := range page.Tasks {
+			if seen[task.ID] || task.ID == "newer" {
+				t.Fatalf("unexpected task %s", task.ID)
+			}
+			seen[task.ID] = true
+		}
+		if after == "" {
+			if page.Next == "" {
+				t.Fatal("missing byte limit cursor")
+			}
+			if _, err := c.CreatePath(ctx, "newer", protocol.ResourcePreauth, 100000, 2, "B1"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if page.Next == "" {
+			break
+		}
+		after = page.Next
+	}
+	if len(seen) != 16 {
+		t.Fatalf("found %d tasks", len(seen))
+	}
+	if _, err := n.CurrentTasks(ctx, "-1"); protocol.CodeOf(err) != protocol.InvalidSchema {
+		t.Fatalf("invalid cursor: %v", err)
+	}
+}
+
+func TestRejectRestoredStaleKey(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(10000, 0)
+	net := bootstrapNetwork(t, &now)
+	b := net.nodes["B"]
+	backup, err := b.Local.Wallet.Material(ctx, "actor/B1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Rotate(ctx, "B1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.ReissueIdentity(ctx, "B1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Local.Wallet.PutMaterial(ctx, "actor/B1", backup); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := b.Prepare(ctx); protocol.CodeOf(err) != protocol.StateConflict {
+		t.Fatalf("accepted stale key: %v", err)
+	}
+}

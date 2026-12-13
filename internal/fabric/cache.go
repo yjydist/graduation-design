@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"grad/internal/framework"
 	"grad/internal/protocol"
 
 	"github.com/hyperledger/fabric-gateway/pkg/client"
@@ -29,13 +30,6 @@ type cachedSnapshot struct {
 	view protocol.VerifiedChainSnapshot
 }
 
-// Verification includes the latest event block observed when the read began.
-type Verification struct {
-	Snapshot      protocol.VerifiedChainSnapshot
-	CacheHit      bool
-	ObservedBlock uint64
-}
-
 type CachedRegistry struct {
 	source      SnapshotSource
 	capacity    int
@@ -57,7 +51,7 @@ func NewCachedRegistry(source SnapshotSource, capacity int, onReset func()) *Cac
 
 // Verify serves immutable snapshots only while subscribed and within the
 // ledger-derived validity window.
-func (c *CachedRegistry) Verify(ctx context.Context, leaf string, now int64) (Verification, error) {
+func (c *CachedRegistry) Verify(ctx context.Context, leaf string, now int64) (framework.VerificationResult, error) {
 	c.mu.Lock()
 	generation := c.generation
 	observedBlock := c.block
@@ -66,7 +60,7 @@ func (c *CachedRegistry) Verify(ctx context.Context, leaf string, now int64) (Ve
 		if now >= view.ValidFrom && now < view.ValidUntil {
 			c.order.MoveToFront(entry)
 			c.mu.Unlock()
-			return Verification{Snapshot: view, CacheHit: true, ObservedBlock: observedBlock}, nil
+			return framework.VerificationResult{Snapshot: view, CacheHit: true, ObservedBlock: observedBlock}, nil
 		}
 		delete(c.items, leaf)
 		c.order.Remove(entry)
@@ -74,7 +68,7 @@ func (c *CachedRegistry) Verify(ctx context.Context, leaf string, now int64) (Ve
 	c.mu.Unlock()
 
 	view, err := c.source.Snapshot(ctx, leaf, now)
-	verification := Verification{Snapshot: view, ObservedBlock: observedBlock}
+	verification := framework.VerificationResult{Snapshot: view, ObservedBlock: observedBlock}
 	if err != nil {
 		return verification, err
 	}
@@ -162,7 +156,8 @@ func (c *CachedRegistry) listen(ctx context.Context, open subscribe, notify func
 		session, cancel := context.WithCancel(ctx)
 		events, err := open(session, from)
 		if err == nil {
-			c.reset(true)
+			// A successfully opened channel can already be closed by the peer.
+			// Only receipt of a registry event establishes stream liveness.
 		stream:
 			for {
 				select {

@@ -3,110 +3,163 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#152836">
-  <title>跨域采购控制台</title>
+  <meta name="theme-color" content="#14332e">
+  <title>玻璃箱采购透视台</title>
   <link rel="stylesheet" href="/static/app.css">
   <script src="/static/app.js" defer></script>
 </head>
 <body>
   <header class="masthead">
-    <div class="wrap">
-      <div class="masthead-top">
-        <div>
-          <p class="instance" id="instance">实例连接中</p>
-          <h1>跨域采购控制台</h1>
-        </div>
-        <div class="connection" id="connection" role="status" data-connected="false">正在连接活动流</div>
+    <div class="wrap masthead-top">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <div><h1>玻璃箱采购透视台</h1><p class="instance" id="instance">正在读取实例</p></div>
       </div>
-      <div class="connections">
-        <div>
-          <span class="caption">协议域端口</span>
-          <div class="endpoints" id="ports"></div>
-        </div>
-        <div>
-          <span class="caption">外部 MCP 端点</span>
-          <div class="endpoints" id="endpoints"></div>
-        </div>
-        <div class="config">
-          <span class="caption">MCP 配置路径</span>
-          <div class="config-path">
-            <code id="config">待加载</code>
-            <button class="button copy" type="button" id="copy-config" disabled>复制路径</button>
-          </div>
-        </div>
-      </div>
+      <div class="connection" id="connection" role="status" data-connected="false">正在连接活动流</div>
     </div>
   </header>
 
   <main class="wrap dashboard">
     <p id="state-warning" class="warning" role="status" hidden></p>
-    <div class="workbench">
-      <section class="panel" aria-labelledby="trust-title">
-        <h2 id="trust-title">信任层级与委托</h2>
-        <div id="trust-tree" class="trust-tree"></div>
-        <div class="subheading">
-          <h3>委托树</h3>
-          <div class="toolbar">
-            <select id="tree-task" aria-label="选择要查看的委托任务" disabled></select>
-            <button id="replace-task" class="button" type="button" disabled>原子改派</button>
-          </div>
+    <section class="panel console" aria-labelledby="demo-title">
+      <h2 id="demo-title">采购演练</h2>
+      <form id="demo-form" class="demo-form">
+        <label>授权模式
+          <select name="mode" id="demo-mode">
+            <option value="RESOURCE_PREAUTH">资源预授权</option>
+            <option value="DOMAIN_AUTHORITY">采购方权威授权</option>
+          </select>
+        </label>
+        <label>采购商品 <select name="product" id="demo-product" required></select></label>
+        <label>单笔上限 (元) <input name="maxYuan" id="demo-maxYuan" type="number" value="1000" min=".01" max="90071992547409.9" step=".01" required></label>
+        <label>委托跳数 <input name="depth" id="demo-depth" type="number" value="3" min="2" max="8" required></label>
+        <label>B 域代理 <select name="actor" id="demo-actor"><option>B1</option><option>B2</option></select></label>
+      </form>
+      <div class="demo-actions">
+        <div class="step-actions" aria-label="步进演练">
+          <button id="demo-create" class="button" type="submit" form="demo-form" disabled>1. 创建委托</button>
+          <button id="demo-quote" class="button" type="button" disabled>2. B 询价</button>
+          <button id="demo-order" class="button" type="button" disabled>3. B 下单</button>
         </div>
-        <div class="graph" id="grant-tree"></div>
-      </section>
-
-      <div class="operations">
-        <section class="panel" aria-labelledby="risk-title">
-          <div class="subheading">
-            <h2 id="risk-title">任务风控</h2>
-            <button id="new-task" class="button primary" type="button" disabled>新建任务</button>
-          </div>
-          <ul class="risk-list" id="risk-list"></ul>
-        </section>
-
-        <section class="panel activity-panel" aria-labelledby="activity-title">
-          <h2 id="activity-title">实时活动</h2>
-          <ol class="feed" id="activity-feed" aria-label="近期 MCP 和 Fabric 活动"></ol>
-          <details id="event-history" class="event-history">
-            <summary>Fabric 登记事件 <span id="event-count"></span></summary>
-            <ol class="feed" id="fabric-feed"></ol>
-          </details>
-        </section>
+        <button id="demo-run" class="button primary run" type="button" disabled>一键演练</button>
       </div>
-    </div>
+    </section>
 
-    <div class="panel audit">
-      <section aria-labelledby="audit-title">
-        <div class="subheading">
-          <h2 id="audit-title">C 网关决策审计</h2>
-          <ul class="legend" aria-label="耗时图例">
-            <li class="state-time">状态读取</li>
-            <li class="crypto-time">证据验证</li>
-            <li class="txn-time">最终事务</li>
-          </ul>
+    <section class="flow" aria-labelledby="flow-title">
+      <div class="flow-head">
+        <h2 id="flow-title">跨域采购流程</h2>
+        <div class="flow-context"><span id="demo-task">尚未选择任务</span><span id="demo-countdown" role="timer"></span></div>
+      </div>
+      <div class="lanes">
+        <article id="lane-a" class="lane" data-state="idle">
+          <h3><span class="domain-id">A 域</span>委托签发</h3>
+          <div class="lane-status">待登记</div><p class="lane-detail">登记采购任务, 逐跳收缩委托权限.</p>
+        </article>
+        <article id="lane-fabric" class="lane" data-state="idle">
+          <h3><span class="domain-id">Fabric</span>账本与事件</h3>
+          <div class="lane-status">待锚定</div><p class="lane-detail">记录委托状态, 发布链上变更事件.</p>
+        </article>
+        <article id="lane-b" class="lane" data-state="idle">
+          <h3><span class="domain-id">B 域</span>钱包代理</h3>
+          <div class="lane-status">待出示</div><p class="lane-detail">从隔离钱包出示凭证, 绑定本次请求.</p>
+        </article>
+        <article id="lane-c" class="lane" data-state="idle">
+          <h3><span class="domain-id">C 域</span>网关定案</h3>
+          <div class="lane-status">待裁决</div><p class="lane-detail">核验签名与链上状态, 裁决报价和订单.</p>
+        </article>
+      </div>
+    </section>
+
+    <section class="panel intervention" aria-labelledby="intervention-title">
+      <h2 id="intervention-title">动态干预</h2>
+      <div id="interventions" class="toolbar"><span class="empty">创建委托后可调整授权与风控.</span></div>
+    </section>
+    <details class="drawer evidence-drawer" id="demo-evidence">
+      <summary>协议证据 <span id="evidence-summary" class="fold-note">等待采购决策</span></summary>
+      <div class="drawer-content" id="evidence-body"><p class="empty">询价或下单后可查看网关核验结果.</p></div>
+    </details>
+
+    <section class="auxiliary" aria-labelledby="ops-title">
+      <h2 id="ops-title">运维与观测</h2>
+      <details class="drawer" id="task-workbench">
+        <summary>信任层级, 委托树与任务风控</summary>
+        <div class="drawer-content workbench">
+          <div>
+            <h3>信任层级</h3><div id="trust-tree" class="trust-tree"></div>
+            <div class="subheading"><h3>委托树</h3><div class="toolbar">
+              <button id="tasks-newer" class="button" type="button" disabled>较新任务</button>
+              <button id="tasks-older" class="button" type="button" disabled>更早任务</button>
+              <select id="tree-task" aria-label="选择要查看的委托任务" disabled></select>
+              <button id="replace-task" class="button" type="button" disabled>原子改派</button>
+            </div></div>
+            <div class="graph" id="grant-tree"></div>
+          </div>
+          <section aria-labelledby="risk-title">
+            <div class="subheading"><h3 id="risk-title">任务风控</h3>
+              <button id="new-task" class="button" type="button" disabled>新建任务</button>
+            </div>
+            <ul class="risk-list" id="risk-list"></ul>
+          </section>
         </div>
-        <div class="table-scroll">
-          <table>
-            <thead><tr><th>时间</th><th>任务 / 主体</th><th>操作</th><th>决策</th><th>区块 / 缓存</th><th>耗时 (ms)</th><th>证据</th></tr></thead>
-            <tbody id="decisions"></tbody>
-          </table>
+      </details>
+      <details class="drawer">
+        <summary>决策审计与成交订单</summary>
+        <div class="drawer-content audit">
+          <section aria-labelledby="audit-title">
+            <div class="subheading">
+              <h3 id="audit-title">C 网关决策审计</h3>
+              <ul class="legend" aria-label="耗时图例">
+                <li class="state-time">状态读取</li><li class="crypto-time">证据验证</li><li class="txn-time">最终事务</li>
+              </ul>
+            </div>
+            <div class="table-scroll"><table>
+              <thead><tr><th>时间</th><th>任务 / 主体</th><th>操作</th><th>决策</th><th>区块 / 缓存</th><th>耗时 (ms)</th><th>证据</th></tr></thead>
+              <tbody id="decisions"></tbody>
+            </table></div>
+            <div class="toolbar" aria-label="决策历史翻页">
+              <button id="decisions-newer" class="button" type="button" disabled>较新决策</button>
+              <button id="decisions-older" class="button" type="button" disabled>更早决策</button>
+            </div>
+          </section>
+          <section class="order-audit" aria-labelledby="orders-title">
+            <h3 id="orders-title">成交订单</h3>
+            <div class="table-scroll"><table>
+              <thead><tr><th>成交时间</th><th>订单</th><th>任务 / 主体</th><th>报价</th><th>金额 (分)</th></tr></thead>
+              <tbody id="orders"></tbody>
+            </table></div>
+            <div class="toolbar" aria-label="订单历史翻页">
+              <button id="orders-newer" class="button" type="button" disabled>较新订单</button>
+              <button id="orders-older" class="button" type="button" disabled>更早订单</button>
+            </div>
+          </section>
         </div>
-      </section>
-      <section class="order-audit" aria-labelledby="orders-title">
-        <h2 id="orders-title">成交订单</h2>
-        <div class="table-scroll">
-          <table>
-            <thead><tr><th>成交时间</th><th>订单</th><th>任务 / 主体</th><th>报价</th><th>金额 (分)</th></tr></thead>
-            <tbody id="orders"></tbody>
-          </table>
+      </details>
+      <details class="drawer">
+        <summary>活动流与 Fabric 登记事件</summary>
+        <div class="drawer-content workbench">
+          <section><h3>实时活动</h3><ol class="feed" id="activity-feed" aria-label="近期 MCP 和 Fabric 活动"></ol></section>
+          <section id="event-history"><h3>Fabric 登记事件 <span id="event-count"></span></h3><ol class="feed" id="fabric-feed"></ol></section>
         </div>
-      </section>
-    </div>
+      </details>
+      <details class="drawer">
+        <summary>外部 MCP 接入</summary>
+        <div class="drawer-content connections">
+          <div class="config"><h3>mcp.json 配置路径</h3>
+            <div class="config-path"><code id="config">待加载</code>
+              <button class="button copy" type="button" id="copy-config" disabled>复制路径</button>
+            </div>
+          </div>
+          <div><h3>外部 MCP 端点</h3><div class="endpoints" id="endpoints"></div></div>
+          <div><h3>协议域端口</h3><div class="endpoints" id="ports"></div></div>
+        </div>
+      </details>
+    </section>
   </main>
 
   <dialog id="create-dialog" aria-labelledby="create-title">
     <form id="create-form" method="dialog">
       <h2 id="create-title">新建演示任务</h2>
-      <label>任务 ID <input name="id" maxlength="256" required></label>
+      <label>任务 ID (最多 236 字节) <input name="id" maxlength="236" required></label>
       <label>根授权模式
         <select name="mode">
           <option value="RESOURCE_PREAUTH">资源预授权</option>

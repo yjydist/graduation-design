@@ -2,28 +2,34 @@ package web
 
 import (
 	"context"
+	"crypto/subtle"
 	"embed"
-	"encoding/json"
-	"errors"
 	"io"
 	"io/fs"
 	"mime"
 	"net"
 	"net/http"
 
+	"grad/internal/accesshttp"
+	"grad/internal/framework"
+	"grad/internal/procurement"
 	"grad/internal/protocol"
-	"grad/internal/service"
 )
 
 // Console is the application surface used by the local demo operator.
 type Console interface {
-	Observe(context.Context) (service.Observation, error)
+	Observe(context.Context, string) (procurement.Observation, error)
+	ObserveTask(context.Context, string) (procurement.TaskSummary, error)
+	AuditHistory(context.Context, string, string) (procurement.AuditPage, error)
+	Quote(ctx context.Context, actor, task, product string, quantity int64) (procurement.Execution, error)
+	Order(ctx context.Context, actor, task, quote string) (procurement.Execution, error)
 	GrantStatus(context.Context, string, string) error
-	Replace(ctx context.Context, actor, task, oldActor, target string, limit int64) (string, error)
+	Replace(ctx context.Context, actor, task, oldActor, target string, limit int64, operationID string) (string, error)
 	CreatePath(ctx context.Context, task, mode string, limit int64, depth int, target string) (string, error)
 	SetTaskRisk(context.Context, string, string) error
 	SetDomainStatus(context.Context, string, string) error
 	Rotate(context.Context, string) error
+	ReissueIdentity(context.Context, string) error
 }
 
 // InstanceView contains connection metadata safe to share with the browser.
@@ -36,10 +42,11 @@ type InstanceView struct {
 }
 
 type stateView struct {
-	Instance InstanceView `json:"instance"`
-	service.Observation
-	Events   []service.EventNotice `json:"events"`
-	Activity []Activity            `json:"activity"`
+	Instance InstanceView              `json:"instance"`
+	Catalog  []procurement.CatalogItem `json:"catalog"`
+	procurement.Observation
+	Events   []framework.EventNotice `json:"events"`
+	Activity []Activity              `json:"activity"`
 }
 
 //go:embed static
@@ -47,7 +54,7 @@ var embedded embed.FS
 
 // Handler serves the embedded console and public snapshot. Its caller binds to
 // IPv4 loopback and owns Hub closure before shutting down the HTTP server.
-func Handler(console Console, instance InstanceView, events service.EventLog, hub *Hub) http.Handler {
+func Handler(console Console, instance InstanceView, events framework.EventLog, hub *Hub, operatorToken string) http.Handler {
 	mux := http.NewServeMux()
 	assets, err := fs.Sub(embedded, "static")
 	if err != nil {
@@ -68,23 +75,52 @@ func Handler(console Console, instance InstanceView, events service.EventLog, hu
 		http.StripPrefix("/static", files).ServeHTTP(w, r)
 	}))
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"instance": instance.Name})
+		accesshttp.WriteJSON(w, http.StatusOK, map[string]string{"instance": instance.Name})
 	})
 	mux.HandleFunc("GET /api/state", func(w http.ResponseWriter, r *http.Request) {
-		observation, err := console.Observe(r.Context())
+		observation, err := console.Observe(r.Context(), r.URL.Query().Get("before"))
 		if err != nil {
-			writeError(w, err)
+			accesshttp.WriteError(w, err)
 			return
 		}
-		notices := []service.EventNotice{}
+		notices := []framework.EventNotice{}
 		if events != nil {
-			notices = append(notices, events.Events(r.Context())...)
+			recent, err := events.Events(r.Context())
+			if err != nil {
+				observation.Issues = append(observation.Issues, procurement.ObservationIssue{Section: "events", Code: protocol.CodeOf(err)})
+			} else {
+				notices = append(notices, recent...)
+			}
 		}
-		writeJSON(w, http.StatusOK, stateView{
-			Instance: instance, Observation: observation, Events: notices, Activity: hub.snapshot(),
+		accesshttp.WriteJSON(w, http.StatusOK, stateView{
+			Instance: instance, Catalog: procurement.CatalogItems(),
+			Observation: observation, Events: notices, Activity: hub.snapshot(),
 		})
 	})
 	mux.HandleFunc("GET /api/stream", hub.serveStream)
+	mux.HandleFunc("GET /api/history/{section}", func(w http.ResponseWriter, r *http.Request) {
+		page, err := console.AuditHistory(r.Context(), r.PathValue("section"), r.URL.Query().Get("before"))
+		if err != nil {
+			accesshttp.WriteError(w, err)
+			return
+		}
+		accesshttp.WriteJSON(w, http.StatusOK, page)
+	})
+
+	taskDetails := func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if id == "" {
+			id = r.URL.Query().Get("taskId")
+		}
+		task, err := console.ObserveTask(r.Context(), id)
+		if err != nil {
+			accesshttp.WriteError(w, err)
+			return
+		}
+		accesshttp.WriteJSON(w, http.StatusOK, task)
+	}
+	mux.HandleFunc("GET /api/tasks/{id}", taskDetails)
+	mux.HandleFunc("GET /api/tasks", taskDetails)
 
 	mux.HandleFunc("POST /api/grants/{id}/status", mutation(hub, "grant.status",
 		func(ctx context.Context, id string, body statusInput) (string, error) {
@@ -92,7 +128,7 @@ func Handler(console Console, instance InstanceView, events service.EventLog, hu
 		}))
 	mux.HandleFunc("POST /api/tasks/{id}/replace", mutation(hub, "task.replace",
 		func(ctx context.Context, id string, body replaceInput) (string, error) {
-			return console.Replace(ctx, "A1", id, body.OldActor, body.Target, body.MaxCents)
+			return console.Replace(ctx, "A1", id, body.OldActor, body.Target, body.MaxCents, body.OperationID)
 		}))
 	mux.HandleFunc("POST /api/tasks", mutation(hub, "task.create",
 		func(ctx context.Context, _ string, body taskInput) (string, error) {
@@ -113,13 +149,38 @@ func Handler(console Console, instance InstanceView, events service.EventLog, hu
 		func(ctx context.Context, id string, _ struct{}) (string, error) {
 			return "", console.Rotate(ctx, id)
 		}))
+	mux.HandleFunc("POST /api/actors/{id}/reissue", mutation(hub, "actor.reissue",
+		func(ctx context.Context, id string, _ struct{}) (string, error) {
+			return "", console.ReissueIdentity(ctx, id)
+		}))
+	mux.HandleFunc("POST /api/demo/quote", jsonPost(func(w http.ResponseWriter, ctx context.Context, _ string, body quoteInput) {
+		if !body.valid() || !protocol.ValidRecordID(body.Product) || body.Quantity <= 0 || body.Quantity > 10000 {
+			accesshttp.WriteError(w, protocol.Reject(protocol.InvalidSchema, ""))
+			return
+		}
+		out, err := console.Quote(ctx, body.Actor, body.Task, body.Product, body.Quantity)
+		writeExecution(w, hub, out, err)
+	}))
+	mux.HandleFunc("POST /api/demo/order", jsonPost(func(w http.ResponseWriter, ctx context.Context, _ string, body orderInput) {
+		if !body.valid() || !protocol.ValidRecordID(body.Quote) {
+			accesshttp.WriteError(w, protocol.Reject(protocol.InvalidSchema, ""))
+			return
+		}
+		out, err := console.Order(ctx, body.Actor, body.Task, body.Quote)
+		writeExecution(w, hub, out, err)
+	}))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Grad-Instance", instance.Name)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
 		w.Header().Set("Cache-Control", "no-store")
 		if !loopbackHost(r.Host) || r.Method == http.MethodPost && !sameOrigin(r) {
-			writeError(w, protocol.Reject(protocol.Unauthorized, ""))
+			accesshttp.WriteError(w, protocol.Reject(protocol.Unauthorized, ""))
+			return
+		}
+		if r.Method == http.MethodPost && (operatorToken == "" ||
+			subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+operatorToken)) != 1) {
+			accesshttp.WriteError(w, &protocol.Error{Code: protocol.Unauthorized, Reason: "CONSOLE_OPERATOR_REQUIRED"})
 			return
 		}
 		mux.ServeHTTP(w, r)
@@ -135,9 +196,10 @@ type riskInput struct {
 }
 
 type replaceInput struct {
-	OldActor string `json:"oldActor"`
-	Target   string `json:"target"`
-	MaxCents int64  `json:"maxCents"`
+	OperationID string `json:"operationId"`
+	OldActor    string `json:"oldActor"`
+	Target      string `json:"target"`
+	MaxCents    int64  `json:"maxCents"`
 }
 
 type taskInput struct {
@@ -148,40 +210,76 @@ type taskInput struct {
 	Target   string `json:"target"`
 }
 
+type demoTask struct {
+	Actor string `json:"actor"`
+	Task  string `json:"taskId"`
+}
+
+func (d demoTask) valid() bool {
+	return (d.Actor == "B1" || d.Actor == "B2") && protocol.ValidRecordID(d.Task)
+}
+
+type quoteInput struct {
+	demoTask
+	Product  string `json:"productId"`
+	Quantity int64  `json:"quantity"`
+}
+
+type orderInput struct {
+	demoTask
+	Quote string `json:"quoteId"`
+}
+
 type mutationReply struct {
 	Code    string `json:"code"`
 	GrantID string `json:"grantId,omitempty"`
 }
 
 func mutation[T any](hub *Hub, action string, apply func(context.Context, string, T) (string, error)) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-		if err != nil || mediaType != "application/json" || len(r.Header.Values("Content-Type")) != 1 {
-			writeError(w, protocol.Reject(protocol.InvalidSchema, ""))
-			return
-		}
-		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, protocol.MaxJSONBytes))
-		var body *T
-		if err != nil || protocol.Decode(raw, &body) != nil || body == nil {
-			writeError(w, protocol.Reject(protocol.InvalidSchema, ""))
-			return
-		}
-		id := r.PathValue("id")
-		if id != "" && !protocol.ValidRecordID(id) {
-			writeError(w, protocol.Reject(protocol.InvalidSchema, ""))
-			return
-		}
-		grantID, err := apply(r.Context(), id, *body)
+	return jsonPost(func(w http.ResponseWriter, ctx context.Context, id string, body T) {
+		grantID, err := apply(ctx, id, body)
 		if err != nil {
-			writeError(w, err)
+			accesshttp.WriteError(w, err)
 			return
 		}
 		if id == "" {
 			id = grantID
 		}
 		hub.Publish(Activity{Source: "CONSOLE", Action: action, Details: map[string]string{"id": id}})
-		writeJSON(w, http.StatusOK, mutationReply{Code: "ALLOW", GrantID: grantID})
+		accesshttp.WriteJSON(w, http.StatusOK, mutationReply{Code: "ALLOW", GrantID: grantID})
+	})
+}
+
+func jsonPost[T any](serve func(http.ResponseWriter, context.Context, string, T)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || mediaType != "application/json" || len(r.Header.Values("Content-Type")) != 1 {
+			accesshttp.WriteError(w, protocol.Reject(protocol.InvalidSchema, ""))
+			return
+		}
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, protocol.MaxJSONBytes))
+		var body *T
+		if err != nil || protocol.Decode(raw, &body) != nil || body == nil {
+			accesshttp.WriteError(w, protocol.Reject(protocol.InvalidSchema, ""))
+			return
+		}
+		id := r.PathValue("id")
+		if id != "" && !protocol.ValidRecordID(id) {
+			accesshttp.WriteError(w, protocol.Reject(protocol.InvalidSchema, ""))
+			return
+		}
+		serve(w, r.Context(), id, *body)
 	}
+}
+
+// A refusal committed by C carries the same audit evidence as an approved request.
+func writeExecution(w http.ResponseWriter, hub *Hub, out procurement.Execution, err error) {
+	if err != nil && !out.HasDecision() {
+		accesshttp.WriteError(w, err)
+		return
+	}
+	hub.Publish(Activity{Source: "CONSOLE", Action: out.Action, Details: map[string]string{"task": out.TaskID, "code": out.Code}})
+	accesshttp.WriteJSON(w, accesshttp.Status(err), out)
 }
 
 func loopbackHost(host string) bool {
@@ -198,30 +296,4 @@ func sameOrigin(r *http.Request) bool {
 		return len(values) == 0 || len(values) == 1 && values[0] == expected
 	}
 	return matches("Origin", "http://"+r.Host) && matches("Sec-Fetch-Site", "same-origin")
-}
-
-func writeJSON(w http.ResponseWriter, status int, value any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(value)
-}
-
-func writeError(w http.ResponseWriter, err error) {
-	rejection := protocol.Error{Code: protocol.CodeOf(err)}
-	var public *protocol.Error
-	if errors.As(err, &public) {
-		rejection.Object = public.Object
-	}
-	status := http.StatusUnprocessableEntity
-	switch rejection.Code {
-	case protocol.InvalidSchema:
-		status = http.StatusBadRequest
-	case protocol.Unauthorized:
-		status = http.StatusForbidden
-	case protocol.StateConflict, protocol.ChallengeReplay, protocol.IdempotencyConflict:
-		status = http.StatusConflict
-	case protocol.StateUnavailable:
-		status = http.StatusServiceUnavailable
-	}
-	writeJSON(w, status, rejection)
 }

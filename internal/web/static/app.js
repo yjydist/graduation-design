@@ -8,9 +8,22 @@ const timeFormat = new Intl.DateTimeFormat("zh-CN", {
 const numberFormat = new Intl.NumberFormat("zh-CN");
 const svgNS = "http://www.w3.org/2000/svg";
 const openActors = new Set();
-const openDecisions = new Set();
+const demoForm = $("demo-form");
+const operatorToken = new URLSearchParams(location.hash.slice(1)).get("operator");
+if (operatorToken) {
+  history.replaceState(null, "", location.pathname + location.search);
+  sessionStorage.setItem("grad-operator", operatorToken);
+}
+const receipts = new Map();
+let demo;
+let viewed = {};
+let lastAppliedDecision;
+let busy = false;
 const activities = new Map();
 let snapshot;
+const taskDetails = new Map();
+const taskCursors = [];
+let taskCursor = "";
 let toastTimer;
 
 function element(tag, label, className) {
@@ -42,19 +55,38 @@ function notice(message, error = false) {
 }
 
 async function request(path, body) {
+  // Both replacement controls must retry the same operation after a lost response.
+  let retryKey;
+  if (body && path.endsWith("/replace")) {
+    retryKey = JSON.stringify([snapshot.instance.name, path, body.oldActor, body.target, body.maxCents]);
+    const operationId = sessionStorage.getItem(retryKey) || crypto.randomUUID();
+    sessionStorage.setItem(retryKey, operationId);
+    body = { ...body, operationId };
+  }
   const response = await fetch(path, body === undefined ? {} : {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", Authorization: "Bearer " + (sessionStorage.getItem("grad-operator") || "") },
     body: JSON.stringify(body),
   });
   const reply = await response.json().catch(() => ({}));
+  if (retryKey) {
+    if (response.ok && !reply.grantId) throw new Error("改派回执缺失, 请重试");
+    if (response.ok || reply.code === "STATE_CONFLICT") sessionStorage.removeItem(retryKey);
+  }
   if (!response.ok) {
-    throw new Error([reply.code || `HTTP ${response.status}`, reply.failedObject].filter(Boolean).join(" / "));
+    const refusal = reply.decision || reply;
+    if (refusal.reason === "CONSOLE_OPERATOR_REQUIRED") {
+      throw new Error(`请通过 grad console --name ${snapshot?.instance.name || "demo"} 打开操作会话`, { cause: reply });
+    }
+    throw new Error([refusal.code || `HTTP ${response.status}`, refusal.reason, refusal.failedObject]
+      .filter(Boolean).join(" / "), { cause: reply });
   }
   return reply;
 }
 
 async function mutate(path, body, control) {
+  if (busy) return false;
+  setBusy(true);
   control.disabled = true;
   try {
     const reply = await request(path, body);
@@ -65,6 +97,7 @@ async function mutate(path, body, control) {
     return false;
   } finally {
     control.disabled = false;
+    setBusy(false);
     scheduleRefresh();
   }
 }
@@ -105,8 +138,7 @@ function actorDetails(actor) {
   state.append(badge(actor.status));
   info.append(state);
   if (actor.role !== "root" && actor.keyVersion) {
-    info.append(action("轮换密钥", `/api/actors/${encodeURIComponent(actor.name)}/rotate`, {},
-      `轮换 ${actor.name} 的密钥后, 旧凭证会因密钥版本过期而失效. 继续轮换?`));
+    info.append(...identityActions(actor.name, actor.role === "issuer"));
   }
   details.append(summary, info);
   details.addEventListener("toggle", () => {
@@ -114,6 +146,12 @@ function actorDetails(actor) {
     else openActors.delete(actor.name);
   });
   return details;
+}
+
+function identityActions(name, issuer = false) {
+  const route = `/api/actors/${encodeURIComponent(name)}`;
+  return [action("轮换密钥", route + "/rotate", {}, `轮换 ${name} 密钥并使旧凭证失效?`),
+    action(issuer ? "重新认证并重签域内凭证" : "重签凭证", route + "/reissue", {})];
 }
 
 function statusAction(route, current) {
@@ -171,8 +209,7 @@ function grantRows(grants) {
 }
 
 function renderGrantTree() {
-  const tasks = snapshot?.tasks || [];
-  const task = tasks.find((item) => item.id === $("tree-task").value);
+  const task = taskDetails.get($("tree-task").value);
   const rows = grantRows(task?.grants || []);
   $("replace-task").disabled = rows.length === 0;
   if (!rows.length) {
@@ -200,7 +237,7 @@ function renderGrantTree() {
     const content = element("div", undefined, "grant-row");
     const descriptor = element("div", undefined, "grant-description");
     const route = `/api/grants/${encodeURIComponent(grant.id)}/status`;
-    const amount = grant.rights?.constraints?.amount?.max;
+    const amount = grant.rights?.constraints?.["business.amount"]?.max;
     const from = names.get(grant.iss) || grant.iss;
     const to = names.get(grant.sub) || grant.sub;
     const name = element("strong", `${from} -> ${to}`, "grant-name");
@@ -220,6 +257,8 @@ function renderGrantTree() {
 }
 
 function renderTasks(tasks) {
+  $("tasks-newer").disabled = refreshing || !taskCursors.length;
+  $("tasks-older").disabled = refreshing || !snapshot.tasksBefore;
   const picker = $("tree-task");
   const chosen = picker.value;
   picker.replaceChildren(...tasks.map((task) => new Option(task.id, task.id)));
@@ -336,11 +375,16 @@ function orderIdentifier(value) {
   return identifier;
 }
 
-function renderAudit(decisions, orders, actors) {
+const historyPages = { decisions: { previous: [] }, orders: { previous: [] } };
+
+function renderAudit() {
+  const decisions = historyPages.decisions.page?.decisions ?? snapshot.decisions;
+  const orders = historyPages.orders.page?.orders ?? snapshot.orders;
+  const actors = snapshot.actors;
   const names = new Map(actors.map(({ did, name }) => [did, name]));
   const subject = (record) => {
     const label = element("span", record.taskId);
-    const actor = element("small", names.get(record.actor) || record.actor);
+    const actor = element("small", names.get(record.actor) || record.actor || "身份未验证");
     actor.title = record.actor;
     label.append(actor);
     return label;
@@ -348,42 +392,350 @@ function renderAudit(decisions, orders, actors) {
   const scale = Math.max(1, ...decisions.map((row) => row.stateMillis + row.cryptoMillis + row.transactionMillis));
   const rows = [];
   for (const decision of decisions) {
-    const button = element("button", "展开", "button");
-    const details = element("dl", undefined, "evidence-list");
-    for (const [label, value] of [["决策 ID", decision.decisionId], ["委托", decision.grantId],
-      ["失败对象", decision.failedObject], ["请求摘要", decision.requestHash], ["链摘要", decision.chainHash],
-      ["风控", decision.risk], ["金额 (分)", decision.amountCents]]) {
-      details.append(element("dt", label), element("dd", value ?? "-", "mono"));
-    }
-    const evidence = tableRow(details);
-    evidence.className = "evidence-row";
-    evidence.firstChild.colSpan = 7;
-    function updateExpanded(expanded) {
-      button.textContent = expanded ? "收起" : "展开";
-      button.setAttribute("aria-expanded", expanded);
-      evidence.hidden = !expanded;
-      if (expanded) openDecisions.add(decision.decisionId);
-      else openDecisions.delete(decision.decisionId);
-    }
-    updateExpanded(openDecisions.has(decision.decisionId));
-    button.addEventListener("click", () => updateExpanded(evidence.hidden));
+    const button = element("button", "查看证据", "button");
+    button.addEventListener("click", () => {
+      viewed = { taskId: decision.taskId, decision };
+      renderTrace();
+      scheduleRefresh();
+      $("demo-evidence").open = true;
+      $("demo-evidence").querySelector("summary").focus();
+    });
     const block = element("span", decision.blockNumber ?? "-");
     block.append(element("small", decision.cacheHit ? "缓存命中" : "缓存未命中"));
     rows.push(tableRow(time(decision.createdAt), subject(decision), decision.action,
-      badge(decision.code, !decision.allow), block, timing(decision, scale), button), evidence);
+      badge(decision.code, !decision.allow), block, timing(decision, scale), button));
   }
   $("decisions").replaceChildren(...(rows.length ? rows : [emptyRow("暂无网关决策", 7)]));
   $("orders").replaceChildren(...(orders.length ? orders.map((order) => tableRow(
     time(order.createdAt), orderIdentifier(order.orderId), subject(order),
     orderIdentifier(order.quoteId), numberFormat.format(order.totalCents),
   )) : [emptyRow("暂无成交订单", 5)]));
+  for (const [section, history] of Object.entries(historyPages)) {
+    $(section + "-newer").disabled = history.loading || !history.previous.length;
+    $(section + "-older").disabled = history.loading || !(history.page ? history.page.before : snapshot[section + "Before"]);
+  }
+}
+
+async function turnHistory(section, older) {
+  const history = historyPages[section];
+  if (history.loading) return;
+  const before = older ? (history.page ? history.page.before : snapshot[section + "Before"]) : history.previous.at(-1);
+  history.loading = true;
+  renderAudit();
+  try {
+    const page = before ? await request(`/api/history/${section}?before=${encodeURIComponent(before)}`) : null;
+    if (page) page[section] ??= [];
+    if (older) history.previous.push(history.cursor);
+    else history.previous.pop();
+    history.page = page;
+    history.cursor = before;
+  } catch (error) {
+    notice(error.message, true);
+  } finally {
+    history.loading = false;
+    renderAudit();
+  }
+}
+
+for (const section of Object.keys(historyPages)) {
+  $(section + "-older").addEventListener("click", () => turnHistory(section, true));
+  $(section + "-newer").addEventListener("click", () => turnHistory(section, false));
+}
+
+// The controls own the local task and its quote. A newer external decision can
+// change the trace on screen without redirecting the operator's next order.
+function renderCatalog(items) {
+  const select = demoForm.elements.product;
+  const chosen = select.value;
+  select.replaceChildren(...items.map((item) => new Option(
+    `${item.productId} / ${yuan(item.unitPriceCents)}`, item.productId)));
+  if (items.some((item) => item.productId === chosen)) select.value = chosen;
+  syncQuoteProduct();
+}
+
+function yuan(cents) {
+  return cents == null ? "未记录" : `${numberFormat.format(cents / 100)} 元`;
+}
+
+function renderCountdown() {
+  const quote = demo?.quote;
+  let text = "";
+  if (quote && !demo.order) {
+    const remaining = Math.max(0, quote.expiresAt - Math.floor(Date.now() / 1000));
+    text = remaining ? `报价剩余 ${remaining} 秒` : "报价已过期, 可重新询价";
+  }
+  $("demo-countdown").textContent = text;
+}
+
+// Changing the selected product invalidates the quote, even if the user switches back.
+function syncQuoteProduct() {
+  if (demo?.quote && demo.quote.productId !== demoForm.elements.product.value) demo.quote = null;
+  renderDemoControls();
+}
+demoForm.elements.product.addEventListener("change", syncQuoteProduct);
+
+function renderDemoControls() {
+  const ready = !busy && !!demoForm.elements.product.value;
+  for (const field of demoForm.querySelectorAll("select, input")) field.disabled = busy;
+  $("demo-create").disabled = !ready;
+  $("demo-run").disabled = !ready;
+  $("demo-quote").disabled = !ready || !demo;
+  $("demo-order").disabled = busy || !demo?.quote || !!demo.order;
+  $("demo-task").textContent = demo ? `${demo.taskId} / ${demo.actor}` : "尚未创建演练任务";
+  renderCountdown();
+}
+
+async function createDemo() {
+  const fields = demoForm.elements;
+  const id = `demo-${crypto.randomUUID().slice(0, 8)}-${Date.now().toString(36)}`;
+  const path = { id, mode: fields.mode.value, target: fields.actor.value,
+    maxCents: Math.round(Number(fields.maxYuan.value) * 100), depth: Number(fields.depth.value) };
+  viewed = { taskId: id, creating: true };
+  renderTrace();
+  const reply = await request("/api/tasks", path);
+  demo = { taskId: id, actor: path.target, leafId: reply.grantId, mode: path.mode };
+  viewed = { taskId: id, leafId: reply.grantId };
+  renderTrace();
+  scheduleRefresh();
+}
+
+async function executeDemo(step) {
+  const isQuote = step === "quote";
+  if (!isQuote && demo.quote?.productId !== demoForm.elements.product.value) return;
+  const body = isQuote ? { actor: demo.actor, taskId: demo.taskId,
+    productId: demoForm.elements.product.value, quantity: 1 } :
+    { actor: demo.quoteActor, taskId: demo.taskId, quoteId: demo.quote.quoteId };
+  if (isQuote) {
+    demo.quote = null;
+    demo.order = null;
+  }
+  viewed = { taskId: demo.taskId, leafId: isQuote ? demo.leafId : demo.quoteLeafId,
+    pending: isQuote ? "询价中" : "下单中" };
+  renderTrace();
+  try {
+    const execution = await request(`/api/demo/${step}`, body);
+    viewed = { taskId: demo.taskId, leafId: viewed.leafId, decision: execution.decision };
+    if (isQuote) {
+      demo.quote = execution.quote;
+      demo.quoteActor = body.actor;
+      demo.quoteLeafId = demo.leafId;
+    } else {
+      demo.order = execution.order;
+    }
+    receipts.set(execution.decision.decisionId, execution);
+    if (receipts.size > 200) receipts.delete(receipts.keys().next().value);
+  } catch (error) {
+    viewed = { taskId: demo.taskId, leafId: viewed.leafId, decision: error.cause?.decision, error: error.message };
+    throw error;
+  }
+}
+
+function setBusy(value) {
+  busy = value;
+  renderDemoControls();
+  renderInterventions();
+}
+
+async function runDemo(step) {
+  if (busy) return;
+  if (["create", "run"].includes(step) && !demoForm.reportValidity()) return;
+  setBusy(true);
+  try {
+    if (step === "create" || step === "run") await createDemo();
+    if (step === "quote" || step === "run") await executeDemo("quote");
+    if (step === "order" || step === "run") await executeDemo("order");
+  } catch (error) {
+    if (viewed.creating) viewed.error = error.message;
+    notice(error.message, true);
+  } finally {
+    setBusy(false);
+    renderTrace();
+    scheduleRefresh();
+  }
+}
+
+for (const step of ["quote", "order", "run"]) {
+  $("demo-" + step).addEventListener("click", () => runDemo(step));
+}
+demoForm.addEventListener("submit", (event) => { event.preventDefault(); runDemo("create"); });
+setInterval(renderCountdown, 1000);
+
+function pathToLeaf(task, leafId) {
+  const grants = new Map(task?.grants?.map((grant) => [grant.id, grant]));
+  const path = [];
+  let current = grants.get(leafId);
+  while (current) {
+    path.unshift(current);
+    grants.delete(current.id);
+    current = grants.get(current.parentId);
+  }
+  return path;
+}
+
+function nameOf(did) {
+  return snapshot?.actors.find((actor) => actor.did === did)?.name || did;
+}
+
+function renderInterventions() {
+  const controls = $("interventions");
+  const task = taskDetails.get(demo?.taskId);
+  const groups = [];
+  function group(label, ...children) {
+    const toolbar = element("div", undefined, "toolbar");
+    toolbar.append(element("strong", label), ...children);
+    groups.push(toolbar);
+  }
+  if (task) {
+    const path = pathToLeaf(task, demo.leafId);
+    const parent = path.at(-2);
+    if (parent) {
+      const route = `/api/grants/${encodeURIComponent(parent.id)}/status`;
+      const change = statusAction(route, parent.status);
+      if (change) group("父委托", change,
+        action("撤销", route, { status: "REVOKED" }, `撤销父委托 ${parent.id}?`));
+      else group("父委托", badge(parent.status));
+    }
+    const risk = element("select");
+    risk.setAttribute("aria-label", "当前演练任务风控");
+    for (const value of ["NORMAL", "ELEVATED", "BLOCKED"]) risk.add(new Option(value, value));
+    risk.value = task.risk;
+    risk.addEventListener("change", async () => {
+      if (!await mutate(`/api/tasks/${encodeURIComponent(task.id)}/risk`, { risk: risk.value }, risk)) risk.value = task.risk;
+    });
+    group("任务风控", risk);
+    const target = demo.actor === "B1" ? "B2" : "B1";
+    const replace = element("button", `改派给 ${target}`, "button");
+    const active = demo;
+    replace.addEventListener("click", async () => {
+      if (busy) return;
+      setBusy(true);
+      try {
+        const maxCents = path.at(-1)?.rights.constraints?.["business.amount"]?.max;
+        const reply = await request(`/api/tasks/${encodeURIComponent(task.id)}/replace`,
+          { oldActor: active.actor, target, maxCents });
+        active.actor = target;
+        active.leafId = reply.grantId;
+        notice(`已改派给 ${target}, 已持有的报价仍由原代理提交`);
+        renderDemoControls();
+      } catch (error) { notice(error.message, true); }
+      finally { setBusy(false); scheduleRefresh(); }
+    });
+    replace.disabled = !path.length;
+    group("代理", replace);
+  }
+  const domain = snapshot?.domains.find((item) => item.id === "B");
+  if (domain) {
+    const toggle = statusAction("/api/domains/B/status", domain.status);
+    if (toggle) group("B 域", toggle);
+    group("B1", ...identityActions("B1"));
+  }
+  controls.replaceChildren(...groups);
+  if (busy) for (const control of controls.querySelectorAll("button, select")) control.disabled = true;
+}
+
+function setLane(id, state, status, detail) {
+  const lane = $("lane-" + id);
+  lane.dataset.state = state;
+  lane.querySelector(".lane-status").textContent = status;
+  lane.querySelector(".lane-detail").textContent = detail;
+}
+
+function renderTrace() {
+  if (!snapshot) return;
+  const d = viewed.decision;
+  const task = taskDetails.get(viewed.taskId) || snapshot.tasks.find((item) => item.id === viewed.taskId);
+  const local = demo?.taskId === viewed.taskId ? demo : null;
+  const path = pathToLeaf(task, d?.grantId || viewed.leafId);
+  const receipt = receipts.get(d?.decisionId) || {};
+  const order = receipt.order || (d?.allow && d.action === "order.create" && d.requestHash &&
+    [snapshot.orders, historyPages.orders.page?.orders ?? []].flat()
+      .find((item) => item.actor === d.actor && item.taskId === d.taskId && item.requestHash === d.requestHash));
+  const recent = [...activities.values()].sort((a, b) => b.id - a.id);
+  const mcpA = recent.find((event) => event.source === "A-MCP");
+  const mcpB = recent.find((event) => event.source === "B-MCP");
+  const actor = d ? nameOf(d.actor) : local?.actor;
+  const block = d?.blockNumber;
+  const events = snapshot.events.filter((event) => !viewed.taskId || event.id === viewed.taskId ||
+    task?.grants?.some((grant) => grant.id === event.id));
+  const event = events.at(-1);
+  const aDetails = [viewed.taskId, modeLabel[task?.mode || local?.mode], mcpA && `最近 MCP / ${mcpA.action}`];
+  if (viewed.creating) {
+    setLane("a", viewed.error ? "denied" : "active", viewed.error ? "登记失败" : "登记中", viewed.error || viewed.taskId);
+  } else {
+    const status = task || local ? "已登记委托" : mcpA ? "MCP 活动" : "待登记";
+    setLane("a", task || local || mcpA ? "done" : "idle", status,
+      aDetails.filter(Boolean).join(" / ") || "登记采购任务与委托范围");
+  }
+  const height = block || event?.block;
+  const anchored = Boolean(height || path.length);
+  const ledgerStatus = height ? `区块 #${height}` : path.length ? "已登记" : "待锚定";
+  const ledgerDetail = path.length ? `已读取 ${path.length} 跳委托` : "等待账本状态或登记事件";
+  setLane("fabric", anchored ? "done" : "idle", ledgerStatus,
+    event ? [event.kind, event.id, event.status].filter(Boolean).join(" / ") : ledgerDetail);
+
+  const quoteDetail = receipt.quote && `${receipt.quote.productId} / ${yuan(receipt.quote.totalCents)}`;
+  const walletDetail = [quoteDetail || d?.action || "隔离钱包持证访问", mcpB && `最近 MCP / ${mcpB.action}`];
+  const walletStatus = d ? (actor ? `${actor} / 已验证` : "身份未验证") : actor || (mcpB ? "MCP 活动" : "待出示");
+  setLane("b", viewed.pending ? "active" : d || mcpB ? "done" : "idle", viewed.pending || walletStatus,
+    walletDetail.filter(Boolean).join(" / "));
+  if (d) {
+    const detail = [d.action, d.reason, d.failedObject, order && `成交 ${yuan(order.totalCents)}`];
+    setLane("c", d.allow ? "done" : "denied", d.code, detail.filter(Boolean).join(" / "));
+  } else {
+    const failure = !viewed.creating && viewed.error;
+    setLane("c", "idle", failure ? "无决策回执" : "待决策", failure || "核验凭证, 检查风控与金额");
+  }
+  renderEvidence(task, path, receipt.quote, order);
+}
+
+function renderEvidence(task, path, quote, order) {
+  const d = viewed.decision;
+  const summary = $("evidence-summary");
+  summary.textContent = [viewed.taskId, d?.code || viewed.error].filter(Boolean).join(" / ") || "等待演练或外部 MCP 活动";
+  const list = element("dl", undefined, "evidence-list");
+  function field(label, value) {
+    const detail = element("dd");
+    if (value instanceof Node) detail.append(value);
+    else detail.textContent = value ?? "未记录";
+    list.append(element("dt", label), detail);
+  }
+  if (viewed.taskId) {
+    const chain = element("ol", undefined, "scope-list");
+    for (const grant of path) {
+      const rights = grant.rights;
+      chain.append(element("li", `${nameOf(grant.iss)} -> ${nameOf(grant.sub)} / 剩余 ${grant.remainingDepth} 跳 / 上限 ${yuan(rights.constraints?.["business.amount"]?.max)} / ${rights.resources.join(", ")} / ${rights.actions.join(", ")} / 受众 ${rights.audiences.join(", ")}`));
+    }
+    field("委托范围", path.length ? chain : "等待可关联的委托记录");
+    field("当前任务风控", task?.risk);
+  }
+  if (d) {
+    field("决策 ID", d.decisionId);
+    const stage = d.requestHash ? "证据验证通过" : d.cryptoMillis > 0 ? "证据验证阶段拦截" :
+      d.stateMillis > 0 ? "链上状态核验阶段拦截" : "挑战检查阶段拦截";
+    field("验证阶段", stage);
+    field("已验证的 SD-JWT 披露字段", d.verifiedDisclosures?.join(", ") ||
+      (d.verifiedDisclosures ? "无" : d.requestHash ? "未记录" : "未完成披露验证"));
+    field("KB-JWT / requestHash", d.requestHash);
+    field("KB-JWT / chainHash", d.chainHash);
+    field("VerifyChainState", d.stateMillis > 0 ? `区块 ${d.blockNumber ?? "未记录"} / 缓存${d.cacheHit ? "命中" : "未命中"}` : "未执行");
+    field("状态 / 密码学 / 事务 (ms)", timing(d, Math.max(1, d.stateMillis + d.cryptoMillis + d.transactionMillis)));
+    field("裁决时风控", d.risk);
+    field("网关裁决", [d.code, d.reason, d.failedObject].filter(Boolean).join(" / "));
+    if (d.business?.total != null) field("商品 / 金额", `${d.business.product} / ${yuan(d.business.total)}`);
+    if (quote || order) field("报价", quote?.quoteId || order.quoteId);
+    if (order) field("订单", order.orderId);
+  } else if (viewed.error) field("请求失败 (无网关审计回执)", viewed.error);
+  $("evidence-body").replaceChildren(list.children.length ? list : element("p", "创建委托或在审计表中选择一条决策.", "empty"));
 }
 
 function keepAvailable(next, previous, problems) {
   const affected = (section, id) => problems.some((issue) => issue.section === section && (!id || issue.id === id));
   if (!previous || previous.instance.name !== next.instance.name) return next;
-  for (const section of ["decisions", "orders", "tasks"]) {
-    if (affected(section)) next[section] = previous[section];
+  for (const section of ["decisions", "orders", "tasks", "events"]) {
+    if (affected(section)) {
+      next[section] = previous[section];
+      next[section + "Before"] = previous[section + "Before"];
+    }
   }
   for (const [section, key] of [["domain", "id"], ["actor", "name"]]) {
     const plural = `${section}s`;
@@ -394,9 +746,8 @@ function keepAvailable(next, previous, problems) {
   next.tasks = next.tasks.map((task) => {
     const prior = priorTasks.get(task.id);
     if (!prior) return task;
-    const current = affected("task", task.id) ? { ...prior, risk: task.risk, grants: task.grants } : task;
-    return { ...current, risk: affected("risk", task.id) ? prior.risk : task.risk,
-      grants: affected("grants") ? prior.grants : task.grants };
+    const current = affected("task", task.id) ? { ...prior, risk: task.risk } : task;
+    return { ...current, risk: affected("risk", task.id) ? prior.risk : task.risk };
   });
   return next;
 }
@@ -406,8 +757,29 @@ let refreshing = false;
 let refreshQueued = false;
 
 function scheduleRefresh() {
-  clearTimeout(refreshTimer);
-  refreshTimer = setTimeout(refresh, 150);
+  if (refreshTimer !== undefined) return;
+  refreshTimer = setTimeout(() => {
+    refreshTimer = undefined;
+    refresh();
+  }, 200);
+}
+
+async function refreshTaskDetails() {
+  const selected = $("task-workbench").open ? $("tree-task").value : "";
+  const ids = new Set([selected, viewed.creating ? "" : viewed.taskId, demo?.taskId].filter(Boolean));
+  for (const id of taskDetails.keys()) if (!ids.has(id)) taskDetails.delete(id);
+  const failures = await Promise.all([...ids].map(async (id) => {
+    try {
+      taskDetails.set(id, await request(`/api/tasks?taskId=${encodeURIComponent(id)}`));
+      return "";
+    } catch (error) {
+      return `${id} ${error.message}`;
+    }
+  }));
+  renderGrantTree();
+  renderTrace();
+  renderInterventions();
+  return failures.filter(Boolean);
 }
 
 async function refresh() {
@@ -418,26 +790,39 @@ async function refresh() {
   refreshing = true;
   const warning = $("state-warning");
   try {
-    const next = await request("/api/state");
-    for (const section of ["domains", "actors", "tasks", "decisions", "orders", "events", "activity", "issues"]) {
+    const next = await request(`/api/state?before=${encodeURIComponent(taskCursor)}`);
+    for (const section of ["catalog", "domains", "actors", "tasks", "decisions", "orders", "events", "activity", "issues"]) {
       next[section] ??= [];
     }
     snapshot = keepAvailable(next, snapshot, next.issues);
-    const issues = next.issues.map((issue) => `${issue.id || issue.section} ${issue.code}`);
-    warning.textContent = issues.length ? `部分状态暂不可用, 已保留可用信息. ${issues.join(", ")}` : "";
-    warning.hidden = !issues.length;
+    const latest = snapshot.decisions[0];
+    // A refresh during a local operation must leave the newest decision pending.
+    if (!busy && latest && latest.decisionId !== lastAppliedDecision) {
+      lastAppliedDecision = latest.decisionId;
+      viewed = { taskId: latest.taskId, decision: latest };
+    }
     renderInstance(snapshot.instance);
     renderTrust(snapshot.domains, snapshot.actors);
     renderTasks(snapshot.tasks);
     for (const event of snapshot.activity) recordActivity(event);
     renderActivity();
     renderFabric(snapshot.events);
-    renderAudit(snapshot.decisions, snapshot.orders, snapshot.actors);
+    renderAudit();
+    renderCatalog(snapshot.catalog);
+    renderTrace();
+    renderInterventions();
+    renderDemoControls();
+    const issues = next.issues.map((issue) => `${issue.id || issue.section} ${issue.code}`);
+    issues.push(...await refreshTaskDetails());
+    warning.textContent = issues.length ? `部分状态暂不可用, 已保留可用信息. ${issues.join(", ")}` : "";
+    warning.hidden = !issues.length;
   } catch (error) {
     warning.textContent = `状态读取失败. ${error.message}`;
     warning.hidden = false;
   } finally {
     refreshing = false;
+    $("tasks-newer").disabled = !taskCursors.length;
+    $("tasks-older").disabled = !snapshot?.tasksBefore;
     if (refreshQueued) {
       refreshQueued = false;
       scheduleRefresh();
@@ -445,7 +830,19 @@ async function refresh() {
   }
 }
 
-$("tree-task").addEventListener("change", renderGrantTree);
+$("tree-task").addEventListener("change", scheduleRefresh);
+$("task-workbench").addEventListener("toggle", scheduleRefresh);
+$("tasks-older").addEventListener("click", () => {
+  if (refreshing || !snapshot?.tasksBefore) return;
+  taskCursors.push(taskCursor);
+  taskCursor = snapshot.tasksBefore;
+  refresh();
+});
+$("tasks-newer").addEventListener("click", () => {
+  if (refreshing || !taskCursors.length) return;
+  taskCursor = taskCursors.pop();
+  refresh();
+});
 $("copy-config").addEventListener("click", async () => {
   try {
     await navigator.clipboard.writeText(snapshot.instance.mcpConfig);
@@ -471,7 +868,13 @@ $("new-task").addEventListener("click", () => {
   $("create-form").reset();
   $("create-dialog").showModal();
 });
-handleForm("create-form", (body, button) => mutate("/api/tasks", body, button));
+handleForm("create-form", (body, button) => {
+  if (new TextEncoder().encode(body.id).length > 236) {
+    notice("任务 ID 最多 236 字节", true);
+    return false;
+  }
+  return mutate("/api/tasks", body, button);
+});
 
 const replaceForm = $("replace-form");
 function replaceTarget() {
@@ -482,7 +885,7 @@ $("replace-task").addEventListener("click", () => {
   const task = snapshot.tasks.find(({ id }) => id === $("tree-task").value);
   if (!task) return;
   replaceForm.reset();
-  replaceForm.elements.maxCents.value = task.rights?.constraints?.amount?.max ?? 100000;
+  replaceForm.elements.maxCents.value = task.maxCents ?? 100000;
   $("replace-task-id").textContent = task.id;
   $("replace-target").textContent = replaceTarget();
   $("replace-dialog").showModal();

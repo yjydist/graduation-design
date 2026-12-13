@@ -2,26 +2,28 @@ package exp
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"io"
-	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
+	"grad/internal/framework"
 	"grad/internal/lifecycle"
+	"grad/internal/procurement"
 	"grad/internal/protocol"
-	"grad/internal/service"
 )
 
-func dynamic(ctx context.Context, app *lifecycle.App, out string) (suiteReport, error) {
-	token, err := app.Token("ADMIN")
-	if err != nil {
-		return suiteReport{}, err
-	}
-	events := eventObserver{url: app.URL("C") + "/events", token: token, client: service.LocalHTTPClient()}
-	defer events.client.CloseIdleConnections()
+func dynamic(ctx context.Context, app *lifecycle.App, out string, revocationRounds int) (_ suiteReport, runErr error) {
+	events := &eventObserver{log: app.Scene.Peers}
 
 	steps := [][]string{{"step", "actor", "expected", "observed"}}
+	var rounds []revocationRound
+	defer func() {
+		latencies, distributions := revocationRows(rounds)
+		runErr = errors.Join(runErr, saveCSV(out, "dynamic.csv", steps),
+			saveCSV(out, "revocation.csv", latencies), saveCSV(out, "revocation_summary.csv", distributions))
+	}()
 	record := func(step, actor, want string, err error) error {
 		got := protocol.CodeOf(err)
 		steps = append(steps, []string{step, actor, want, got})
@@ -31,106 +33,178 @@ func dynamic(ctx context.Context, app *lifecycle.App, out string) (suiteReport, 
 		return nil
 	}
 	task := "dynamic-" + protocol.GenerateNonce()[:10]
-	if _, err := app.Cluster.CreatePath(ctx, task, protocol.ResourcePreauth, 100000, 3, "B1"); err != nil {
+	if _, err := app.Scene.CreatePath(ctx, task, protocol.ResourcePreauth, 100000, 3, "B1"); err != nil {
 		return suiteReport{}, err
 	}
 	parent := task + "-G1"
 	for _, action := range []struct{ state, want string }{{protocol.Suspended, protocol.AncestorInactive}, {protocol.Active, "ALLOW"}} {
-		submitted := time.Now()
-		if err := app.Cluster.GrantStatus(ctx, parent, action.state); err != nil {
+		if err := app.Scene.GrantStatus(ctx, parent, action.state); err != nil {
 			return suiteReport{}, err
 		}
-		if _, err := events.waitEvent(ctx, parent, action.state, submitted); err != nil {
+		if _, err := events.waitEvent(ctx, "grant", parent, action.state); err != nil {
 			return suiteReport{}, err
 		}
-		_, err := app.Cluster.Quote(ctx, "B1", task, "P1", 1)
+		_, err := app.Scene.Quote(ctx, "B1", task, "P1", 1)
 		if err := record(action.state, "B1", action.want, err); err != nil {
 			return suiteReport{}, err
 		}
 	}
-	submitted := time.Now()
-	reassigned, err := app.Cluster.Replace(ctx, "A1", task, "B1", "B2", 100000)
+	reassigned, err := app.Scene.Replace(ctx, "A1", task, "B1", "B2", 100000, "dynamic-replace")
 	if err != nil {
 		return suiteReport{}, err
 	}
-	if _, err := events.waitEvent(ctx, reassigned, protocol.Active, submitted); err != nil {
+	if _, err := events.waitEvent(ctx, "grant", reassigned, protocol.Active); err != nil {
 		return suiteReport{}, err
 	}
-	_, err = app.Cluster.Quote(ctx, "B1", task, "P1", 1)
+	_, err = app.Scene.Quote(ctx, "B1", task, "P1", 1)
 	if err := record("replaced-old", "B1", protocol.AncestorInactive, err); err != nil {
 		return suiteReport{}, err
 	}
-	quote, err := app.Cluster.Quote(ctx, "B2", task, "P1", 1)
+	quote, err := app.Scene.Quote(ctx, "B2", task, "P1", 1)
 	if err := record("replaced-new", "B2", "ALLOW", err); err != nil {
 		return suiteReport{}, err
 	}
 	for _, risk := range []struct{ level, quoteCode, orderCode string }{
-		{service.Elevated, "ALLOW", protocol.PolicyDenied},
-		{service.Blocked, protocol.PolicyDenied, protocol.PolicyDenied},
-		{service.Normal, "ALLOW", "ALLOW"},
+		{framework.Elevated, "ALLOW", protocol.PolicyDenied},
+		{framework.Blocked, protocol.PolicyDenied, protocol.PolicyDenied},
+		{framework.Normal, "ALLOW", "ALLOW"},
 	} {
-		if err := app.Cluster.GatewayStore.SetRisk(ctx, task, risk.level); err != nil {
+		if err := app.Scene.SetTaskRisk(ctx, task, risk.level); err != nil {
 			return suiteReport{}, err
 		}
-		_, err := app.Cluster.Quote(ctx, "B2", task, "P1", 1)
+		quoted, err := app.Scene.Quote(ctx, "B2", task, "P1", 1)
+		if risk.quoteCode == protocol.PolicyDenied {
+			if failure := checkRiskDenial(risk.level, quoted, err); failure != nil {
+				return suiteReport{}, failure
+			}
+		}
 		if err := record(risk.level+"-quote", "B2", risk.quoteCode, err); err != nil {
 			return suiteReport{}, err
 		}
-		_, err = app.Cluster.Order(ctx, "B2", task, quote.Quote.ID)
+		ordered, err := app.Scene.Order(ctx, "B2", task, quote.Quote.ID)
+		if risk.orderCode == protocol.PolicyDenied {
+			if failure := checkRiskDenial(risk.level, ordered, err); failure != nil {
+				return suiteReport{}, failure
+			}
+		}
 		if err := record(risk.level+"-order", "B2", risk.orderCode, err); err != nil {
 			return suiteReport{}, err
 		}
 	}
-	latencies := [][]string{{"round", "commit_ms", "event_ms", "event_after_commit_ms", "deny_ms", "code", "block", "allowed_after_event"}}
-	for round := 1; round <= 3; round++ {
+	for i := range revocationRounds {
+		round := i + 1
 		id := fmt.Sprintf("revoke-%d-%s", round, protocol.GenerateNonce()[:8])
-		if _, err := app.Cluster.CreatePath(ctx, id, protocol.ResourcePreauth, 100000, 3, "B1"); err != nil {
+		if _, err := app.Scene.CreatePath(ctx, id, protocol.ResourcePreauth, 100000, 3, "B1"); err != nil {
 			return suiteReport{}, err
 		}
-		quote, err := app.Cluster.Quote(ctx, "B1", id, "P1", 1)
+		quote, err := app.Scene.Quote(ctx, "B1", id, "P1", 1)
 		if err != nil {
 			return suiteReport{}, err
 		}
 		if err := waitUntilWithTimeout(ctx, 8*time.Second, func(ctx context.Context) bool {
-			warm, warmErr := app.Cluster.Quote(ctx, "B1", id, "P1", 1)
+			warm, warmErr := app.Scene.Quote(ctx, "B1", id, "P1", 1)
 			return warmErr == nil && warm.Decision.CacheHit
 		}); err != nil {
 			return suiteReport{}, fmt.Errorf("cache warmup: %w", err)
 		}
-		evidence, err := app.Cluster.Evidence(ctx, "B1", protocol.AccessRequest{TaskID: id, Action: protocol.OrderCreate,
-			QuoteID: quote.Quote.ID, IdempotencyKey: "post-revoke"}, nil)
+		evidence, err := app.Scene.Evidence(ctx, "B1", protocol.AccessRequest{TaskID: id, Action: procurement.OrderCreate,
+			Attributes: map[string]any{"quoteId": quote.Quote.ID}, IdempotencyKey: "post-revoke"}, nil)
 		if err != nil {
 			return suiteReport{}, err
 		}
-		start := time.Now()
-		if err := app.Cluster.GrantStatus(ctx, id+"-G1", protocol.Revoked); err != nil {
+		// The client starts timing before the management call forwards the request.
+		requested := time.Now()
+		if err := app.Scene.GrantStatus(ctx, id+"-G1", protocol.Revoked); err != nil {
 			return suiteReport{}, err
 		}
-		committed := time.Now()
-		event, err := events.waitEvent(ctx, id+"-G1", protocol.Revoked, start)
+		confirmed := time.Now()
+		event, err := events.waitEvent(ctx, "grant", id+"-G1", protocol.Revoked)
 		if err != nil {
 			return suiteReport{}, err
 		}
-		access, err := app.Cluster.Access.Execute(ctx, evidence)
-		denied := time.Now()
-		if protocol.CodeOf(err) != protocol.AncestorInactive || access.Order != nil {
-			return suiteReport{}, fmt.Errorf("unexpected post-event result %s: %w", access.Decision.Code, err)
+		access, err := app.Scene.Access.Execute(ctx, evidence)
+		responded := time.Now()
+		sample := measureRevocation(requested, confirmed, responded, event, access.Decision.Code)
+		if sample.code == "" {
+			sample.code = protocol.CodeOf(err)
 		}
-		observed := time.Unix(0, event.ObservedUnixNs)
-		latencies = append(latencies, []string{strconv.Itoa(round), millis(committed.Sub(start)), millis(observed.Sub(start)),
-			millis(observed.Sub(committed)), millis(denied.Sub(start)), access.Decision.Code, strconv.FormatUint(event.Block, 10), "0"})
+		sample.allowed = access.Decision.Allow || access.Order != nil || protocol.CodeOf(err) == "ALLOW"
+		rounds = append(rounds, sample)
+		if protocol.CodeOf(err) != protocol.AncestorInactive || access.Decision.Code != protocol.AncestorInactive ||
+			access.Decision.Allow || access.Order != nil {
+			return suiteReport{}, fmt.Errorf("revocation round %d: unexpected post-event result %s (%v)", round, access.Decision.Code, err)
+		}
+		orders, err := app.Scene.AuditOrders(ctx)
+		if err != nil {
+			return suiteReport{}, err
+		}
+		if slices.ContainsFunc(orders, func(order procurement.Order) bool { return order.TaskID == id }) {
+			return suiteReport{}, fmt.Errorf("revocation round %d produced an order after invalidation", round)
+		}
 	}
-	if err := saveCSV(out, "dynamic.csv", steps); err != nil {
-		return suiteReport{}, err
-	}
-	if err := saveCSV(out, "revocation.csv", latencies); err != nil {
-		return suiteReport{}, err
-	}
-	return suiteReport{"Exp-3", len(steps) + len(latencies) - 2, []string{"dynamic.csv", "revocation.csv"}}, nil
+	return suiteReport{Name: "Exp-3", Rows: len(steps) + len(rounds) - 1, Files: []string{"dynamic.csv", "revocation.csv", "revocation_summary.csv"}}, nil
 }
 
-func millis(value time.Duration) string {
-	return strconv.FormatFloat(float64(value)/float64(time.Millisecond), 'f', 3, 64)
+type revocationRound struct {
+	confirmation, event, eventAfterConfirmation, response time.Duration
+	code                                                  string
+	block                                                 uint64
+	allowed                                               bool
+}
+
+func measureRevocation(requested, confirmed, responded time.Time, event framework.EventNotice, code string) revocationRound {
+	observed := time.Unix(0, event.ObservedUnixNs)
+	// Only the client-side timestamps share a monotonic clock.
+	return revocationRound{
+		confirmation: confirmed.Sub(requested), event: max(0, observed.Sub(requested)),
+		eventAfterConfirmation: max(0, observed.Sub(confirmed)), response: responded.Sub(requested),
+		code: code, block: event.Block,
+	}
+}
+
+// revocationRows includes every observed round, even when its outcome fails the trial.
+func revocationRows(rounds []revocationRound) (details, distributions [][]string) {
+	metrics := []struct {
+		name     string
+		duration func(revocationRound) time.Duration
+	}{
+		{"request_to_confirmation_ms", func(r revocationRound) time.Duration { return r.confirmation }},
+		{"request_to_event_ms", func(r revocationRound) time.Duration { return r.event }},
+		{"event_after_confirmation_ms", func(r revocationRound) time.Duration { return r.eventAfterConfirmation }},
+		{"request_to_result_ms", func(r revocationRound) time.Duration { return r.response }},
+	}
+	details = [][]string{{"round"}}
+	distributions = [][]string{{"metric", "rounds", "mean_ms", "p50_ms", "p95_ms", "max_ms", "allowed_after_event"}}
+	var allowed int
+	for i, round := range rounds {
+		details = append(details, []string{strconv.Itoa(i + 1)})
+		if round.allowed {
+			allowed++
+		}
+	}
+	for _, metric := range metrics {
+		details[0] = append(details[0], metric.name)
+		if len(rounds) == 0 {
+			continue
+		}
+		values := make([]float64, len(rounds))
+		for i, round := range rounds {
+			values[i] = float64(metric.duration(round)) / float64(time.Millisecond)
+			details[i+1] = append(details[i+1], format(values[i]))
+		}
+		mean, p50, p95 := stats(values)
+		distributions = append(distributions, []string{metric.name, strconv.Itoa(len(rounds)), format(mean),
+			format(p50), format(p95), format(slices.Max(values)), strconv.Itoa(allowed)})
+	}
+	details[0] = append(details[0], "code", "block", "allowed_after_event")
+	for i, round := range rounds {
+		allowCount := 0
+		if round.allowed {
+			allowCount = 1
+		}
+		details[i+1] = append(details[i+1], round.code, strconv.FormatUint(round.block, 10), strconv.Itoa(allowCount))
+	}
+	return details, distributions
 }
 
 func waitUntilWithTimeout(ctx context.Context, timeout time.Duration, check func(context.Context) bool) error {
@@ -140,23 +214,22 @@ func waitUntilWithTimeout(ctx context.Context, timeout time.Duration, check func
 }
 
 type eventObserver struct {
-	url    string
-	token  string
-	client *http.Client
+	log       framework.EventLog
+	lastBlock uint64
 }
 
-// waitEvent returns C's observation of a change after submission began.
-func (o eventObserver) waitEvent(ctx context.Context, id, status string, since time.Time) (service.EventNotice, error) {
-	var found service.EventNotice
+// waitEvent follows sequential writes, using the last matched block to exclude old transitions.
+func (o *eventObserver) waitEvent(ctx context.Context, kind, id, status string) (framework.EventNotice, error) {
+	var found framework.EventNotice
 	var pollErr error
 	err := waitUntilWithTimeout(ctx, 12*time.Second, func(wait context.Context) bool {
-		var notices []service.EventNotice
-		notices, pollErr = o.fetch(wait)
+		var notices []framework.EventNotice
+		notices, pollErr = o.log.Events(wait)
 		if pollErr != nil {
 			return false
 		}
 		for _, notice := range notices {
-			if notice.Kind == "grant" && notice.ID == id && notice.Status == status && notice.ObservedUnixNs > since.UnixNano() {
+			if notice.Kind == kind && notice.ID == id && notice.Status == status && notice.Block > o.lastBlock && notice.ObservedUnixNs > 0 {
 				found = notice
 				return true
 			}
@@ -165,32 +238,10 @@ func (o eventObserver) waitEvent(ctx context.Context, id, status string, since t
 	})
 	if err != nil {
 		if pollErr != nil {
-			return found, fmt.Errorf("await %s %s event: %w (last GET /events: %v)", id, status, err, pollErr)
+			return found, fmt.Errorf("await %s %s %s event after block %d: %w (last GET /events: %v)", kind, id, status, o.lastBlock, err, pollErr)
 		}
-		return found, fmt.Errorf("await %s %s event: %w", id, status, err)
+		return found, fmt.Errorf("await %s %s %s event after block %d: %w", kind, id, status, o.lastBlock, err)
 	}
+	o.lastBlock = found.Block
 	return found, nil
-}
-
-func (o eventObserver) fetch(ctx context.Context) ([]service.EventNotice, error) {
-	request, err := http.NewRequestWithContext(ctx, http.MethodGet, o.url, nil)
-	if err != nil {
-		return nil, err
-	}
-	request.Header.Set("Authorization", "Bearer "+o.token)
-	response, err := o.client.Do(request)
-	if err != nil {
-		return nil, err
-	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GET /events returned HTTP %d", response.StatusCode)
-	}
-	raw, err := io.ReadAll(io.LimitReader(response.Body, protocol.MaxJSONBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	var notices []service.EventNotice
-	err = protocol.Decode(raw, &notices)
-	return notices, err
 }

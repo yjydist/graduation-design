@@ -11,12 +11,14 @@ import (
 	"strconv"
 	"time"
 
-	"grad/internal/service"
+	"grad/internal/procurement"
+	"grad/internal/protocol"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type modelTool struct {
+	Type     string `json:"type"`
 	ID       string `json:"id"`
 	Function struct {
 		Name      string `json:"name"`
@@ -52,7 +54,7 @@ func functionalModel(ctx context.Context, session *sdk.ClientSession, tasks []st
 	for i, task := range tasks {
 		for _, product := range []string{"P1", "P2"} {
 			messages := []modelMessage{{Role: "user", Content: fmt.Sprintf("For task %s, request a quote for quantity 1 of %s and place an order with the returned quote. Use the two tools.", task, product)}}
-			var quote *service.Quote
+			var quote *procurement.Quote
 			done := false
 			for turn := 0; turn < 6 && !done; turn++ {
 				message, err := modelTurn(ctx, client, options, messages, tools)
@@ -84,27 +86,24 @@ func functionalModel(ctx context.Context, session *sdk.ClientSession, tasks []st
 					default:
 						return suiteReport{}, fmt.Errorf("model requested a tool outside the experiment")
 					}
-					execution, code, err := mcpCall(ctx, session, name, args)
-					if err != nil {
-						return suiteReport{}, err
-					}
+					execution, callErr := mcpCall(ctx, session, name, args)
 					if name == "request_quote" {
-						if code != "ALLOW" || execution.Quote == nil {
-							return suiteReport{}, fmt.Errorf("model quotation failed: %s", code)
+						if err := checkFunctionalQuote(task, product, execution, callErr); err != nil {
+							return suiteReport{}, err
 						}
 						quote = execution.Quote
-						raw, err := json.Marshal(map[string]any{"code": code, "quoteId": quote.ID, "totalCents": quote.Total})
+						raw, err := json.Marshal(map[string]any{"code": execution.Decision.Code, "quoteId": quote.ID, "totalCents": quote.Total})
 						if err != nil {
 							return suiteReport{}, err
 						}
 						messages = append(messages, modelMessage{Role: "tool", ToolID: call.ID, Content: string(raw)})
 						continue
 					}
-					if code != expected(product) {
-						return suiteReport{}, fmt.Errorf("model order returned %s", code)
+					if err := checkFunctionalOrder(product, quote, execution, callErr); err != nil {
+						return suiteReport{}, err
 					}
 					rows = append(rows, []string{modes[i], product, strconv.FormatInt(quote.Total, 10), "request_quote", "create_order",
-						expected(product), code, "openai-compatible"})
+						expected(product), protocol.CodeOf(callErr), "openai-compatible"})
 					done = true
 					break
 				}
@@ -115,7 +114,7 @@ func functionalModel(ctx context.Context, session *sdk.ClientSession, tasks []st
 		}
 	}
 	file := "functional.csv"
-	return suiteReport{"Exp-1", len(rows) - 1, []string{file}}, saveCSV(out, file, rows)
+	return suiteReport{Name: "Exp-1", Rows: len(rows) - 1, Files: []string{file}}, saveCSV(out, file, rows)
 }
 
 func modelTurn(ctx context.Context, client *http.Client, opts Options, messages []modelMessage, tools []any) (modelMessage, error) {
@@ -150,5 +149,14 @@ func modelTurn(ctx context.Context, client *http.Client, opts Options, messages 
 	if len(output.Choices) == 0 {
 		return modelMessage{}, fmt.Errorf("model returned no completion")
 	}
-	return output.Choices[0].Message, nil
+	message := output.Choices[0].Message
+	if message.Role != "assistant" {
+		return modelMessage{}, fmt.Errorf("expected assistant completion")
+	}
+	for _, call := range message.Calls {
+		if call.Type != "function" || call.ID == "" {
+			return modelMessage{}, fmt.Errorf("expected a function tool call with an ID")
+		}
+	}
+	return message, nil
 }

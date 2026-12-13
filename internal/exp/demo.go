@@ -8,7 +8,9 @@ import (
 	"io"
 	"time"
 
+	"grad/internal/fabric"
 	"grad/internal/lifecycle"
+	"grad/internal/procurement"
 	"grad/internal/protocol"
 )
 
@@ -17,28 +19,27 @@ var modes = []string{protocol.ResourcePreauth, protocol.DomainAuthority}
 func Demonstrate(ctx context.Context, app *lifecycle.App, out io.Writer) error {
 	for _, mode := range modes {
 		task := "scenario-" + protocol.GenerateNonce()[:10]
-		if _, err := app.Cluster.CreatePath(ctx, task, mode, 100000, 3, "B1"); err != nil {
+		if _, err := app.Scene.CreatePath(ctx, task, mode, 100000, 3, "B1"); err != nil {
 			return err
 		}
 		for _, product := range []string{"P1", "P2"} {
-			quote, err := app.Cluster.Quote(ctx, "B1", task, product, 1)
-			if err != nil {
-				return err
+			quote, err := app.Scene.Quote(ctx, "B1", task, product, 1)
+			if err := checkFunctionalQuote(task, product, quote, err); err != nil {
+				return fmt.Errorf("%s: %w", mode, err)
 			}
-			order, err := app.Cluster.Order(ctx, "B1", task, quote.Quote.ID)
-			want := expected(product)
-			if protocol.CodeOf(err) != want || order.Decision.Code != want {
-				return fmt.Errorf("%s %s: expected %s, got %s (%v)", mode, product, want, order.Decision.Code, err)
+			order, err := app.Scene.Order(ctx, "B1", task, quote.Quote.ID)
+			if err := checkFunctionalOrder(product, quote.Quote, order, err); err != nil {
+				return fmt.Errorf("%s: %w", mode, err)
 			}
-			fmt.Fprintf(out, "%s %s %d 分 %s\n", mode, product, quote.Quote.Total, want)
+			fmt.Fprintf(out, "%s %s %d 分 %s\n", mode, product, quote.Quote.Total, order.Code)
 		}
-		if err := app.Cluster.GrantStatus(ctx, task+"-G1", protocol.Revoked); err != nil {
+		if err := app.Scene.GrantStatus(ctx, task+"-G1", protocol.Revoked); err != nil {
 			return err
 		}
 		start := time.Now()
 		wait, cancel := context.WithTimeout(ctx, 8*time.Second)
 		err := waitUntil(wait, func() bool {
-			_, err := app.Cluster.Quote(wait, "B1", task, "P1", 1)
+			_, err := app.Scene.Quote(wait, "B1", task, "P1", 1)
 			return protocol.CodeOf(err) == protocol.AncestorInactive
 		})
 		cancel()
@@ -52,7 +53,7 @@ func Demonstrate(ctx context.Context, app *lifecycle.App, out io.Writer) error {
 
 func expected(product string) string {
 	if product == "P2" {
-		return protocol.AmountLimitExceeded
+		return protocol.PolicyDenied
 	}
 	return "ALLOW"
 }
@@ -72,49 +73,104 @@ func waitUntil(ctx context.Context, condition func() bool) error {
 
 // FaultTolerance verifies 4-node SmartBFT consensus under single-orderer loss,
 // dual-orderer quorum stall, and automatic recovery upon restart.
-func FaultTolerance(ctx context.Context, manager lifecycle.Manager, app *lifecycle.App, out io.Writer) (runErr error) {
-	name := app.Instance.Name
+func FaultTolerance(ctx context.Context, manager lifecycle.Manager, app *lifecycle.App, out io.Writer) error {
+	return manager.WithFaultProbe(ctx, app.Instance, func(probe *fabric.Client, compose func(context.Context, ...string) error) error {
+		return faultTolerance(ctx, probe, compose, out)
+	})
+}
+
+func faultTolerance(ctx context.Context, probe *fabric.Client, compose func(context.Context, ...string) error, out io.Writer) (runErr error) {
+	fixture, err := protocol.ReadRecord[protocol.Task](func(key string) ([]byte, error) {
+		return probe.Read(ctx, key)
+	}, "task/"+procurement.ResourceTask)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	fixture.Window = protocol.Window{NotBefore: now.Unix() - 1, Expires: now.Add(time.Hour).Unix()}
+	fixture.State = protocol.State{}
+	submit := func(ctx context.Context, id string) error {
+		task := fixture
+		task.ID = id
+		_, err := probe.Submit(ctx, "RegisterTask", task)
+		return err
+	}
+	commit := func(id string, timeout time.Duration) error {
+		return commitWithRetry(ctx, timeout, func(attempt context.Context) error {
+			if _, err := probe.Read(attempt, "task/"+id); err == nil {
+				return nil
+			} else if protocol.CodeOf(err) != protocol.PathInvalid {
+				return err
+			}
+			return submit(attempt, id)
+		})
+	}
+	stopped := []string{"start", "orderer-d"}
 	defer func() {
+		if len(stopped) <= 1 {
+			return
+		}
 		restore, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		runErr = errors.Join(runErr, manager.Compose(restore, name, "start", "orderer-c", "orderer-d"))
+		runErr = errors.Join(runErr, compose(restore, stopped...))
 	}()
 
-	if err := manager.Compose(ctx, name, "stop", "orderer-d"); err != nil {
+	if err := compose(ctx, "stop", "orderer-d"); err != nil {
 		return err
 	}
 	singleTask := "bft-single-" + protocol.GenerateNonce()[:8]
-	if err := commitWithRetry(ctx, 25*time.Second, func(attempt context.Context) error {
-		_, err := app.Cluster.CreatePath(attempt, singleTask, protocol.ResourcePreauth, 100000, 2, "B1")
-		return err
-	}); err != nil {
+	if err := commit(singleTask, 25*time.Second); err != nil {
 		return fmt.Errorf("commit with 1 orderer stopped: %w", err)
 	}
 	fmt.Fprintf(out, "orderer-d stopped: commit ALLOW %s\n", singleTask)
 
-	if err := manager.Compose(ctx, name, "stop", "orderer-c"); err != nil {
+	stopped = append(stopped, "orderer-c")
+	if err := compose(ctx, "stop", "orderer-c"); err != nil {
+		return err
+	}
+	startHeight, err := probe.Height(ctx)
+	if err != nil {
 		return err
 	}
 	stalledTask := "bft-stall-" + protocol.GenerateNonce()[:8]
-	stallCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
-	_, stallErr := app.Cluster.CreatePath(stallCtx, stalledTask, protocol.ResourcePreauth, 100000, 2, "B1")
+	stallCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	stallErr := submit(stallCtx, stalledTask)
 	cancel()
-	if stallErr == nil {
-		return fmt.Errorf("expected consensus pause with 2 orderers stopped, but %s committed", stalledTask)
+	endHeight, err := probe.Height(ctx)
+	if err != nil {
+		return err
 	}
-	fmt.Fprintf(out, "orderer-c+d stopped: quorum paused (%s)\n", stalledTask)
+	if err := verifyPause(stallErr, startHeight, endHeight); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "orderer-c+d stopped: quorum paused at height %d (%s)\n", endHeight, stalledTask)
 
-	if err := manager.Compose(ctx, name, "start", "orderer-c", "orderer-d"); err != nil {
+	if err := compose(ctx, stopped...); err != nil {
 		return err
 	}
+	stopped = nil
 	recoveredTask := "bft-recover-" + protocol.GenerateNonce()[:8]
-	if err := commitWithRetry(ctx, 35*time.Second, func(attempt context.Context) error {
-		_, err := app.Cluster.CreatePath(attempt, recoveredTask, protocol.ResourcePreauth, 100000, 2, "B1")
-		return err
-	}); err != nil {
+	if err := commit(recoveredTask, 35*time.Second); err != nil {
 		return fmt.Errorf("commit after orderer recovery: %w", err)
 	}
-	fmt.Fprintf(out, "orderers restored: commit ALLOW %s\n", recoveredTask)
+	recoveredHeight, err := probe.Height(ctx)
+	if err != nil {
+		return err
+	}
+	if recoveredHeight <= endHeight {
+		return fmt.Errorf("peer height did not advance after recovery: %d -> %d", endHeight, recoveredHeight)
+	}
+	fmt.Fprintf(out, "orderers restored: commit ALLOW %s at height %d\n", recoveredTask, recoveredHeight)
+	return nil
+}
+
+func verifyPause(submission error, before, after uint64) error {
+	if !fabric.OrderingStalled(submission) {
+		return fmt.Errorf("expected ordering to report a quorum refusal or a commit timeout, got %v", submission)
+	}
+	if before != after {
+		return fmt.Errorf("peer height changed during outage: %d -> %d", before, after)
+	}
 	return nil
 }
 

@@ -2,23 +2,37 @@ package exp
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"slices"
+	"strings"
 	"time"
 
+	"grad/internal/framework"
 	"grad/internal/lifecycle"
+	"grad/internal/mcp"
+	"grad/internal/procurement"
 	"grad/internal/protocol"
-	"grad/internal/service"
 )
 
-func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport, error) {
-	initialOrders, err := app.Cluster.GatewayStore.Orders(ctx, "")
-	if err != nil {
-		return suiteReport{}, err
+// A refusal counts only when the intended risk rule produced it. Expiry uses the same code.
+func checkRiskDenial(risk string, execution procurement.Execution, err error) error {
+	want := "TASK_RISK_" + risk
+	var refusal *protocol.Error
+	if !errors.As(err, &refusal) || refusal.Code != protocol.PolicyDenied || refusal.Reason != want ||
+		execution.Risk != risk || execution.Allow || execution.Code != protocol.PolicyDenied || execution.Reason != want || execution.Order != nil || execution.Quote != nil {
+		return fmt.Errorf("expected %s without receipt, got %s/%s at risk %s (%v)", want, execution.Code, execution.Reason, execution.Risk, err)
 	}
-	cluster := *app.Cluster
-	gateway := app.Gateway
-	gateway.State = uncached{app.Registry}
-	cluster.Access = gateway
+	return nil
+}
+
+func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport, error) {
+	events := &eventObserver{log: app.Scene.Peers}
+
+	cluster := app.Scene
+	gateway := cluster.Access
 	testID := "security-" + protocol.GenerateNonce()[:9]
 	if _, err := cluster.CreatePath(ctx, testID, protocol.ResourcePreauth, 100000, 3, "B1"); err != nil {
 		return suiteReport{}, err
@@ -32,10 +46,15 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 		return suiteReport{}, err
 	}
 
+	// Keep the expiry probe independent of whether a quote has already been consumed.
+	seedQuote, err := cluster.Quote(ctx, "B1", expiryID, "P1", 1)
+	if err := checkFunctionalQuote(expiryID, "P1", seedQuote, err); err != nil {
+		return suiteReport{}, err
+	}
 	// Seed one authorized order so the conflict case has an existing
 	// business key. The zero-side-effect counter starts after that setup.
-	orderRequest := protocol.AccessRequest{TaskID: expiryID, Action: protocol.OrderCreate,
-		QuoteID: expiring.Quote.ID, IdempotencyKey: "security-idempotency"}
+	orderRequest := protocol.AccessRequest{TaskID: expiryID, Action: procurement.OrderCreate,
+		Attributes: map[string]any{"quoteId": seedQuote.Quote.ID}, IdempotencyKey: "security-idempotency"}
 	orderProof, err := cluster.Evidence(ctx, "B1", orderRequest, nil)
 	if err != nil {
 		return suiteReport{}, err
@@ -44,7 +63,7 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 	if err != nil || seed.Order == nil {
 		return suiteReport{}, fmt.Errorf("seed idempotency: %v", err)
 	}
-	initialOrders, err = cluster.GatewayStore.Orders(ctx, "")
+	initialOrders, err := cluster.AuditOrders(ctx)
 	if err != nil {
 		return suiteReport{}, err
 	}
@@ -52,7 +71,7 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 	rows := [][]string{{"goal", "case", "expected", "observed", "unexpected_orders"}}
 	record := func(goal, label, want string, err error) error {
 		got := protocol.CodeOf(err)
-		orders, queryErr := cluster.GatewayStore.Orders(ctx, "")
+		orders, queryErr := cluster.AuditOrders(ctx)
 		if queryErr != nil {
 			return queryErr
 		}
@@ -74,11 +93,28 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 	if err := record("SG6", "idempotent-retry", "ALLOW", err); err != nil {
 		return suiteReport{}, err
 	}
+	secondKey := orderRequest
+	secondKey.IdempotencyKey = "second-key"
+	duplicate, err := cluster.Evidence(ctx, "B1", secondKey, nil)
+	if err != nil {
+		return suiteReport{}, err
+	}
+	_, err = gateway.Execute(ctx, duplicate)
+	if err := record("SG6", "quote-consumed", protocol.StateConflict, err); err != nil {
+		return suiteReport{}, err
+	}
 	other, err := cluster.Quote(ctx, "B1", expiryID, "P2", 1)
 	if err != nil {
 		return suiteReport{}, err
 	}
-	orderRequest.QuoteID = other.Quote.ID
+	overLimit, err := cluster.Order(ctx, "B1", expiryID, other.Quote.ID)
+	if err := record("SG5", "amount-limit-order", protocol.PolicyDenied, err); err != nil {
+		return suiteReport{}, err
+	}
+	if overLimit.Decision.Reason != procurement.AmountLimitExceeded {
+		return suiteReport{}, fmt.Errorf("amount-limit-order expected reason %s, got %q", procurement.AmountLimitExceeded, overLimit.Decision.Reason)
+	}
+	orderRequest.Attributes["quoteId"] = other.Quote.ID
 	conflict, err := cluster.Evidence(ctx, "B1", orderRequest, nil)
 	if err != nil {
 		return suiteReport{}, err
@@ -87,8 +123,20 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 	if err := record("SG6", "idempotency-conflict", protocol.IdempotencyConflict, err); err != nil {
 		return suiteReport{}, err
 	}
+	if err := securityAuthority(ctx, cluster, events, testID+"-authority", record); err != nil {
+		return suiteReport{}, err
+	}
+	if err := securityResourceAuthority(ctx, cluster, events, testID+"-resource", record); err != nil {
+		return suiteReport{}, err
+	}
+	if err := securityDisclosures(ctx, cluster, testID+"-disclosure", record); err != nil {
+		return suiteReport{}, err
+	}
+	if err := record("SG2", "mcp-cross-role", protocol.Unauthorized, crossRoleMCP(ctx, app)); err != nil {
+		return suiteReport{}, err
+	}
 
-	request := protocol.AccessRequest{TaskID: testID, Action: protocol.QuoteRead, Product: "P1", Quantity: 1}
+	request := protocol.AccessRequest{TaskID: testID, Action: procurement.QuoteRead, Attributes: map[string]any{"productId": "P1", "quantity": 1}}
 	evidence := func(name string, claims ...string) (protocol.AccessEvidence, error) {
 		return cluster.Evidence(ctx, name, request, claims)
 	}
@@ -96,11 +144,10 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 		goal, name, want string
 		edit             func(*protocol.AccessEvidence)
 	}{
-		{"SG1", "issuer-signature", protocol.Unauthorized, func(e *protocol.AccessEvidence) {
-			last := len(e.LeafPresentation) / 4
-			e.LeafPresentation = e.LeafPresentation[:last] + "?" + e.LeafPresentation[last+1:]
+		{"SG1", "credential-digest-mismatch", protocol.Unauthorized, func(e *protocol.AccessEvidence) {
+			e.LeafPresentation = "changed-" + e.LeafPresentation
 		}},
-		{"SG2", "request-binding", protocol.Unauthorized, func(e *protocol.AccessEvidence) { e.Request.Quantity = 2 }},
+		{"SG2", "request-binding", protocol.Unauthorized, func(e *protocol.AccessEvidence) { e.Request.Attributes["quantity"] = 2 }},
 		{"SG2", "audience-binding", protocol.Unauthorized, func(e *protocol.AccessEvidence) { e.Request.Audience = "other" }},
 		{"SG3", "ordered-path", protocol.PathInvalid, func(e *protocol.AccessEvidence) { e.Grants[0], e.Grants[1] = e.Grants[1], e.Grants[0] }},
 		{"SG3", "task-binding", protocol.PathInvalid, func(e *protocol.AccessEvidence) { e.Task.Mode = protocol.DomainAuthority }},
@@ -116,7 +163,7 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 		}
 	}
 
-	if _, err := cluster.Delegate(ctx, "A1", testID, "B2", 100000); err != nil {
+	if _, err := cluster.Delegate(ctx, "A1", testID, "B2", 100000, "within-limit"); err != nil {
 		return suiteReport{}, err
 	}
 	a, err := evidence("B1")
@@ -132,14 +179,18 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 	if err := record("SG2", "holder-mismatch", protocol.Unauthorized, err); err != nil {
 		return suiteReport{}, err
 	}
-	_, err = cluster.Delegate(ctx, "A1", testID, "B2", 120000)
+	_, err = cluster.Delegate(ctx, "A1", testID, "B2", 120000, "over-limit")
 	if err := record("SG3", "amount-expansion", protocol.DelegationExpansion, err); err != nil {
 		return suiteReport{}, err
 	}
 
 	now := time.Now()
 	window := protocol.Window{NotBefore: now.Unix() - 1, Expires: now.Add(6 * time.Hour).Unix()}
-	if err := cluster.Certify(ctx, "B", testID+"-narrow", window, []string{"domain", "role"}); err != nil {
+	certification := testID + "-narrow"
+	if err := cluster.Certify(ctx, "B", certification, window, []string{"domain", "role"}); err != nil {
+		return suiteReport{}, err
+	}
+	if _, err := events.waitEvent(ctx, "certification", certification, protocol.Active); err != nil {
 		return suiteReport{}, err
 	}
 	proof, err := evidence("B1", "domain", "role", "department")
@@ -157,11 +208,17 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 	if err := cluster.SetDomainStatus(ctx, "B", protocol.Suspended); err != nil {
 		return suiteReport{}, err
 	}
+	if _, err := events.waitEvent(ctx, "domain", "B", protocol.Suspended); err != nil {
+		return suiteReport{}, err
+	}
 	_, err = cluster.Quote(ctx, "B1", testID, "P1", 1)
 	if err := record("SG1", "suspended-domain", protocol.DomainInactive, err); err != nil {
 		return suiteReport{}, err
 	}
 	if err := cluster.SetDomainStatus(ctx, "B", protocol.Active); err != nil {
+		return suiteReport{}, err
+	}
+	if _, err := events.waitEvent(ctx, "domain", "B", protocol.Active); err != nil {
 		return suiteReport{}, err
 	}
 
@@ -182,11 +239,17 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 	if err := cluster.GrantStatus(ctx, parent, protocol.Suspended); err != nil {
 		return suiteReport{}, err
 	}
+	if _, err := events.waitEvent(ctx, "grant", parent, protocol.Suspended); err != nil {
+		return suiteReport{}, err
+	}
 	_, err = cluster.Quote(ctx, "B1", testID, "P1", 1)
 	if err := record("SG4", "ancestor-suspension", protocol.AncestorInactive, err); err != nil {
 		return suiteReport{}, err
 	}
 	if err := cluster.GrantStatus(ctx, parent, protocol.Active); err != nil {
+		return suiteReport{}, err
+	}
+	if _, err := events.waitEvent(ctx, "grant", parent, protocol.Active); err != nil {
 		return suiteReport{}, err
 	}
 
@@ -198,20 +261,33 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 	if err := record("SG5", "quote-holder-binding", protocol.Unauthorized, err); err != nil {
 		return suiteReport{}, err
 	}
-	for _, risk := range []string{service.Elevated, service.Blocked} {
-		if err := cluster.GatewayStore.SetRisk(ctx, testID, risk); err != nil {
+	riskQuote, err := cluster.Quote(ctx, "B1", testID, "P1", 1)
+	if err := checkFunctionalQuote(testID, "P1", riskQuote, err); err != nil {
+		return suiteReport{}, err
+	}
+	for _, risk := range []string{framework.Elevated, framework.Blocked} {
+		if err := cluster.SetTaskRisk(ctx, testID, risk); err != nil {
 			return suiteReport{}, err
 		}
-		_, err := cluster.Order(ctx, "B1", testID, accepted.Quote.ID)
+		denied, err := cluster.Order(ctx, "B1", testID, riskQuote.Quote.ID)
+		if failure := checkRiskDenial(risk, denied, err); failure != nil {
+			return suiteReport{}, failure
+		}
 		if err := record("SG5", risk+"-order", protocol.PolicyDenied, err); err != nil {
 			return suiteReport{}, err
 		}
 	}
-	_, err = cluster.Quote(ctx, "B1", testID, "P1", 1)
+	blocked, err := cluster.Quote(ctx, "B1", testID, "P1", 1)
+	if failure := checkRiskDenial(framework.Blocked, blocked, err); failure != nil {
+		return suiteReport{}, failure
+	}
 	if err := record("SG5", "blocked-quote", protocol.PolicyDenied, err); err != nil {
 		return suiteReport{}, err
 	}
 	if err := cluster.GrantStatus(ctx, parent, protocol.Revoked); err != nil {
+		return suiteReport{}, err
+	}
+	if _, err := events.waitEvent(ctx, "grant", parent, protocol.Revoked); err != nil {
 		return suiteReport{}, err
 	}
 	_, err = cluster.Quote(ctx, "B1", testID, "P1", 1)
@@ -228,15 +304,25 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 			return suiteReport{}, ctx.Err()
 		}
 	}
-	_, err = cluster.Order(ctx, "B1", expiryID, expiring.Quote.ID)
-	if err := record("SG5", "expired-quote", protocol.QuoteExpired, err); err != nil {
+	expired, err := cluster.Order(ctx, "B1", expiryID, expiring.Quote.ID)
+	if err := record("SG5", "expired-quote", protocol.PolicyDenied, err); err != nil {
 		return suiteReport{}, err
 	}
-	fresh, err := evidenceFor(ctx, &cluster, expiryID)
+	if expired.Decision.Reason != procurement.QuoteExpired {
+		return suiteReport{}, fmt.Errorf("expired-quote expected reason %s, got %q", procurement.QuoteExpired, expired.Decision.Reason)
+	}
+	buyer, err := cluster.WalletView(ctx, "B1")
+	if err != nil {
+		return suiteReport{}, err
+	}
+	fresh, err := evidenceFor(ctx, cluster, expiryID)
 	if err != nil {
 		return suiteReport{}, err
 	}
 	if err := cluster.Rotate(ctx, "B1"); err != nil {
+		return suiteReport{}, err
+	}
+	if _, err := events.waitEvent(ctx, "identity", buyer.DID, protocol.Active); err != nil {
 		return suiteReport{}, err
 	}
 	_, err = gateway.Execute(ctx, fresh)
@@ -246,28 +332,181 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 	if err := cluster.IssueIdentity(ctx, "B1", window); err != nil {
 		return suiteReport{}, err
 	}
-	audit, err := cluster.GatewayStore.Decisions(ctx, accepted.Decision.Actor)
+	audit, err := cluster.AuditDecisions(ctx)
 	if err != nil {
 		return suiteReport{}, err
 	}
-	var audited bool
-	for _, row := range audit {
-		if row.ID == accepted.Decision.ID {
-			audited = row.Allow && row.GrantID == accepted.Decision.GrantID && row.Risk == service.Normal &&
-				protocol.ValidDigest(row.RequestHash) && protocol.ValidDigest(row.ChainHash)
-		}
-	}
-	if !audited {
-		return suiteReport{}, fmt.Errorf("missing verifiable audit record")
-	}
-	if err := record("SG6", "decision-audit", "ALLOW", nil); err != nil {
+	if err := record("SG6", "decision-audit", "ALLOW", checkSecurityAudit(audit, accepted.Decision, expired.Decision, overLimit.Decision)); err != nil {
 		return suiteReport{}, err
 	}
 
 	file := "security.csv"
-	return suiteReport{"Exp-2", len(rows) - 1, []string{file}}, saveCSV(out, file, rows)
+	return suiteReport{Name: "Exp-2", Rows: len(rows) - 1, Files: []string{file}}, saveCSV(out, file, rows)
 }
 
-func evidenceFor(ctx context.Context, cluster *service.Cluster, task string) (protocol.AccessEvidence, error) {
-	return cluster.Evidence(ctx, "B1", protocol.AccessRequest{TaskID: task, Action: protocol.QuoteRead, Product: "P1", Quantity: 1}, nil)
+type securityRecorder func(goal, label, code string, err error) error
+
+func securityAuthority(ctx context.Context, scene *procurement.Scene, events *eventObserver, task string, record securityRecorder) (runErr error) {
+	leaf, err := scene.CreatePath(ctx, task, protocol.DomainAuthority, 100000, 3, "B1")
+	if err != nil {
+		return err
+	}
+	_, err = scene.Quote(ctx, "B1", task, "P1", 1)
+	if err := record("SG1", "authority-root-allow", "ALLOW", err); err != nil {
+		return err
+	}
+	// Authority updates keep the domain ACTIVE, so anchor the wait to this fixture's grant.
+	if _, err := events.waitEvent(ctx, "grant", leaf, protocol.Active); err != nil {
+		return err
+	}
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		runErr = errors.Join(runErr, scene.SetDomainAuthority(cleanup, "A", "A0"))
+	}()
+	if err := scene.SetDomainAuthority(ctx, "A", "A1"); err != nil {
+		return err
+	}
+	if _, err := events.waitEvent(ctx, "domain", "A", protocol.Active); err != nil {
+		return err
+	}
+	_, err = scene.Quote(ctx, "B1", task, "P1", 1)
+	if err := record("SG4", "authority-replaced-path", protocol.PathInvalid, err); err != nil {
+		return err
+	}
+	// The fixture's original signer A0 can no longer anchor a new root grant.
+	_, err = scene.CreatePath(ctx, task+"-untrusted", protocol.DomainAuthority, 100000, 3, "B1")
+	return record("SG1", "authority-root-issuance-denied", protocol.PathInvalid, err)
+}
+
+// securityResourceAuthority isolates a resource authority change from the buyer's grant and identity state.
+func securityResourceAuthority(ctx context.Context, scene *procurement.Scene, events *eventObserver, task string, record securityRecorder) (runErr error) {
+	leaf, err := scene.CreatePath(ctx, task, protocol.ResourcePreauth, 100000, 3, "B1")
+	if err != nil {
+		return err
+	}
+	_, err = scene.Quote(ctx, "B1", task, "P1", 1)
+	if err := record("SG1", "resource-root-allow", "ALLOW", err); err != nil {
+		return err
+	}
+	// Both authority changes emit ACTIVE events. Anchor the first wait to the new grant.
+	if _, err := events.waitEvent(ctx, "grant", leaf, protocol.Active); err != nil {
+		return err
+	}
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		defer cancel()
+		err := scene.SetDomainAuthority(cleanup, "C", "C0")
+		if err == nil {
+			_, err = events.waitEvent(cleanup, "domain", "C", protocol.Active)
+		}
+		runErr = errors.Join(runErr, err)
+		if runErr == nil {
+			_, err := scene.Quote(cleanup, "B1", task, "P1", 1)
+			runErr = record("SG4", "resource-authority-restored", "ALLOW", err)
+		}
+	}()
+	if err := scene.SetDomainAuthority(ctx, "C", ""); err != nil {
+		return err
+	}
+	if _, err := events.waitEvent(ctx, "domain", "C", protocol.Active); err != nil {
+		return err
+	}
+	_, err = scene.Quote(ctx, "B1", task, "P1", 1)
+	if err := record("SG4", "resource-authority-withdrawn-path", protocol.PathInvalid, err); err != nil {
+		return err
+	}
+	// Submit against an existing task so task registration cannot mask a root grant rejection.
+	err = scene.Peers.IssueRootGrant(ctx, task, task+"-withdrawn-root", "C0", "A1", 2)
+	return record("SG1", "resource-root-issuance-denied", protocol.PathInvalid, err)
+}
+
+func securityDisclosures(ctx context.Context, scene *procurement.Scene, prefix string, record securityRecorder) error {
+	for _, required := range []string{"procurement", "research"} {
+		constraints := map[string]protocol.Constraint{"disclosed.department": {Equal: &required}}
+		if _, err := scene.CreateConstrainedPath(ctx, prefix+"-"+required, protocol.ResourcePreauth, 100000, 3, "B1", constraints); err != nil {
+			return err
+		}
+	}
+	for _, tc := range []struct {
+		department, label, code string
+		fields                  []string
+	}{
+		{"procurement", "department-match", "ALLOW", []string{"department", "domain", "role"}},
+		{"procurement", "department-hidden", protocol.PolicyDenied, []string{"domain", "role"}},
+		{"research", "department-mismatch", protocol.PolicyDenied, []string{"department", "domain", "role"}},
+	} {
+		request := protocol.AccessRequest{TaskID: prefix + "-" + tc.department, Action: procurement.QuoteRead, Attributes: map[string]any{"productId": "P1", "quantity": 1}}
+		proof, err := scene.Evidence(ctx, "B1", request, tc.fields)
+		if err != nil {
+			return err
+		}
+		access, err := scene.Access.Execute(ctx, proof)
+		if err := record("SG3", tc.label, tc.code, err); err != nil {
+			return err
+		}
+		if (access.Quote != nil) != (tc.code == "ALLOW") || !slices.Equal(access.Decision.VerifiedDisclosures, tc.fields) {
+			return fmt.Errorf("%s: unexpected quote or verified disclosure fields", tc.label)
+		}
+	}
+	return nil
+}
+
+func crossRoleMCP(ctx context.Context, app *lifecycle.App) error {
+	token, err := app.Token("B1")
+	if err != nil {
+		return err
+	}
+	session, err := mcp.Connect(ctx, app.URL("B")+"/mcp", token)
+	if err != nil {
+		return err
+	}
+	if err := session.Close(); err != nil {
+		return err
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, app.URL("A")+"/mcp", strings.NewReader(
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delegate_grant","arguments":{"taskId":"procurement-resource","target":"B2","maxAmount":100000,"operationId":"cross-role"}}}`))
+	if err != nil {
+		return err
+	}
+	request.Header.Set("Authorization", "Bearer "+token)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Accept", "application/json, text/event-stream")
+	client := procurement.LocalHTTPClient()
+	defer client.CloseIdleConnections()
+	response, err := client.Do(request)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusUnauthorized {
+		return fmt.Errorf("A MCP returned HTTP %d, want %d", response.StatusCode, http.StatusUnauthorized)
+	}
+	raw, err := io.ReadAll(io.LimitReader(response.Body, protocol.MaxJSONBytes+1))
+	if err != nil {
+		return err
+	}
+	var rejection protocol.Error
+	if err := protocol.Decode(raw, &rejection); err != nil {
+		return err
+	}
+	return &rejection
+}
+
+func checkSecurityAudit(audit []framework.Decision, receipts ...framework.Decision) error {
+	for _, receipt := range receipts {
+		if !protocol.ValidDigest(receipt.RequestHash) || !protocol.ValidDigest(receipt.ChainHash) ||
+			!slices.ContainsFunc(audit, func(row framework.Decision) bool {
+				return row.ID == receipt.ID && row.Allow == (receipt.Code == "ALLOW") && row.Code == receipt.Code &&
+					row.Risk == framework.Normal && row.GrantID == receipt.GrantID && row.Reason == receipt.Reason &&
+					row.RequestHash == receipt.RequestHash && row.ChainHash == receipt.ChainHash
+			}) {
+			return fmt.Errorf("missing verifiable %s audit record for decision %s", receipt.Code, receipt.ID)
+		}
+	}
+	return nil
+}
+
+func evidenceFor(ctx context.Context, cluster *procurement.Scene, task string) (protocol.AccessEvidence, error) {
+	return cluster.Evidence(ctx, "B1", protocol.AccessRequest{TaskID: task, Action: procurement.QuoteRead, Attributes: map[string]any{"productId": "P1", "quantity": 1}}, nil)
 }

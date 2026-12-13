@@ -7,8 +7,10 @@ import (
 
 // ValidRecordID allows DID and opaque object IDs as single world-state key segments.
 func ValidRecordID(id string) bool {
-	return id != "" && len(id) <= 256 && !strings.ContainsAny(id, "/\\\x00\r\n \t")
+	return id != "" && len(id) <= MaxRecordIDBytes && !strings.ContainsAny(id, "/\\\x00\r\n \t")
 }
+
+const MaxRecordIDBytes = 256
 
 func ReadRecord[T any](get func(string) ([]byte, error), key string) (T, error) {
 	var record T
@@ -71,7 +73,7 @@ func (s *snapshotReader) load(leafID string) error {
 			return Reject(PathInvalid, id)
 		}
 		if grant.Status != Active {
-			return Reject(AncestorInactive, id)
+			return &Error{Code: AncestorInactive, Object: id, Reason: grant.Status}
 		}
 		if !s.window(grant.Window) {
 			return Reject(GrantExpired, id)
@@ -94,6 +96,9 @@ func (s *snapshotReader) load(leafID string) error {
 		return err
 	}
 	s.Task = task
+	if task.Status == Cancelled {
+		return Reject(TaskCancelled, task.ID)
+	}
 	if task.Status != Active || !s.window(task.Window) {
 		return Reject(GrantExpired, task.ID)
 	}
@@ -134,10 +139,19 @@ func (s *snapshotReader) domain(id string) (Domain, error) {
 		return domain, nil
 	}
 	domain, err := ReadRecord[Domain](s.get, "domain/"+id)
+	if CodeOf(err) == StateUnavailable {
+		return domain, err
+	}
+	if err == nil && domain.Status == Revoked {
+		return domain, &Error{Code: DomainInactive, Object: id, Reason: Revoked}
+	}
 	if err != nil || domain.Status != Active || domain.Certification == "" {
 		return domain, Reject(DomainInactive, id)
 	}
 	cert, err := ReadRecord[Certification](s.get, "certification/"+domain.Certification)
+	if CodeOf(err) == StateUnavailable {
+		return domain, err
+	}
 	if err != nil || cert.Status != Active || cert.Domain != id || cert.Issuer != s.Root.DID || !s.window(cert.Window) {
 		return domain, Reject(DomainInactive, id)
 	}
@@ -150,6 +164,12 @@ func (s *snapshotReader) identity(id string) (Identity, error) {
 		return identity, nil
 	}
 	identity, err := ReadRecord[Identity](s.get, "identity/"+id)
+	if CodeOf(err) == StateUnavailable {
+		return identity, err
+	}
+	if err == nil && identity.Status == Revoked {
+		return identity, &Error{Code: Unauthorized, Object: id, Reason: Revoked}
+	}
 	if err != nil || identity.DID != id || identity.Status != Active {
 		return identity, Reject(Unauthorized, id)
 	}
@@ -168,6 +188,12 @@ func (s *snapshotReader) credential(id, did string) error {
 		return nil
 	}
 	anchor, err := ReadRecord[Credential](s.get, "credential/"+id)
+	if CodeOf(err) == StateUnavailable {
+		return err
+	}
+	if err == nil && anchor.Status == Revoked {
+		return &Error{Code: Unauthorized, Object: id, Reason: Revoked}
+	}
 	if err != nil || anchor.ID != id || anchor.Subject != did || anchor.Status != Active || !ValidDigest(anchor.Digest) {
 		return Reject(Unauthorized, id)
 	}

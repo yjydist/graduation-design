@@ -29,6 +29,38 @@ func fixtureKey(t *testing.T, name string) (*ecdsa.PrivateKey, ApplicationKey, [
 	return key, ApplicationKey{did, kid, 1, DigestBytes(raw), pub}, raw
 }
 
+func TestIdentityRequiresTrustedIssuerSignature(t *testing.T) {
+	issuer, record, _ := fixtureKey(t, "IA")
+	other, _, _ := fixtureKey(t, "IB")
+	holder, subject, _ := fixtureKey(t, "A1")
+	jwk, err := JWK(&holder.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims := IdentityClaims{
+		ID: "credential", Issuer: record.DID, Subject: subject.DID, IssuerVersion: 1, SubjectVersion: 1,
+		Window: Window{NotBefore: 1, Expires: 100}, Confirmation: Confirmation{JWK: jwk},
+	}
+	scope := IssuerScope{Issuer: record.DID, KeyVersion: 1, Claims: []string{"domain", "role"}}
+	cache := NewSignatureCache(8)
+	for _, test := range []struct {
+		key  *ecdsa.PrivateKey
+		want string
+	}{{issuer, "ALLOW"}, {other, Unauthorized}} {
+		material, err := SignIdentity(test.key, record.KeyID, claims, map[string]string{"domain": "A", "role": "delegate"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		presentation, err := material.Present("domain", "role")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := VerifyIdentity(presentation, record, &issuer.PublicKey, scope, cache); CodeOf(err) != test.want {
+			t.Fatalf("expected %s, got %v", test.want, err)
+		}
+	}
+}
+
 func TestDIDPurposeAndDigest(t *testing.T) {
 	key, record, doc := fixtureKey(t, "root")
 	if pub, err := VerifyDIDDocument(doc, record, AssertionMethod); err != nil || !key.PublicKey.Equal(pub) {
@@ -115,32 +147,32 @@ func TestGrantAttenuation(t *testing.T) {
 	role := "buyer"
 	parent := Grant{GrantClaims: GrantClaims{ID: "p", Subject: "A", SubjectCredential: "cred", TaskID: "task",
 		TaskDigest: DigestBytes([]byte("task")), Depth: 2, Window: Window{1, 99},
-		Rights: Rights{[]string{"one", "two"}, []string{QuoteRead, OrderCreate}, []string{"C"},
-			map[string]Constraint{"amount": {Max: &cap}, "role": {In: []string{role, "delegate"}}}}},
+		Rights: Rights{[]string{"one", "two"}, []string{"read", "write"}, []string{"C"},
+			map[string]Constraint{"business.amount": {Max: &cap}, "disclosed.role": {In: []string{role, "delegate"}}}}},
 		Digest: DigestBytes([]byte("p"))}
 	child := parent.GrantClaims
 	child.ID, child.ParentID, child.ParentDigest = "child", parent.ID, parent.Digest
 	child.Issuer, child.IssuerCredential, child.Depth = parent.Subject, parent.SubjectCredential, 1
-	child.Rights = Rights{[]string{"one"}, []string{OrderCreate}, []string{"C"},
-		map[string]Constraint{"amount": {Max: &cap}, "role": {Equal: &role}}}
+	child.Rights = Rights{[]string{"one"}, []string{"write"}, []string{"C"},
+		map[string]Constraint{"business.amount": {Max: &cap}, "disclosed.role": {Equal: &role}}}
 	if err := child.CheckParent(parent); err != nil {
 		t.Fatal(err)
 	}
-	child.Rights.Constraints["amount"] = Constraint{Max: &expanded}
+	child.Rights.Constraints["business.amount"] = Constraint{Max: &expanded}
 	if err := child.CheckParent(parent); CodeOf(err) != DelegationExpansion {
 		t.Fatalf("expanded cap: %v", err)
 	}
-	child.Rights.Constraints["amount"] = Constraint{Max: &cap}
+	child.Rights.Constraints["business.amount"] = Constraint{Max: &cap}
 	child.Window.Expires = parent.Window.Expires + 1
 	if err := child.CheckParent(parent); CodeOf(err) != DelegationExpansion {
 		t.Fatalf("expanded window: %v", err)
 	}
 	child.Window = parent.Window
-	child.Rights.Actions = []string{QuoteRead, OrderCreate, "risk.set"}
+	child.Rights.Actions = []string{"read", "write", "risk.set"}
 	if err := child.CheckParent(parent); CodeOf(err) != DelegationExpansion {
 		t.Fatalf("expanded actions: %v", err)
 	}
-	child.Rights.Actions = []string{OrderCreate}
+	child.Rights.Actions = []string{"write"}
 	child.ParentDigest = DigestBytes([]byte("another"))
 	if err := child.CheckParent(parent); CodeOf(err) != PathInvalid {
 		t.Fatalf("spliced path: %v", err)

@@ -31,9 +31,9 @@ const (
 	IssuerScopeInvalid   = "ISSUER_SCOPE_INVALID"
 	ChallengeReplay      = "CHALLENGE_REPLAY"
 	PolicyDenied         = "POLICY_DENIED"
-	QuoteExpired         = "QUOTE_EXPIRED"
-	AmountLimitExceeded  = "AMOUNT_LIMIT_EXCEEDED"
+	TaskCancelled        = "TASK_CANCELLED"
 	IdempotencyConflict  = "IDEMPOTENCY_CONFLICT"
+	DeliveryPending      = "DELIVERY_PENDING"
 
 	MaxJSONBytes = 256 * 1024
 	NonceBytes   = 32
@@ -43,6 +43,7 @@ const (
 type Error struct {
 	Code   string `json:"code"`
 	Object string `json:"failedObject,omitempty"`
+	Reason string `json:"reason,omitempty"`
 }
 
 func (e *Error) Error() string {
@@ -53,6 +54,20 @@ func (e *Error) Error() string {
 }
 
 func Reject(code, object string) error { return &Error{Code: code, Object: object} }
+
+// IsRejectionCode recognizes rejection codes shared across protocol transports.
+func IsRejectionCode(code string) bool {
+	switch code {
+	case InvalidSchema, Unauthorized, StateConflict, StateUnavailable, DomainInactive, KeyVersionStale, AncestorInactive, PathInvalid, DelegationExpansion, GrantExpired, DIDDocumentMismatch, DIDKeyPurposeInvalid, IssuerScopeInvalid, ChallengeReplay, PolicyDenied, TaskCancelled, IdempotencyConflict, DeliveryPending:
+		return true
+	}
+	return false
+}
+
+// Deny records a business reason under the shared policy rejection code.
+func Deny(reason, object string) error {
+	return &Error{Code: PolicyDenied, Object: object, Reason: reason}
+}
 
 // CodeOf maps failed operations to their protocol code.
 func CodeOf(err error) string {

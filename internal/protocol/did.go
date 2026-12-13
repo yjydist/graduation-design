@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 )
 
 const (
@@ -113,6 +114,26 @@ func DIDWebURL(did string) (*url.URL, error) {
 }
 
 func VerifyDIDDocument(raw []byte, record ApplicationKey, purpose string) (*ecdsa.PublicKey, error) {
+	doc, err := verifiedDocument(raw, record)
+	if err != nil {
+		return nil, err
+	}
+	return doc.publicKey(record, purpose)
+}
+
+// A digest fixes the methods and their permitted uses. Only successfully matched keys are retained.
+type resolvedDocument struct {
+	DIDDocument
+	mu   sync.Mutex
+	keys map[string]verifiedKey
+}
+
+type verifiedKey struct {
+	encoded string
+	public  *ecdsa.PublicKey
+}
+
+func verifiedDocument(raw []byte, record ApplicationKey) (*resolvedDocument, error) {
 	canonical, err := CanonicalJSON(raw)
 	if err != nil || DigestBytes(canonical) != record.DocumentDigest {
 		return nil, Reject(DIDDocumentMismatch, record.DID)
@@ -121,6 +142,10 @@ func VerifyDIDDocument(raw []byte, record ApplicationKey, purpose string) (*ecds
 	if err = Decode(canonical, &doc); err != nil || doc.ID != record.DID {
 		return nil, Reject(DIDDocumentMismatch, record.DID)
 	}
+	return &resolvedDocument{DIDDocument: doc}, nil
+}
+
+func (doc *resolvedDocument) publicKey(record ApplicationKey, purpose string) (*ecdsa.PublicKey, error) {
 	var permitted []string
 	switch purpose {
 	case Authentication:
@@ -131,7 +156,16 @@ func VerifyDIDDocument(raw []byte, record ApplicationKey, purpose string) (*ecds
 	if !slices.Contains(permitted, record.KeyID) {
 		return nil, Reject(DIDKeyPurposeInvalid, record.DID)
 	}
+	doc.mu.Lock()
+	defer doc.mu.Unlock()
+	if cached, ok := doc.keys[record.KeyID]; ok {
+		if cached.encoded != record.PublicKey {
+			return nil, Reject(DIDDocumentMismatch, record.DID)
+		}
+		return cached.public, nil
+	}
 	var key *ecdsa.PublicKey
+	var err error
 	for _, method := range doc.Methods {
 		if method.ID != record.KeyID {
 			continue
@@ -148,13 +182,84 @@ func VerifyDIDDocument(raw []byte, record ApplicationKey, purpose string) (*ecds
 	if err != nil || public != record.PublicKey {
 		return nil, Reject(DIDDocumentMismatch, record.DID)
 	}
+	if doc.keys == nil {
+		doc.keys = make(map[string]verifiedKey)
+	}
+	doc.keys[record.KeyID] = verifiedKey{encoded: public, public: key}
 	return key, nil
 }
 
 func ResolveKey(ctx context.Context, resolver DIDResolver, record ApplicationKey, purpose string) (*ecdsa.PublicKey, error) {
-	raw, err := resolver.ResolveDID(ctx, record.DID)
-	if err != nil {
+	return (*DIDCache)(nil).resolve(ctx, resolver, record, purpose)
+}
+
+// DIDCache retains only digest-verified documents. Key and purpose checks run on every use.
+type DIDCache struct {
+	mu         sync.Mutex
+	documents  map[documentKey]*resolvedDocument
+	slots      []documentKey
+	next       int
+	generation uint64
+}
+
+type documentKey struct{ did, digest string }
+
+func NewDIDCache(capacity int) *DIDCache {
+	return &DIDCache{documents: make(map[documentKey]*resolvedDocument), slots: make([]documentKey, max(0, capacity))}
+}
+
+// Clear also invalidates insertions from outstanding resolutions.
+func (c *DIDCache) Clear() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.documents)
+	clear(c.slots)
+	c.next = 0
+	c.generation++
+}
+
+func (c *DIDCache) resolve(ctx context.Context, resolver DIDResolver, record ApplicationKey, purpose string) (*ecdsa.PublicKey, error) {
+	id := documentKey{record.DID, record.DocumentDigest}
+	var generation uint64
+	if c != nil {
+		c.mu.Lock()
+		doc := c.documents[id]
+		generation = c.generation
+		c.mu.Unlock()
+		if doc != nil {
+			return doc.publicKey(record, purpose)
+		}
+	}
+	if resolver == nil {
 		return nil, Reject(StateUnavailable, record.DID)
 	}
-	return VerifyDIDDocument(raw, record, purpose)
+	raw, err := resolver.ResolveDID(ctx, record.DID)
+	if err != nil {
+		if CodeOf(err) == Unauthorized {
+			return nil, err
+		}
+		return nil, Reject(StateUnavailable, record.DID)
+	}
+	doc, err := verifiedDocument(raw, record)
+	if err != nil {
+		return nil, err
+	}
+	key, err := doc.publicKey(record, purpose)
+	if err != nil {
+		return nil, err
+	}
+	if c != nil && len(c.slots) > 0 {
+		c.mu.Lock()
+		if generation == c.generation && c.documents[id] == nil {
+			delete(c.documents, c.slots[c.next])
+			c.slots[c.next] = id
+			c.next = (c.next + 1) % len(c.slots)
+			c.documents[id] = doc
+		}
+		c.mu.Unlock()
+	}
+	return key, nil
 }

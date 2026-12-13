@@ -1,15 +1,19 @@
 package chaincode
 
 import (
+	"strings"
+
 	"grad/internal/protocol"
 )
 
-func (tx *transaction) registerDomain(domain protocol.Domain) error {
+func (tx *transaction) registerDomain(input protocol.RegisterDomainInput) error {
+	domain := input.Domain
+	registrar := input.RegistrarIdentity
 	if tx.caller != tx.root.Manager {
 		return protocol.Reject(protocol.Unauthorized, domain.ID)
 	}
-	msp := map[string]string{"A": "AMsp", "B": "BMsp", "C": "CMsp"}[domain.ID]
-	if msp == "" || domain.Admin.MSP != msp || domain.Registrar.MSP != msp ||
+	msp := domain.Admin.MSP
+	if !protocol.ValidRecordID(domain.ID) || !protocol.ValidRecordID(domain.DID) || domain.DID == tx.root.DID || registrar.Manager != domain.Registrar || msp == tx.root.Manager.MSP || domain.Registrar.MSP != msp ||
 		!domain.Admin.Valid() || !domain.Registrar.Valid() || domain.Certification != "" || len(domain.Authorities) != 0 {
 		return protocol.Reject(protocol.InvalidSchema, domain.ID)
 	}
@@ -18,6 +22,15 @@ func (tx *transaction) registerDomain(domain protocol.Domain) error {
 	}
 	if err := tx.vacant("domain/" + domain.ID); err != nil {
 		return err
+	}
+	if err := tx.vacant("msp/" + msp); err != nil {
+		return err
+	}
+	if err := tx.createIdentity(domain, registrar); err != nil {
+		return err
+	}
+	if err := tx.stub.PutState("msp/"+msp, []byte(domain.ID)); err != nil {
+		return protocol.Reject(protocol.StateUnavailable, domain.ID)
 	}
 	domain.State = initialState()
 	return tx.write("domain", domain.ID, domain.Status, domain)
@@ -47,6 +60,9 @@ func (tx *transaction) certifyDomain(input protocol.CertifyDomainInput) error {
 	}
 	for _, scope := range signed.Scopes {
 		issuer, err := read[protocol.Identity](tx.stub, "identity/"+scope.Issuer)
+		if protocol.CodeOf(err) == protocol.StateUnavailable {
+			return err
+		}
 		if err != nil || issuer.Role != "issuer" || issuer.Domain != domain.ID ||
 			issuer.Status != protocol.Active || issuer.KeyVersion != scope.KeyVersion {
 			return protocol.Reject(protocol.IssuerScopeInvalid, scope.Issuer)
@@ -97,14 +113,17 @@ func (tx *transaction) domainAuthority(input protocol.AuthorityInput) error {
 	if err != nil {
 		return err
 	}
-	if tx.caller != domain.Admin {
-		return protocol.Reject(protocol.Unauthorized, input.ID)
+	if err := tx.activeManager(domain, domain.Admin); err != nil {
+		return err
 	}
 	if !protocol.ValidRecordID(input.Scope) {
 		return protocol.Reject(protocol.InvalidSchema, input.ID)
 	}
 	if input.Subject != "" {
 		subject, err := read[protocol.Identity](tx.stub, "identity/"+input.Subject)
+		if protocol.CodeOf(err) == protocol.StateUnavailable {
+			return err
+		}
 		if err != nil || subject.Domain != domain.ID || subject.Status != protocol.Active || subject.Role == "issuer" {
 			return protocol.Reject(protocol.Unauthorized, input.Subject)
 		}
@@ -128,8 +147,42 @@ func (tx *transaction) registerIdentity(identity protocol.Identity) error {
 	if err != nil {
 		return err
 	}
-	if tx.caller != domain.Registrar || domain.Status != protocol.Active {
-		return protocol.Reject(protocol.Unauthorized, identity.DID)
+	if err := tx.activeManager(domain, domain.Registrar); err != nil {
+		return err
+	}
+	return tx.createIdentity(domain, identity)
+}
+
+// Each management certificate identifies one subject in its MSP.
+func managerKey(m protocol.Management) string { return "manager/" + m.MSP + "/" + m.Fingerprint }
+
+func (tx *transaction) activeManager(domain protocol.Domain, manager protocol.Management) error {
+	if tx.caller != manager {
+		return protocol.Reject(protocol.Unauthorized, domain.ID)
+	}
+	if domain.Status != protocol.Active {
+		return protocol.Reject(protocol.DomainInactive, domain.ID)
+	}
+	did, err := tx.stub.GetState(managerKey(manager))
+	if err != nil {
+		return protocol.Reject(protocol.StateUnavailable, domain.ID)
+	}
+	if len(did) == 0 {
+		return protocol.Reject(protocol.Unauthorized, domain.ID)
+	}
+	actor, err := read[protocol.Identity](tx.stub, "identity/"+string(did))
+	if err != nil {
+		return err
+	}
+	if actor.Status != protocol.Active || actor.Manager != manager || actor.Domain != domain.ID {
+		return protocol.Reject(protocol.Unauthorized, actor.DID)
+	}
+	return nil
+}
+
+func (tx *transaction) createIdentity(domain protocol.Domain, identity protocol.Identity) error {
+	if !protocol.ValidRecordID(identity.DID) || identity.Domain != domain.ID || identity.DID == tx.root.DID || (identity.DID != domain.DID && !strings.HasPrefix(identity.DID, domain.DID+":")) {
+		return protocol.Reject(protocol.InvalidSchema, identity.DID)
 	}
 	if !identity.ApplicationKey.Valid() || identity.KeyVersion != 1 || !identity.Manager.Valid() ||
 		identity.Manager.MSP != domain.Registrar.MSP || !protocol.ValidDigest(identity.AccountCommitment) || identity.Role == "" {
@@ -137,6 +190,13 @@ func (tx *transaction) registerIdentity(identity protocol.Identity) error {
 	}
 	if err := tx.vacant("identity/" + identity.DID); err != nil {
 		return err
+	}
+	key := managerKey(identity.Manager)
+	if err := tx.vacant(key); err != nil {
+		return err
+	}
+	if err := tx.stub.PutState(key, []byte(identity.DID)); err != nil {
+		return protocol.Reject(protocol.StateUnavailable, identity.DID)
 	}
 	identity.State = initialState()
 	return tx.write("identity", identity.DID, identity.Status, identity)
@@ -151,8 +211,12 @@ func (tx *transaction) identityStatus(input protocol.StatusInput) error {
 	if err != nil {
 		return err
 	}
-	if tx.caller != domain.Registrar {
-		return protocol.Reject(protocol.Unauthorized, input.ID)
+	if err := tx.activeManager(domain, domain.Registrar); err != nil {
+		return err
+	}
+	// Only the active registrar can resume a suspended identity.
+	if identity.Manager == domain.Registrar && input.Status == protocol.Suspended {
+		return protocol.Reject(protocol.StateConflict, input.ID)
 	}
 	if err := statusTransition(&identity.State, input); err != nil {
 		return err
@@ -165,8 +229,12 @@ func (tx *transaction) rotateKey(input protocol.RotateInput) error {
 	if err != nil {
 		return err
 	}
-	if tx.caller != identity.Manager {
-		return protocol.Reject(protocol.Unauthorized, input.ID)
+	domain, err := read[protocol.Domain](tx.stub, "domain/"+identity.Domain)
+	if err != nil {
+		return err
+	}
+	if err := tx.activeManager(domain, identity.Manager); err != nil {
+		return err
 	}
 	if !input.Key.Valid() || input.Key.DID != input.ID || input.Key.KeyVersion != identity.KeyVersion+1 ||
 		input.Key.PublicKey == identity.PublicKey || input.Key.KeyID == identity.KeyID || input.Key.DocumentDigest == identity.DocumentDigest {
@@ -201,6 +269,9 @@ func (tx *transaction) registerCredential(credential protocol.Credential) error 
 		return protocol.Reject(protocol.InvalidSchema, credential.ID)
 	}
 	cert, err := read[protocol.Certification](tx.stub, "certification/"+domain.Certification)
+	if protocol.CodeOf(err) == protocol.StateUnavailable {
+		return err
+	}
 	if err != nil || cert.Status != protocol.Active || !cert.Window.Current(tx.at) {
 		return protocol.Reject(protocol.DomainInactive, domain.ID)
 	}
@@ -250,8 +321,17 @@ func (tx *transaction) linkParticipants(link protocol.IdentityLink) (source, tar
 	if err == nil {
 		target, err = read[protocol.Domain](tx.stub, "domain/"+right.Domain)
 	}
-	if err == nil && (source.Status != protocol.Active || target.Status != protocol.Active) {
-		err = protocol.Reject(protocol.DomainInactive, link.ID)
+	if err != nil {
+		return source, target, err
+	}
+	for _, domain := range []protocol.Domain{source, target} {
+		cert, err := read[protocol.Certification](tx.stub, "certification/"+domain.Certification)
+		if err != nil {
+			return source, target, err
+		}
+		if domain.Status != protocol.Active || cert.Domain != domain.ID || cert.Status != protocol.Active || !cert.Window.Current(tx.at) {
+			return source, target, protocol.Reject(protocol.DomainInactive, domain.ID)
+		}
 	}
 	return source, target, err
 }
@@ -261,8 +341,8 @@ func (tx *transaction) proposeLink(link protocol.IdentityLink) error {
 	if err != nil {
 		return err
 	}
-	if source.Registrar != tx.caller {
-		return protocol.Reject(protocol.Unauthorized, link.ID)
+	if err := tx.activeManager(source, source.Registrar); err != nil {
+		return err
 	}
 	digest, err := link.Digest()
 	if err != nil || link.ProposalDigest != digest || !link.Window.Valid() {
@@ -284,8 +364,8 @@ func (tx *transaction) approveLink(input protocol.LinkApproval) error {
 	if err != nil {
 		return err
 	}
-	if target.Registrar != tx.caller {
-		return protocol.Reject(protocol.Unauthorized, input.ID)
+	if err := tx.activeManager(target, target.Registrar); err != nil {
+		return err
 	}
 	if link.Status != protocol.Pending || link.ProposalDigest != input.Digest {
 		return protocol.Reject(protocol.StateConflict, input.ID)
@@ -294,6 +374,35 @@ func (tx *transaction) approveLink(input protocol.LinkApproval) error {
 		return err
 	}
 	return tx.write("link", link.ID, link.Status, link)
+}
+
+// Either participant domain may retire a link after it ceases to be valid.
+func (tx *transaction) revokeLink(input protocol.Mutation) error {
+	link, err := read[protocol.IdentityLink](tx.stub, "link/"+input.ID)
+	if err != nil {
+		return err
+	}
+	for _, did := range []string{link.Source, link.Target} {
+		actor, err := read[protocol.Identity](tx.stub, "identity/"+did)
+		if err != nil {
+			return err
+		}
+		domain, err := read[protocol.Domain](tx.stub, "domain/"+actor.Domain)
+		if err != nil {
+			return err
+		}
+		if tx.caller != domain.Admin && tx.caller != domain.Registrar {
+			continue
+		}
+		if err := tx.activeManager(domain, tx.caller); err != nil {
+			return err
+		}
+		if err := changeState(&link.State, input.ExpectedRevision, protocol.Revoked, input.ID); err != nil {
+			return err
+		}
+		return tx.write("link", link.ID, link.Status, link)
+	}
+	return protocol.Reject(protocol.Unauthorized, input.ID)
 }
 
 func initialState() protocol.State { return protocol.State{Status: protocol.Active, Revision: 1} }

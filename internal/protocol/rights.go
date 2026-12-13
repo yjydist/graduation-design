@@ -28,7 +28,8 @@ func (r Rights) Valid() bool {
 		}
 	}
 	for name, c := range r.Constraints {
-		if name == "" || !c.valid() {
+		source, attribute, _ := strings.Cut(name, ".")
+		if (source != "request" && source != "disclosed" && source != "business") || attribute == "" || !c.valid() {
 			return false
 		}
 	}
@@ -108,7 +109,7 @@ func (c Constraint) AllowsString(value string) bool {
 }
 
 func (g GrantClaims) Validate() error {
-	if g.ID == "" || g.Issuer == "" || g.Subject == "" || g.IssuerCredential == "" || g.SubjectCredential == "" ||
+	if g.ID == "" || g.Issuer == "" || g.Subject == "" || g.Issuer == g.Subject || g.IssuerCredential == "" || g.SubjectCredential == "" ||
 		g.TaskID == "" || !ValidDigest(g.TaskDigest) || !g.Window.Valid() || !g.Rights.Valid() || g.Depth < 0 || g.Depth >= MaxDepth ||
 		(g.ParentID == "" && g.ParentDigest != "") || (g.ParentID != "" && !ValidDigest(g.ParentDigest)) {
 		return Reject(InvalidSchema, g.ID)

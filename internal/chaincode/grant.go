@@ -58,7 +58,7 @@ func (tx *transaction) checkNewGrant(input protocol.GrantInput) (protocol.Grant,
 	if err != nil {
 		return grant, err
 	}
-	if tx.caller != issuer.Manager || tx.caller.MSP == "TMsp" {
+	if tx.caller != issuer.Manager || tx.caller.MSP == tx.root.Manager.MSP {
 		return grant, protocol.Reject(protocol.Unauthorized, candidate.ID)
 	}
 	pub, err := protocol.ParsePublicKey(issuer.PublicKey)
@@ -107,15 +107,21 @@ func (tx *transaction) grantStatus(method string, input protocol.Mutation) error
 	if err != nil {
 		return err
 	}
-	if tx.caller.MSP == "TMsp" {
+	if tx.caller.MSP == tx.root.Manager.MSP {
 		return protocol.Reject(protocol.Unauthorized, input.ID)
 	}
 	issuer, err := read[protocol.Identity](tx.stub, "identity/"+grant.Issuer)
 	if err != nil {
 		return err
 	}
-	if method != "RevokeGrant" && tx.caller != issuer.Manager {
-		return protocol.Reject(protocol.Unauthorized, input.ID)
+	if method != "RevokeGrant" {
+		domain, err := read[protocol.Domain](tx.stub, "domain/"+issuer.Domain)
+		if err != nil {
+			return err
+		}
+		if err := tx.activeManager(domain, issuer.Manager); err != nil {
+			return err
+		}
 	}
 	status := protocol.Revoked
 	switch method {
@@ -130,8 +136,8 @@ func (tx *transaction) grantStatus(method string, input protocol.Mutation) error
 			return protocol.Reject(protocol.StateConflict, input.ID)
 		}
 	case "RevokeGrant":
-		if tx.caller != issuer.Manager && !tx.canRevoke(grant) {
-			return protocol.Reject(protocol.Unauthorized, input.ID)
+		if err := tx.authorizeRevocation(grant); err != nil {
+			return err
 		}
 	}
 	if err := changeState(&grant.State, input.ExpectedRevision, status, input.ID); err != nil {
@@ -140,27 +146,42 @@ func (tx *transaction) grantStatus(method string, input protocol.Mutation) error
 	return tx.write("grant", grant.ID, grant.Status, grant)
 }
 
-func (tx *transaction) canRevoke(grant protocol.Grant) bool {
+// authorizeRevocation distinguishes missing authority from unavailable ledger state.
+func (tx *transaction) authorizeRevocation(grant protocol.Grant) error {
 	task, err := read[protocol.Task](tx.stub, "task/"+grant.TaskID)
 	if err != nil {
-		return false
+		return err
 	}
-	eligible := []string{grant.Subject, grant.Issuer, task.ResourceOwner}
-	for i := 0; grant.ParentID != "" && i < protocol.MaxDepth; i++ {
-		parent, err := read[protocol.Grant](tx.stub, "grant/"+grant.ParentID)
+	resource, err := read[protocol.Domain](tx.stub, "domain/"+task.ResourceDomain)
+	if err != nil {
+		return err
+	}
+	root := grant
+	for i := 0; root.ParentID != "" && i < protocol.MaxDepth; i++ {
+		root, err = read[protocol.Grant](tx.stub, "grant/"+root.ParentID)
 		if err != nil {
-			return false
+			return err
 		}
-		eligible = append(eligible, parent.Issuer)
-		grant.ParentID = parent.ParentID
 	}
-	for _, id := range eligible {
+	for _, id := range []string{grant.Subject, grant.Issuer, root.Issuer, resource.Authorities[task.AuthorityScope]} {
+		if id == "" {
+			continue
+		}
 		subject, err := read[protocol.Identity](tx.stub, "identity/"+id)
-		if err == nil && subject.Manager == tx.caller {
-			return true
+		if err != nil {
+			return err
+		}
+		if subject.Manager == tx.caller && subject.Status == protocol.Active {
+			domain, err := read[protocol.Domain](tx.stub, "domain/"+subject.Domain)
+			if err != nil {
+				return err
+			}
+			if domain.Status == protocol.Active {
+				return nil
+			}
 		}
 	}
-	return false
+	return protocol.Reject(protocol.Unauthorized, grant.ID)
 }
 
 func (tx *transaction) replaceGrant(input protocol.ReplaceGrantInput) error {

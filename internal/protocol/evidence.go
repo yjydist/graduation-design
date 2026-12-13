@@ -1,39 +1,37 @@
 package protocol
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"encoding/json"
 	"slices"
 )
 
-const (
-	QuoteRead   = "quote.read"
-	OrderCreate = "order.create"
-)
+// Attributes retains JSON numeric precision across decoding and request-hash verification.
+type Attributes map[string]any
+
+func (a *Attributes) UnmarshalJSON(raw []byte) error {
+	canonical, err := CanonicalJSON(raw)
+	if err != nil {
+		return err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(canonical))
+	decoder.UseNumber()
+	return decoder.Decode((*map[string]any)(a))
+}
 
 type AccessRequest struct {
-	Actor          string `json:"actor"`
-	TaskID         string `json:"taskId"`
-	Audience       string `json:"aud"`
-	Resource       string `json:"resource"`
-	Action         string `json:"action"`
-	Product        string `json:"productId,omitempty"`
-	Quantity       int64  `json:"quantity,omitempty"`
-	QuoteID        string `json:"quoteId,omitempty"`
-	IdempotencyKey string `json:"idempotencyKey,omitempty"`
+	TaskID         string     `json:"taskId"`
+	Audience       string     `json:"aud"`
+	Resource       string     `json:"resource"`
+	Action         string     `json:"action"`
+	Attributes     Attributes `json:"attributes,omitempty"`
+	IdempotencyKey string     `json:"idempotencyKey,omitempty"`
 }
 
 func (r AccessRequest) Valid() bool {
-	if r.Actor == "" || r.TaskID == "" || r.Audience == "" || r.Resource == "" {
-		return false
-	}
-	switch r.Action {
-	case QuoteRead:
-		return r.Product != "" && r.Quantity > 0 && r.Quantity <= 10000 && r.QuoteID == "" && r.IdempotencyKey == ""
-	case OrderCreate:
-		return r.QuoteID != "" && r.IdempotencyKey != "" && r.Product == "" && r.Quantity == 0
-	}
-	return false
+	return ValidRecordID(r.TaskID) && r.Audience != "" && r.Resource != "" && r.Action != "" && len(r.Action) <= MaxRecordIDBytes
 }
 
 type ChallengeRequest struct {
@@ -71,7 +69,7 @@ func (e AccessEvidence) BindingFor(challenge Challenge) (BindingClaims, error) {
 	if err != nil {
 		return BindingClaims{}, err
 	}
-	if challenge.ChallengeRequest != (ChallengeRequest{e.Request.Actor, e.Request.TaskID, e.Request.Audience, requestHash}) ||
+	if challenge.TaskID != e.Request.TaskID || challenge.Audience != e.Request.Audience || challenge.RequestHash != requestHash ||
 		e.ChallengeID != challenge.ID {
 		return BindingClaims{}, Reject(Unauthorized, "")
 	}
@@ -92,9 +90,12 @@ type EvidenceVerifier struct {
 	DIDs         DIDResolver
 	RootDocument []byte
 	Cache        *SignatureCache
+	Documents    *DIDCache
 }
 
 type VerifiedAccess struct {
+	Binding    BindingClaims
+	Disclosed  map[string]any
 	Actor      Identity
 	Grant      Grant
 	ValidUntil int64
@@ -106,8 +107,8 @@ func (v EvidenceVerifier) Verify(ctx context.Context, evidence AccessEvidence, c
 		return VerifiedAccess{}, Reject(PathInvalid, evidence.LeafID)
 	}
 	leaf := snapshot.Grants[len(snapshot.Grants)-1]
-	if leaf.ID != evidence.LeafID || leaf.Subject != evidence.Request.Actor {
-		return VerifiedAccess{}, Reject(Unauthorized, evidence.Request.Actor)
+	if leaf.ID != evidence.LeafID || leaf.Subject != challenge.Actor {
+		return VerifiedAccess{}, Reject(Unauthorized, challenge.Actor)
 	}
 	if now >= snapshot.ValidUntil || now < snapshot.ValidFrom {
 		return VerifiedAccess{}, Reject(GrantExpired, leaf.ID)
@@ -152,7 +153,7 @@ func (v EvidenceVerifier) Verify(ctx context.Context, evidence AccessEvidence, c
 		if !ok {
 			return nil, Reject(PathInvalid, did)
 		}
-		public, err := ResolveKey(ctx, v.DIDs, identity.ApplicationKey, AssertionMethod)
+		public, err := v.Documents.resolve(ctx, v.DIDs, identity.ApplicationKey, AssertionMethod)
 		if err == nil {
 			keys[did] = public
 		}
@@ -175,6 +176,7 @@ func (v EvidenceVerifier) Verify(ctx context.Context, evidence AccessEvidence, c
 			return VerifiedAccess{}, Reject(PathInvalid, grant.ID)
 		}
 	}
+	var disclosed map[string]any
 	for id, anchor := range snapshot.Credentials {
 		presentation := evidence.Ancestors[id]
 		if id == leaf.SubjectCredential {
@@ -213,7 +215,11 @@ func (v EvidenceVerifier) Verify(ctx context.Context, evidence AccessEvidence, c
 			return VerifiedAccess{}, Reject(Unauthorized, id)
 		}
 		if id == leaf.SubjectCredential {
-			holder, err := ResolveKey(ctx, v.DIDs, subject.ApplicationKey, Authentication)
+			disclosed = make(map[string]any, len(credential.Disclosed))
+			for name, value := range credential.Disclosed {
+				disclosed[name] = value
+			}
+			holder, err := v.Documents.resolve(ctx, v.DIDs, subject.ApplicationKey, Authentication)
 			if err != nil {
 				return VerifiedAccess{}, err
 			}
@@ -225,7 +231,7 @@ func (v EvidenceVerifier) Verify(ctx context.Context, evidence AccessEvidence, c
 	if _, ok := snapshot.Credentials[leaf.SubjectCredential]; !ok {
 		return VerifiedAccess{}, Reject(PathInvalid, leaf.ID)
 	}
-	return VerifiedAccess{snapshot.Identities[leaf.Subject], leaf, snapshot.ValidUntil}, nil
+	return VerifiedAccess{Binding: binding, Actor: snapshot.Identities[leaf.Subject], Grant: leaf, ValidUntil: snapshot.ValidUntil, Disclosed: disclosed}, nil
 }
 
 func sameDigest(left, right any) bool {

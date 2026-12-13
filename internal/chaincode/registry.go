@@ -55,7 +55,11 @@ func (r Registry) Invoke(stub shim.ChaincodeStubInterface) *pb.Response {
 		if !ok {
 			return shim.Error(protocol.StateUnavailable)
 		}
-		return shim.Error(rejection.Error())
+		message := rejection.Error()
+		if rejection.Reason != "" {
+			message = rejection.Code + ": " + rejection.Object + ": " + rejection.Reason
+		}
+		return shim.Error(message)
 	}
 	return shim.Success(result)
 }
@@ -85,14 +89,17 @@ func (r Registry) invoke(stub shim.ChaincodeStubInterface, caller protocol.Manag
 			if err := protocol.Decode(raw, &link); err != nil {
 				return nil, err
 			}
-			if link.Status == protocol.Active {
+			if link.Status == protocol.Active || link.Status == protocol.Pending {
 				ts, err := stub.GetTxTimestamp()
 				if err != nil || ts.CheckValid() != nil {
 					return nil, protocol.Reject(protocol.InvalidSchema, "")
 				}
 				tx := transaction{stub: stub, at: ts.Seconds}
 				if _, _, err := tx.linkParticipants(link); err != nil {
-					link.Status = protocol.Suspended
+					if protocol.CodeOf(err) == protocol.StateUnavailable {
+						return nil, err
+					}
+					link.Status = protocol.Revoked
 				}
 			}
 			return protocol.MarshalCanonical(link)
@@ -111,10 +118,6 @@ func (r Registry) invoke(stub shim.ChaincodeStubInterface, caller protocol.Manag
 		return nil, tx.initialize()
 	}
 
-	tx.root, err = read[protocol.Root](stub, protocol.RootKey)
-	if err != nil {
-		return nil, err
-	}
 	if method == "VerifyChainState" {
 		if len(args) != 2 || args[0] == "" {
 			return nil, protocol.Reject(protocol.InvalidSchema, "")
@@ -128,6 +131,10 @@ func (r Registry) invoke(stub shim.ChaincodeStubInterface, caller protocol.Manag
 			return nil, err
 		}
 		return protocol.MarshalCanonical(snapshot)
+	}
+	tx.root, err = read[protocol.Root](stub, protocol.RootKey)
+	if err != nil {
+		return nil, err
 	}
 	if method == "GetHistoryForKey" {
 		if len(args) != 1 || !PublicKey(args[0]) {
@@ -158,6 +165,8 @@ func (r Registry) invoke(stub shim.ChaincodeStubInterface, caller protocol.Manag
 		err = dispatch(raw, tx.rotateKey)
 	case "ProposeIdentityLink":
 		err = dispatch(raw, tx.proposeLink)
+	case "RevokeIdentityLink":
+		err = dispatch(raw, tx.revokeLink)
 	case "ApproveIdentityLink":
 		err = dispatch(raw, tx.approveLink)
 	case "RegisterCredential":
@@ -217,7 +226,7 @@ func (tx *transaction) vacant(key string) error {
 
 func (tx *transaction) write(kind, id, status string, value any) error {
 	key := kind
-	if id != "" {
+	if kind != protocol.RootKey {
 		if !protocol.ValidRecordID(id) {
 			return protocol.Reject(protocol.InvalidSchema, id)
 		}
@@ -246,7 +255,7 @@ func (tx *transaction) emit() error {
 }
 
 func (tx *transaction) initialize() error {
-	if tx.caller != tx.root.Manager || tx.caller.MSP != "TMsp" {
+	if tx.caller != tx.root.Manager || !tx.root.Manager.Valid() {
 		return protocol.Reject(protocol.Unauthorized, "")
 	}
 	if err := tx.vacant(protocol.RootKey); err != nil {
@@ -276,5 +285,7 @@ func (tx *transaction) history(key string) ([]byte, error) {
 		}
 		history = append(history, protocol.HistoryEntry{TxID: change.TxId, Unix: change.Timestamp.Seconds, Value: change.Value, Deleted: change.IsDelete})
 	}
+	// Fabric iterates newest first, including transactions with identical timestamps.
+	slices.Reverse(history)
 	return json.Marshal(history)
 }

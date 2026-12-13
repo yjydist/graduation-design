@@ -1,7 +1,6 @@
 package protocol
 
 import (
-	"slices"
 	"strings"
 )
 
@@ -61,13 +60,19 @@ type Management struct {
 }
 
 func (m Management) Valid() bool {
-	return slices.Contains([]string{"TMsp", "AMsp", "BMsp", "CMsp"}, m.MSP) && ValidDigest(m.Fingerprint)
+	return ValidRecordID(m.MSP) && ValidDigest(m.Fingerprint)
 }
 
 type Root struct {
 	ApplicationKey
 	Manager Management `json:"manager"`
 	Modes   []string   `json:"modes"`
+}
+
+// RegisterDomainInput binds the first registrar to its domain atomically.
+type RegisterDomainInput struct {
+	Domain            Domain   `json:"domain"`
+	RegistrarIdentity Identity `json:"registrarIdentity"`
 }
 
 type Domain struct {

@@ -22,13 +22,15 @@ func TestArchitecture(t *testing.T) {
 		{"chaincode", []string{"grad/internal/protocol", "github.com/hyperledger/fabric-chaincode-go/v2",
 			// The shim.Chaincode interface uses the peer response type directly.
 			"github.com/hyperledger/fabric-protos-go-apiv2/peer"}},
-		{"fabric", []string{"grad/internal/protocol", "github.com/hyperledger/fabric-gateway",
-			"github.com/hyperledger/fabric-protos-go-apiv2", "google.golang.org/grpc"}},
-		{"service", []string{"grad/internal/protocol"}},
-		{"policy", []string{"grad/internal/protocol", "grad/internal/service", "github.com/open-policy-agent/opa/v1/rego"}},
-		{"store", []string{"grad/internal/protocol", "grad/internal/service", "modernc.org/sqlite"}},
-		{"mcp", []string{"grad/internal/protocol", "grad/internal/service", "github.com/modelcontextprotocol/go-sdk/mcp"}},
-		{"web", []string{"grad/internal/protocol", "grad/internal/service"}},
+		{"fabric", []string{"grad/internal/protocol", "grad/internal/framework", "github.com/hyperledger/fabric-gateway",
+			"github.com/hyperledger/fabric-protos-go-apiv2", "google.golang.org/grpc", "google.golang.org/protobuf/proto"}},
+		{"framework", []string{"grad/internal/protocol"}},
+		{"accesshttp", []string{"grad/internal/protocol"}},
+		{"procurement", []string{"grad/internal/accesshttp", "grad/internal/framework", "grad/internal/protocol"}},
+		{"policy", []string{"grad/internal/protocol", "grad/internal/framework", "github.com/open-policy-agent/opa/v1/rego"}},
+		{"store", []string{"grad/internal/protocol", "grad/internal/framework", "modernc.org/sqlite"}},
+		{"mcp", []string{"grad/internal/protocol", "grad/internal/procurement", "grad/internal/framework", "github.com/modelcontextprotocol/go-sdk/mcp"}},
+		{"web", []string{"grad/internal/accesshttp", "grad/internal/protocol", "grad/internal/procurement", "grad/internal/framework"}},
 	}
 	for _, boundary := range boundaries {
 		root := filepath.Join("..", boundary.directory)
@@ -50,6 +52,10 @@ func TestArchitecture(t *testing.T) {
 				}
 				if boundary.directory == "protocol" && hasPrefix(importPath, "net/http") {
 					t.Errorf("%s must resolve DID documents through DIDResolver", path)
+					continue
+				}
+				if boundary.directory == "framework" && hasPrefix(importPath, "database/sql") {
+					t.Errorf("%s must keep SQL in a storage adapter", path)
 					continue
 				}
 				pkg, err := build.Default.Import(importPath, "", build.FindOnly)

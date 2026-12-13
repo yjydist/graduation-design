@@ -18,7 +18,7 @@
 - **THEN** 响应仅包含脱敏的实例端口, `mcp.json` 路径, `A1`/`B1`/`B2` MCP 端点 URL, 商品目录与脱敏协议观测数据, 不包含任何私钥, 盐值或 `tokens.env` 明文令牌
 
 ### Requirement: 单一全系统只读聚合快照接口
-控制台 SHALL 提供单一只读聚合接口 (`GET /api/state`), 返回商品目录, `T`/`A`/`B`/`C` 域链上状态, 10 个主体 DID 与密钥版本, 最多 20 条任务摘要与当前风控等级, C 网关决策与成交订单的首页, 近期 Fabric `RegistryChanged` 事件与实时活动缓冲. 决策包含规范码, 已记录的 `reason`, `failedObject`, `blockNumber`, `cacheHit`, `requestHash`, `chainHash` 及三维耗时. `verifiedDisclosures` 只记录逐笔验证通过的 SD-JWT 披露字段名. 委托树和完整约束通过任务详情按需读取. 辅助区 SHALL 通过 `GET /api/history/{section}` 按游标浏览完整审计和订单历史.
+控制台 SHALL 提供单一只读聚合接口 (`GET /api/state`), 返回商品目录, `T`/`A`/`B`/`C` 域链上状态, 10 个主体 DID 与密钥版本, 最多 20 条任务摘要与当前风控等级, C 网关决策与成交订单的首页, 近期 Fabric `RegistryChanged` 事件与实时活动缓冲. 决策包含规范码, 已记录的 `reason`, `failedObject`, `blockNumber`, `cacheHit`, `requestHash`, `chainHash` 及三维耗时. `verifiedDisclosures` 只记录逐笔验证通过的 SD-JWT 披露字段名. 辅助区 SHALL 用 `tasksBefore` 翻阅任务, 通过 `GET /api/tasks/{id}` 按需读取单个任务的委托树和完整约束. 查询 SHALL 在访问账本前按任务筛选委托记录. 辅助区 SHALL 通过 `GET /api/history/{section}` 按游标浏览完整审计和订单历史.
 
 #### Scenario: 一次请求获取完整系统观测状态
 - **WHEN** 浏览器加载页面或收到变更信号后请求 `GET /api/state`
@@ -31,6 +31,11 @@
 #### Scenario: 翻阅超过首批快照范围的审计和订单
 - **WHEN** 用户在决策或订单辅助面板沿游标查看早期记录, 且同时有新记录写入
 - **THEN** 当前历史页保持稳定, 用户可依序访问更早记录直到最旧一条
+
+#### Scenario: 持久化实例含大量历史任务
+
+- **WHEN** 操作者打开控制台
+- **THEN** 状态响应包含有限任务页, 旧任务可分页访问, 委托查询不扫描其他任务的账本记录.
 
 ### Requirement: 实时 SSE 活动流与外部 MCP 联动刷新
 控制台 SHALL 提供 Server-Sent Events 接口 (`GET /api/stream`), 实时推送观测到的 `[FABRIC-EV]`, `[A-MCP]`, `[B-MCP]`, `[C-GATEWAY]` 与控制台管控活动事件, 使外部现成 Agent 通过 MCP 执行采购或页面步进演练时四泳道与证据面板自动同步刷新. 前端 SHALL 从首条待处理 SSE 活动开始计时, 合并这段时间内的事件再触发 `GET /api/state`, 避免高频查询风暴; 当服务优雅停止时服务端 SHALL 主动关闭活跃 SSE 流.
@@ -103,3 +108,21 @@
 #### Scenario: 商品切换
 - **WHEN** 获得 P1 报价后切换至 P2
 - **THEN** 重新询价前不能下单.
+
+### Requirement: 按创建参数重试采购任务
+
+任务创建 SHALL 拒绝与已有任务或委托路径不匹配的重试. 采购方权威模式 SHALL 至少两跳.
+
+#### Scenario: 以现有任务 ID 提交不同额度
+
+- **WHEN** 操作者重新提交任务 ID 并改变签名额度
+- **THEN** 返回 STATE_CONFLICT, 原任务保持原有额度.
+
+### Requirement: 创建任务前检查派生标识长度
+
+采购任务创建 SHALL 在账本写入前检查 UTF-8 ID 字节数, 为后续委托和改派的派生 ID 预留空间.
+
+#### Scenario: 超长任务 ID
+
+- **WHEN** 提交的任务 ID 超过 236 字节
+- **THEN** 返回 INVALID_SCHEMA, 不登记任务.

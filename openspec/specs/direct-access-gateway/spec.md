@@ -78,3 +78,12 @@ C 网关 SHALL 通过官方 `fabric-gateway` SDK 订阅 `network.ChaincodeEvents
 
 - **WHEN** 一个主体耗尽配额或提交未通过绑定验证的证据
 - **THEN** 其他主体可申请挑战, 未验明身份的拒绝只在管理审计可见.
+
+### Requirement: 区分账本读取故障与授权状态
+
+网关 SHALL 将状态读取故障记录为 STATE_UNAVAILABLE, 保留实际缺失或无效授权记录的既有拒绝码.
+
+#### Scenario: 读取委托路径期间底层状态暂不可用
+
+- **WHEN** 某一域记录或凭证读取失败
+- **THEN** 返回并记录 STATE_UNAVAILABLE.

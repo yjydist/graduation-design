@@ -22,8 +22,8 @@ let busy = false;
 const activities = new Map();
 let snapshot;
 const taskDetails = new Map();
-const taskCursors = [];
-let taskCursor = "";
+// The last entry always identifies the displayed page. The first page has no cursor.
+let taskCursors = [""];
 let toastTimer;
 
 function element(tag, label, className) {
@@ -55,32 +55,46 @@ function notice(message, error = false) {
 }
 
 async function request(path, body) {
-  // Both replacement controls must retry the same operation after a lost response.
-  let retryKey;
-  if (body && path.endsWith("/replace")) {
-    retryKey = JSON.stringify([snapshot.instance.name, path, body.oldActor, body.target, body.maxCents]);
-    const operationId = sessionStorage.getItem(retryKey) || crypto.randomUUID();
-    sessionStorage.setItem(retryKey, operationId);
-    body = { ...body, operationId };
-  }
   const response = await fetch(path, body === undefined ? {} : {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: "Bearer " + (sessionStorage.getItem("grad-operator") || "") },
     body: JSON.stringify(body),
   });
-  const reply = await response.json().catch(() => ({}));
-  if (retryKey) {
-    if (response.ok && !reply.grantId) throw new Error("改派回执缺失, 请重试");
-    if (response.ok || reply.code === "STATE_CONFLICT") sessionStorage.removeItem(retryKey);
+  if (response.ok) {
+    const reply = await response.json();
+    if (!isObject(reply)) throw new Error("响应格式无效");
+    return reply;
   }
-  if (!response.ok) {
-    const refusal = reply.decision || reply;
-    if (refusal.reason === "CONSOLE_OPERATOR_REQUIRED") {
-      throw new Error(`请通过 grad console --name ${snapshot?.instance.name || "demo"} 打开操作会话`, { cause: reply });
-    }
-    throw new Error([refusal.code || `HTTP ${response.status}`, refusal.reason, refusal.failedObject]
-      .filter(Boolean).join(" / "), { cause: reply });
+  const reply = await response.json().catch(() => null);
+  const refusal = reply?.decision || reply || {};
+  if (refusal.reason === "CONSOLE_OPERATOR_REQUIRED") {
+    throw new Error(`请通过 grad console --name ${snapshot?.instance.name || "demo"} 打开操作会话`, { cause: reply });
   }
+  throw new Error([refusal.code || `HTTP ${response.status}`, refusal.reason, refusal.failedObject]
+    .filter(Boolean).join(" / "), { cause: reply });
+}
+
+function hasID(value) {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+async function submitChange(path, body) {
+  // Both replacement controls must retry the same operation after a lost response.
+  let retryKey;
+  if (path.endsWith("/replace")) {
+    retryKey = JSON.stringify([snapshot.instance.name, path, body.oldActor, body.target, body.maxCents]);
+    const operationId = sessionStorage.getItem(retryKey) || crypto.randomUUID();
+    sessionStorage.setItem(retryKey, operationId);
+    body = { ...body, operationId };
+  }
+  const reply = await request(path, body).catch(error => {
+    if (retryKey && error.cause?.code === "STATE_CONFLICT") sessionStorage.removeItem(retryKey);
+    throw error;
+  });
+  if (reply?.code !== "ALLOW" || ((path === "/api/tasks" || retryKey) && !hasID(reply.grantId))) {
+    throw new Error("操作回执不完整, 请核对最新状态");
+  }
+  if (retryKey) sessionStorage.removeItem(retryKey);
   return reply;
 }
 
@@ -89,7 +103,7 @@ async function mutate(path, body, control, onSuccess) {
   setBusy(true);
   control.disabled = true;
   try {
-    const reply = await request(path, body);
+    const reply = await submitChange(path, body);
     if (onSuccess) onSuccess(reply);
     else notice(reply.grantId ? `已提交 ${reply.grantId}` : "已提交");
     return true;
@@ -213,13 +227,17 @@ function taskExpired(task, now = Date.now()) {
   return task?.exp * 1000 <= now;
 }
 
+function limitUnavailable(id) {
+  return snapshot?.issues.some(issue => issue.section === "maxCents" && issue.id === id);
+}
+
 function renderGrantTree() {
   const task = taskDetails.get($("tree-task").value);
   const rows = grantRows(task?.grants || []);
   const expired = taskExpired(task);
   const deadline = task?.exp ? new Date(task.exp * 1000).toLocaleString("zh-CN", { hour12: false }) : "";
   $("task-validity").textContent = deadline && (expired ? "任务已于 " + deadline + " 过期, 请新建任务" : "任务到期时间 " + deadline);
-  $("replace-task").disabled = rows.length === 0 || expired;
+  $("replace-task").disabled = rows.length === 0 || expired || limitUnavailable(task.id);
   if (!rows.length) {
     $("grant-tree").replaceChildren(element("p", "暂无可用委托", "empty"));
     return;
@@ -265,8 +283,6 @@ function renderGrantTree() {
 }
 
 function renderTasks(tasks) {
-  $("tasks-newer").disabled = refreshing || !taskCursors.length;
-  $("tasks-older").disabled = refreshing || !snapshot.tasksBefore;
   const picker = $("tree-task");
   const chosen = picker.value;
   picker.replaceChildren(...tasks.map((task) => new Option(task.id, task.id)));
@@ -432,7 +448,10 @@ async function turnHistory(section, older) {
   renderAudit();
   try {
     const page = before ? await request(`/api/history/${section}?before=${encodeURIComponent(before)}`) : null;
-    if (page) page[section] ??= [];
+    if (page) {
+      page[section] ??= [];
+      checkRows(section, page[section]);
+    }
     if (older) history.previous.push(history.cursor);
     else history.previous.pop();
     history.page = page;
@@ -462,7 +481,15 @@ function renderCatalog(items) {
 }
 
 function yuan(cents) {
-  return cents == null ? "未记录" : `${numberFormat.format(cents / 100)} 元`;
+  return cents == null ? "未记录" : `${numberFormat.format(cents + "e-2")} 元`;
+}
+
+// Shift the decimal point before conversion so adjacent cents stay distinct.
+function yuanToCents(value) {
+  const [amount, exponent = "0"] = value.split(/e/i);
+  const cents = Number(`${amount}e${Number(exponent) + 2}`);
+  if (!positiveInteger(cents)) throw new Error("金额上限应为 1 至 9007199254740991 分的整数");
+  return cents;
 }
 
 function renderCountdown() {
@@ -497,33 +524,57 @@ async function createDemo() {
   const fields = demoForm.elements;
   const id = `demo-${crypto.randomUUID().slice(0, 8)}-${Date.now().toString(36)}`;
   const path = { id, mode: fields.mode.value, target: fields.actor.value,
-    maxCents: Math.round(Number(fields.maxYuan.value) * 100), depth: Number(fields.depth.value) };
+    maxCents: yuanToCents(fields.maxYuan.value), depth: Number(fields.depth.value) };
   viewed = { taskId: id, creating: true };
   renderTrace();
-  const reply = await request("/api/tasks", path);
+  const reply = await submitChange("/api/tasks", path);
   demo = { taskId: id, actor: path.target, leafId: reply.grantId, mode: path.mode };
   viewed = { taskId: id, leafId: reply.grantId };
   renderTrace();
   scheduleRefresh();
 }
 
+function validExecution(step, body, execution, savedQuote) {
+  const isQuote = step === "quote";
+  const decision = execution?.decision;
+  const receipt = execution?.[step];
+  const actor = snapshot?.actors.find(item => item.name === body.actor);
+  if (!validDecision(decision) || !decision.allow || decision.code !== "ALLOW" ||
+      decision.action !== (isQuote ? "quote.read" : "order.create") ||
+      decision.taskId !== body.taskId || receipt?.taskId !== body.taskId ||
+      !hasID(decision.actor) || receipt.actor !== decision.actor || actor?.did !== decision.actor ||
+      execution[isQuote ? "order" : "quote"] !== undefined ||
+      !positiveInteger(receipt.totalCents)) return false;
+
+  // An order is bound to the original quote, even after the task is reassigned.
+  const quote = isQuote ? receipt : savedQuote;
+  const facts = decision.business;
+  if (!quote || facts?.total !== receipt.totalCents || facts.amount !== (isQuote ? 0 : quote.totalCents) ||
+      facts.product !== quote.productId || facts.quantity !== quote.quantity) return false;
+  if (isQuote) {
+    return hasID(quote.quoteId) && quote.productId === body.productId && quote.quantity === body.quantity &&
+      validTime(quote.expiresAt) && quote.expiresAt > decision.createdAt;
+  }
+  return hasID(receipt.orderId) && receipt.quoteId === body.quoteId && validTime(receipt.createdAt) &&
+    receipt.actor === quote.actor && receipt.totalCents === quote.totalCents;
+}
+
 async function executeDemo(step) {
   const isQuote = step === "quote";
-  if (!isQuote && demo.quote?.productId !== demoForm.elements.product.value) return;
+  const savedQuote = demo.quote;
+  if (!isQuote && savedQuote?.productId !== demoForm.elements.product.value) return;
   const body = isQuote ? { actor: demo.actor, taskId: demo.taskId,
     productId: demoForm.elements.product.value, quantity: 1 } :
-    { actor: demo.quoteActor, taskId: demo.taskId, quoteId: demo.quote.quoteId };
-  if (isQuote) {
-    demo.quote = null;
-    demo.order = null;
-  }
+    { actor: demo.quoteActor, taskId: demo.taskId, quoteId: savedQuote.quoteId };
   viewed = { taskId: demo.taskId, leafId: isQuote ? demo.leafId : demo.quoteLeafId,
     pending: isQuote ? "询价中" : "下单中" };
   renderTrace();
   try {
     const execution = await request(`/api/demo/${step}`, body);
+    if (!validExecution(step, body, execution, savedQuote)) throw new Error("演练回执不完整, 请核对审计记录");
     viewed = { taskId: demo.taskId, leafId: viewed.leafId, decision: execution.decision };
     if (isQuote) {
+      demo.order = null;
       demo.quote = execution.quote;
       demo.quoteActor = body.actor;
       demo.quoteLeafId = demo.leafId;
@@ -533,7 +584,9 @@ async function executeDemo(step) {
     receipts.set(execution.decision.decisionId, execution);
     if (receipts.size > 200) receipts.delete(receipts.keys().next().value);
   } catch (error) {
-    viewed = { taskId: demo.taskId, leafId: viewed.leafId, decision: error.cause?.decision, error: error.message };
+    const refusal = error.cause?.decision;
+    viewed = { taskId: demo.taskId, leafId: viewed.leafId, error: error.message };
+    if (validDecision(refusal) && !refusal.allow && refusal.taskId === body.taskId) viewed.decision = refusal;
     throw error;
   }
 }
@@ -625,7 +678,7 @@ function renderInterventions() {
     const replace = element("button", "改派给 " + replaceTarget(oldActor), "button");
     replace.addEventListener("click", () => replaceBuyer(task.id, oldActor,
       path.at(-1)?.rights.constraints?.["business.amount"]?.max, replace));
-    replace.disabled = !path.length || taskExpired(task);
+    replace.disabled = !path.length || taskExpired(task) || limitUnavailable(task.id);
     group("代理", replace);
   }
   const domain = snapshot?.domains.find((item) => item.id === "B");
@@ -660,23 +713,23 @@ function renderTrace() {
   const mcpB = recent.find((event) => event.source === "B-MCP");
   const actor = d ? nameOf(d.actor) : local?.actor;
   const block = d?.blockNumber;
-  const events = snapshot.events.filter((event) => !viewed.taskId || event.id === viewed.taskId ||
-    task?.grants?.some((grant) => grant.id === event.id));
-  const event = events.at(-1);
+  const event = snapshot.events.findLast((item) => (!viewed.taskId && !d) ||
+    (item.kind === "task" && item.id === viewed.taskId) ||
+    (item.kind === "grant" && (item.id === d?.grantId || task?.grants?.some((grant) => grant.id === item.id))));
   const aDetails = [viewed.taskId, modeLabel[task?.mode || local?.mode], mcpA && `最近 MCP / ${mcpA.action}`];
   if (viewed.creating) {
-    setLane("a", viewed.error ? "denied" : "active", viewed.error ? "登记失败" : "登记中", viewed.error || viewed.taskId);
+    setLane("a", viewed.error ? "denied" : "active", viewed.error ? "登记未确认" : "登记中", viewed.error || viewed.taskId);
   } else {
     const status = task || local ? "已登记委托" : mcpA ? "MCP 活动" : "待登记";
     setLane("a", task || local || mcpA ? "done" : "idle", status,
       aDetails.filter(Boolean).join(" / ") || "登记采购任务与委托范围");
   }
-  const height = block || event?.block;
-  const anchored = Boolean(height || path.length);
-  const ledgerStatus = height ? `区块 #${height}` : path.length ? "已登记" : "待锚定";
-  const ledgerDetail = path.length ? `已读取 ${path.length} 跳委托` : "等待账本状态或登记事件";
-  setLane("fabric", anchored ? "done" : "idle", ledgerStatus,
-    event ? [event.kind, event.id, event.status].filter(Boolean).join(" / ") : ledgerDetail);
+  const anchored = block || event || path.length;
+  const ledgerStatus = d ? (block ? `决策观测区块 #${block}` : "决策观测区块未记录") : anchored ? "已登记" : "待锚定";
+  const ledgerDetail = event ?
+    [`最近登记事件区块 #${event.block}`, event.kind, event.id, event.status].filter(Boolean).join(" / ") :
+    path.length ? `已读取 ${path.length} 跳委托` : "等待账本状态或登记事件";
+  setLane("fabric", anchored ? "done" : "idle", ledgerStatus, ledgerDetail);
 
   const quoteDetail = receipt.quote && `${receipt.quote.productId} / ${yuan(receipt.quote.totalCents)}`;
   const walletDetail = [quoteDetail || d?.action || "隔离钱包持证访问", mcpB && `最近 MCP / ${mcpB.action}`];
@@ -733,6 +786,77 @@ function renderEvidence(task, path, quote, order) {
   $("evidence-body").replaceChildren(list.children.length ? list : element("p", "创建委托或在审计表中选择一条决策.", "empty"));
 }
 
+function validTime(seconds) {
+  return Number.isSafeInteger(seconds) && Number.isFinite(new Date(seconds * 1000).getTime());
+}
+
+function isObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function validMap(value, check) {
+  return isObject(value) && Object.values(value).every(check);
+}
+
+function validActivity(event) {
+  return Number.isSafeInteger(event?.id) && hasID(event.source) && typeof event.action === "string" &&
+    hasID(event.time) && Number.isFinite(Date.parse(event.time)) &&
+    (event.details === undefined || validMap(event.details, (value) => typeof value === "string"));
+}
+
+// Live receipts and audit rows share the same evidence renderer.
+function validDecision(d) {
+  return hasID(d?.decisionId) && hasID(d.code) && typeof d.allow === "boolean" &&
+    validTime(d.createdAt) && [d.stateMillis, d.cryptoMillis, d.transactionMillis].every(Number.isFinite) &&
+    (d.verifiedDisclosures == null || (Array.isArray(d.verifiedDisclosures) && d.verifiedDisclosures.every(hasID))) &&
+    (d.business?.total == null || Number.isSafeInteger(d.business.total));
+}
+
+function positiveInteger(value) {
+  return Number.isSafeInteger(value) && value > 0;
+}
+
+function validRightsSet(values) {
+  return Array.isArray(values) && values.length > 0 &&
+    values.every(value => hasID(value) && !value.includes("*")) && new Set(values).size === values.length;
+}
+
+function validGrant(grant, taskId) {
+  const rights = grant?.rights;
+  const amount = rights?.constraints?.["business.amount"];
+  return hasID(grant?.id) && grant.taskId === taskId && hasID(grant.iss) && hasID(grant.sub) &&
+    grant.iss !== grant.sub && ["ACTIVE", "SUSPENDED", "REVOKED"].includes(grant.status) &&
+    positiveInteger(grant.revision) && Number.isInteger(grant.remainingDepth) &&
+    grant.remainingDepth >= 0 && grant.remainingDepth < 8 &&
+    (rights?.constraints === undefined || isObject(rights.constraints)) &&
+    (amount === undefined || positiveInteger(amount?.max)) &&
+    [rights?.resources, rights?.actions, rights?.audiences].every(validRightsSet);
+}
+
+// Validate whole sections before publishing a snapshot or moving a history cursor.
+const validRow = {
+  catalog: (item) => hasID(item.productId) && Number.isSafeInteger(item.unitPriceCents),
+  domains: (domain) => hasID(domain.id) && hasID(domain.did),
+  actors: (actor) => hasID(actor.name) && hasID(actor.domain) && hasID(actor.did),
+  tasks: (task) => hasID(task.id) && hasID(task.mode) && task.grants === undefined &&
+    (task.maxCents === undefined || positiveInteger(task.maxCents)),
+  decisions: validDecision,
+  orders: (order) => hasID(order.orderId) && hasID(order.taskId) && hasID(order.quoteId) &&
+    validTime(order.createdAt) && Number.isSafeInteger(order.totalCents),
+  // The root is a singleton ledger key and has no record ID.
+  events: (event) => hasID(event.kind) && (event.kind === "root" ? event.id === "" : hasID(event.id)) &&
+    Number.isSafeInteger(event.block) &&
+    Number.isFinite(event.observedUnixNs) && Number.isFinite(new Date(event.observedUnixNs / 1e6).getTime()),
+  activity: validActivity,
+  issues: (issue) => hasID(issue.section) && hasID(issue.code) && (issue.section !== "maxCents" || hasID(issue.id)),
+};
+
+function checkRows(section, rows) {
+  if (!Array.isArray(rows) || !rows.every((row) => row && validRow[section](row))) {
+    throw new Error(`状态分区无效 ${section}`);
+  }
+}
+
 function keepAvailable(next, previous, problems) {
   const affected = (section, id) => problems.some((issue) => issue.section === section && (!id || issue.id === id));
   if (!previous || previous.instance.name !== next.instance.name) return next;
@@ -741,6 +865,11 @@ function keepAvailable(next, previous, problems) {
       next[section] = previous[section];
       next[section + "Before"] = previous[section + "Before"];
     }
+  }
+  if (affected("tasks")) {
+    // Amount warnings belong to the retained page, not the failed request.
+    next.issues = problems.filter(issue => issue.section !== "maxCents")
+      .concat(previous.issues.filter(issue => issue.section === "maxCents"));
   }
   for (const [section, key] of [["domain", "id"], ["actor", "name"]]) {
     const plural = `${section}s`;
@@ -774,8 +903,14 @@ async function refreshTaskDetails() {
   const ids = new Set([selected, viewed.creating ? "" : viewed.taskId, demo?.taskId].filter(Boolean));
   for (const id of taskDetails.keys()) if (!ids.has(id)) taskDetails.delete(id);
   const failures = await Promise.all([...ids].map(async (id) => {
+    if (limitUnavailable(id)) return "";
     try {
-      taskDetails.set(id, await request(`/api/tasks?taskId=${encodeURIComponent(id)}`));
+      const task = await request(`/api/tasks?taskId=${encodeURIComponent(id)}`);
+      if (task?.id !== id || !validTime(task.exp) ||
+          (task.grants !== undefined && (!Array.isArray(task.grants) || !task.grants.every((grant) => validGrant(grant, id))))) {
+        throw new Error("任务详情不完整");
+      }
+      taskDetails.set(id, task);
       return "";
     } catch (error) {
       return `${id} ${error.message}`;
@@ -787,19 +922,38 @@ async function refreshTaskDetails() {
   return failures.filter(Boolean);
 }
 
-async function refresh() {
+function validNextCursor(value, before) {
+  if (value === undefined) return true;
+  if (typeof value !== "string" || !/^[1-9][0-9]{0,18}$/.test(value)) return false;
+  // SQLite row IDs can exceed the exact range of a JavaScript Number.
+  const next = BigInt(value);
+  return next <= 9223372036854775807n && (!before || next < BigInt(before));
+}
+
+async function refresh(cursors = taskCursors) {
   if (refreshing) {
     refreshQueued = true;
     return;
   }
   refreshing = true;
+  $("tasks-newer").disabled = true;
+  $("tasks-older").disabled = true;
   const warning = $("state-warning");
   try {
-    const next = await request(`/api/state?before=${encodeURIComponent(taskCursor)}`);
-    for (const section of ["catalog", "domains", "actors", "tasks", "decisions", "orders", "events", "activity", "issues"]) {
-      next[section] ??= [];
+    const before = cursors.at(-1);
+    const next = await request(`/api/state?before=${encodeURIComponent(before)}`);
+    if (!hasID(next?.instance?.name) || !validMap(next.instance.ports, Number.isSafeInteger) ||
+        !validMap(next.instance.endpoints, hasID)) {
+      throw new Error("实例信息不完整");
+    }
+    if (!validNextCursor(next.tasksBefore, before)) throw new Error("任务分页游标无效");
+    for (const section of Object.keys(validRow)) {
+      if (next[section] === null && section !== "tasks") next[section] = [];
+      checkRows(section, next[section]);
     }
     snapshot = keepAvailable(next, snapshot, next.issues);
+    // A degraded response can update other sections while retaining the old task page.
+    if (!next.issues.some(issue => issue.section === "tasks")) taskCursors = cursors;
     const latest = snapshot.decisions[0];
     // A refresh during a local operation must leave the newest decision pending.
     if (!busy && latest && latest.decisionId !== lastAppliedDecision) {
@@ -817,7 +971,8 @@ async function refresh() {
     renderTrace();
     renderInterventions();
     renderDemoControls();
-    const issues = next.issues.map((issue) => `${issue.id || issue.section} ${issue.code}`);
+    const issues = next.issues.map(issue => issue.section === "maxCents" ?
+      `${issue.id} 金额上限不可用` : `${issue.id || issue.section} ${issue.code}`);
     issues.push(...await refreshTaskDetails());
     warning.textContent = issues.length ? `部分状态暂不可用, 已保留可用信息. ${issues.join(", ")}` : "";
     warning.hidden = !issues.length;
@@ -826,7 +981,7 @@ async function refresh() {
     warning.hidden = false;
   } finally {
     refreshing = false;
-    $("tasks-newer").disabled = !taskCursors.length;
+    $("tasks-newer").disabled = taskCursors.length === 1;
     $("tasks-older").disabled = !snapshot?.tasksBefore;
     if (refreshQueued) {
       refreshQueued = false;
@@ -842,14 +997,11 @@ $("tree-task").addEventListener("change", () => {
 $("task-workbench").addEventListener("toggle", scheduleRefresh);
 $("tasks-older").addEventListener("click", () => {
   if (refreshing || !snapshot?.tasksBefore) return;
-  taskCursors.push(taskCursor);
-  taskCursor = snapshot.tasksBefore;
-  refresh();
+  refresh([...taskCursors, snapshot.tasksBefore]);
 });
 $("tasks-newer").addEventListener("click", () => {
-  if (refreshing || !taskCursors.length) return;
-  taskCursor = taskCursors.pop();
-  refresh();
+  if (refreshing || taskCursors.length === 1) return;
+  refresh(taskCursors.slice(0, -1));
 });
 $("copy-config").addEventListener("click", async () => {
   try {
@@ -891,6 +1043,10 @@ function replaceTarget(actor) {
 
 // Only future quotes move to the new buyer. A saved quote stays bound to its signer.
 function replaceBuyer(taskId, oldActor, maxCents, control) {
+  if (limitUnavailable(taskId)) {
+    notice("任务金额上限不可用", true);
+    return false;
+  }
   // A dialog opened while valid may still be on screen when the task expires.
   if (taskExpired(taskDetails.get(taskId))) {
     notice("任务已过期, 请新建任务", true);
@@ -912,9 +1068,9 @@ function showReplaceTarget() {
 replaceForm.elements.oldActor.addEventListener("change", showReplaceTarget);
 $("replace-task").addEventListener("click", () => {
   const task = snapshot.tasks.find(({ id }) => id === $("tree-task").value);
-  if (!task) return;
+  if (!task || limitUnavailable(task.id)) return;
   replaceForm.reset();
-  replaceForm.elements.maxCents.value = task.maxCents ?? 100000;
+  replaceForm.elements.maxCents.value = task.maxCents ?? "";
   $("replace-task-id").textContent = task.id;
   if (task.id === demo?.taskId) replaceForm.elements.oldActor.value = demo.actor;
   showReplaceTarget();
@@ -932,8 +1088,14 @@ stream.addEventListener("open", () => {
   scheduleRefresh();
 });
 stream.addEventListener("activity", (event) => {
-  recordActivity(JSON.parse(event.data));
-  renderActivity();
+  try {
+    const activity = JSON.parse(event.data);
+    if (!validActivity(activity)) throw new Error("活动记录不完整");
+    recordActivity(activity);
+    renderActivity();
+  } catch (error) {
+    notice(error.message, true);
+  }
   scheduleRefresh();
 });
 stream.addEventListener("error", () => {

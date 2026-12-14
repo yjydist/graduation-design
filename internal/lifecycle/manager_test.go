@@ -445,6 +445,69 @@ func TestListAndCleanEphemeralResources(t *testing.T) {
 	seed("networks", "n-demo demo false network "+demoOwner+"\nn-live verify-live true network "+liveOwner+"\n")
 	seed("volumes", "v-demo demo false volume "+demoOwner+"\nv-live verify-live true volume "+liveOwner+"\nv-orphan verify-orphan true volume "+orphanOwner+"\nv-foreign verify-orphan true volume foreign foreign-allocation\n")
 
+	fakeDocker(t, stateDir)
+
+	ctx := t.Context()
+	rows, err := manager.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBefore := []Status{
+		{Name: "demo", Ephemeral: false, State: "stopped", Containers: 1, createdAt: demo.CreatedAt},
+		{Name: "demo", Ephemeral: true, State: "orphaned", Containers: 1, orphanAllocation: orphanID},
+		{Name: "verify-live", Ephemeral: true, State: "stopped", Containers: 1, createdAt: live.CreatedAt},
+		{Name: "verify-orphan", Ephemeral: true, State: "orphaned", Containers: 1, orphanAllocation: orphanID},
+	}
+	if !reflect.DeepEqual(rows, wantBefore) {
+		t.Fatalf("list before clean = %+v, want %+v", rows, wantBefore)
+	}
+
+	if err := manager.Clean(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(manager.Dir("demo")); err != nil {
+		t.Fatalf("persistent demo directory removed: %v", err)
+	}
+	if _, err := os.Stat(manager.Dir("verify-live")); !os.IsNotExist(err) {
+		t.Fatalf("ephemeral directory remained: %v", err)
+	}
+	for _, name := range []string{"verify-live", "verify-orphan"} {
+		if _, err := os.Stat(filepath.Join(root, ".local", "locks", "instance-"+name)); !os.IsNotExist(err) {
+			t.Fatalf("%s lock remained after cleanup: %v", name, err)
+		}
+	}
+	rows, err = manager.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAfterEphemeral := []Status{{Name: "demo", Ephemeral: false, State: "stopped", Containers: 1, createdAt: demo.CreatedAt}}
+	if !reflect.DeepEqual(rows, wantAfterEphemeral) {
+		t.Fatalf("list after ephemeral clean = %+v, want %+v", rows, wantAfterEphemeral)
+	}
+
+	if err := manager.Clean(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = manager.List(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("list after full clean = %+v", rows)
+	}
+	if _, err := os.Stat(manager.Dir("demo")); !os.IsNotExist(err) {
+		t.Fatalf("demo directory remained after full clean: %v", err)
+	}
+	for _, file := range []string{"containers", "volumes"} {
+		raw, err := os.ReadFile(filepath.Join(stateDir, file))
+		if err != nil || !strings.Contains(string(raw), "foreign") {
+			t.Fatalf("foreign %s removed: %q, %v", file, raw, err)
+		}
+	}
+}
+
+func fakeDocker(t *testing.T, stateDir string) {
+	t.Helper()
 	binDir := t.TempDir()
 	script := `#!/bin/sh
 set -eu
@@ -555,62 +618,89 @@ esac
 	}
 	t.Setenv("FAKE_DOCKER_STATE", stateDir)
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
 
+func TestDestroyRequiresAnIdentifiableAllocation(t *testing.T) {
+	m := Manager{Root: t.TempDir()}
+	i, err := m.reserve("lost", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := t.TempDir()
+	fakeDocker(t, state)
+	seed := func(file, contents string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(state, file), []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed("containers", "")
+	seed("networks", "")
+	first := "ledger lost true volume " + i.Workspace + " " + i.AllocationID() + "\n"
+	both := first + "older lost true volume " + i.Workspace + " " + protocol.DigestBytes([]byte("other")) + "\n"
+	seed("volumes", both)
+	check := func(want string) {
+		t.Helper()
+		if data, err := os.ReadFile(filepath.Join(state, "volumes")); err != nil || string(data) != want {
+			t.Fatalf("volumes = %q, want %q, err=%v", data, want, err)
+		}
+	}
+	if err := os.Remove(filepath.Join(m.Dir(i.Name), "instance.json")); err != nil {
+		t.Fatal(err)
+	}
+	guard, err := m.foregroundLock(i, unix.LOCK_SH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guard.Close()
 	ctx := t.Context()
-	rows, err := manager.List(ctx)
-	if err != nil {
-		t.Fatal(err)
+	if err := m.Destroy(ctx, i.Name); err == nil {
+		t.Fatal("destroy accepted a damaged directory with a foreground process")
 	}
-	wantBefore := []Status{
-		{Name: "demo", Ephemeral: false, State: "stopped", Containers: 1, createdAt: demo.CreatedAt},
-		{Name: "demo", Ephemeral: true, State: "orphaned", Containers: 1, orphanAllocation: orphanID},
-		{Name: "verify-live", Ephemeral: true, State: "stopped", Containers: 1, createdAt: live.CreatedAt},
-		{Name: "verify-orphan", Ephemeral: true, State: "orphaned", Containers: 1, orphanAllocation: orphanID},
+	check(both)
+	guard.Close()
+	if err := m.Clean(ctx, false); err == nil {
+		t.Fatal("clean treated a damaged directory as an orphan")
 	}
-	if !reflect.DeepEqual(rows, wantBefore) {
-		t.Fatalf("list before clean = %+v, want %+v", rows, wantBefore)
+	check(both)
+	// An interrupted first deployment may have no Docker resources at all.
+	seed("volumes", "")
+	rows, err := m.List(ctx)
+	if err != nil || len(rows) != 1 || rows[0].Name != i.Name || rows[0].State != "missing-metadata" {
+		t.Fatalf("damaged directory inventory = %+v, err=%v", rows, err)
 	}
-
-	if err := manager.Clean(ctx, false); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(manager.Dir("demo")); err != nil {
-		t.Fatalf("persistent demo directory removed: %v", err)
-	}
-	if _, err := os.Stat(manager.Dir("verify-live")); !os.IsNotExist(err) {
-		t.Fatalf("ephemeral directory remained: %v", err)
-	}
-	for _, name := range []string{"verify-live", "verify-orphan"} {
-		if _, err := os.Stat(filepath.Join(root, ".local", "locks", "instance-"+name)); !os.IsNotExist(err) {
-			t.Fatalf("%s lock remained after cleanup: %v", name, err)
+	for _, all := range []bool{false, true} {
+		if err := m.Clean(ctx, all); !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "metadata") {
+			t.Fatalf("clean(all=%t) missed a damaged directory: %v", all, err)
+		}
+		if _, err := os.Stat(m.Dir(i.Name)); err != nil {
+			t.Fatalf("clean removed the damaged directory: %v", err)
 		}
 	}
-	rows, err = manager.List(ctx)
-	if err != nil {
+	// A repair between discovery and locking must not turn into a deletion.
+	if err := writeJSON(filepath.Join(m.Dir(i.Name), "instance.json"), i); err != nil {
 		t.Fatal(err)
 	}
-	wantAfterEphemeral := []Status{{Name: "demo", Ephemeral: false, State: "stopped", Containers: 1, createdAt: demo.CreatedAt}}
-	if !reflect.DeepEqual(rows, wantAfterEphemeral) {
-		t.Fatalf("list after ephemeral clean = %+v, want %+v", rows, wantAfterEphemeral)
-	}
-
-	if err := manager.Clean(ctx, true); err != nil {
+	if err := m.destroy(ctx, i.Name, &rows[0], false); err != nil {
 		t.Fatal(err)
 	}
-	rows, err = manager.List(ctx)
-	if err != nil {
+	if restored, err := m.Load(i.Name); err != nil || restored.AllocationID() != i.AllocationID() {
+		t.Fatalf("lost restored allocation: %+v, %v", restored, err)
+	}
+	seed("volumes", both)
+	if err := os.Rename(m.Dir(i.Name), filepath.Join(m.Root, "saved")); err != nil {
 		t.Fatal(err)
 	}
-	if len(rows) != 0 {
-		t.Fatalf("list after full clean = %+v", rows)
+	if err := m.Destroy(ctx, i.Name); err == nil {
+		t.Fatal("ambiguous detached allocations were accepted")
 	}
-	if _, err := os.Stat(manager.Dir("demo")); !os.IsNotExist(err) {
-		t.Fatalf("demo directory remained after full clean: %v", err)
+	check(both)
+	seed("volumes", first)
+	if err := m.Destroy(ctx, i.Name); err != nil {
+		t.Fatal(err)
 	}
-	for _, file := range []string{"containers", "volumes"} {
-		raw, err := os.ReadFile(filepath.Join(stateDir, file))
-		if err != nil || !strings.Contains(string(raw), "foreign") {
-			t.Fatalf("foreign %s removed: %q, %v", file, raw, err)
-		}
+	check("")
+	if err := m.Destroy(ctx, i.Name); err != nil {
+		t.Fatalf("repeated destroy: %v", err)
 	}
 }

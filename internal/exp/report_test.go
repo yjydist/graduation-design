@@ -85,13 +85,14 @@ func TestRevocationReports(t *testing.T) {
 	start := time.Unix(1, 0)
 	rounds := []revocationRound{
 		measureRevocation(start, start.Add(2*time.Millisecond), start.Add(5*time.Millisecond),
-			framework.EventNotice{Block: 1, ObservedUnixNs: start.Add(-time.Millisecond).UnixNano()}, protocol.AncestorInactive),
+			framework.EventNotice{Block: 1, ObservedUnixNs: start.Add(-time.Millisecond).UnixNano()}),
 		measureRevocation(start, start.Add(4*time.Millisecond), start.Add(9*time.Millisecond),
-			framework.EventNotice{Block: 2, ObservedUnixNs: start.Add(3 * time.Millisecond).UnixNano()}, protocol.AncestorInactive),
+			framework.EventNotice{Block: 2, ObservedUnixNs: start.Add(3 * time.Millisecond).UnixNano()}),
 		measureRevocation(start, start.Add(6*time.Millisecond), start.Add(12*time.Millisecond),
-			framework.EventNotice{Block: 3, ObservedUnixNs: start.Add(10 * time.Millisecond).UnixNano()}, "ALLOW"),
+			framework.EventNotice{Block: 3, ObservedUnixNs: start.Add(10 * time.Millisecond).UnixNano()}),
 	}
-	rounds[2].allowed = true
+	rounds[0].code, rounds[1].code = protocol.AncestorInactive, protocol.AncestorInactive
+	rounds[2].code, rounds[2].allowed = "ALLOW", true
 	dir := t.TempDir()
 	details, distributions := revocationRows(rounds)
 	wantDetails := [][]string{
@@ -109,6 +110,40 @@ func TestRevocationReports(t *testing.T) {
 	}
 	assertCSV(t, dir, "revocation.csv", details, wantDetails)
 	assertCSV(t, dir, "revocation_summary.csv", distributions, wantDistributions)
+}
+
+func TestRevocationAuditCountsOrderDespiteDeniedResponse(t *testing.T) {
+	for _, code := range []string{protocol.AncestorInactive, protocol.PolicyDenied, protocol.StateUnavailable, "ALLOW"} {
+		t.Run(code, func(t *testing.T) {
+			access := procurement.Execution{Decision: framework.Decision{Code: code, Allow: code == "ALLOW"}}
+			var resultErr error
+			if !access.Decision.Allow {
+				resultErr = protocol.Reject(code, "grant")
+			}
+			if code == protocol.StateUnavailable {
+				access = procurement.Execution{} // No gateway receipt.
+			}
+			orders := []procurement.Order{{TaskID: "current"}}
+			var unrelated revocationRound
+			if err := unrelated.checkResult("other", access, resultErr, orders); (err == nil) != (code == protocol.AncestorInactive) ||
+				unrelated.allowed != access.Decision.Allow {
+				t.Fatalf("unrelated order affected result: %+v, %v", unrelated, err)
+			}
+			round := revocationRound{response: 5 * time.Millisecond}
+			if err := round.checkResult("current", access, resultErr, orders); err == nil {
+				t.Fatal("accepted a committed order after revocation")
+			}
+			details, summary := revocationRows([]revocationRound{round})
+			if details[1][4] != "5.000" || details[1][5] != code || details[1][7] != "1" {
+				t.Fatalf("lost timing, response or order evidence: %v", details)
+			}
+			for _, row := range summary[1:] {
+				if row[6] != "1" {
+					t.Fatalf("incorrect allowed_after_event: %v", row)
+				}
+			}
+		})
+	}
 }
 
 func TestComparisonReportSeparatesOutcomes(t *testing.T) {

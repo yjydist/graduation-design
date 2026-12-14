@@ -49,6 +49,21 @@ func OpenWallet(path string) (*DB, error) {
 	return open(path, walletSchema)
 }
 
+// OpenWalletReadOnly inspects a live wallet without creating a database or
+// running schema initialization. SQLite still reads committed WAL entries.
+func OpenWalletReadOnly(path string) (*DB, error) {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	dsn := &url.URL{Scheme: "file", Path: absolute, RawQuery: "mode=ro&_pragma=busy_timeout%3d5000"}
+	conn, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		return nil, err
+	}
+	return &DB{conn: conn}, nil
+}
+
 func open(path, schema string) (*DB, error) {
 	dsn := ":memory:"
 	if path != ":memory:" {

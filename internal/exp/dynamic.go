@@ -122,24 +122,14 @@ func dynamic(ctx context.Context, app *lifecycle.App, out string, revocationRoun
 		if err != nil {
 			return suiteReport{}, err
 		}
-		access, err := app.Scene.Access.Execute(ctx, evidence)
+		access, resultErr := app.Scene.Access.Execute(ctx, evidence)
 		responded := time.Now()
-		sample := measureRevocation(requested, confirmed, responded, event, access.Decision.Code)
-		if sample.code == "" {
-			sample.code = protocol.CodeOf(err)
-		}
-		sample.allowed = access.Decision.Allow || access.Order != nil || protocol.CodeOf(err) == "ALLOW"
-		rounds = append(rounds, sample)
-		if protocol.CodeOf(err) != protocol.AncestorInactive || access.Decision.Code != protocol.AncestorInactive ||
-			access.Decision.Allow || access.Order != nil {
-			return suiteReport{}, fmt.Errorf("revocation round %d: unexpected post-event result %s (%v)", round, access.Decision.Code, err)
-		}
-		orders, err := app.Scene.AuditOrders(ctx)
-		if err != nil {
-			return suiteReport{}, err
-		}
-		if slices.ContainsFunc(orders, func(order procurement.Order) bool { return order.TaskID == id }) {
-			return suiteReport{}, fmt.Errorf("revocation round %d produced an order after invalidation", round)
+		rounds = append(rounds, measureRevocation(requested, confirmed, responded, event))
+		// An unexpected response may still hide a committed order. Audit outside the timed interval.
+		orders, auditErr := app.Scene.AuditOrders(ctx)
+		outcomeErr := rounds[i].checkResult(id, access, resultErr, orders)
+		if err := errors.Join(outcomeErr, auditErr); err != nil {
+			return suiteReport{}, fmt.Errorf("revocation round %d: %w", round, err)
 		}
 	}
 	return suiteReport{Name: "Exp-3", Rows: len(steps) + len(rounds) - 1, Files: []string{"dynamic.csv", "revocation.csv", "revocation_summary.csv"}}, nil
@@ -152,13 +142,31 @@ type revocationRound struct {
 	allowed                                               bool
 }
 
-func measureRevocation(requested, confirmed, responded time.Time, event framework.EventNotice, code string) revocationRound {
+// A committed order counts as a leak even if the gateway reported a refusal.
+func (r *revocationRound) checkResult(task string, access procurement.Execution, resultErr error, orders []procurement.Order) error {
+	code := protocol.CodeOf(resultErr)
+	r.code = access.Decision.Code
+	if r.code == "" {
+		r.code = code
+	}
+	committed := slices.ContainsFunc(orders, func(order procurement.Order) bool { return order.TaskID == task })
+	r.allowed = committed || access.Decision.Allow || access.Order != nil || code == "ALLOW"
+	if code != protocol.AncestorInactive || access.Decision.Code != protocol.AncestorInactive || access.Decision.Allow || access.Order != nil {
+		return fmt.Errorf("unexpected post-event result %s (%v)", r.code, resultErr)
+	}
+	if committed {
+		return errors.New("order produced after invalidation")
+	}
+	return nil
+}
+
+func measureRevocation(requested, confirmed, responded time.Time, event framework.EventNotice) revocationRound {
 	observed := time.Unix(0, event.ObservedUnixNs)
 	// Only the client-side timestamps share a monotonic clock.
 	return revocationRound{
 		confirmation: confirmed.Sub(requested), event: max(0, observed.Sub(requested)),
 		eventAfterConfirmation: max(0, observed.Sub(confirmed)), response: responded.Sub(requested),
-		code: code, block: event.Block,
+		block: event.Block,
 	}
 }
 

@@ -72,7 +72,11 @@ case "$action" in
             sh infra/fabric/channel.sh crypto > "$FABRIC_INSTANCE/cryptogen.yaml"
             sh infra/fabric/channel.sh config > "$FABRIC_INSTANCE/configtx.yaml"
             if [ ! -d "$FABRIC_INSTANCE/crypto" ]; then
-                "$tools/bin/cryptogen" generate --config="$FABRIC_INSTANCE/cryptogen.yaml" --output="$FABRIC_INSTANCE/crypto"
+                stage=$(mktemp -d "$FABRIC_INSTANCE/.crypto.XXXXXX")
+                trap 'rm -rf "$stage"' EXIT
+                "$tools/bin/cryptogen" generate --config="$FABRIC_INSTANCE/cryptogen.yaml" --output="$stage"
+                mv "$stage" "$FABRIC_INSTANCE/crypto"
+                trap - EXIT
             fi
             FABRIC_CFG_PATH="$FABRIC_INSTANCE" "$tools/bin/configtxgen" -profile Authorization -channelID "$channel" -outputBlock "$FABRIC_INSTANCE/genesis.tmp"
             mv "$FABRIC_INSTANCE/genesis.tmp" "$FABRIC_INSTANCE/genesis.pb"

@@ -14,6 +14,30 @@ import (
 	"time"
 )
 
+func TestInspectLiveWalletReadOnly(t *testing.T) {
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "wallet #1.db")
+	writer, err := OpenWallet(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if err := writer.PutMaterial(ctx, "key", []byte("1")); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := OpenWalletReadOnly(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if got, err := reader.Material(ctx, "key"); err != nil || string(got) != "1" {
+		t.Fatalf("live read: %s, %v", got, err)
+	}
+	if err := reader.PutMaterial(ctx, "key", []byte("2")); err == nil {
+		t.Fatal("inspection allowed a write")
+	}
+}
+
 func TestDomainSchemas(t *testing.T) {
 	for _, domain := range []struct {
 		name string

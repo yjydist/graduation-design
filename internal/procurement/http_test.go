@@ -7,10 +7,43 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 
 	"grad/internal/framework"
 	"grad/internal/protocol"
 )
+
+func TestDistributionRetryLimits(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, tc := range []struct {
+			object string
+			cancel bool
+			calls  int
+		}{
+			{"grant/id", false, 5},
+			{"grant/id", true, 1},
+			{"id", false, 1}, // A mismatched grant digest names the ID, not the missing key.
+		} {
+			ctx, cancel := context.WithCancel(t.Context())
+			calls := 0
+			want := protocol.Reject(protocol.PathInvalid, tc.object)
+			err := distribute(ctx, "grant/id", func(string) error {
+				calls++
+				if tc.cancel {
+					cancel()
+				}
+				return want
+			})
+			cancel()
+			if tc.cancel {
+				want = context.Canceled
+			}
+			if err != want || calls != tc.calls {
+				t.Fatalf("%+v: %d attempts, %v", tc, calls, err)
+			}
+		}
+	})
+}
 
 type eventLogFunc func(context.Context) []framework.EventNotice
 

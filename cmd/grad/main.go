@@ -99,7 +99,11 @@ func command(manager lifecycle.Manager) *cobra.Command {
 		}
 		fmt.Fprintln(cmd.OutOrStdout(), "NAME\tSTATE\tEPHEMERAL\tCONTAINERS")
 		for _, row := range rows {
-			fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%t\t%d\n", row.Name, row.State, row.Ephemeral, row.Containers)
+			temporary := strconv.FormatBool(row.Ephemeral)
+			if row.State == lifecycle.MissingMetadata {
+				temporary = "-"
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\t%d\n", row.Name, row.State, temporary, row.Containers)
 		}
 		return nil
 	}}

@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -19,10 +20,13 @@ type demoConsole struct {
 	calls     []any
 	err       error
 	execution procurement.Execution
+	tasks     []procurement.TaskOverview
+	detail    procurement.TaskSummary
 }
 
 func (s *demoConsole) Observe(context.Context, string) (procurement.Observation, error) {
 	return procurement.Observation{
+		Tasks:  s.tasks,
 		Actors: []procurement.ActorSummary{{Name: "B1", DID: "did:web:127.0.0.1%3A18302:subjects:B1", KeyVersion: 2}},
 		Decisions: []framework.Decision{{ID: "D1", Code: protocol.PolicyDenied, Reason: procurement.AmountLimitExceeded,
 			FailedObject: "Q1", BlockNumber: 42, CacheHit: true, RequestHash: "request-digest", ChainHash: "chain-digest",
@@ -33,7 +37,9 @@ func (s *demoConsole) Observe(context.Context, string) (procurement.Observation,
 }
 
 func (s *demoConsole) ObserveTask(_ context.Context, id string) (procurement.TaskSummary, error) {
-	return procurement.TaskSummary{Task: protocol.Task{ID: id}}, s.err
+	task := s.detail
+	task.ID = id
+	return task, s.err
 }
 
 func (s *demoConsole) GrantStatus(_ context.Context, id, status string) error {
@@ -188,6 +194,67 @@ func TestConsoleManagementRoutes(t *testing.T) {
 				t.Fatalf("unexpected notification: %v", events)
 			}
 		})
+	}
+}
+
+func TestConsoleLimitCheckedBeforeMutation(t *testing.T) {
+	for _, route := range []struct{ path, body string }{
+		{"/api/tasks", `{"id":"t","mode":"RESOURCE_PREAUTH","maxCents":%d,"depth":3,"target":"B1"}`},
+		{"/api/tasks/t/replace", `{"oldActor":"B1","target":"B2","maxCents":%d,"operationId":"retry"}`},
+	} {
+		for _, tc := range []struct {
+			cents int64
+			valid bool
+		}{{-1, false}, {0, false}, {1, true}, {9007199254740991, true}, {9007199254740992, false}} {
+			t.Run(fmt.Sprintf("%s/%d", route.path, tc.cents), func(t *testing.T) {
+				hub := NewHub()
+				defer hub.Close()
+				console := &demoConsole{}
+				r := consoleRequest("POST", route.path, fmt.Sprintf(route.body, tc.cents))
+				r.Header.Set("Content-Type", "application/json")
+				w := httptest.NewRecorder()
+				testHandler(console, hub).ServeHTTP(w, r)
+				if tc.valid {
+					if w.Code != 200 || len(console.calls) == 0 || len(hub.snapshot()) != 1 {
+						t.Fatalf("valid limit rejected: %d %s", w.Code, w.Body)
+					}
+				} else if w.Code != 400 || !strings.Contains(w.Body.String(), protocol.InvalidSchema) ||
+					len(console.calls) != 0 || len(hub.snapshot()) != 0 {
+					t.Fatalf("unsafe mutation: %d %s calls=%v", w.Code, w.Body, console.calls)
+				}
+			})
+		}
+	}
+}
+
+func TestConsoleIsolatesUnsafeStoredLimits(t *testing.T) {
+	hub := NewHub()
+	defer hub.Close()
+	safe, unsafe := int64(9007199254740991), int64(9007199254740992)
+	console := &demoConsole{tasks: []procurement.TaskOverview{{ID: "old", MaxCents: &unsafe}, {ID: "new", MaxCents: &safe}}}
+	handler := testHandler(console, hub)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, consoleRequest("GET", "/api/state", ""))
+	var view stateView
+	issue := procurement.ObservationIssue{Section: "maxCents", ID: "old", Code: protocol.InvalidSchema}
+	if w.Code != 200 || protocol.Decode(w.Body.Bytes(), &view) != nil || len(view.Tasks) != 2 ||
+		view.Tasks[0].ID != "old" || view.Tasks[0].MaxCents != nil || view.Tasks[1].MaxCents == nil || *view.Tasks[1].MaxCents != safe ||
+		len(view.Issues) != 2 || view.Issues[1] != issue || console.tasks[0].MaxCents != &unsafe {
+		t.Fatalf("bad task projection: %d %s", w.Code, w.Body)
+	}
+	rights := protocol.Rights{Constraints: map[string]protocol.Constraint{"business.amount": {Max: &unsafe}}}
+	for _, detail := range []procurement.TaskSummary{
+		{Task: protocol.Task{Rights: rights}},
+		{Grants: []protocol.Grant{{GrantClaims: protocol.GrantClaims{Rights: rights}}}},
+	} {
+		console.detail = detail
+		for _, path := range []string{"/api/tasks/old", "/api/tasks?taskId=old"} {
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, consoleRequest("GET", path, ""))
+			if w.Code != 400 || !strings.Contains(w.Body.String(), protocol.InvalidSchema) {
+				t.Fatalf("unsafe details at %s: %d %s", path, w.Code, w.Body)
+			}
+		}
 	}
 }
 

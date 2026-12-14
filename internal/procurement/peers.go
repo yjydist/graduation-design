@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"time"
 
 	"grad/internal/accesshttp"
 	"grad/internal/framework"
@@ -97,21 +98,46 @@ func (h *DomainHTTP) issueGrant(ctx context.Context, domain string, step grantSt
 	return grant, err
 }
 
-// publish delivers only issuer-certified public material after the ledger commit.
-func (c *Scene) publish(ctx context.Context, kind, id, token string) error {
+func missingAnchor(err error, key string) bool {
+	var missing *protocol.Error
+	return errors.As(err, &missing) && missing.Code == protocol.PathInvalid && missing.Object == key
+}
+
+// distribute delivers committed material to each wallet. A receiving peer can
+// lag the submitting gateway. Only a missing anchor names the full ledger key.
+func distribute(ctx context.Context, key string, deliver func(string) error) error {
 	for _, domain := range []string{"A", "B", "C"} {
-		material := framework.PublicMaterial{Kind: kind, ID: id, Token: token}
-		var err error
-		if c.Local.Domain == domain {
-			err = c.Local.ReceiveIdentityMaterial(ctx, material)
-		} else {
-			err = c.Peers.post(ctx, domain, "/materials/identity", material, nil)
-		}
-		if err != nil {
-			return err
+		for delay := 50 * time.Millisecond; ; delay *= 2 {
+			err := deliver(domain)
+			if err == nil {
+				break
+			}
+			if delay > 400*time.Millisecond || !missingAnchor(err, key) {
+				return err
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
 		}
 	}
 	return nil
+}
+
+// publish delivers only issuer-certified public material after the ledger commit.
+func (c *Scene) publish(ctx context.Context, kind, id, token string) error {
+	material := framework.PublicMaterial{Kind: kind, ID: id, Token: token}
+	key := kind + "/" + id
+	if kind == "presentation" {
+		key = "credential/" + id
+	}
+	return distribute(ctx, key, func(domain string) error {
+		if c.Local.Domain == domain {
+			return c.Local.ReceiveIdentityMaterial(ctx, material)
+		}
+		return c.Peers.post(ctx, domain, "/materials/identity", material, nil)
+	})
 }
 
 func (c *Scene) assigned(ctx context.Context, actor, task string) (assignedPath, error) {
@@ -394,6 +420,8 @@ func (c *Scene) controlRoutes(mux *http.ServeMux, domain string, protect func(ht
 	}
 }
 
+const bootstrapDepth = 3
+
 // Check the deliveries owned by this domain before persisting its readiness acknowledgement.
 func (c *Scene) completeBootstrap(ctx context.Context, fixtures []string) error {
 	if len(fixtures) != 2 || fixtures[0] == fixtures[1] {
@@ -415,7 +443,7 @@ func (c *Scene) completeBootstrap(ctx context.Context, fixtures []string) error 
 		}
 		if c.Local.TrustRoot {
 			// T coordinates delivery and does not retain the purchasers' wallets.
-			if _, err := c.Ledger.Snapshot(ctx, id+"-G2", c.now().Unix()); err != nil {
+			if _, err := c.Ledger.Snapshot(ctx, pathGrantID(id, bootstrapDepth-1), c.now().Unix()); err != nil {
 				return err
 			}
 			continue
@@ -427,8 +455,8 @@ func (c *Scene) completeBootstrap(ctx context.Context, fixtures []string) error 
 		if task.ID != id {
 			return protocol.Reject(protocol.PathInvalid, id)
 		}
-		for _, hop := range []string{"-G0", "-G1", "-G2"} {
-			grant, err := loadMaterial[protocol.GrantInput](ctx, wallet, "grant/"+id+hop)
+		for hop := range bootstrapDepth {
+			grant, err := loadMaterial[protocol.GrantInput](ctx, wallet, "grant/"+pathGrantID(id, hop))
 			if err != nil {
 				return err
 			}
@@ -639,20 +667,58 @@ func (c *Scene) BootstrapNodes(ctx context.Context) error {
 	return c.completeBootstrap(ctx, fixtures)
 }
 
-// Expired fixtures keep their audit history. The expiry selects the next ID on retry.
+// Fresh credentials cannot repair a signed grant, even an uncommitted draft.
+// Keep each failed fixture and derive its successor from the immutable task expiry.
 func (c *Scene) bootstrapTask(ctx context.Context, base, mode string) (string, error) {
 	id := base
+	var previousExpiry int64
 	for {
-		task, err := getLedger[protocol.Task](ctx, c, "task/"+id)
-		if protocol.CodeOf(err) == protocol.PathInvalid || err == nil && task.Expires > c.now().Unix() {
-			_, err := c.CreatePath(ctx, id, mode, 100000, 3, "B1")
-			return id, err
+		task, readErr := getLedger[protocol.Task](ctx, c, "task/"+id)
+		if readErr != nil && !missingAnchor(readErr, "task/"+id) {
+			return "", readErr
 		}
-		if err != nil {
-			return "", err
+		if readErr != nil || task.Expires > c.now().Unix() {
+			var err error
+			if readErr == nil {
+				err = c.checkBootstrapPrefix(ctx, id)
+			}
+			if err == nil {
+				_, err = c.CreatePath(ctx, id, mode, 100000, bootstrapDepth, "B1")
+			}
+			if readErr != nil || !c.expiredBinding(ctx, err) {
+				return id, err
+			}
 		}
+		if task.Expires <= previousExpiry {
+			return "", protocol.Reject(protocol.StateConflict, id)
+		}
+		previousExpiry = task.Expires
 		id = fmt.Sprintf("%s-renew-%d", base, task.Expires)
 	}
+}
+
+// Validate the longest committed prefix before signing a child. After renewal
+// the child's new issuer credential would mask an expired parent as PATH_INVALID.
+func (c *Scene) checkBootstrapPrefix(ctx context.Context, task string) error {
+	for hop := bootstrapDepth - 1; hop >= 0; hop-- {
+		id := pathGrantID(task, hop)
+		_, err := c.Ledger.Snapshot(ctx, id, c.now().Unix())
+		if !missingAnchor(err, "grant/"+id) {
+			return err
+		}
+	}
+	return nil
+}
+
+// GRANT_EXPIRED also covers windows that have not opened yet. All fixture
+// grants share the task window, but their pinned credentials expire separately.
+func (c *Scene) expiredBinding(ctx context.Context, cause error) bool {
+	var expired *protocol.Error
+	if !errors.As(cause, &expired) || expired.Code != protocol.GrantExpired {
+		return false
+	}
+	credential, err := getLedger[protocol.Credential](ctx, c, "credential/"+expired.Object)
+	return err == nil && credential.ID == expired.Object && credential.Expires <= c.now().Unix()
 }
 
 // Events distinguishes an empty gateway log from a failed read.

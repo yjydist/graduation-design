@@ -27,13 +27,14 @@ import (
 var instanceName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 
 type Instance struct {
-	Name       string    `json:"name"`
-	Workspace  string    `json:"workspace"`
-	Ephemeral  bool      `json:"ephemeral"`
-	FabricBase int       `json:"fabricBase"`
-	HTTPBase   int       `json:"httpBase"`
-	Channel    string    `json:"channel"`
-	CreatedAt  time.Time `json:"createdAt"`
+	Name        string    `json:"name"`
+	Workspace   string    `json:"workspace"`
+	Ephemeral   bool      `json:"ephemeral"`
+	FabricBase  int       `json:"fabricBase"`
+	HTTPBase    int       `json:"httpBase"`
+	Channel     string    `json:"channel"`
+	CreatedAt   time.Time `json:"createdAt"`
+	RootPending bool      `json:"rootPending,omitempty"`
 }
 
 const instanceHTTPPorts = 5
@@ -234,7 +235,8 @@ func (m Manager) reserve(name string, temporary bool) (Instance, error) {
 	if err != nil {
 		return Instance{}, err
 	}
-	i := Instance{Name: name, Workspace: m.workspace(), Ephemeral: temporary, FabricBase: fabricBase, HTTPBase: httpBase, Channel: protocol.Channel, CreatedAt: time.Now().UTC()}
+	i := Instance{Name: name, Workspace: m.workspace(), Ephemeral: temporary, FabricBase: fabricBase, HTTPBase: httpBase,
+		Channel: protocol.Channel, CreatedAt: time.Now().UTC(), RootPending: true}
 	if err := os.MkdirAll(m.Dir(""), 0o700); err != nil {
 		return Instance{}, err
 	}
@@ -393,22 +395,20 @@ func (m Manager) Up(ctx context.Context, name string, temporary, upgradeChaincod
 	if err := m.stageChaincodeBinary(i, upgradeChaincode); err != nil {
 		return i, created, err
 	}
-	if !upgradeChaincode && m.ready(ctx, i) {
-		return i, created, nil
-	}
-	if !upgradeChaincode && !i.Ephemeral && protocolsReady(ctx, i) {
-		// A running service from before the console was added can be replaced
-		// without reinitializing Fabric or rewriting wallet configuration.
-		port := i.ConsolePort()
-		listener, err := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(port))
-		if err != nil {
-			return i, created, fmt.Errorf("console port %d unavailable: %w", port, err)
-		}
-		listener.Close()
-		if err := m.stopService(ctx, i); err != nil {
+	if !upgradeChaincode && !i.RootPending && protocolsReady(ctx, i) {
+		if err := m.verifyRunningRoot(ctx, i); err != nil {
 			return i, created, err
 		}
-		return i, created, m.startService(ctx, i)
+		running, err := m.fabricRunning(ctx, i)
+		if err != nil {
+			return i, created, err
+		}
+		if running {
+			if i.Ephemeral || portHealth(ctx, i, i.ConsolePort(), true) {
+				return i, created, nil
+			}
+			return i, created, m.restartForConsole(ctx, i)
+		}
 	}
 	packageID := ""
 	if raw, readErr := os.ReadFile(filepath.Join(m.Dir(name), "registry", "package.id")); readErr == nil {
@@ -426,6 +426,17 @@ func (m Manager) Up(ctx context.Context, name string, temporary, upgradeChaincod
 		return i, created, err
 	}
 	defer app.Close()
+	if i.RootPending {
+		// Publish the anchor before retiring first-deployment permission.
+		// No ledger volume can be created until both writes have succeeded.
+		if err := writeJSON(filepath.Join(m.Dir(name), "registry", "root.json"), app.Root); err != nil {
+			return i, created, err
+		}
+		i.RootPending = false
+		if err := writeJSON(filepath.Join(m.Dir(name), "instance.json"), i); err != nil {
+			return i, created, err
+		}
+	}
 	if err = m.prepareChaincode(ctx, i, app, upgradeChaincode); err != nil {
 		return i, created, err
 	}
@@ -438,6 +449,40 @@ func (m Manager) Up(ctx context.Context, name string, temporary, upgradeChaincod
 	}
 	return i, created, nil
 }
+
+// HTTP reads can still succeed when the ordering service cannot commit.
+// Only the current allocation's complete set of running services allows reuse.
+func (m Manager) fabricRunning(ctx context.Context, i Instance) (bool, error) {
+	args := []string{"ps", "--filter", "status=running", "--format", `{{.Label "com.docker.compose.service"}}`}
+	raw, err := m.run(ctx, "docker", append(args, m.allocationFilters(i.Name, i.AllocationID())...))
+	if err != nil {
+		return false, err
+	}
+	services := strings.Fields(string(raw))
+	for _, service := range []string{"peer-a", "peer-b", "peer-c", "orderer-a", "orderer-b", "orderer-c", "orderer-d", "chaincode"} {
+		if !slices.Contains(services, service) {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// Replace a service that was started without its persistent console.
+func (m Manager) restartForConsole(ctx context.Context, i Instance) error {
+	port := i.ConsolePort()
+	listener, err := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(port))
+	if err != nil {
+		return fmt.Errorf("console port %d unavailable: %w", port, err)
+	}
+	listener.Close()
+	if err := m.stopService(ctx, i); err != nil {
+		return err
+	}
+	return m.startService(ctx, i)
+}
+
+// MissingMetadata means neither the allocation nor its temporary status is known.
+const MissingMetadata = "missing-metadata"
 
 type Status struct {
 	Name             string `json:"name"`
@@ -465,6 +510,9 @@ func (m Manager) List(ctx context.Context) ([]Status, error) {
 	for _, entry := range dirs {
 		i, err := m.Load(entry.Name())
 		if err != nil {
+			if entry.IsDir() && errors.Is(err, os.ErrNotExist) {
+				instances[entry.Name()+"/"] = Status{Name: entry.Name(), State: MissingMetadata}
+			}
 			continue
 		}
 		row := Status{Name: i.Name, Ephemeral: i.Ephemeral, State: "stopped", createdAt: i.CreatedAt}
@@ -475,32 +523,8 @@ func (m Manager) List(ctx context.Context) ([]Status, error) {
 		}
 		instances[row.Name+"/"+i.AllocationID()] = row
 	}
-	filters := m.dockerFilters()
-	sources := [][]string{
-		{"ps", "-a", "--format", `{{.Label "io.grad.instance"}} {{.Label "io.grad.ephemeral"}} {{.State}} {{.Label "io.grad.allocation"}}`},
-		{"network", "ls", "--format", `{{.Label "io.grad.instance"}} {{.Label "io.grad.ephemeral"}} network {{.Label "io.grad.allocation"}}`},
-		{"volume", "ls", "--format", `{{.Label "io.grad.instance"}} {{.Label "io.grad.ephemeral"}} volume {{.Label "io.grad.allocation"}}`},
-	}
-	for _, args := range sources {
-		raw, err := m.run(ctx, "docker", append(args, filters...))
-		if err != nil {
-			return nil, err
-		}
-		for _, line := range strings.Split(string(raw), "\n") {
-			fields := strings.Fields(line)
-			if len(fields) != 4 || !instanceName.MatchString(fields[0]) || !protocol.ValidDigest(fields[3]) {
-				continue
-			}
-			key := fields[0] + "/" + fields[3]
-			row, ok := instances[key]
-			if !ok {
-				row = Status{Name: fields[0], Ephemeral: fields[1] == "true", State: "orphaned", orphanAllocation: fields[3]}
-			}
-			if fields[2] != "network" && fields[2] != "volume" {
-				row.Containers++
-			}
-			instances[key] = row
-		}
+	if err := m.inventory(ctx, instances, m.dockerFilters()); err != nil {
+		return nil, err
 	}
 	names := make([]string, 0, len(instances))
 	for name := range instances {
@@ -512,6 +536,41 @@ func (m Manager) List(ctx context.Context) ([]Status, error) {
 		statuses = append(statuses, instances[name])
 	}
 	return statuses, nil
+}
+
+// inventory groups managed Docker resources by allocation, including detached volumes.
+func (m Manager) inventory(ctx context.Context, instances map[string]Status, filters []string) error {
+	sources := [][]string{
+		{"ps", "-a", "--format", `{{.Label "io.grad.instance"}} {{.Label "io.grad.ephemeral"}} {{.State}} {{.Label "io.grad.allocation"}}`},
+		{"network", "ls", "--format", `{{.Label "io.grad.instance"}} {{.Label "io.grad.ephemeral"}} network {{.Label "io.grad.allocation"}}`},
+		{"volume", "ls", "--format", `{{.Label "io.grad.instance"}} {{.Label "io.grad.ephemeral"}} volume {{.Label "io.grad.allocation"}}`},
+	}
+	for _, args := range sources {
+		raw, err := m.run(ctx, "docker", append(args, filters...))
+		if err != nil {
+			return err
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) != 4 || !instanceName.MatchString(fields[0]) || !protocol.ValidDigest(fields[3]) {
+				continue
+			}
+			key := fields[0] + "/" + fields[3]
+			// Without local metadata no allocation of this name is safe to detach.
+			if _, missing := instances[fields[0]+"/"]; missing {
+				key = fields[0] + "/"
+			}
+			row, ok := instances[key]
+			if !ok {
+				row = Status{Name: fields[0], Ephemeral: fields[1] == "true", State: "orphaned", orphanAllocation: fields[3]}
+			}
+			if fields[2] != "network" && fields[2] != "volume" {
+				row.Containers++
+			}
+			instances[key] = row
+		}
+	}
+	return nil
 }
 
 func (m Manager) Down(ctx context.Context, name string) error {
@@ -556,64 +615,75 @@ func (m Manager) destroy(ctx context.Context, name string, candidate *Status, te
 		return err
 	}
 	defer lock.Close()
-	current, loadErr := m.Load(name)
-	orphan := errors.Is(loadErr, os.ErrNotExist)
-	if loadErr != nil && !orphan {
-		return loadErr
+	current, err := m.Load(name)
+	if errors.Is(err, os.ErrNotExist) {
+		// A damaged directory might still be in use by a foreground process.
+		if _, statErr := os.Lstat(m.Dir(name)); statErr == nil {
+			return fmt.Errorf("restore instance %s metadata before cleanup: %w", name, err)
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return statErr
+		}
+		if candidate == nil {
+			detached := make(map[string]Status)
+			if err := m.inventory(ctx, detached, append(m.dockerFilters(), "--filter", "label=io.grad.instance="+name)); err != nil {
+				return err
+			}
+			if len(detached) > 1 {
+				return fmt.Errorf("multiple detached allocations for %s, cannot select a single target", name)
+			}
+			for _, row := range detached {
+				candidate = &row
+			}
+		}
+		if candidate != nil && candidate.orphanAllocation != "" {
+			if err := m.removeResources(ctx, name, candidate.orphanAllocation, temporaryOnly); err != nil {
+				return err
+			}
+		}
+		return removeLock(lock)
+	}
+	if err != nil {
+		return err
+	}
+	if err := m.checkOwner(current); err != nil {
+		return err
 	}
 	// A detached allocation has no ownership of a same-named service or directory.
 	if candidate != nil && candidate.orphanAllocation != "" {
-		if !orphan && current.AllocationID() == candidate.orphanAllocation {
+		if current.AllocationID() == candidate.orphanAllocation {
 			return nil
 		}
-		filters := m.allocationFilters(name, candidate.orphanAllocation)
-		if temporaryOnly {
-			filters = append(filters, "--filter", "label=io.grad.ephemeral=true")
-		}
-		if err := m.removeResources(ctx, filters); err != nil {
-			return err
-		}
-		if orphan {
-			return removeLock(lock)
-		}
+		return m.removeResources(ctx, name, candidate.orphanAllocation, temporaryOnly)
+	}
+	if candidate != nil && (!current.CreatedAt.Equal(candidate.createdAt) || (temporaryOnly && !current.Ephemeral)) {
 		return nil
 	}
-	if candidate != nil && (!current.CreatedAt.Equal(candidate.createdAt) || (temporaryOnly && !orphan && !current.Ephemeral)) {
-		return nil
-	}
-	if !orphan {
-		if err := m.checkOwner(current); err != nil {
-			return err
-		}
-		if err := m.stopInstanceService(ctx, current); err != nil {
-			return err
-		}
+	if err := m.stopInstanceService(ctx, current); err != nil {
+		return err
 	}
 	tokenLock, err := m.lock("tokens-" + name)
 	if err != nil {
 		return err
 	}
 	defer tokenLock.Close()
-	filters := append(m.dockerFilters(), "--filter", "label=io.grad.instance="+name)
-	if !orphan {
-		filters = m.allocationFilters(name, current.AllocationID())
-	}
-	if temporaryOnly {
-		filters = append(filters, "--filter", "label=io.grad.ephemeral=true")
-	}
-	if err := m.removeResources(ctx, filters); err != nil {
+	if err := m.removeResources(ctx, name, current.AllocationID(), temporaryOnly); err != nil {
 		return err
 	}
-	if !orphan {
-		if err := os.RemoveAll(m.Dir(name)); err != nil {
-			return err
-		}
+	if err := os.RemoveAll(m.Dir(name)); err != nil {
+		return err
 	}
 	// Waiters on an unlinked inode recheck the path and acquire the current lock.
 	return errors.Join(removeLock(tokenLock), removeLock(lock))
 }
 
-func (m Manager) removeResources(ctx context.Context, filters []string) error {
+func (m Manager) removeResources(ctx context.Context, name, allocation string, temporaryOnly bool) error {
+	if !protocol.ValidDigest(allocation) {
+		return fmt.Errorf("invalid allocation for %s", name)
+	}
+	filters := m.allocationFilters(name, allocation)
+	if temporaryOnly {
+		filters = append(filters, "--filter", "label=io.grad.ephemeral=true")
+	}
 	for _, resources := range []struct{ list, remove []string }{
 		{[]string{"ps", "-aq"}, []string{"rm", "-f"}},
 		{[]string{"network", "ls", "-q"}, []string{"network", "rm"}},
@@ -647,7 +717,7 @@ func (m Manager) Clean(ctx context.Context, all bool) error {
 		return err
 	}
 	for _, row := range rows {
-		if row.State != "unowned" && (all || row.Ephemeral) {
+		if row.State == MissingMetadata || (row.State != "unowned" && (all || row.Ephemeral)) {
 			err = errors.Join(err, m.destroy(ctx, row.Name, &row, !all))
 		}
 	}

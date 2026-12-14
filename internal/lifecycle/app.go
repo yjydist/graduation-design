@@ -35,12 +35,14 @@ type App struct {
 	Gateway     procurement.Gateway
 	Root        protocol.Root
 	Instance    Instance
-	dir         string
+	manager     Manager
 	connections map[protocol.Management]*fabric.Client
 	wallet      *store.DB
 
 	Logger *slog.Logger
 }
+
+func (app *App) dir() string { return app.manager.Dir(app.Instance.Name) }
 
 type ledgerClients struct {
 	framework.Ledger
@@ -74,7 +76,20 @@ var fabricUsers = []struct{ actor, org, user string }{
 	{"B1", "b", "User2"}, {"B2", "b", "User3"}, {"C0", "c", "User1"},
 }
 
-// Recheck the allocation under the token lock so a reused name cannot supply another instance's credentials.
+// lockTokens pins the allocation until the caller closes the file. A reused
+// name must never supply a stale client with another allocation's credentials.
+func (m Manager) lockTokens(i Instance) (*os.File, error) {
+	lock, err := m.lock("tokens-" + i.Name)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.checkAllocation(i); err != nil {
+		lock.Close()
+		return nil, err
+	}
+	return lock, nil
+}
+
 func (m Manager) checkAllocation(i Instance) error {
 	current, err := m.Load(i.Name)
 	if err != nil {
@@ -87,15 +102,7 @@ func (m Manager) checkAllocation(i Instance) error {
 }
 
 func (m Manager) Open(ctx context.Context, i Instance) (*App, error) {
-	lock, err := m.lock("tokens-" + i.Name)
-	if err != nil {
-		return nil, err
-	}
-	defer lock.Close()
-	if err := m.checkAllocation(i); err != nil {
-		return nil, err
-	}
-	app := &App{Instance: i, dir: m.Dir(i.Name), Scene: &procurement.Scene{Ports: i.Ports()}}
+	app := &App{Instance: i, manager: m, Scene: &procurement.Scene{Ports: i.Ports()}}
 	keys, err := app.readTokens()
 	if err != nil {
 		return nil, err
@@ -128,7 +135,7 @@ func (m Manager) WithFaultProbe(ctx context.Context, i Instance, drill func(*fab
 	if len(strings.Fields(string(raw))) != 2 {
 		return fmt.Errorf("fault drill requires orderer-c and orderer-d to be running in %s", current.Name)
 	}
-	app := App{Instance: current, dir: m.Dir(current.Name)}
+	app := App{Instance: current, manager: m}
 	_, probe, err := app.openFabric("a", "Admin")
 	if err != nil {
 		return err
@@ -160,28 +167,69 @@ func (m Manager) OpenMeasurement(ctx context.Context, i Instance) (*App, error) 
 	return app, nil
 }
 
+// pinnedRoot checks the original T material before opening SQLite, which
+// would otherwise silently create an empty wallet. Only a new allocation
+// can provision an unpinned root before its first Fabric deployment.
+func (m Manager) pinnedRoot(i Instance) (protocol.Root, error) {
+	var root protocol.Root
+	dir := m.Dir(i.Name)
+	raw, err := os.ReadFile(filepath.Join(dir, "registry", "root.json"))
+	if i.RootPending && errors.Is(err, os.ErrNotExist) {
+		return root, nil
+	}
+	if err != nil {
+		return root, fmt.Errorf("restore T root from backup before starting %s: %w", i.Name, err)
+	}
+	if protocol.Decode(raw, &root) != nil || !root.ApplicationKey.Valid() || !root.Manager.Valid() {
+		return root, fmt.Errorf("invalid instance root for %s, restore T root from backup", i.Name)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "data", "t.db")); err != nil {
+		return root, fmt.Errorf("restore T wallet from backup before starting %s: %w", i.Name, err)
+	}
+	return root, nil
+}
+
 // openDomain opens only the wallet, Fabric identities and peer for this domain.
 func (m Manager) openDomain(ctx context.Context, i Instance, domain string) (*App, error) {
+	open := store.OpenWallet
+	if domain == "C" {
+		open = store.Open
+	}
+	return m.openDomainWith(ctx, i, domain, open)
+}
+
+// Reuse requires the same private key, document and Fabric manager as a cold start.
+func (m Manager) verifyRunningRoot(ctx context.Context, i Instance) error {
+	app, err := m.openDomainWith(ctx, i, "T", store.OpenWalletReadOnly)
+	if err != nil {
+		return err
+	}
+	return app.Close()
+}
+
+func (m Manager) openDomainWith(ctx context.Context, i Instance, domain string, open func(string) (*store.DB, error)) (*App, error) {
 	if _, ok := i.Ports()[domain]; !ok {
 		return nil, fmt.Errorf("unknown domain %q", domain)
 	}
-	app := &App{domain: domain, Instance: i, dir: m.Dir(i.Name), Logger: slog.New(slog.NewTextHandler(os.Stderr, nil)),
+	var pinned protocol.Root
+	if domain == "T" {
+		var err error
+		pinned, err = m.pinnedRoot(i)
+		if err != nil {
+			return nil, err
+		}
+	}
+	app := &App{domain: domain, Instance: i, manager: m, Logger: slog.New(slog.NewTextHandler(os.Stderr, nil)),
 		connections: make(map[protocol.Management]*fabric.Client)}
 	scene := &procurement.Scene{Local: framework.Node{Capabilities: procurement.DomainCapabilities(domain), Domain: domain}, Ports: i.Ports(), Managers: make(map[string]protocol.Management)}
 	app.Scene = scene
 	fail := func(err error) (*App, error) { return nil, errors.Join(err, app.Close()) }
-	{
-		open := store.OpenWallet
-		if domain == "C" {
-			open = store.Open
-		}
-		db, err := open(filepath.Join(app.dir, "data", strings.ToLower(domain)+".db"))
-		if err != nil {
-			return fail(err)
-		}
-		scene.Local.Wallet = db
-		app.wallet = db
+	db, err := open(filepath.Join(app.dir(), "data", strings.ToLower(domain)+".db"))
+	if err != nil {
+		return fail(err)
 	}
+	scene.Local.Wallet = db
+	app.wallet = db
 	for _, user := range fabricUsers {
 		if strings.ToUpper(user.org) != domain {
 			continue
@@ -199,18 +247,9 @@ func (m Manager) openDomain(ctx context.Context, i Instance, domain string) (*Ap
 	app.Registry = app.connections[scene.Managers[reader]]
 	scene.Ledger = ledgerClients{app.Registry, app.connections}
 	scene.Local.Registry = app.Registry
-	// T must start before Fabric. Its local public anchor survives a lost wallet.
-	var pinned protocol.Root
-	if domain == "T" {
-		if raw, err := os.ReadFile(filepath.Join(app.dir, "registry", "root.json")); err == nil {
-			if err := protocol.Decode(raw, &pinned); err != nil || !pinned.ApplicationKey.Valid() {
-				return fail(fmt.Errorf("invalid instance root"))
-			}
-			if _, err := scene.DIDDocument(ctx, domain, "/.well-known/did.json"); err != nil {
-				return fail(fmt.Errorf("restore T wallet before starting: %w", err))
-			}
-		} else if !os.IsNotExist(err) {
-			return fail(err)
+	if pinned.DID != "" {
+		if _, err := scene.DIDDocument(ctx, domain, "/.well-known/did.json"); err != nil {
+			return fail(fmt.Errorf("restore T wallet from backup before starting: %w", err))
 		}
 	}
 	root, _, err := scene.Prepare(ctx)
@@ -235,7 +274,7 @@ func (m Manager) openDomain(ctx context.Context, i Instance, domain string) (*Ap
 }
 
 func (app *App) configureGateway(ctx context.Context) error {
-	raw, err := os.ReadFile(filepath.Join(app.dir, "registry", "root.json"))
+	raw, err := os.ReadFile(filepath.Join(app.dir(), "registry", "root.json"))
 	if err != nil {
 		return err
 	}
@@ -287,7 +326,7 @@ func (app *App) Close() error {
 }
 
 func (app *App) openFabric(org, user string) (protocol.Management, *fabric.Client, error) {
-	home := filepath.Join(app.dir, "crypto", "peerOrganizations", org+".local")
+	home := filepath.Join(app.dir(), "crypto", "peerOrganizations", org+".local")
 	msp := filepath.Join(home, "users", user+"@"+org+".local", "msp")
 	signcert, err := oneFile(filepath.Join(msp, "signcerts"))
 	if err != nil {
@@ -320,7 +359,7 @@ func (app *App) openFabric(org, user string) (protocol.Management, *fabric.Clien
 		return protocol.Management{}, nil, fmt.Errorf("unknown peer organization %s", peerOrg)
 	}
 	client, err := fabric.Open(fabric.Connection{Endpoint: net.JoinHostPort("127.0.0.1", strconv.Itoa(app.Instance.FabricBase+offset)),
-		TLSServerName: "peer-" + peerOrg, TLSRoot: peerCA(app.dir, peerOrg), PeerMSP: strings.ToUpper(peerOrg) + "Msp", MSP: manager.MSP, Certificate: signcert, PrivateKey: key})
+		TLSServerName: "peer-" + peerOrg, TLSRoot: peerCA(app.dir(), peerOrg), PeerMSP: strings.ToUpper(peerOrg) + "Msp", MSP: manager.MSP, Certificate: signcert, PrivateKey: key})
 	return manager, client, err
 }
 
@@ -355,13 +394,22 @@ var domainTokens = map[string][]string{
 var operatorTokens = []string{"ADMIN", "AUDIT_B", "A1", "B1", "B2"}
 
 func (app *App) readTokens() (tokens, error) {
+	lock, err := app.manager.lockTokens(app.Instance)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Close()
+	return app.readTokensLocked()
+}
+
+func (app *App) readTokensLocked() (tokens, error) {
 	names := operatorTokens
 	filename := "tokens.env"
 	if app.domain != "" {
 		names = domainTokens[app.domain]
 		filename = "tokens-" + app.domain + ".env"
 	}
-	return readTokenFile(filepath.Join(app.dir, filename), names)
+	return readTokenFile(filepath.Join(app.dir(), filename), names)
 }
 
 func readTokenFile(path string, names []string) (tokens, error) {
@@ -398,16 +446,13 @@ func (m Manager) SyncTokenConfig(i Instance) error {
 }
 
 func (m Manager) syncTokenConfig(i Instance, initialize bool) error {
-	lock, err := m.lock("tokens-" + i.Name)
+	lock, err := m.lockTokens(i)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
-	if err := m.checkAllocation(i); err != nil {
-		return err
-	}
-	app := App{Instance: i, dir: m.Dir(i.Name)}
-	keys, err := readTokenFile(filepath.Join(app.dir, "tokens.env"), operatorTokens)
+	app := App{Instance: i, manager: m}
+	keys, err := readTokenFile(filepath.Join(app.dir(), "tokens.env"), operatorTokens)
 	missingOperator := errors.Is(err, os.ErrNotExist)
 	if missingOperator {
 		if !initialize {
@@ -421,7 +466,7 @@ func (m Manager) syncTokenConfig(i Instance, initialize bool) error {
 	for _, domain := range []string{"T", "A", "B", "C"} {
 		names := domainTokens[domain]
 		filename := "tokens-" + domain + ".env"
-		local, err := readTokenFile(filepath.Join(app.dir, filename), names)
+		local, err := readTokenFile(filepath.Join(app.dir(), filename), names)
 		if errors.Is(err, os.ErrNotExist) {
 			missingDomains = append(missingDomains, domain)
 			continue
@@ -451,7 +496,7 @@ func (m Manager) syncTokenConfig(i Instance, initialize bool) error {
 			}
 		}
 	}
-	if err := writeJSON(filepath.Join(app.dir, "mcp.json"), app.mcpConfig(keys)); err != nil {
+	if err := writeJSON(filepath.Join(app.dir(), "mcp.json"), app.mcpConfig(keys)); err != nil {
 		return err
 	}
 	for _, domain := range []string{"A", "B"} {
@@ -467,21 +512,21 @@ func (app *App) writeTokenFile(filename string, names []string, keys tokens) err
 	for _, name := range names {
 		fmt.Fprintf(&lines, "%s=%s\n", name, keys[name])
 	}
-	return writeFile(filepath.Join(app.dir, filename), []byte(lines.String()), 0o600)
+	return writeFile(filepath.Join(app.dir(), filename), []byte(lines.String()), 0o600)
 }
 
 func (app *App) tokenConfigPending(domain string) string {
-	return filepath.Join(app.dir, "tokens-"+domain+".pending")
+	return filepath.Join(app.dir(), "tokens-"+domain+".pending")
 }
 
 // The wallet process reads only its domain file. A separate operator invocation publishes the combined config.
 func (m Manager) refreshRoleTokens(ctx context.Context, app *App) (bool, error) {
-	lock, err := m.lock("tokens-" + app.Instance.Name)
+	lock, err := m.lockTokens(app.Instance)
 	if err != nil {
 		return false, err
 	}
 	defer lock.Close()
-	keys, err := app.readTokens()
+	keys, err := app.readTokensLocked()
 	if err != nil {
 		return false, err
 	}
@@ -772,7 +817,7 @@ func (app *App) listenHTTP(keys tokens, logger *slog.Logger, hub *web.Hub) ([]ht
 	}
 	if !app.Instance.Ephemeral && app.domain == "C" {
 		view := web.InstanceView{
-			Name: app.Instance.Name, Channel: app.Instance.Channel, Ports: ports, MCPConfig: filepath.Join(app.dir, "mcp.json"),
+			Name: app.Instance.Name, Channel: app.Instance.Channel, Ports: ports, MCPConfig: filepath.Join(app.dir(), "mcp.json"),
 			Endpoints: map[string]string{"A1": app.URL("A") + "/mcp", "B1": app.URL("B") + "/mcp", "B2": app.URL("B") + "/mcp"},
 		}
 		console := &procurement.Scene{Peers: app.Scene.Peers, Ports: ports, Access: app.Scene.Access}

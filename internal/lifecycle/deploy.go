@@ -81,9 +81,6 @@ func (m Manager) stageChaincodeBinary(i Instance, upgrade bool) error {
 
 func (m Manager) prepareChaincode(ctx context.Context, i Instance, app *App, recreate bool) error {
 	dir := filepath.Join(m.Dir(i.Name), "registry")
-	if err := writeJSON(filepath.Join(dir, "root.json"), app.Root); err != nil {
-		return err
-	}
 	packageID, pkg, err := chaincodePackage()
 	if err != nil {
 		return err
@@ -111,7 +108,7 @@ func (m Manager) prepareChaincode(ctx context.Context, i Instance, app *App, rec
 	}
 	m.say("[" + i.Name + "] 安装并提交共享 CCaaS")
 	orderer := []string{"-o", "127.0.0.1:" + strconv.Itoa(i.FabricBase+3), "--tls", "--cafile",
-		filepath.Join(app.dir, "crypto", "ordererOrganizations", "oa.local", "orderers", "orderer-a.oa.local", "tls", "ca.crt"),
+		filepath.Join(app.dir(), "crypto", "ordererOrganizations", "oa.local", "orderers", "orderer-a.oa.local", "tls", "ca.crt"),
 		"--ordererTLSHostnameOverride", "orderer-a", "--connTimeout", "4s"}
 	definition := []string{"-C", protocol.Channel, "-n", protocol.Registry, "-v", "1.0", "--sequence", "1",
 		"--signature-policy", "OutOf(2,'AMsp.peer','BMsp.peer','CMsp.peer')"}
@@ -167,7 +164,7 @@ func (m Manager) prepareChaincode(ctx context.Context, i Instance, app *App, rec
 	}
 	args := append([]string{"commit", "--waitForEventTimeout", "25s"}, definition...)
 	for offset, org := range []string{"a", "b", "c"} {
-		args = append(args, "--peerAddresses", "127.0.0.1:"+strconv.Itoa(i.FabricBase+offset), "--tlsRootCertFiles", peerCA(app.dir, org))
+		args = append(args, "--peerAddresses", "127.0.0.1:"+strconv.Itoa(i.FabricBase+offset), "--tlsRootCertFiles", peerCA(app.dir(), org))
 	}
 	_, err = peer("c", append(args, orderer...)...)
 	return err

@@ -66,10 +66,14 @@ func (request pathRequest) rights() (protocol.Rights, error) {
 	}
 	rights := withAmountLimit(protocol.Rights{Resources: []string{Catalog}, Actions: []string{QuoteRead, OrderCreate},
 		Audiences: []string{"C"}, Constraints: request.Constraints}, limit)
-	if !rights.Valid() {
+	if !rights.Valid() || !request.fitsEvidence(rights) {
 		return protocol.Rights{}, protocol.Reject(protocol.InvalidSchema, id)
 	}
 	return rights, nil
+}
+
+func pathGrantID(task string, hop int) string {
+	return fmt.Sprintf("%s-G%d", task, hop)
 }
 
 func (c *Scene) createPath(ctx context.Context, request pathRequest) (string, error) {
@@ -120,16 +124,14 @@ func (c *Scene) createPath(ctx context.Context, request pathRequest) (string, er
 		!task.Rights.Within(rights) || !rights.Within(task.Rights) {
 		return "", protocol.Reject(protocol.StateConflict, id)
 	}
-	for _, domain := range []string{"A", "B", "C"} {
-		var err error
+	err = distribute(ctx, "task/"+id, func(domain string) error {
 		if c.Local.Domain == domain {
-			err = c.Local.Wallet.PutTask(ctx, task)
-		} else {
-			err = c.Peers.post(ctx, domain, "/materials/tasks", task.ID, nil)
+			return c.Local.Wallet.PutTask(ctx, task)
 		}
-		if err != nil {
-			return "", err
-		}
+		return c.Peers.post(ctx, domain, "/materials/tasks", task.ID, nil)
+	})
+	if err != nil {
+		return "", err
 	}
 	domain, err := getLedger[protocol.Domain](ctx, c, "domain/"+principal)
 	if err != nil {
@@ -152,7 +154,7 @@ func (c *Scene) createPath(ctx context.Context, request pathRequest) (string, er
 		case i%2 == 0:
 			to = "A1"
 		}
-		tokenID := fmt.Sprintf("%s-G%d", id, i)
+		tokenID := pathGrantID(id, i)
 		grant, err := c.createGrant(ctx, task, tokenID, from, to, depth-i-1, task.Rights, parent)
 		if err != nil {
 			return "", err
@@ -398,12 +400,18 @@ func (c *Scene) Replace(ctx context.Context, actor, taskID, oldActor, target str
 	if err := c.ensure(ctx, "grant/"+id, actor, "ReplaceGrant", protocol.ReplaceGrantInput{
 		Mutation: protocol.Mutation{ID: old.ID, ExpectedRevision: old.Revision}, Replacement: next,
 	}); err != nil {
-		// A lost acknowledgement may follow a successful Fabric commit.
+		// Even an MVCC conflict may follow a successful concurrent retry.
 		committed, readErr := getLedger[protocol.Grant](ctx, c, "grant/"+id)
-		if protocol.CodeOf(readErr) == protocol.PathInvalid && c.staleReplacement(ctx, next.Claims, err) {
-			return "", protocol.Reject(protocol.StateConflict, operationID)
+		if readErr != nil {
+			if protocol.CodeOf(readErr) != protocol.PathInvalid {
+				return "", protocol.Reject(protocol.StateUnavailable, operationID)
+			}
+			if c.staleReplacement(ctx, next.Claims, err) {
+				return "", protocol.Reject(protocol.StateConflict, operationID)
+			}
+			return "", err
 		}
-		if readErr != nil || committed.Digest != protocol.DigestBytes([]byte(next.Token)) {
+		if committed.Digest != protocol.DigestBytes([]byte(next.Token)) {
 			return "", err
 		}
 	}
@@ -580,13 +588,9 @@ func (c *Scene) GrantTree(ctx context.Context, task string) ([]protocol.Grant, e
 }
 
 func (c *Scene) deliverGrant(ctx context.Context, input protocol.GrantInput) error {
-	for _, domain := range []string{"A", "B", "C"} {
-		err := c.Peers.DeliverGrant(ctx, domain, input)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
+	return distribute(ctx, "grant/"+input.Claims.ID, func(domain string) error {
+		return c.Peers.DeliverGrant(ctx, domain, input)
+	})
 }
 
 func (c *Scene) Node() *framework.Node { return &c.Local }

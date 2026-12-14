@@ -1,6 +1,7 @@
 package procurement_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +26,161 @@ func interruptRoute(t *testing.T, client *http.Client, path string) func() {
 	restore := func() { client.Transport = prior }
 	t.Cleanup(restore)
 	return restore
+}
+
+// A competing attempt committed the same signed grant. This caller saw an
+// MVCC conflict, then lost contact with the peer while checking the outcome.
+type replacementRace struct {
+	procurement.Ledger
+	committed string
+}
+
+func (l *replacementRace) Submit(ctx context.Context, caller protocol.Management, method string, input any) ([]byte, error) {
+	raw, err := l.Ledger.Submit(ctx, caller, method, input)
+	if err == nil && method == "ReplaceGrant" {
+		l.committed = input.(protocol.ReplaceGrantInput).Replacement.Claims.ID
+		return nil, protocol.Reject(protocol.StateConflict, "")
+	}
+	return raw, err
+}
+
+func (l *replacementRace) Read(ctx context.Context, key string) ([]byte, error) {
+	if key == "grant/"+l.committed {
+		return nil, errors.New("peer unavailable")
+	}
+	return l.Ledger.Read(ctx, key)
+}
+
+func TestReplacementConflictWithUnknownCommit(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(10000, 0)
+	net := bootstrapNetwork(t, &now)
+	a, c := net.nodes["A"], net.nodes["C"]
+	replace := func() (string, error) {
+		return c.Replace(ctx, "A1", procurement.ResourceTask, "B1", "B2", 100000, "move")
+	}
+	race := &replacementRace{Ledger: net.ledger}
+	a.Ledger = race
+	id, err := replace()
+	var pending *protocol.Error
+	if id != "" || !errors.As(err, &pending) || pending.Code != protocol.StateUnavailable || pending.Object != "move" {
+		t.Fatalf("unconfirmed replacement: %q %v", id, err)
+	}
+	a.Ledger = net.ledger
+	if id, err := replace(); err != nil || id == "" || id != race.committed {
+		t.Fatalf("retry: %q %v", id, err)
+	}
+	if quote, err := c.Quote(ctx, "B2", procurement.ResourceTask, "P1", 1); err != nil || quote.GrantID != race.committed {
+		t.Fatalf("delivery: %q %v", quote.GrantID, err)
+	}
+}
+
+type laggingPeer struct {
+	procurement.Ledger
+	hidden map[string]bool
+}
+
+func (p laggingPeer) Read(ctx context.Context, key string) ([]byte, error) {
+	raw, err := p.Ledger.Read(ctx, key)
+	if err == nil && p.hidden[key] {
+		delete(p.hidden, key)
+		return nil, protocol.Reject(protocol.PathInvalid, key)
+	}
+	return raw, err
+}
+
+func TestMaterialDeliveryWaitsForCommittedAnchors(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(10000, 0)
+	net := bootstrapNetwork(t, &now)
+	b, c := net.nodes["B"], net.nodes["C"]
+	peer := laggingPeer{net.ledger, map[string]bool{
+		"task/delayed": true, "grant/delayed-G0": true, "certification/delayed-A": true,
+	}}
+	b.Ledger, b.Local.Registry = peer, peer
+	if _, err := c.CreatePath(ctx, "delayed", protocol.ResourcePreauth, 100000, 3, "B1"); err != nil {
+		t.Fatal(err)
+	}
+	window := protocol.Window{NotBefore: now.Unix() - 1, Expires: now.Unix() + 3600}
+	if err := net.nodes["T"].Certify(ctx, "A", "delayed-A", window, []string{"domain", "role"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(peer.hidden) != 0 {
+		t.Fatalf("untested anchors: %v", peer.hidden)
+	}
+	if _, err := c.Quote(ctx, "B1", "delayed", "P1", 1); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBootstrapResumesWithExpiredCredentialOnLiveTask(t *testing.T) {
+	for _, base := range []string{procurement.ResourceTask, procurement.AuthorityTask} {
+		for _, hop := range []string{"G0", "G1", "G2", "complete"} {
+			t.Run(base+"/"+hop, func(t *testing.T) {
+				ctx := t.Context()
+				now := time.Unix(10000, 0)
+				net := bootstrapNetwork(t, &now)
+				root := net.nodes["T"]
+				if err := root.Local.Wallet.PutMaterial(ctx, "bootstrap/complete", []byte("false")); err != nil {
+					t.Fatal(err)
+				}
+				nextID := func(id string) string {
+					t.Helper()
+					var task protocol.Task
+					if err := protocol.Decode(net.ledger.state["task/"+id], &task); err != nil {
+						t.Fatal(err)
+					}
+					return fmt.Sprintf("%s-renew-%d", base, task.Expires)
+				}
+				// The new task outlives its credentials by five hours.
+				now = now.Add(23 * time.Hour)
+				net.ledger.now = now
+				prior := nextID(base)
+				last := prior + "-" + hop
+				route := "/materials/grants/" + last
+				if hop == "complete" {
+					last, route = prior+"-G2", "/bootstrap/complete"
+				}
+				restore := interruptRoute(t, root.Peers.Client, route)
+				if err := root.BootstrapNodes(ctx); protocol.CodeOf(err) != protocol.StateUnavailable {
+					t.Fatalf("expected interruption: %v", err)
+				}
+				restore()
+				now = now.Add(2 * time.Hour)
+				net.ledger.now = now
+				if err := root.BootstrapNodes(ctx); err != nil || !root.Bootstrapped(ctx) {
+					t.Fatalf("bootstrap after renewal: %v", err)
+				}
+				if _, err := net.ledger.Snapshot(ctx, last, now.Unix()); protocol.CodeOf(err) != protocol.GrantExpired {
+					t.Fatalf("prior path %s: %v", last, err)
+				}
+				if _, err := net.nodes["C"].Quote(ctx, "B1", nextID(prior), "P1", 1); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+	}
+}
+
+func TestBootstrapRejectsBrokenParentOnLiveTask(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(10000, 0)
+	net := bootstrapNetwork(t, &now)
+	root := net.nodes["T"]
+	if err := root.Local.Wallet.PutMaterial(ctx, "bootstrap/complete", []byte("false")); err != nil {
+		t.Fatal(err)
+	}
+	// G2 is present. A missing G1 is a broken chain, not an unsigned suffix.
+	parent := "grant/" + procurement.ResourceTask + "-G1"
+	delete(net.ledger.state, parent)
+	var missing *protocol.Error
+	err := root.BootstrapNodes(ctx)
+	if !errors.As(err, &missing) || missing.Code != protocol.PathInvalid || missing.Object != parent {
+		t.Fatalf("invalid parent was not reported: %v", err)
+	}
+	if net.ledger.state[parent] != nil || root.Bootstrapped(ctx) {
+		t.Fatal("bootstrap replaced an unverified parent or marked the broken chain ready")
+	}
 }
 
 func TestRetryBindsOriginalAuthorization(t *testing.T) {

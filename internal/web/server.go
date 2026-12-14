@@ -9,6 +9,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"slices"
 
 	"grad/internal/accesshttp"
 	"grad/internal/framework"
@@ -49,6 +50,41 @@ type stateView struct {
 	Activity []Activity              `json:"activity"`
 }
 
+// Only the browser projection needs JavaScript's exact integer range.
+func validLimit(cents int64) bool {
+	return cents > 0 && cents <= 1<<53-1
+}
+
+func consoleObservation(view procurement.Observation) procurement.Observation {
+	view.Tasks = slices.Clone(view.Tasks)
+	view.Issues = slices.Clip(view.Issues)
+	for i, task := range view.Tasks {
+		if task.MaxCents != nil && !validLimit(*task.MaxCents) {
+			view.Tasks[i].MaxCents = nil
+			view.Issues = append(view.Issues, procurement.ObservationIssue{
+				Section: "maxCents", ID: task.ID, Code: protocol.InvalidSchema,
+			})
+		}
+	}
+	return view
+}
+
+func validTaskLimits(task procurement.TaskSummary) bool {
+	valid := func(rights protocol.Rights) bool {
+		limit := rights.Constraints["business.amount"].Max
+		return limit == nil || validLimit(*limit)
+	}
+	if !valid(task.Rights) {
+		return false
+	}
+	for _, grant := range task.Grants {
+		if !valid(grant.Rights) {
+			return false
+		}
+	}
+	return true
+}
+
 //go:embed static
 var embedded embed.FS
 
@@ -83,6 +119,7 @@ func Handler(console Console, instance InstanceView, events framework.EventLog, 
 			accesshttp.WriteError(w, err)
 			return
 		}
+		observation = consoleObservation(observation)
 		notices := []framework.EventNotice{}
 		if events != nil {
 			recent, err := events.Events(r.Context())
@@ -117,6 +154,10 @@ func Handler(console Console, instance InstanceView, events framework.EventLog, 
 			accesshttp.WriteError(w, err)
 			return
 		}
+		if !validTaskLimits(task) {
+			accesshttp.WriteError(w, protocol.Reject(protocol.InvalidSchema, id))
+			return
+		}
 		accesshttp.WriteJSON(w, http.StatusOK, task)
 	}
 	mux.HandleFunc("GET /api/tasks/{id}", taskDetails)
@@ -128,11 +169,14 @@ func Handler(console Console, instance InstanceView, events framework.EventLog, 
 		}))
 	mux.HandleFunc("POST /api/tasks/{id}/replace", mutation(hub, "task.replace",
 		func(ctx context.Context, id string, body replaceInput) (string, error) {
+			if !validLimit(body.MaxCents) {
+				return "", protocol.Reject(protocol.InvalidSchema, id)
+			}
 			return console.Replace(ctx, "A1", id, body.OldActor, body.Target, body.MaxCents, body.OperationID)
 		}))
 	mux.HandleFunc("POST /api/tasks", mutation(hub, "task.create",
 		func(ctx context.Context, _ string, body taskInput) (string, error) {
-			if body.Mode != protocol.ResourcePreauth && body.Mode != protocol.DomainAuthority {
+			if !validLimit(body.MaxCents) || (body.Mode != protocol.ResourcePreauth && body.Mode != protocol.DomainAuthority) {
 				return "", protocol.Reject(protocol.InvalidSchema, body.ID)
 			}
 			return console.CreatePath(ctx, body.ID, body.Mode, body.MaxCents, body.Depth, body.Target)

@@ -11,7 +11,7 @@ mise run build
 mise run test
 ```
 
-根 `go.mod` 要求 Go 1.27.5, 构建 `build/grad` 与 Linux arm64 的 `build/authregistry`. 离线测试使用模拟 Fabric 账本和 SQLite. 可用 `node --test internal/web/demo.test.mjs` 额外验证控制台的商品切换, 两个改派入口的交替重试, 报价归属和任务到期提示. 真链演示需要 arm64 主机与 Docker Compose, 初次启动会准备 Fabric 3.1.5 工具和镜像.
+根 `go.mod` 要求 Go 1.27.5, 构建 `build/grad` 与 Linux arm64 的 `build/authregistry`. 离线测试使用模拟 Fabric 账本和 SQLite. 可用 `node --test internal/web/demo.test.mjs` 额外验证控制台的商品切换, 两个改派入口的交替重试, 报价归属, 任务到期提示及异常响应后的刷新恢复. 真链演示需要 arm64 主机与 Docker Compose, 初次启动会准备 Fabric 3.1.5 工具和镜像.
 
 ## 三域演示
 
@@ -25,7 +25,7 @@ mise run demo
 
 `up` 和 `down` 默认使用 `demo`, 支持用 `--name` 指定其他实例. 实例数据和 `mcp.json` 位于 `.local/instances/<name>/`. `down` 保留账本和钱包, `destroy --name <name>` 必须显式指定实例, 将删除账本卷和钱包. 验证请使用 `./build/grad up --ephemeral`, 完成后清理临时实例.
 
-Docker 资源按工作区隔离. `grad ps` 将缺少归属的旧实例显示为 `unowned`. 操作命令与令牌同步会拒绝未归属的实例. 同名的不同分配分别盘点, 清理临时资源时保留当前命名实例. 旧实例数据需要在原工作区用原版 CLI 管理. 使用当前版本可另选实例名, 如 `./build/grad up --name demo-new`.
+Docker 资源按工作区隔离. `grad ps` 将缺少归属的旧实例显示为 `unowned`. 操作命令与令牌同步会拒绝未归属的实例. 同名的不同分配分别盘点, 清理临时资源时保留当前命名实例. 实例目录缺少 `instance.json` 时, `grad ps` 显示 `missing-metadata`, 临时属性显示为 `-`. 即使没有 Docker 资源, `clean` 和 `destroy` 也会报告错误并保留目录. 请先恢复该分配的原元数据. 已部署实例缺少 `data/t.db` 或 `registry/root.json` 时应从该实例的备份恢复原文件. 旧实例数据需要在原工作区用原版 CLI 管理. 使用当前版本可另选实例名, 如 `./build/grad up --name demo-new`.
 
 链码构建忽略 Git 版本戳. 首次切换构建方式可能需要升级既有副本. 当前链码构建与实例副本不一致时, 先运行 `./build/grad down --name <name>`, 再运行 `./build/grad up --name <name> --upgrade-chaincode`. 分域前台进程需先退出. 更新复用原账本和钱包.
 

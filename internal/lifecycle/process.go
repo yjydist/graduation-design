@@ -12,10 +12,31 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"grad/internal/demoagent"
 )
 
 func (m Manager) ready(ctx context.Context, i Instance) bool {
 	return protocolsReady(ctx, i) && (i.Ephemeral || portHealth(ctx, i, i.ConsolePort(), true))
+}
+
+// Recheck health against this allocation before ConsoleURL reads its credentials.
+// A failed desktop launch leaves the ready service available for manual use.
+func (m Manager) openConsole(ctx context.Context, i Instance) error {
+	if !m.ready(ctx, i) {
+		return fmt.Errorf("实例 %s 尚未就绪或控制台归属不匹配", i.Name)
+	}
+	app := App{manager: m, Instance: i}
+	address, err := app.ConsoleURL()
+	if err != nil {
+		return err
+	}
+	if m.OpenBrowser(ctx, address) != nil {
+		m.say(fmt.Sprintf("实例 %s 已就绪, 浏览器未打开. 请手动执行 ./build/grad console --name %s", i.Name, i.Name))
+	} else {
+		m.say(fmt.Sprintf("实例 %s 已就绪, 已请求浏览器打开操作会话", i.Name))
+	}
+	return nil
 }
 
 func protocolsReady(ctx context.Context, i Instance) bool {
@@ -148,17 +169,27 @@ func (m Manager) stopService(ctx context.Context, i Instance) error {
 	if err = process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
 		return err
 	}
-	wait, cancel := context.WithTimeout(ctx, 10*time.Second)
+	if err := waitServiceExit(ctx, func(ctx context.Context) (bool, error) {
+		return m.serviceMatches(ctx, i, pid)
+	}); err != nil {
+		return err
+	}
+	return os.Remove(path)
+}
+
+// Wait for confirmed exit before removing the PID or stopping Fabric.
+func waitServiceExit(ctx context.Context, running func(context.Context) (bool, error)) error {
+	// B drains its order and HTTP first, then A/C/T drain in parallel.
+	// Leave time for wallet cleanup and the final process check.
+	const grace = demoagent.OrderTimeout + 2*httpShutdownTimeout + 5*time.Second
+	wait, cancel := context.WithTimeout(ctx, grace)
 	defer cancel()
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		running, err := m.serviceMatches(wait, i, pid)
-		if err != nil {
+		active, err := running(wait)
+		if err != nil || !active {
 			return err
-		}
-		if !running {
-			return os.Remove(path)
 		}
 		select {
 		case <-wait.Done():

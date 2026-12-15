@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"grad/internal/framework"
-	tool "grad/internal/mcp"
 	"grad/internal/procurement"
 	"grad/internal/protocol"
 )
@@ -167,6 +166,39 @@ func TestComparisonReportSeparatesOutcomes(t *testing.T) {
 	assertCSV(t, t.TempDir(), "comparison.csv", rows, want)
 }
 
+type sampleOrders struct {
+	procurement.GatewayStore
+	rows []procurement.Order
+	fail bool
+}
+
+func (s sampleOrders) OrderHistory(_ context.Context, before int64, limit int) ([]procurement.Order, int64, error) {
+	end := min(int(before), len(s.rows))
+	if s.fail && end < len(s.rows) {
+		return nil, 0, fmt.Errorf("sample orders unavailable")
+	}
+	start := max(0, end-limit)
+	return s.rows[start:end], int64(start), nil
+}
+
+func TestPairedOrderAuditWalksAllPages(t *testing.T) {
+	for _, fault := range []string{"none", "warmup", "sample", "read failure"} {
+		t.Run(fault, func(t *testing.T) {
+			orders := sampleOrders{fail: fault == "read failure"}
+			orders.rows = append(orders.rows, procurement.Order{TaskID: "task", QuoteID: fault})
+			for i := range 201 {
+				orders.rows = append(orders.rows, procurement.Order{TaskID: "task", QuoteID: fmt.Sprintf("P1-%d", i)})
+			}
+			orders.rows = append(orders.rows, procurement.Order{TaskID: "other", QuoteID: "sample"})
+			denied := map[string]bool{"warmup": true, "sample": true}
+			err := checkPairedOrders(t.Context(), orders, "task", denied)
+			if (err != nil) != (fault != "none") {
+				t.Fatalf("P2 audit with %q: %v", fault, err)
+			}
+		})
+	}
+}
+
 type depthFixture struct {
 	t        *testing.T
 	hops     map[string]int
@@ -265,58 +297,6 @@ func assertCSV(t *testing.T, dir, name string, rows, want [][]string) {
 	}
 }
 
-type stubMCPWallet struct {
-	token string
-}
-
-func (w stubMCPWallet) Authenticate(_ context.Context, domain, token string, _ ...string) (framework.TokenScope, error) {
-	if token != w.token {
-		return framework.TokenScope{}, protocol.Reject(protocol.Unauthorized, "")
-	}
-	return framework.TokenScope{Domain: domain, Actor: "B1", DID: "did:web:127.0.0.1%3A18102:subjects:B1", Role: "buyer"}, nil
-}
-func (w stubMCPWallet) WalletView(_ context.Context, actor string) (procurement.WalletView, error) {
-	return procurement.WalletView{Actor: actor, DID: "did:web:127.0.0.1%3A18102:subjects:B1", Role: "buyer"}, nil
-}
-
-type modelTasks struct{ framework.WalletStore }
-
-func (modelTasks) TaskPage(context.Context, int64, int) (framework.TaskPage, error) {
-	return framework.TaskPage{}, nil
-}
-func (stubMCPWallet) Node() *framework.Node {
-	return &framework.Node{Wallet: modelTasks{}}
-}
-func (w stubMCPWallet) Delegate(context.Context, string, string, string, int64, string) (string, error) {
-	return "", nil
-}
-func (w stubMCPWallet) Replace(context.Context, string, string, string, string, int64, string) (string, error) {
-	return "", nil
-}
-func (w stubMCPWallet) RevokeDelegation(context.Context, string, string) error { return nil }
-func (w stubMCPWallet) Decisions(context.Context, string) ([]framework.Decision, error) {
-	return nil, nil
-}
-func (w stubMCPWallet) Quote(_ context.Context, actor, task, product string, quantity int64) (procurement.Execution, error) {
-	price := int64(80000)
-	if product == "P2" {
-		price = 120000
-	}
-	return procurement.Execution{
-		Quote:    &procurement.Quote{ID: task + "-" + product + "-quote", Actor: actor, TaskID: task, Product: product, Quantity: quantity, Total: price * quantity},
-		Decision: framework.Decision{Allow: true, Code: "ALLOW"},
-	}, nil
-}
-func (w stubMCPWallet) Order(_ context.Context, actor, task, quote string) (procurement.Execution, error) {
-	if strings.Contains(quote, "-P2-") {
-		return procurement.Execution{}, protocol.Deny(procurement.AmountLimitExceeded, "")
-	}
-	return procurement.Execution{
-		Order:    &procurement.Order{ID: "order-" + quote, Actor: actor, TaskID: task, QuoteID: quote, Total: 80000},
-		Decision: framework.Decision{Allow: true, Code: "ALLOW"},
-	}, nil
-}
-
 func TestFunctionalRejectsIncompletePurchaseEvidence(t *testing.T) {
 	quote := &procurement.Quote{ID: "quote", Actor: "B1", TaskID: "task", Product: "P1", Quantity: 1, Total: 80001}
 	allowed := procurement.Execution{Decision: framework.Decision{Allow: true, Code: "ALLOW"}, Quote: quote}
@@ -332,120 +312,6 @@ func TestFunctionalRejectsIncompletePurchaseEvidence(t *testing.T) {
 		if (err == nil) != (reason == procurement.AmountLimitExceeded) {
 			t.Errorf("denial %s: %v", reason, err)
 		}
-	}
-}
-
-func TestFunctionalModelOffline(t *testing.T) {
-	mcpToken := protocol.GenerateNonce()
-	apiKey := "sk-offline-test-key"
-	t.Setenv("OPENAI_API_KEY", apiKey)
-
-	mcpServer := httptest.NewServer(tool.Handler("B", stubMCPWallet{token: mcpToken}, nil))
-	defer mcpServer.Close()
-
-	tamper := false
-	callType := "function"
-	modelServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+apiKey {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
-		var req struct {
-			Model    string `json:"model"`
-			Messages []struct {
-				Content string `json:"content"`
-				ToolID  string `json:"tool_call_id"`
-				Calls   []struct {
-					ID   string `json:"id"`
-					Type string `json:"type"`
-				} `json:"tool_calls"`
-			} `json:"messages"`
-			Tools []any `json:"tools"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		if req.Model != "mock-llm" || len(req.Tools) != 2 {
-			http.Error(w, "unexpected model or tool schema", http.StatusBadRequest)
-			return
-		}
-		var task, product string
-		fmt.Sscanf(req.Messages[0].Content, "For task %s request a quote for quantity 1 of %s", &task, &product)
-		task = strings.TrimSuffix(task, ",")
-		var id, name, arguments string
-		if len(req.Messages) == 1 {
-			if tamper {
-				product = "P2"
-			}
-			id = "call-quote"
-			name = "request_quote"
-			arguments = fmt.Sprintf(`{"taskId":%q,"productId":%q,"quantity":1}`, task, product)
-		} else {
-			if len(req.Messages) != 3 || len(req.Messages[1].Calls) != 1 ||
-				req.Messages[1].Calls[0].Type != "function" || req.Messages[1].Calls[0].ID != "call-quote" ||
-				req.Messages[2].ToolID != "call-quote" {
-				http.Error(w, "missing tool call type or ID", http.StatusBadRequest)
-				return
-			}
-			var toolResp struct {
-				QuoteID string `json:"quoteId"`
-			}
-			if err := json.Unmarshal([]byte(req.Messages[len(req.Messages)-1].Content), &toolResp); err != nil {
-				http.Error(w, err.Error(), http.StatusBadRequest)
-				return
-			}
-			id = "call-order"
-			name = "create_order"
-			arguments = fmt.Sprintf(`{"taskId":%q,"quoteId":%q}`, task, toolResp.QuoteID)
-		}
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{
-			"choices": []any{map[string]any{"message": map[string]any{
-				"role": "assistant", "tool_calls": []any{map[string]any{
-					"type": callType, "id": id, "function": map[string]string{"name": name, "arguments": arguments},
-				}},
-			}}},
-		})
-	}))
-	defer modelServer.Close()
-
-	session, err := tool.Connect(t.Context(), mcpServer.URL, mcpToken)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer session.Close()
-
-	out := t.TempDir()
-	tasks := []string{procurement.ResourceTask, procurement.AuthorityTask}
-	opts := Options{Endpoint: modelServer.URL, Model: "mock-llm"}
-	report, err := functionalModel(t.Context(), session, tasks, out, opts)
-	if err != nil || report.Name != "Exp-1" || report.Rows != 4 {
-		t.Fatalf("functionalModel = %+v, %v", report, err)
-	}
-	wire, err := os.ReadFile(filepath.Join(out, "functional.csv"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(wire, []byte(apiKey)) || bytes.Contains(wire, []byte(mcpToken)) {
-		t.Fatalf("functional.csv exposed secrets: %s", wire)
-	}
-	rows, err := csv.NewReader(bytes.NewReader(wire)).ReadAll()
-	if err != nil || len(rows) != 5 || rows[1][7] != "openai-compatible" || rows[2][6] != protocol.PolicyDenied {
-		t.Fatalf("functional.csv rows = %+v, %v", rows, err)
-	}
-
-	callType = "custom"
-	if _, err := functionalModel(t.Context(), session, tasks, out, opts); err == nil {
-		t.Fatal("accepted non-function tool call")
-	}
-	callType = "function"
-	tamper = true
-	if _, err := functionalModel(t.Context(), session, tasks, out, opts); err == nil {
-		t.Fatal("accepted tampered model tool arguments")
-	}
-	if _, err := functionalModel(t.Context(), session, tasks, out, Options{Endpoint: modelServer.URL}); err == nil {
-		t.Fatal("accepted missing model flag")
 	}
 }
 

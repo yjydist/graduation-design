@@ -47,20 +47,20 @@ func (c *Scene) bindRequest(ctx context.Context, key, id string, request any) er
 
 // A owns the task ID even when the one-hop task must be registered by B.
 func (c *Scene) reserveTask(ctx context.Context, request pathRequest) error {
-	if _, err := request.rights(); err != nil {
+	if _, err := c.pathRights(request); err != nil {
 		return err
 	}
 	return c.bindRequest(ctx, "task-request", request.ID, request)
 }
 
-func (request pathRequest) rights() (protocol.Rights, error) {
+func (c *Scene) pathRights(request pathRequest) (protocol.Rights, error) {
 	id, mode, limit, depth, target := request.ID, request.Mode, request.Limit, request.Depth, request.Target
 	_, overridesLimit := request.Constraints["business.amount"]
 	if !protocol.ValidRecordID(id) || id == "." || id == ".." || len(id) > MaxTaskIDBytes || limit <= 0 || depth < 1 || depth > protocol.MaxDepth ||
 		!slices.Contains(protocol.RootModes(), mode) || (depth == 1 && mode != protocol.ResourcePreauth) || overridesLimit {
 		return protocol.Rights{}, protocol.Reject(protocol.InvalidSchema, id)
 	}
-	profile, ok := actorProfileOf(target)
+	profile, ok := c.actorProfileOf(target)
 	if !ok || profile.role != "buyer" {
 		return protocol.Rights{}, protocol.Reject(protocol.Unauthorized, target)
 	}
@@ -78,7 +78,7 @@ func pathGrantID(task string, hop int) string {
 
 func (c *Scene) createPath(ctx context.Context, request pathRequest) (string, error) {
 	id, mode, depth, target := request.ID, request.Mode, request.Depth, request.Target
-	rights, err := request.rights()
+	rights, err := c.pathRights(request)
 	if err != nil {
 		return "", err
 	}
@@ -166,7 +166,7 @@ func (c *Scene) createPath(ctx context.Context, request pathRequest) (string, er
 }
 
 func (c *Scene) createGrant(ctx context.Context, task protocol.Task, id, from, to string, depth int, rights protocol.Rights, parent protocol.GrantInput) (protocol.GrantInput, error) {
-	profile, _ := actorProfileOf(from)
+	profile, _ := c.actorProfileOf(from)
 	if c.Local.Domain != profile.domain {
 		return c.Peers.issueGrant(ctx, profile.domain, grantStep{task.ID, id, from, to, depth, parent.Claims.ID})
 	}
@@ -235,8 +235,8 @@ func (c *Scene) signedGrant(ctx context.Context, task protocol.Task, id, from, t
 
 // matchGrant lets a retry reuse the exact signed operation, including after an acknowledgement is lost.
 func (c *Scene) matchGrant(grant protocol.GrantInput, task protocol.Task, from, to string, depth int, rights protocol.Rights, parent protocol.GrantInput) (protocol.GrantInput, error) {
-	issuer, _ := actorProfileOf(from)
-	subject, _ := actorProfileOf(to)
+	issuer, _ := c.actorProfileOf(from)
+	subject, _ := c.actorProfileOf(to)
 	claims := grant.Claims
 	if claims.Issuer != c.actorDID(issuer) || claims.Subject != c.actorDID(subject) || claims.TaskID != task.ID ||
 		claims.Depth != depth || claims.ParentID != parent.Claims.ID || !claims.Rights.Within(rights) || !rights.Within(claims.Rights) {
@@ -256,7 +256,7 @@ func (c *Scene) Delegate(ctx context.Context, actor, taskID, target string, limi
 	if err != nil {
 		return "", err
 	}
-	profile, ok := actorProfileOf(target)
+	profile, ok := c.actorProfileOf(target)
 	if !ok || profile.role != "buyer" || limit <= 0 || !protocol.ValidRecordID(operationID) ||
 		!protocol.ValidRecordID(taskID) || len(taskID) > MaxTaskIDBytes {
 		return "", protocol.Reject(protocol.InvalidSchema, target)
@@ -371,7 +371,7 @@ func (c *Scene) Replace(ctx context.Context, actor, taskID, oldActor, target str
 	if err != nil {
 		return "", err
 	}
-	profile, ok := actorProfileOf(target)
+	profile, ok := c.actorProfileOf(target)
 	if !ok || profile.role != "buyer" || limit <= 0 || oldActor == target || !protocol.ValidRecordID(operationID) || !protocol.ValidRecordID(taskID) || len(taskID) > MaxTaskIDBytes {
 		return "", protocol.Reject(protocol.InvalidSchema, target)
 	}
@@ -536,7 +536,7 @@ func (c *Scene) GrantStatus(ctx context.Context, id, status string) error {
 }
 
 func (c *Scene) profileForDID(did string) (actorProfile, error) {
-	for _, profile := range profiles {
+	for _, profile := range c.profiles() {
 		if c.actorDID(profile) == did {
 			return profile, nil
 		}
@@ -592,5 +592,3 @@ func (c *Scene) deliverGrant(ctx context.Context, input protocol.GrantInput) err
 		return c.Peers.DeliverGrant(ctx, domain, input)
 	})
 }
-
-func (c *Scene) Node() *framework.Node { return &c.Local }

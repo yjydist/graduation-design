@@ -32,6 +32,9 @@ type Execution struct {
 	Quote                      *Quote  `json:"quote,omitempty"`
 	Order                      *Order  `json:"order,omitempty"`
 	CommittedTransactionMillis float64 `json:"-"`
+	// SubmittedHash identifies the wallet's request even when C's reply is lost.
+	// Only C can populate the verified Decision.RequestHash.
+	SubmittedHash string `json:"-"`
 }
 
 type GatewayStore interface {

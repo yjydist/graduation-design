@@ -19,10 +19,12 @@ func (g Gateway) Execute(ctx context.Context, evidence protocol.AccessEvidence) 
 		case QuoteRead:
 			err = protocol.Decode(out.Receipt, &execution.Quote)
 		case OrderCreate:
-			err = protocol.Decode(out.Receipt, &execution.Order)
-			if err == nil && execution.Order != nil {
-				// The decision also identifies receipts persisted before requestHash was displayed.
-				execution.Order.RequestHash = out.Decision.RequestHash
+			// The decision is already committed. Only expose a receipt bound to that request.
+			var order Order
+			if protocol.Decode(out.Receipt, &order) != nil || !protocol.ValidDigest(order.RequestHash) || order.RequestHash != out.RequestHash {
+				err = protocol.Reject(protocol.StateUnavailable, out.ID)
+			} else {
+				execution.Order = &order
 			}
 		}
 	}
@@ -30,14 +32,6 @@ func (g Gateway) Execute(ctx context.Context, evidence protocol.AccessEvidence) 
 		g.logDecision(ctx, execution)
 	}
 	return execution, err
-}
-func productPrice(id string) (int64, bool) {
-	for _, item := range CatalogItems() {
-		if item.ID == id {
-			return item.UnitPrice, true
-		}
-	}
-	return 0, false
 }
 
 func (g Gateway) logDecision(ctx context.Context, execution Execution) {

@@ -16,7 +16,7 @@
 | `internal/framework/` | 通用域节点, 隔离钱包, 准入流程与适配器接口. |
 | `internal/accesshttp/` | 通用挑战与准入 HTTP 端点, 协议错误响应. |
 | `internal/procurement/` | 商品目录, 报价与幂等下单. |
-| `internal/mcp/`, `internal/web/` | 标准 MCP 工具与演示控制台. |
+| `internal/demoagent/`, `internal/web/` | B1 的模型采购与演示控制台. |
 | `internal/store/`, `internal/policy/` | 本地 SQLite 与 OPA/Rego. |
 | `internal/lifecycle/`, `infra/fabric/` | 隔离实例, Fabric 通道与 CCaaS 部署. |
 | `internal/exp/`, `experiments/` | 实验运行代码与实验使用文档. |

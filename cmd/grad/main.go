@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"syscall"
+	"time"
 
 	"grad/internal/exp"
 	"grad/internal/lifecycle"
@@ -35,16 +38,33 @@ func main() {
 	}
 }
 
+// Only the desktop launcher receives the session URL. Discard its output even
+// on failure, since some launchers echo the address in their diagnostics.
+func openBrowser(ctx context.Context, address string) error {
+	program := "xdg-open"
+	if runtime.GOOS == "darwin" {
+		program = "open"
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, program, address).Run()
+}
+
 func command(manager lifecycle.Manager) *cobra.Command {
 	root := &cobra.Command{Use: "grad", Short: "跨域采购与 Fabric 实验", SilenceUsage: true, SilenceErrors: true}
 	up := &cobra.Command{Use: "up", Short: "启动隔离实例", Args: cobra.NoArgs}
 	var upName string
-	var ephemeral, upgradeChaincode bool
+	var ephemeral, upgradeChaincode, open bool
 	up.Flags().StringVar(&upName, "name", "", "实例名, 缺省为 demo")
 	up.Flags().BoolVar(&ephemeral, "ephemeral", false, "生成临时验证实例")
+	up.Flags().BoolVar(&open, "open", false, "就绪后用默认浏览器打开持久实例的操作会话")
 	up.Flags().BoolVar(&upgradeChaincode, "upgrade-chaincode", false, "为已停止的实例更新链码并保留账本")
 	up.RunE = func(cmd *cobra.Command, _ []string) error {
-		i, created, err := manager.Up(cmd.Context(), upName, ephemeral, upgradeChaincode)
+		startup := manager
+		if open {
+			startup.OpenBrowser = openBrowser
+		}
+		i, created, err := startup.Up(cmd.Context(), upName, ephemeral, upgradeChaincode)
 		if err != nil {
 			if created && i.Ephemeral {
 				return errors.Join(err, manager.DestroyCreated(context.WithoutCancel(cmd.Context()), i))
@@ -56,7 +76,7 @@ func command(manager lifecycle.Manager) *cobra.Command {
 	}
 	var serveDomain string
 	var allocation string
-	serve := withName("serve", "前台运行实例 HTTP/MCP 服务", func(ctx context.Context, name string) error {
+	serve := withName("serve", "前台运行实例 HTTP 服务", func(ctx context.Context, name string) error {
 		i, err := manager.Load(name)
 		if err != nil {
 			return err
@@ -83,15 +103,6 @@ func command(manager lifecycle.Manager) *cobra.Command {
 		}}
 	destroy.Flags().StringVar(&target, "name", "", "要删除的实例名 (必填)")
 	root.AddCommand(up, serve, withName("down", "停止实例并保留数据", manager.Down), destroy)
-	syncMCP := withName("sync-mcp", "更新操作端 MCP 配置", func(_ context.Context, name string) error {
-		i, err := manager.Load(name)
-		if err != nil {
-			return err
-		}
-		return manager.SyncTokenConfig(i)
-	})
-	syncMCP.Hidden = true
-	root.AddCommand(syncMCP)
 	ps := &cobra.Command{Use: "ps", Short: "盘点托管实例", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		rows, err := manager.List(cmd.Context())
 		if err != nil {
@@ -131,7 +142,10 @@ func command(manager lifecycle.Manager) *cobra.Command {
 			return exp.FaultTolerance(cmd.Context(), manager, app, cmd.OutOrStdout())
 		}))
 	root.AddCommand(scenario)
-	grant := &cobra.Command{Use: "grant", Short: "调整注册委托"}
+	grant := &cobra.Command{
+		Use: "grant", Short: "调整注册委托", Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
+	}
 	for _, change := range []struct{ name, state string }{{"suspend", protocol.Suspended}, {"resume", protocol.Active}, {"revoke", protocol.Revoked}} {
 		grant.AddCommand(appCommand(manager, change.name+" <grantId>", "更新委托状态", cobra.ExactArgs(1),
 			func(cmd *cobra.Command, app *lifecycle.App, args []string) error {
@@ -142,18 +156,6 @@ func command(manager lifecycle.Manager) *cobra.Command {
 				return nil
 			}))
 	}
-	grant.AddCommand(appCommand(manager, "replace <taskId> <oldActor> <newActor> <maxCents> <operationId>", "原子改派", cobra.ExactArgs(5),
-		func(cmd *cobra.Command, app *lifecycle.App, args []string) error {
-			amount, err := strconv.ParseInt(args[3], 10, 64)
-			if err != nil {
-				return err
-			}
-			id, err := app.Scene.Replace(cmd.Context(), "A1", args[0], args[1], args[2], amount, args[4])
-			if err == nil {
-				fmt.Fprintln(cmd.OutOrStdout(), id)
-			}
-			return err
-		}))
 	risk := &cobra.Command{Use: "risk", Short: "查询和调整任务风控"}
 	risk.AddCommand(appCommand(manager, "get <taskId>", "查询风控等级", cobra.ExactArgs(1), func(cmd *cobra.Command, app *lifecycle.App, args []string) error {
 		level, err := app.Scene.Risk(cmd.Context(), args[0])
@@ -211,12 +213,13 @@ func appCommand(manager lifecycle.Manager, name, summary string, args cobra.Posi
 func inspect(cmd *cobra.Command, app *lifecycle.App, _ []string) error {
 	ctx, out := cmd.Context(), cmd.OutOrStdout()
 	fmt.Fprintln(out, "T")
-	for _, org := range []struct {
-		issuer string
-		actors []string
-	}{{"IA", []string{"A0", "A1"}}, {"IB", []string{"B0", "B1", "B2"}}, {"IC", []string{"C0"}}} {
-		fmt.Fprintf(out, "+-- %s\n", org.issuer)
-		for _, actor := range org.actors {
+	for _, domain := range []string{"A", "B", "C"} {
+		issuer := "I" + domain
+		fmt.Fprintf(out, "+-- %s\n", issuer)
+		for _, actor := range app.Scene.Actors(domain) {
+			if actor == issuer {
+				continue
+			}
 			view, err := app.Scene.WalletView(ctx, actor)
 			if err != nil {
 				return err
@@ -230,7 +233,7 @@ func inspect(cmd *cobra.Command, app *lifecycle.App, _ []string) error {
 			return err
 		}
 		for _, task := range page.Tasks {
-			fmt.Fprintln(out, task.ID, task.Mode)
+			fmt.Fprintln(out, task.ID, task.Mode, task.Status)
 			grants, err := app.Scene.GrantTree(ctx, task.ID)
 			if err != nil {
 				return err
@@ -280,6 +283,5 @@ func writeUpSummary(out io.Writer, manager lifecycle.Manager, i lifecycle.Instan
 		fmt.Fprintf(out, "控制台 http://127.0.0.1:%d\n", i.ConsolePort())
 		fmt.Fprintf(out, "控制台操作会话 grad console --name %s\n", i.Name)
 	}
-	fmt.Fprintf(out, "MCP 配置 %s\n演练 grad scenario run --name %s\n日志 %s\n",
-		filepath.Join(manager.Dir(i.Name), "mcp.json"), i.Name, filepath.Join(manager.Dir(i.Name), "serve.log"))
+	fmt.Fprintf(out, "演练 grad scenario run --name %s\n日志 %s\n", i.Name, filepath.Join(manager.Dir(i.Name), "serve.log"))
 }

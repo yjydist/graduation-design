@@ -48,14 +48,7 @@ func (d *Decision) BoundAuditFields() {
 	}
 }
 
-type TokenScope struct {
-	Domain string
-	Actor  string
-	DID    string
-	Role   string
-}
-
-// WalletStore persists a domain's private wallet materials, tasks and tool tokens.
+// WalletStore persists a domain's private wallet materials and tasks.
 type WalletStore interface {
 	AccountCommitment(context.Context, string, string) (string, error)
 	VerifyAccountCommitment(context.Context, string, string, string) (bool, error)
@@ -69,8 +62,6 @@ type WalletStore interface {
 	PutTask(context.Context, protocol.Task) error
 	Task(context.Context, string) (protocol.Task, error)
 	TaskPage(ctx context.Context, before int64, limit int) (TaskPage, error)
-	PutToken(context.Context, string, TokenScope, int64) error
-	Token(context.Context, string, int64) (TokenScope, error)
 }
 
 // WalletTask carries an inclusive cursor so a byte-limited page can resume at the first unread task.

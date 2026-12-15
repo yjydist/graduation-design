@@ -146,6 +146,11 @@ type testNetwork struct {
 
 func bootstrapNetwork(t *testing.T, now *time.Time) testNetwork {
 	t.Helper()
+	return bootstrapWithRoster(t, now, procurement.SingleBuyer)
+}
+
+func bootstrapWithRoster(t *testing.T, now *time.Time, roster procurement.Roster) testNetwork {
+	t.Helper()
 	ctx := t.Context()
 	ledger := &memoryLedger{state: make(map[string][]byte), creators: make(map[protocol.Management][]byte), now: *now}
 	nodes := map[string]*procurement.Scene{}
@@ -166,7 +171,7 @@ func bootstrapNetwork(t *testing.T, now *time.Time) testNetwork {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { db.Close() })
-		cluster := &procurement.Scene{Local: framework.Node{Capabilities: procurement.DomainCapabilities(domain), Domain: domain, Wallet: db, Registry: ledger}, Ports: ports, Ledger: ledger, Managers: map[string]protocol.Management{}, Peers: peers, Clock: func() time.Time { return *now }}
+		cluster := &procurement.Scene{Roster: roster, Local: framework.Node{Capabilities: procurement.DomainCapabilities(domain), Domain: domain, Wallet: db, Registry: ledger}, Ports: ports, Ledger: ledger, Managers: map[string]protocol.Management{}, Peers: peers, Clock: func() time.Time { return *now }}
 		nodes[domain] = cluster
 		if domain == "C" {
 			cluster.GatewayStore, err = procurement.NewCommerce(ctx, db)
@@ -175,22 +180,24 @@ func bootstrapNetwork(t *testing.T, now *time.Time) testNetwork {
 			}
 		}
 	}
-	for actor, domain := range map[string]string{"T": "T", "IA": "A", "IB": "B", "IC": "C", "A0": "A", "A1": "A", "B0": "B", "B1": "B", "B2": "B", "C0": "C"} {
-		key, err := protocol.GenerateKey()
-		if err != nil {
-			t.Fatal(err)
+	for domain := range nodes {
+		for _, actor := range roster.Actors(domain) {
+			key, err := protocol.GenerateKey()
+			if err != nil {
+				t.Fatal(err)
+			}
+			cert := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: actor}}
+			der, err := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			manager := protocol.Management{MSP: domain + "Msp", Fingerprint: protocol.DigestBytes(der)}
+			raw, err := proto.Marshal(&msp.SerializedIdentity{Mspid: manager.MSP, IdBytes: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})})
+			if err != nil {
+				t.Fatal(err)
+			}
+			nodes[domain].Managers[actor], ledger.creators[manager] = manager, raw
 		}
-		cert := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: actor}}
-		der, err := x509.CreateCertificate(rand.Reader, cert, cert, &key.PublicKey, key)
-		if err != nil {
-			t.Fatal(err)
-		}
-		manager := protocol.Management{MSP: domain + "Msp", Fingerprint: protocol.DigestBytes(der)}
-		raw, err := proto.Marshal(&msp.SerializedIdentity{Mspid: manager.MSP, IdBytes: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})})
-		if err != nil {
-			t.Fatal(err)
-		}
-		nodes[domain].Managers[actor], ledger.creators[manager] = manager, raw
 	}
 	cluster := nodes["C"]
 	for _, domain := range []string{"A", "B", "C"} {
@@ -211,7 +218,7 @@ func bootstrapNetwork(t *testing.T, now *time.Time) testNetwork {
 		Verifier: protocol.EvidenceVerifier{RootDocument: doc, DIDs: localDocuments{nodes}, Cache: protocol.NewSignatureCache(64)}}}
 	cluster.Access = gateway
 	for domain, node := range nodes {
-		server := httptest.NewServer(procurement.HTTPDomain(domain, node, &gateway, peers.Token, nil))
+		server := httptest.NewServer(procurement.HTTPDomain(domain, node, &gateway, peers.Token))
 		t.Cleanup(server.Close)
 		peers.Base[domain] = server.URL
 	}
@@ -257,10 +264,43 @@ func bootstrapNetwork(t *testing.T, now *time.Time) testNetwork {
 	return testNetwork{nodes: nodes, ledger: ledger, gateway: gateway, buyerDB: buyerDB}
 }
 
-func TestProcurementAndSecurityBoundaries(t *testing.T) {
+func TestSingleBuyerRosterSurvivesReissueAndRestart(t *testing.T) {
 	ctx := t.Context()
 	now := time.Unix(10000, 0)
 	net := bootstrapNetwork(t, &now)
+	c, b := net.nodes["C"], net.nodes["B"]
+	if err := c.Rotate(ctx, "IB"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ReissueIdentity(ctx, "IB"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := b.Prepare(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Local.Wallet.Material(ctx, "actor/B2"); protocol.CodeOf(err) != protocol.PathInvalid {
+		t.Fatalf("unexpected second wallet: %v", err)
+	}
+	if _, err := c.CreatePath(ctx, "unexpected", protocol.ResourcePreauth, 100000, 3, "B2"); protocol.CodeOf(err) != protocol.Unauthorized {
+		t.Fatalf("second buyer accepted: %v", err)
+	}
+	if _, err := c.CreatePath(ctx, "reissued", protocol.DomainAuthority, 100000, 3, "B1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Quote(ctx, "B1", "reissued", "P1", 1); err != nil {
+		t.Fatal(err)
+	}
+	view, err := c.Observe(ctx, "")
+	if err != nil || len(view.Issues) != 0 || len(view.Actors) != 9 || len(view.Tasks) != 3 ||
+		slices.ContainsFunc(view.Actors, func(a procurement.ActorSummary) bool { return a.Name == "B2" }) {
+		t.Fatalf("unexpected roster or task set: actors=%v tasks=%d issues=%v err=%v", view.Actors, len(view.Tasks), view.Issues, err)
+	}
+}
+
+func TestProcurementAndSecurityBoundaries(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(10000, 0)
+	net := bootstrapWithRoster(t, &now, procurement.TwoBuyers)
 	nodes, ledger, gateway, buyerDB := net.nodes, net.ledger, net.gateway, net.buyerDB
 	cluster := nodes["C"]
 	peers, ports := cluster.Peers, cluster.Ports
@@ -425,9 +465,14 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 		cluster.Ledger = unavailableLedger{ledger}
 		defer func() { cluster.Ledger = ledger }()
 		degraded, err := cluster.Observe(ctx, "")
-		if err != nil || len(degraded.Issues) == 0 || degraded.Issues[0].Code != protocol.StateUnavailable ||
-			len(degraded.Tasks) != len(view.Tasks) || len(degraded.Orders) != len(orders) || len(degraded.Decisions) != len(view.Decisions) {
+		if err != nil || len(degraded.Tasks) != len(view.Tasks) || len(degraded.Orders) != len(orders) || len(degraded.Decisions) != len(view.Decisions) {
 			t.Fatalf("observation lost local state during ledger outage: %v, %v", degraded.Issues, err)
+		}
+		for _, section := range []string{"domain", "actor"} {
+			issue := procurement.ObservationIssue{Section: section, ID: "T", Code: protocol.StateUnavailable}
+			if !slices.Contains(degraded.Issues, issue) {
+				t.Fatalf("missing root read issue for %s/T: %v", section, degraded.Issues)
+			}
 		}
 	})
 
@@ -565,7 +610,7 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 		legacy.State = protocol.State{}
 		_, err = ledger.Submit(ctx, nodes["A"].Managers["IA"], "RegisterTask", legacy)
 		check("ALLOW", err)
-		operator := &procurement.Scene{Peers: peers}
+		operator := &procurement.Scene{Roster: cluster.Roster, Peers: peers}
 		details, err := operator.ObserveTask(ctx, legacy.ID)
 		check("ALLOW", err)
 		if details.ID != legacy.ID || details.Status != protocol.Active {
@@ -623,7 +668,7 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		operator := &procurement.Scene{Peers: peers}
+		operator := &procurement.Scene{Roster: cluster.Roster, Peers: peers}
 		retried, err := operator.Replace(ctx, "A1", "superseded", "B1", "B2", 100000, "forward")
 		var conflict *protocol.Error
 		if retried != id || !errors.As(err, &conflict) || conflict.Code != protocol.StateConflict ||
@@ -681,7 +726,7 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 		if protocol.CodeOf(err) != protocol.PathInvalid {
 			t.Fatalf("previous authority path: %v", err)
 		}
-		if err := peers.IssueRootGrant(ctx, procurement.AuthorityTask, "old-authority", "A0", "A1", 2); protocol.CodeOf(err) != protocol.PathInvalid {
+		if err := cluster.IssueRootGrant(ctx, procurement.AuthorityTask, "old-authority", "A0", "A1", 2); protocol.CodeOf(err) != protocol.PathInvalid {
 			t.Fatalf("old signer: %v", err)
 		}
 		_, err = cluster.CreatePath(ctx, "previous-authority-issuance", protocol.DomainAuthority, 100000, 3, "B1")
@@ -705,7 +750,7 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 			t.Fatalf("null authority update returned HTTP %d", response.StatusCode)
 		}
 
-		operator := &procurement.Scene{Peers: peers}
+		operator := &procurement.Scene{Roster: cluster.Roster, Peers: peers}
 		if err := operator.SetDomainAuthority(t.Context(), "C", ""); err != nil {
 			t.Fatal(err)
 		}
@@ -718,14 +763,14 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 		if protocol.CodeOf(err) != protocol.PathInvalid {
 			t.Fatalf("existing resource path after authority withdrawal: %v", err)
 		}
-		err = peers.IssueRootGrant(t.Context(), procurement.ResourceTask, "withdrawn-resource-root", "C0", "A1", 2)
+		err = cluster.IssueRootGrant(t.Context(), procurement.ResourceTask, "withdrawn-resource-root", "C0", "A1", 2)
 		if protocol.CodeOf(err) != protocol.PathInvalid {
 			t.Fatalf("new root from withdrawn resource authority: %v", err)
 		}
 	})
 	t.Run("signed department constraints", func(t *testing.T) { checkDisclosedDepartment(t, cluster, gateway) })
 	t.Run("issuer rotation recovers all holders", func(t *testing.T) {
-		operator := &procurement.Scene{Peers: peers, Ports: ports, Access: gateway}
+		operator := &procurement.Scene{Roster: cluster.Roster, Peers: peers, Ports: ports, Access: gateway}
 		requireSuccess := func(err error) {
 			t.Helper()
 			if err != nil {

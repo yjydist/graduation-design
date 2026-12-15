@@ -78,6 +78,7 @@ func Run(ctx context.Context, manager lifecycle.Manager, options Options) (runEr
 		fmt.Fprintln(manager.Progress, "实验输出", out)
 	}
 	start := time.Now().UTC()
+	manager.SecondBuyer = slices.Contains(names, "Exp-2") || slices.Contains(names, "Exp-3")
 	instance, created, err := manager.Up(ctx, "", true, false)
 	if created && !options.Keep {
 		defer func() {

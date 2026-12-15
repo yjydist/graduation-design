@@ -4,15 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"net/http"
 	"slices"
-	"strings"
 	"time"
 
 	"grad/internal/framework"
 	"grad/internal/lifecycle"
-	"grad/internal/mcp"
 	"grad/internal/procurement"
 	"grad/internal/protocol"
 )
@@ -132,7 +128,7 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 	if err := securityDisclosures(ctx, cluster, testID+"-disclosure", record); err != nil {
 		return suiteReport{}, err
 	}
-	if err := record("SG2", "mcp-cross-role", protocol.Unauthorized, crossRoleMCP(ctx, app)); err != nil {
+	if err := checkDelegateRoles(ctx, cluster, testID, record); err != nil {
 		return suiteReport{}, err
 	}
 
@@ -163,9 +159,6 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 		}
 	}
 
-	if _, err := cluster.Delegate(ctx, "A1", testID, "B2", 100000, "within-limit"); err != nil {
-		return suiteReport{}, err
-	}
 	a, err := evidence("B1")
 	if err != nil {
 		return suiteReport{}, err
@@ -375,7 +368,7 @@ func securityAuthority(ctx context.Context, scene *procurement.Scene, events *ev
 		return err
 	}
 	// The fixture's original signer A0 can no longer anchor a new root grant.
-	err = scene.Peers.IssueRootGrant(ctx, task, task+"-untrusted", "A0", "A1", 2)
+	err = scene.IssueRootGrant(ctx, task, task+"-untrusted", "A0", "A1", 2)
 	return record("SG1", "authority-root-issuance-denied", protocol.PathInvalid, err)
 }
 
@@ -417,7 +410,7 @@ func securityResourceAuthority(ctx context.Context, scene *procurement.Scene, ev
 		return err
 	}
 	// Submit against an existing task so task registration cannot mask a root grant rejection.
-	err = scene.Peers.IssueRootGrant(ctx, task, task+"-withdrawn-root", "C0", "A1", 2)
+	err = scene.IssueRootGrant(ctx, task, task+"-withdrawn-root", "C0", "A1", 2)
 	return record("SG1", "resource-root-issuance-denied", protocol.PathInvalid, err)
 }
 
@@ -452,45 +445,54 @@ func securityDisclosures(ctx context.Context, scene *procurement.Scene, prefix s
 	return nil
 }
 
-func crossRoleMCP(ctx context.Context, app *lifecycle.App) error {
-	token, err := app.Token("B1")
+// Compare the same request at the real issuing boundary. An authentication
+// error from the transport is not proof that A refused B1 as a signer.
+func checkDelegateRoles(ctx context.Context, scene *procurement.Scene, task string, record securityRecorder) error {
+	before, err := scene.GrantTree(ctx, task)
 	if err != nil {
 		return err
 	}
-	session, err := mcp.Connect(ctx, app.URL("B")+"/mcp", token)
+	id, rejected := scene.Delegate(ctx, "B1", task, "B2", 100000, "wrong-role")
+	var failure *protocol.Error
+	if id != "" || !errors.As(rejected, &failure) || failure.Code != protocol.Unauthorized || failure.Object != "B1" {
+		return fmt.Errorf("expected A to refuse B1 as issuer, got %v", rejected)
+	}
+	after, err := scene.GrantTree(ctx, task)
 	if err != nil {
 		return err
 	}
-	if err := session.Close(); err != nil {
+	if len(before) == 0 || !slices.EqualFunc(before, after, func(a, b protocol.Grant) bool {
+		return a.ID == b.ID && a.Digest == b.Digest && a.State == b.State
+	}) {
+		return errors.New("missing or changed grant tree after refused delegation")
+	}
+	if err := record("SG2", "delegate-cross-role", protocol.Unauthorized, rejected); err != nil {
 		return err
 	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, app.URL("A")+"/mcp", strings.NewReader(
-		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"delegate_grant","arguments":{"taskId":"procurement-resource","target":"B2","maxAmount":100000,"operationId":"cross-role"}}}`))
+	issuer, err := scene.WalletView(ctx, "A1")
 	if err != nil {
 		return err
 	}
-	request.Header.Set("Authorization", "Bearer "+token)
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("Accept", "application/json, text/event-stream")
-	client := procurement.LocalHTTPClient()
-	defer client.CloseIdleConnections()
-	response, err := client.Do(request)
+	buyer, err := scene.WalletView(ctx, "B2")
 	if err != nil {
 		return err
 	}
-	defer response.Body.Close()
-	if response.StatusCode != http.StatusUnauthorized {
-		return fmt.Errorf("A MCP returned HTTP %d, want %d", response.StatusCode, http.StatusUnauthorized)
-	}
-	raw, err := io.ReadAll(io.LimitReader(response.Body, protocol.MaxJSONBytes+1))
+	id, err = scene.Delegate(ctx, "A1", task, "B2", 100000, "within-limit")
 	if err != nil {
 		return err
 	}
-	var rejection protocol.Error
-	if err := protocol.Decode(raw, &rejection); err != nil {
+	grants, err := scene.GrantTree(ctx, task)
+	if err != nil {
 		return err
 	}
-	return &rejection
+	if !protocol.ValidRecordID(id) || len(grants) != len(before)+1 || !slices.ContainsFunc(grants, func(g protocol.Grant) bool {
+		max := g.Rights.Constraints["business.amount"].Max
+		return g.ID == id && g.TaskID == task && g.Issuer == issuer.DID && g.Subject == buyer.DID &&
+			g.Status == protocol.Active && max != nil && *max == 100000
+	}) {
+		return errors.New("expected a new active grant from A1 to B2")
+	}
+	return nil
 }
 
 func checkSecurityAudit(audit []framework.Decision, receipts ...framework.Decision) error {

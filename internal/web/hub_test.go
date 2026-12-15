@@ -17,7 +17,7 @@ func TestHubRetainsRecentActivityAndDisconnectsSlowSubscribers(t *testing.T) {
 	defer cancel()
 	fields := map[string]string{"task": "procurement"}
 	for range activityCapacity + 6 {
-		hub.Publish(Activity{Source: "A-MCP", Details: fields})
+		hub.Publish(Activity{Source: "CONSOLE", Details: fields})
 	}
 	fields["task"] = "changed"
 	snapshot := hub.snapshot()
@@ -79,7 +79,7 @@ func TestActivityStreamStreamsAndCloses(t *testing.T) {
 	if line, err := reader.ReadString('\n'); err != nil || line != ": connected\n" {
 		t.Fatalf("initial frame %q: %v", line, err)
 	}
-	hub.Publish(Activity{Source: "B-MCP", Action: "request_quote"})
+	hub.Publish(Activity{Source: "B-AGENT", Action: "request_quote"})
 	for _, expected := range []string{"\n", "id: 1\n", "event: activity\n", `"action":"request_quote"`, "\n"} {
 		if line, err := reader.ReadString('\n'); err != nil || !strings.Contains(line, expected) {
 			t.Fatalf("expected %q in %q: %v", expected, line, err)

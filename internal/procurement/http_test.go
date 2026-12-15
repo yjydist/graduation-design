@@ -76,7 +76,7 @@ func TestHTTPEventsRequiresGatewayAdmin(t *testing.T) {
 				request.Header.Set("Authorization", "Bearer "+tc.token)
 			}
 			response := httptest.NewRecorder()
-			HTTPDomain(tc.domain, nil, tc.gateway, admin, nil).ServeHTTP(response, request)
+			HTTPDomain(tc.domain, nil, tc.gateway, admin).ServeHTTP(response, request)
 			if response.Code != tc.status {
 				t.Fatalf("HTTP %d, want %d: %s", response.Code, tc.status, response.Body)
 			}
@@ -109,7 +109,7 @@ func (challengeStore) PutChallenge(context.Context, protocol.Challenge) error { 
 
 func TestChallengeQuotaRequiresActorCredential(t *testing.T) {
 	admin := protocol.GenerateNonce()
-	server := httptest.NewServer(HTTPDomain("C", nil, &Gateway{Gateway: framework.Gateway{Store: challengeStore{}, Audience: "C"}}, admin, nil))
+	server := httptest.NewServer(HTTPDomain("C", nil, &Gateway{Gateway: framework.Gateway{Store: challengeStore{}, Audience: "C"}}, admin))
 	defer server.Close()
 	client := HTTPAccess{Base: server.URL, Client: server.Client()}
 	request := protocol.ChallengeRequest{Actor: "B1", TaskID: "task", Audience: "C", RequestHash: protocol.DigestBytes([]byte("quote"))}
@@ -133,7 +133,7 @@ func (actorAudit) Decisions(_ context.Context, actor string) ([]framework.Decisi
 
 func TestReadOnlyAuditToken(t *testing.T) {
 	audit := protocol.GenerateNonce()
-	server := httptest.NewServer(HTTPDomain("C", &Scene{AuditReadToken: audit}, &Gateway{Gateway: framework.Gateway{Store: actorAudit{}}}, protocol.GenerateNonce(), nil))
+	server := httptest.NewServer(HTTPDomain("C", &Scene{AuditReadToken: audit}, &Gateway{Gateway: framework.Gateway{Store: actorAudit{}}}, protocol.GenerateNonce()))
 	defer server.Close()
 	client := HTTPAccess{Base: server.URL, Client: server.Client()}
 	rows, err := client.Decisions(t.Context(), "did:web:b.local:buyer", audit)

@@ -2,11 +2,52 @@ package procurement
 
 import (
 	"context"
-	"slices"
 
 	"grad/internal/framework"
 	"grad/internal/protocol"
 )
+
+// BuyerAssignment returns the limit on a delivered, currently active B wallet
+// path. C independently verifies each subsequent quote or order.
+func (c *Scene) BuyerAssignment(ctx context.Context, actor, task string) (string, int64, error) {
+	profile, ok := c.actorProfileOf(actor)
+	if !ok || profile.role != "buyer" || c.Local.Domain != "B" {
+		return "", 0, protocol.Reject(protocol.Unauthorized, actor)
+	}
+	wallet, err := c.wallet(ctx, actor)
+	if err != nil {
+		return "", 0, err
+	}
+	did := wallet.Identity.DID
+	if did != c.actorDID(profile) || wallet.Identity.Role != profile.role {
+		return "", 0, protocol.Reject(protocol.Unauthorized, actor)
+	}
+	path, err := c.assigned(ctx, actor, task)
+	if err != nil {
+		return "", 0, err
+	}
+	view, err := c.Ledger.Snapshot(ctx, path.Leaf, c.now().Unix())
+	if err != nil {
+		return "", 0, err
+	}
+	if view.Task.ID != task || len(view.Grants) == 0 || len(view.Grants) != len(path.Grants) {
+		return "", 0, protocol.Reject(protocol.PathInvalid, task)
+	}
+	for i, grant := range view.Grants {
+		if protocol.DigestBytes([]byte(path.Grants[i])) != grant.Digest {
+			return "", 0, protocol.Reject(protocol.PathInvalid, grant.ID)
+		}
+	}
+	leaf := view.Grants[len(view.Grants)-1]
+	limit := leaf.Rights.Constraints["business.amount"].Max
+	if leaf.ID != path.Leaf || leaf.Subject != did || limit == nil || *limit <= 0 {
+		return "", 0, protocol.Reject(protocol.PathInvalid, path.Leaf)
+	}
+	if view.Identities[did].ApplicationKey != wallet.Identity.ApplicationKey {
+		return "", 0, protocol.Reject(protocol.KeyVersionStale, did)
+	}
+	return did, *limit, nil
+}
 
 func (c *Scene) Quote(ctx context.Context, actor, task, product string, quantity int64) (Execution, error) {
 	return c.execute(ctx, actor, protocol.AccessRequest{TaskID: task, Action: QuoteRead, Attributes: map[string]any{"productId": product, "quantity": quantity}})
@@ -29,13 +70,19 @@ func (c *Scene) execute(ctx context.Context, actor string, request protocol.Acce
 	if err != nil {
 		return Execution{}, err
 	}
-	return c.Access.Execute(ctx, proof)
+	hash, err := protocol.Digest(proof.Request)
+	if err != nil {
+		return Execution{}, err
+	}
+	result, err := c.Access.Execute(ctx, proof)
+	result.SubmittedHash = hash
+	return result, err
 }
 
 // Evidence builds a signed request without exposing any wallet private keys.
 // Empty disclosure selections use the wallet default.
 func (c *Scene) Evidence(ctx context.Context, name string, req protocol.AccessRequest, disclose []string) (protocol.AccessEvidence, error) {
-	profile, ok := actorProfileOf(name)
+	profile, ok := c.actorProfileOf(name)
 	if !ok {
 		return protocol.AccessEvidence{}, protocol.Reject(protocol.Unauthorized, name)
 	}
@@ -166,36 +213,6 @@ func (c *Scene) present(ctx context.Context, in proofRequest) (protocol.AccessEv
 	binding.IssuedAt = c.now().Unix()
 	proof.LeafPresentation, err = protocol.BindPresentation(presentation, key, actor.KeyID, binding)
 	return proof, err
-}
-
-func (c *Scene) IssueToken(ctx context.Context, name, token string, expires int64) error {
-	profile, ok := actorProfileOf(name)
-	if !ok {
-		return protocol.Reject(protocol.Unauthorized, name)
-	}
-	wallet, err := c.wallet(ctx, name)
-	if err != nil {
-		return err
-	}
-	return c.Local.Wallet.PutToken(ctx, token, framework.TokenScope{Domain: profile.domain, Actor: name, DID: wallet.Identity.DID, Role: wallet.Identity.Role}, expires)
-}
-
-func (c *Scene) Authenticate(ctx context.Context, domain, token string, roles ...string) (framework.TokenScope, error) {
-	if c.Local.Domain != domain || protocol.ValidateNonce(token) != nil {
-		return framework.TokenScope{}, protocol.Reject(protocol.Unauthorized, "")
-	}
-	scope, err := c.Local.Wallet.Token(ctx, token, c.now().Unix())
-	if err != nil {
-		return framework.TokenScope{}, err
-	}
-	if scope.Domain != domain || len(roles) > 0 && !slices.Contains(roles, scope.Role) {
-		return framework.TokenScope{}, protocol.Reject(protocol.Unauthorized, "")
-	}
-	wallet, err := c.wallet(ctx, scope.Actor)
-	if err != nil || wallet.Identity.DID != scope.DID || wallet.Identity.Role != scope.Role {
-		return framework.TokenScope{}, protocol.Reject(protocol.Unauthorized, "")
-	}
-	return scope, nil
 }
 
 func (c *Scene) Decisions(ctx context.Context, name string) ([]framework.Decision, error) {

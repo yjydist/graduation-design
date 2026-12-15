@@ -2,52 +2,133 @@ package exp
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 
-	"grad/internal/framework"
+	"grad/internal/demoagent"
 	"grad/internal/lifecycle"
-	tool "grad/internal/mcp"
 	"grad/internal/procurement"
 	"grad/internal/protocol"
-
-	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func functional(ctx context.Context, app *lifecycle.App, out string, opts Options) (suiteReport, error) {
-	token, err := app.Token("B1")
+	buyer, err := app.Scene.WalletView(ctx, "B1")
 	if err != nil {
 		return suiteReport{}, err
 	}
-	session, err := tool.Connect(ctx, app.URL("B")+"/mcp", token)
-	if err != nil {
-		return suiteReport{}, err
-	}
-	defer session.Close()
+	return functionalCases(ctx, app.Scene, buyer.DID, out, opts)
+}
+
+type orderHistory interface {
+	AuditHistory(context.Context, string, string) (procurement.AuditPage, error)
+}
+
+type functionalScene interface {
+	demoagent.BuyerWallet
+	orderHistory
+}
+
+func functionalCases(ctx context.Context, scene functionalScene, did, out string, opts Options) (suiteReport, error) {
 	rows := [][]string{{"mode", "product", "amount_cents", "quote_tool", "order_tool", "expected", "observed", "client"}}
 	tasks := []string{procurement.ResourceTask, procurement.AuthorityTask}
+	if (opts.Endpoint == "") != (opts.Model == "") {
+		return suiteReport{}, errors.New("both model and endpoint are required")
+	}
+	client := "deterministic"
+	var model demoagent.Model
 	if opts.Endpoint != "" {
-		return functionalModel(ctx, session, tasks, out, opts)
+		client = "openai-compatible"
+		model = demoagent.Model{Endpoint: opts.Endpoint, Name: opts.Model, APIKey: os.Getenv("OPENAI_API_KEY")}
 	}
 	for i, mode := range modes {
+		task := tasks[i]
 		for _, product := range []string{"P1", "P2"} {
-			execution, err := mcpCall(ctx, session, "request_quote", map[string]any{"taskId": tasks[i], "productId": product, "quantity": 1})
-			if err := checkFunctionalQuote(tasks[i], product, execution, err); err != nil {
-				return suiteReport{}, fmt.Errorf("%s: %w", mode, err)
+			quote, order, err := functionalPurchase(ctx, scene, did, task, product, model)
+			if err != nil {
+				return suiteReport{}, fmt.Errorf("%s %s: %w", mode, product, err)
 			}
-			quote := execution.Quote
-			order, orderErr := mcpCall(ctx, session, "create_order", map[string]any{"taskId": tasks[i], "quoteId": quote.ID})
-			if err := checkFunctionalOrder(product, quote, order, orderErr); err != nil {
-				return suiteReport{}, fmt.Errorf("%s: %w", mode, err)
+			if product == "P2" {
+				if err := checkDeniedOrders(ctx, scene, task, map[string]bool{quote.ID: true}); err != nil {
+					return suiteReport{}, fmt.Errorf("%s P2: %w", mode, err)
+				}
 			}
-			rows = append(rows, []string{mode, product, strconv.FormatInt(quote.Total, 10),
-				"request_quote", "create_order", expected(product), protocol.CodeOf(orderErr), "deterministic"})
+			rows = append(rows, []string{mode, product, strconv.FormatInt(quote.Total, 10), "request_quote", "create_order", expected(product), order.Code, client})
 		}
 	}
 	file := "functional.csv"
 	return suiteReport{Name: "Exp-1", Rows: len(rows) - 1, Files: []string{file}}, saveCSV(out, file, rows)
+}
+
+// A denial has no receipt. Independently check every committed order for
+// this task against the rejected quotes before reporting success.
+func checkDeniedOrders(ctx context.Context, history orderHistory, task string, denied map[string]bool) error {
+	seen := make(map[string]bool)
+	for before := ""; ; {
+		page, err := history.AuditHistory(ctx, "orders", before)
+		if err != nil {
+			return fmt.Errorf("read orders for %s: %w", task, err)
+		}
+		for _, order := range page.Orders {
+			if order.TaskID == task && denied[order.QuoteID] {
+				return fmt.Errorf("order committed for denied quote %s in task %s", order.QuoteID, task)
+			}
+		}
+		if page.Before == "" {
+			return nil
+		}
+		if seen[page.Before] {
+			return fmt.Errorf("repeated order history cursor for %s", task)
+		}
+		seen[page.Before] = true
+		before = page.Before
+	}
+}
+
+// The controlled model must actually request both operations. An early
+// stop, including for the over-limit product, is not a gateway denial.
+func functionalPurchase(ctx context.Context, wallet demoagent.BuyerWallet, did, task, product string, model demoagent.Model) (*procurement.Quote, procurement.Execution, error) {
+	var quoted, ordered procurement.Execution
+	var err error
+	if model.Endpoint == "" {
+		quoted, err = wallet.Quote(ctx, "B1", task, product, 1)
+	} else {
+		var steps []demoagent.Step
+		round := demoagent.NewRound(wallet, task, did)
+		err = model.Procure(ctx, round, demoagent.Goal{ProductID: product}, func(step demoagent.Step) { steps = append(steps, step) })
+		if err != nil {
+			return nil, ordered, err
+		}
+		if len(steps) != 2 || steps[0].Execution == nil || steps[1].Execution == nil || steps[0].Tool != "request_quote" || steps[1].Tool != "create_order" {
+			return nil, ordered, errors.New("model did not complete quotation and order")
+		}
+		quoted, ordered = *steps[0].Execution, *steps[1].Execution
+	}
+	if err := checkFunctionalQuote(task, product, quoted, err); err != nil {
+		return nil, ordered, err
+	}
+	quote := quoted.Quote
+	if quote.Actor != did || quoted.Actor != did || quoted.TaskID != task || quoted.Action != procurement.QuoteRead {
+		return nil, ordered, errors.New("quote does not match B1 or task")
+	}
+	if model.Endpoint == "" {
+		ordered, err = wallet.Order(ctx, "B1", task, quote.ID)
+	} else if !ordered.Allow {
+		err = &protocol.Error{Code: ordered.Code, Reason: ordered.Reason, Object: ordered.FailedObject}
+	}
+	if ordered.Actor != did || ordered.TaskID != task || ordered.Action != procurement.OrderCreate {
+		return nil, ordered, errors.New("order decision does not match B1 or task")
+	}
+	if err := checkFunctionalOrder(product, quote, ordered, err); err != nil {
+		return nil, ordered, err
+	}
+	// Both Exp-1 clients submit through the wallet. Exp-4 times the gateway directly.
+	if product == "P1" && (!protocol.ValidDigest(ordered.SubmittedHash) ||
+		ordered.RequestHash != ordered.SubmittedHash || ordered.Order.RequestHash != ordered.SubmittedHash) {
+		return nil, ordered, errors.New("P1: expected a valid matching request hash from wallet, decision and order")
+	}
+	return quote, ordered, nil
 }
 
 // The demo and both experiments require the same quote and purchase evidence.
@@ -88,28 +169,4 @@ func checkFunctionalOrder(product string, quote *procurement.Quote, execution pr
 		return fmt.Errorf("%s: expected a matching order receipt for quote %s", product, quote.ID)
 	}
 	return nil
-}
-
-func mcpCall(ctx context.Context, session *sdk.ClientSession, name string, args any) (procurement.Execution, error) {
-	result, err := session.CallTool(ctx, &sdk.CallToolParams{Name: name, Arguments: args})
-	if err != nil {
-		return procurement.Execution{}, err
-	}
-	raw, err := json.Marshal(result.StructuredContent)
-	if err != nil {
-		return procurement.Execution{}, err
-	}
-	if result.IsError {
-		var failure protocol.Error
-		if err := protocol.Decode(raw, &failure); err != nil {
-			return procurement.Execution{}, err
-		}
-		// MCP failures carry the public decision fields directly.
-		return procurement.Execution{Decision: framework.Decision{
-			Code: failure.Code, Reason: failure.Reason, FailedObject: failure.Object,
-		}}, &failure
-	}
-	var execution procurement.Execution
-	err = protocol.Decode(raw, &execution)
-	return execution, err
 }

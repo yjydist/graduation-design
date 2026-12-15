@@ -22,7 +22,7 @@ import (
 
 // HTTPDomain exposes loopback DID documents, scoped business endpoints and
 // challenge-based C access. The admin token is confined to local operations.
-func HTTPDomain(domain string, c *Scene, g *Gateway, admin string, mcp http.Handler) http.Handler {
+func HTTPDomain(domain string, c *Scene, g *Gateway, admin string) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		health := map[string]string{"domain": domain}
@@ -49,9 +49,6 @@ func HTTPDomain(domain string, c *Scene, g *Gateway, admin string, mcp http.Hand
 	}
 	mux.HandleFunc("GET /.well-known/did.json", did)
 	mux.HandleFunc("GET /subjects/{actor}/did.json", did)
-	if mcp != nil {
-		mux.Handle("/mcp", mcp)
-	}
 	protected := func(handler http.HandlerFunc) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
 			if admin == "" || !constantTokenEqual(r.Header.Get("Authorization"), "Bearer "+admin) {
@@ -286,7 +283,8 @@ func (h HTTPAccess) exchange(request *http.Request, out any) error {
 		return &rejection
 	}
 	if execution, ok := out.(*Execution); ok {
-		if err := protocol.Decode(raw, execution); err == nil && execution.Decision.Code != "" {
+		// A 503 can carry a committed ALLOW decision whose receipt could not be verified.
+		if err := protocol.Decode(raw, execution); err == nil && !execution.Allow && protocol.IsRejectionCode(execution.Code) {
 			return &protocol.Error{Code: execution.Decision.Code, Object: execution.Decision.FailedObject, Reason: execution.Decision.Reason}
 		}
 	}

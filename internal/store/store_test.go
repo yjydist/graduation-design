@@ -44,8 +44,8 @@ func TestDomainSchemas(t *testing.T) {
 		open func(string) (*DB, error)
 		want []string
 	}{
-		{"wallet", OpenWallet, []string{"account_salts", "mcp_tokens", "tasks_local", "wallet_materials"}},
-		{"gateway", Open, []string{"access_receipts", "account_salts", "challenges", "decisions", "mcp_tokens", "risk_contexts", "tasks_local", "wallet_materials"}},
+		{"wallet", OpenWallet, []string{"account_salts", "tasks_local", "wallet_materials"}},
+		{"gateway", Open, []string{"access_receipts", "account_salts", "challenges", "decisions", "risk_contexts", "tasks_local", "wallet_materials"}},
 	} {
 		t.Run(domain.name, func(t *testing.T) {
 			db, err := domain.open(":memory:")

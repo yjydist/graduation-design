@@ -2,10 +2,13 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -22,6 +25,7 @@ func TestRejectIncompleteCommandsBeforeSetup(t *testing.T) {
 	manager := lifecycle.Manager{Root: t.TempDir()}
 	for _, args := range [][]string{
 		{"destroy"}, {"destroy", "--name="},
+		{"up", "--ephemeral", "--open"}, {"up", "--open", "--name", "verify", "--ephemeral"},
 		{"exp", "--model=m"}, {"exp", "--openai-endpoint=http://localhost"},
 		{"exp", "--model=m", "--openai-endpoint=http://localhost", "--suite=Exp-4"},
 	} {
@@ -31,6 +35,39 @@ func TestRejectIncompleteCommandsBeforeSetup(t *testing.T) {
 			t.Fatalf("%v: %v", args, err)
 		}
 	}
+	if _, err := os.Stat(manager.Dir("")); !os.IsNotExist(err) {
+		t.Fatalf("invalid command touched instance directory: %v", err)
+	}
+}
+
+func TestBrowserHandoff(t *testing.T) {
+	bin := t.TempDir()
+	for _, program := range []string{"open", "xdg-open"} {
+		// A desktop launcher can echo its arguments on failure.
+		script := "#!/bin/sh\n[ \"$#\" = 1 ] && [ \"$1\" = \"$EXPECTED\" ] || exit 2\necho \"$1\" >&2\nexit \"$STATUS\"\n"
+		if err := os.WriteFile(filepath.Join(bin, program), []byte(script), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin)
+	const address = "http://127.0.0.1:18104/#operator=test-only"
+	t.Setenv("EXPECTED", address)
+	for _, status := range []string{"0", "1"} {
+		t.Setenv("STATUS", status)
+		if err := openBrowser(t.Context(), address); (err == nil) != (status == "0") || err != nil && strings.Contains(err.Error(), "test-only") {
+			t.Fatalf("unexpected launcher result for exit status %s", status)
+		}
+	}
+}
+
+type inspectRegistry map[string]protocol.Task
+
+func (r inspectRegistry) Read(_ context.Context, key string) ([]byte, error) {
+	task, ok := r[key]
+	if !ok {
+		return nil, protocol.Reject(protocol.PathInvalid, key)
+	}
+	return json.Marshal(task)
 }
 
 func TestInspectTrustChainGrantTreeAndDecisions(t *testing.T) {
@@ -40,28 +77,33 @@ func TestInspectTrustChainGrantTreeAndDecisions(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { wallet.Close() })
-	for _, task := range []protocol.Task{
-		{ID: procurement.ResourceTask, Mode: protocol.ResourcePreauth},
-		{ID: procurement.AuthorityTask, Mode: protocol.DomainAuthority},
-	} {
+	registry := inspectRegistry{}
+	addTask := func(task protocol.Task) {
+		t.Helper()
+		task.State = protocol.State{Status: protocol.Active, Revision: 1}
 		if err := wallet.PutTask(ctx, task); err != nil {
 			t.Fatal(err)
 		}
+		// Cancellation changes only the ledger task. Wallet copies and grant records stay active.
+		if task.ID == procurement.ResourceTask {
+			task.State = protocol.State{Status: protocol.Cancelled, Revision: 2}
+		}
+		registry["task/"+task.ID] = task
 	}
+	addTask(protocol.Task{ID: procurement.ResourceTask, Mode: protocol.ResourcePreauth})
+	addTask(protocol.Task{ID: procurement.AuthorityTask, Mode: protocol.DomainAuthority})
 	// The task catalog exceeds one protocol response, even in this short listing.
 	for i := range 42 {
-		if err := wallet.PutTask(ctx, protocol.Task{
+		addTask(protocol.Task{
 			ID: fmt.Sprintf("more-%02d", i), Mode: protocol.ResourcePreauth,
 			Rights: protocol.Rights{Resources: []string{strings.Repeat("x", 8192)}},
-		}); err != nil {
-			t.Fatal(err)
-		}
+		})
 	}
 	// Exercise real wallet pagination. The remaining endpoints supply public projections only.
 	peers := &procurement.DomainHTTP{Token: protocol.GenerateNonce(), Client: procurement.LocalHTTPClient()}
-	a := &procurement.Scene{Local: framework.Node{Domain: "A", Wallet: wallet}, Peers: peers}
+	a := &procurement.Scene{Local: framework.Node{Domain: "A", Wallet: wallet, Registry: registry}, Peers: peers}
 	mux := http.NewServeMux()
-	mux.Handle("/scene/tasks", procurement.HTTPDomain("A", a, nil, peers.Token, nil))
+	mux.Handle("/scene/tasks", procurement.HTTPDomain("A", a, nil, peers.Token))
 	mux.HandleFunc("/scene/grants", func(w http.ResponseWriter, r *http.Request) {
 		var page framework.GrantPage
 		if r.URL.Query().Get("task") == procurement.ResourceTask {
@@ -73,6 +115,12 @@ func TestInspectTrustChainGrantTreeAndDecisions(t *testing.T) {
 					State:       protocol.State{Status: protocol.Active, Revision: 1},
 				})
 				parent = id
+			}
+			if r.URL.Query().Get("after") == "" {
+				page.Next = page.Grants[1].ID
+				page.Grants = page.Grants[:2]
+			} else {
+				page.Grants = page.Grants[2:]
 			}
 		}
 		json.NewEncoder(w).Encode(page)
@@ -98,6 +146,9 @@ func TestInspectTrustChainGrantTreeAndDecisions(t *testing.T) {
 		t.Fatal(err)
 	}
 	rendered := out.String()
+	if strings.Contains(rendered, "B2") {
+		t.Fatal("default instance exposed the second buyer")
+	}
 	for _, want := range []string{
 		"T\n+-- IA\n",
 		"|   +-- A1 did:web:127.0.0.1%3A18101:subjects:A1\n",
@@ -105,10 +156,10 @@ func TestInspectTrustChainGrantTreeAndDecisions(t *testing.T) {
 		"|   +-- B1 did:web:127.0.0.1%3A18102:subjects:B1\n",
 		"+-- IC\n",
 		"|   +-- C0 did:web:127.0.0.1%3A18103:subjects:C0\n",
-		"procurement-resource RESOURCE_PREAUTH\n",
-		"procurement-authority DOMAIN_AUTHORITY\n",
-		"more-00 RESOURCE_PREAUTH\n",
-		"more-41 RESOURCE_PREAUTH\n",
+		"procurement-resource RESOURCE_PREAUTH CANCELLED\n",
+		"procurement-authority DOMAIN_AUTHORITY ACTIVE\n",
+		"more-00 RESOURCE_PREAUTH ACTIVE\n",
+		"more-41 RESOURCE_PREAUTH ACTIVE\n",
 		"+-- procurement-resource-G0 ACTIVE rev=1 ",
 		"    +-- procurement-resource-G1 ACTIVE rev=1 ",
 		"        +-- procurement-resource-G2 ACTIVE rev=1 ",
@@ -130,13 +181,15 @@ func TestWriteUpSummaryIncludesConsoleOnlyForPersistentInstances(t *testing.T) {
 	persistent := lifecycle.Instance{Name: "demo", Channel: protocol.Channel, FabricBase: 17000, HTTPBase: 18100}
 	var persistentOut bytes.Buffer
 	writeUpSummary(&persistentOut, manager, persistent)
+	if strings.Contains(persistentOut.String(), "#operator=") {
+		t.Fatal("operator session in startup summary")
+	}
 	for _, want := range []string{
 		"实例 demo | authchannel | Fabric 17000-17007\n",
 		"T  http://127.0.0.1:18100\n",
 		"C  http://127.0.0.1:18103\n",
 		"控制台 http://127.0.0.1:18104\n",
 		"控制台操作会话 grad console --name demo\n",
-		"MCP 配置 /workspace/.local/instances/demo/mcp.json\n",
 	} {
 		if !strings.Contains(persistentOut.String(), want) {
 			t.Fatalf("persistent summary missing %q:\n%s", want, persistentOut.String())
@@ -149,8 +202,28 @@ func TestWriteUpSummaryIncludesConsoleOnlyForPersistentInstances(t *testing.T) {
 	if strings.Contains(ephemeralOut.String(), "控制台 ") {
 		t.Fatalf("ephemeral summary must omit console URL:\n%s", ephemeralOut.String())
 	}
-	if !strings.Contains(ephemeralOut.String(), "MCP 配置 /workspace/.local/instances/verify-a1/mcp.json\n") {
-		t.Fatalf("ephemeral summary missing MCP config path:\n%s", ephemeralOut.String())
+	for _, summary := range []string{persistentOut.String(), ephemeralOut.String()} {
+		if strings.Contains(strings.ToLower(summary), "mcp") || !strings.Contains(summary, "grad scenario run --name") {
+			t.Fatalf("unexpected startup summary: %s", summary)
+		}
+	}
+}
+
+func TestScenarioAndGrantCommands(t *testing.T) {
+	root := command(lifecycle.Manager{Root: t.TempDir()})
+	for _, path := range []string{"scenario run", "grant suspend", "grant resume", "grant revoke"} {
+		cmd, args, err := root.Find(strings.Fields(path))
+		found := err == nil && len(args) == 0 && cmd.CommandPath() == "grad "+path
+		if !found {
+			t.Errorf("missing command %s", path)
+		}
+	}
+	for _, path := range []string{"sync-mcp", "grant replace"} {
+		root := command(lifecycle.Manager{Root: t.TempDir()})
+		root.SetArgs(strings.Fields(path))
+		if err := root.Execute(); err == nil || !strings.Contains(err.Error(), "unknown command") {
+			t.Errorf("%s: expected unknown command, got %v", path, err)
+		}
 	}
 }
 
@@ -172,5 +245,31 @@ func TestExperimentSamplingFlags(t *testing.T) {
 				t.Fatalf("--%s=%s returned %v", name, value, err)
 			}
 		}
+	}
+}
+
+func TestExperimentAllocatesItsBuyerRoster(t *testing.T) {
+	for suite, want := range map[string]procurement.Roster{
+		"Exp-1": procurement.SingleBuyer, "Exp-2": procurement.TwoBuyers,
+		"Exp-3": procurement.TwoBuyers, "Exp-4": procurement.SingleBuyer, "all": procurement.TwoBuyers,
+	} {
+		t.Run(suite, func(t *testing.T) {
+			// An empty workspace stops at the missing binary after reservation,
+			// before any Fabric service can start.
+			m := lifecycle.Manager{Root: t.TempDir()}
+			cmd := command(m)
+			cmd.SetArgs([]string{"exp", "--suite", suite, "--keep-instance"})
+			if err := cmd.ExecuteContext(t.Context()); err == nil || !strings.Contains(err.Error(), "build/authregistry") {
+				t.Fatalf("unexpected startup result: %v", err)
+			}
+			entries, err := os.ReadDir(m.Dir(""))
+			if err != nil || len(entries) != 1 {
+				t.Fatalf("expected one allocation: %v", err)
+			}
+			i, err := m.Load(entries[0].Name())
+			if err != nil || !i.Ephemeral || i.Roster != want {
+				t.Fatalf("experiment allocation = %+v, %v", i, err)
+			}
+		})
 	}
 }

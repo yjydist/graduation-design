@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"grad/internal/accesshttp"
+	"grad/internal/demoagent"
 	"grad/internal/framework"
 	"grad/internal/procurement"
 	"grad/internal/protocol"
@@ -45,11 +47,6 @@ func (s *demoConsole) ObserveTask(_ context.Context, id string) (procurement.Tas
 func (s *demoConsole) GrantStatus(_ context.Context, id, status string) error {
 	s.calls = []any{id, status}
 	return s.err
-}
-
-func (s *demoConsole) Replace(_ context.Context, actor, task, oldActor, target string, limit int64, operationID string) (string, error) {
-	s.calls = []any{actor, task, oldActor, target, limit, operationID}
-	return "grant-replaced", s.err
 }
 
 func (s *demoConsole) CreatePath(_ context.Context, task, mode string, limit int64, depth int, target string) (string, error) {
@@ -95,9 +92,8 @@ func (testEvents) Events(context.Context) ([]framework.EventNotice, error) {
 
 func testHandler(console Console, hub *Hub) http.Handler {
 	return Handler(console, InstanceView{
-		Name: "demo", Channel: "grad", Ports: map[string]int{"B": 18302}, MCPConfig: "/demo/mcp.json",
-		Endpoints: map[string]string{"B1": "http://127.0.0.1:18302/mcp"},
-	}, testEvents{}, hub, "test-operator")
+		Name: "demo", Channel: "grad", Ports: map[string]int{"B": 18302},
+	}, testEvents{}, hub, "test-operator", nil)
 }
 
 func consoleRequest(method, path, body string) *http.Request {
@@ -110,7 +106,7 @@ func consoleRequest(method, path, body string) *http.Request {
 
 func TestEventReadFailureKeepsObservation(t *testing.T) {
 	w := httptest.NewRecorder()
-	Handler(&demoConsole{}, InstanceView{Name: "demo"}, &procurement.DomainHTTP{}, NewHub(), "operator").ServeHTTP(w, consoleRequest("GET", "/api/state", ""))
+	Handler(&demoConsole{}, InstanceView{Name: "demo"}, &procurement.DomainHTTP{}, NewHub(), "operator", nil).ServeHTTP(w, consoleRequest("GET", "/api/state", ""))
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"section":"events"`) || !strings.Contains(w.Body.String(), `"decisionId":"D1"`) {
 		t.Fatalf("event outage: %s", w.Body.String())
 	}
@@ -125,9 +121,8 @@ func TestConsoleReturnsDegradedSnapshotWithRecentEvents(t *testing.T) {
 	if w.Code != http.StatusOK || w.Header().Get("X-Grad-Instance") != "demo" {
 		t.Fatalf("GET /api/state: %d %v", w.Code, w.Header())
 	}
-	for _, expected := range []string{`"mcpConfig":"/demo/mcp.json"`, `"keyVersion":2`, `"stateMillis":0.2`,
+	for _, expected := range []string{`"name":"B1"`, `"keyVersion":2`, `"stateMillis":0.2`,
 		`"code":"STATE_UNAVAILABLE"`, `"txId":"tx123"`, `"source":"FABRIC-EV"`,
-		`"catalog":[{"productId":"P1","unitPriceCents":80000},{"productId":"P2","unitPriceCents":120000}]`,
 		`"verifiedDisclosures":["domain","role"]`, `"decisionsBefore":"42"`,
 		`"code":"POLICY_DENIED"`, `"reason":"AMOUNT_LIMIT_EXCEEDED"`, `"failedObject":"Q1"`,
 		`"blockNumber":42`, `"cacheHit":true`, `"requestHash":"request-digest"`, `"chainHash":"chain-digest"`,
@@ -136,7 +131,7 @@ func TestConsoleReturnsDegradedSnapshotWithRecentEvents(t *testing.T) {
 			t.Errorf("snapshot missing %s", expected)
 		}
 	}
-	for _, forbidden := range []string{"privateKey", "tokens.env", "Authorization", "salt"} {
+	for _, forbidden := range []string{"privateKey", "tokens.env", "Authorization", "salt", "mcpConfig", "endpoints", "B2"} {
 		if strings.Contains(w.Body.String(), forbidden) {
 			t.Errorf("snapshot has private field %q", forbidden)
 		}
@@ -167,8 +162,7 @@ func TestConsoleManagementRoutes(t *testing.T) {
 		expected                  []any
 	}{
 		{"/api/grants/G1/status", `{"status":"REVOKED"}`, "grant.status", "", []any{"G1", protocol.Revoked}},
-		{"/api/tasks/T1/replace", `{"oldActor":"B1","target":"B2","maxCents":200,"operationId":"retry"}`, "task.replace", "grant-replaced", []any{"A1", "T1", "B1", "B2", int64(200), "retry"}},
-		{"/api/tasks", `{"id":"T1","mode":"RESOURCE_PREAUTH","maxCents":200,"depth":3,"target":"B1"}`, "task.create", "grant-created", []any{"T1", protocol.ResourcePreauth, int64(200), 3, "B1"}},
+		{"/api/tasks", `{"id":"T1","mode":"RESOURCE_PREAUTH","maxCents":200}`, "task.create", "grant-created", []any{"T1", protocol.ResourcePreauth, int64(200), 3, "B1"}},
 		{"/api/tasks/T1/risk", `{"risk":"BLOCKED"}`, "task.risk", "", []any{"T1", framework.Blocked}},
 		{"/api/domains/A/status", `{"status":"SUSPENDED"}`, "domain.status", "", []any{"A", protocol.Suspended}},
 		{"/api/actors/B1/rotate", `{}`, "actor.rotate", "", []any{"B1"}},
@@ -198,31 +192,53 @@ func TestConsoleManagementRoutes(t *testing.T) {
 }
 
 func TestConsoleLimitCheckedBeforeMutation(t *testing.T) {
-	for _, route := range []struct{ path, body string }{
-		{"/api/tasks", `{"id":"t","mode":"RESOURCE_PREAUTH","maxCents":%d,"depth":3,"target":"B1"}`},
-		{"/api/tasks/t/replace", `{"oldActor":"B1","target":"B2","maxCents":%d,"operationId":"retry"}`},
-	} {
-		for _, tc := range []struct {
-			cents int64
-			valid bool
-		}{{-1, false}, {0, false}, {1, true}, {9007199254740991, true}, {9007199254740992, false}} {
-			t.Run(fmt.Sprintf("%s/%d", route.path, tc.cents), func(t *testing.T) {
-				hub := NewHub()
-				defer hub.Close()
-				console := &demoConsole{}
-				r := consoleRequest("POST", route.path, fmt.Sprintf(route.body, tc.cents))
-				r.Header.Set("Content-Type", "application/json")
-				w := httptest.NewRecorder()
-				testHandler(console, hub).ServeHTTP(w, r)
-				if tc.valid {
-					if w.Code != 200 || len(console.calls) == 0 || len(hub.snapshot()) != 1 {
-						t.Fatalf("valid limit rejected: %d %s", w.Code, w.Body)
-					}
-				} else if w.Code != 400 || !strings.Contains(w.Body.String(), protocol.InvalidSchema) ||
-					len(console.calls) != 0 || len(hub.snapshot()) != 0 {
-					t.Fatalf("unsafe mutation: %d %s calls=%v", w.Code, w.Body, console.calls)
+	for _, tc := range []struct {
+		cents int64
+		valid bool
+	}{{-1, false}, {0, false}, {1, true}, {9007199254740991, true}, {9007199254740992, false}} {
+		t.Run(fmt.Sprintf("amount/%d", tc.cents), func(t *testing.T) {
+			hub := NewHub()
+			defer hub.Close()
+			console := &demoConsole{}
+			r := consoleRequest("POST", "/api/tasks", fmt.Sprintf(`{"id":"t","mode":"RESOURCE_PREAUTH","maxCents":%d}`, tc.cents))
+			r.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			testHandler(console, hub).ServeHTTP(w, r)
+			if tc.valid {
+				if w.Code != 200 || len(console.calls) == 0 || len(hub.snapshot()) != 1 {
+					t.Fatalf("valid limit rejected: %d %s", w.Code, w.Body)
 				}
-			})
+			} else if w.Code != 400 || !strings.Contains(w.Body.String(), protocol.InvalidSchema) ||
+				len(console.calls) != 0 || len(hub.snapshot()) != 0 {
+				t.Fatalf("unsafe mutation: %d %s calls=%v", w.Code, w.Body, console.calls)
+			}
+		})
+	}
+}
+
+func TestConsoleRejectsBuyerAndPathOverrides(t *testing.T) {
+	hub := NewHub()
+	defer hub.Close()
+	console := &demoConsole{}
+	page := testHandler(console, hub)
+	for _, tc := range []struct {
+		path, body string
+		status     int
+	}{
+		{"/api/tasks", `{"id":"t","mode":"RESOURCE_PREAUTH","maxCents":100000,"target":"B1"}`, 400},
+		{"/api/tasks", `{"id":"t","mode":"RESOURCE_PREAUTH","maxCents":100000,"depth":3}`, 400},
+		{"/api/demo/quote", `{"taskId":"t","productId":"P1","actor":"B1"}`, 400},
+		{"/api/demo/quote", `{"taskId":"t","productId":"P1","quantity":1}`, 400},
+		{"/api/demo/order", `{"taskId":"t","quoteId":"q","actor":"B2"}`, 400},
+		{"/api/tasks/t/replace", `{}`, 404},
+	} {
+		r := consoleRequest("POST", tc.path, tc.body)
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		page.ServeHTTP(w, r)
+		if w.Code != tc.status || (tc.status == 400 && !strings.Contains(w.Body.String(), protocol.InvalidSchema)) ||
+			len(console.calls) != 0 || len(hub.snapshot()) != 0 {
+			t.Fatalf("%s %s: %d %s calls=%v", tc.path, tc.body, w.Code, w.Body, console.calls)
 		}
 	}
 }
@@ -259,8 +275,8 @@ func TestConsoleIsolatesUnsafeStoredLimits(t *testing.T) {
 }
 
 func TestConsoleDemoRoutesKeepReceiptsAndAuditedRefusals(t *testing.T) {
-	quoteBody := `{"actor":"B1","taskId":"T1","productId":"P1","quantity":1}`
-	orderBody := `{"actor":"B2","taskId":"T2","quoteId":"Q2"}`
+	quoteBody := `{"taskId":"T1","productId":"P1"}`
+	orderBody := `{"taskId":"T2","quoteId":"Q2"}`
 	cases := []struct {
 		name, path, body string
 		calls            []any
@@ -270,11 +286,11 @@ func TestConsoleDemoRoutesKeepReceiptsAndAuditedRefusals(t *testing.T) {
 	}{
 		{"quote", "/api/demo/quote", quoteBody, []any{"B1", "T1", "P1", int64(1)},
 			procurement.Execution{Decision: framework.Decision{ID: "D1", Allow: true, Code: "ALLOW"}, Quote: &procurement.Quote{ID: "Q1", Expires: 100, Total: 80000}}, nil, 200},
-		{"order", "/api/demo/order", orderBody, []any{"B2", "T2", "Q2"},
+		{"order", "/api/demo/order", orderBody, []any{"B1", "T2", "Q2"},
 			procurement.Execution{Decision: framework.Decision{ID: "D2", Allow: true, Code: "ALLOW"}, Order: &procurement.Order{ID: "O2", QuoteID: "Q2", Total: 80000}}, nil, 200},
 		{"stale quote", "/api/demo/quote", quoteBody, []any{"B1", "T1", "P1", int64(1)},
 			procurement.Execution{Decision: framework.Decision{ID: "D3", Code: protocol.KeyVersionStale, FailedObject: "B1"}}, protocol.Reject(protocol.KeyVersionStale, "B1"), 422},
-		{"over-limit order", "/api/demo/order", orderBody, []any{"B2", "T2", "Q2"},
+		{"over-limit order", "/api/demo/order", orderBody, []any{"B1", "T2", "Q2"},
 			procurement.Execution{Decision: framework.Decision{ID: "D4", Code: protocol.PolicyDenied, Reason: procurement.AmountLimitExceeded, RequestHash: "digest"}}, protocol.Deny(procurement.AmountLimitExceeded, "Q2"), 422},
 	}
 	for _, tc := range cases {
@@ -368,6 +384,8 @@ func TestConsoleServesOnlyEmbeddedPageAndAssets(t *testing.T) {
 	for _, asset := range []struct{ path, mime, content string }{
 		{"/", "text/html", `<script src="/static/app.js" defer>`},
 		{"/static/app.css", "text/css", ".workbench"},
+		{"/static/ibm-plex-sans.woff2", "font/woff2", "wOF2"},
+		{"/static/ibm-plex-sans-LICENSE.txt", "text/plain", "SIL OPEN FONT LICENSE"},
 		{"/static/app.js", "text/javascript", `new EventSource("/api/stream")`},
 	} {
 		w := httptest.NewRecorder()
@@ -385,5 +403,74 @@ func TestConsoleServesOnlyEmbeddedPageAndAssets(t *testing.T) {
 		if w.Code != http.StatusNotFound {
 			t.Errorf("GET %s = %d, want 404", path, w.Code)
 		}
+	}
+}
+
+func TestAgentControlUsesProtectedBuyerService(t *testing.T) {
+	const token = "test-operator"
+	runID := protocol.GenerateNonce()
+	start := `{"runId":"` + runID + `","taskId":"test","goal":"private-goal"}`
+	route := "/api/demo/runs"
+	cancel := route + "/" + runID + "/cancel"
+	seen := make(chan string, 8)
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen <- r.URL.Path
+		if r.Header.Get("Authorization") != "Bearer private-admin" || r.Header.Get("X-Grad-Allocation") != "allocation" {
+			t.Error("missing buyer authentication")
+		}
+		w.Header().Set("X-Grad-Allocation", "allocation")
+		if r.URL.Path == "/internal/demo/runs" {
+			var in demoagent.Request
+			if err := accesshttp.ReadJSON(w, r, &in); err != nil || in.RunID != runID || in.Goal != "private-goal" || in.TaskID != "test" {
+				t.Error("incorrect parameters")
+			}
+		}
+		accesshttp.WriteJSON(w, 200, demoagent.State{NextRunID: runID, Capability: demoagent.Capability{Available: true, Model: "example"}})
+	}))
+	defer service.Close()
+	hub := NewHub()
+	defer hub.Close()
+	page := Handler(&demoConsole{}, InstanceView{Name: "test"}, nil, hub, token, demoagent.NewClient(service.URL, "private-admin", "allocation"))
+	send := func(method, path, body, header, value string, want int) {
+		t.Helper()
+		req := consoleRequest(method, path, body)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Origin", "http://"+req.Host)
+		if header != "" {
+			req.Header.Set(header, value)
+		}
+		w := httptest.NewRecorder()
+		page.ServeHTTP(w, req)
+		if w.Code != want || strings.Contains(w.Body.String(), "private") || strings.Contains(w.Body.String(), token) {
+			t.Fatalf("unexpected response to %s: %d", path, w.Code)
+		}
+		if want == 200 {
+			if got := <-seen; got != strings.Replace(path, "/api/", "/internal/", 1) || !strings.Contains(w.Body.String(), runID) {
+				t.Fatalf("invalid forwarding: %s", got)
+			}
+		} else if len(seen) != 0 {
+			t.Fatal("request should not have reached B")
+		}
+	}
+	send("GET", "/api/demo/agent", "", "", "", 200)
+	send("POST", route, strings.Replace(start, "{", `{"actor":"B1",`, 1), "", "", 400)
+	for _, op := range []struct{ path, body string }{{route, start}, {cancel, "{}"}} {
+		send("POST", op.path, op.body, "Authorization", "", 403)
+		send("POST", op.path, op.body, "Authorization", "Bearer private-admin", 403)
+		send("POST", op.path, op.body, "Origin", "http://localhost:9", 403)
+		send("POST", op.path, op.body, "Sec-Fetch-Site", "cross-site", 403)
+		send("POST", op.path, op.body, "Content-Type", "text/plain", 400)
+		send("POST", op.path, `{"apiKey":"private"}`, "", "", 400)
+		send("POST", op.path, op.body, "", "", 200)
+	}
+	service.Close()
+	send("GET", "/api/demo/agent", "", "", "", 503)
+	send("POST", route, start, "", "", 503)
+	send("POST", cancel, "{}", "", "", 503)
+	w := httptest.NewRecorder()
+	page.ServeHTTP(w, consoleRequest("GET", "/api/state", ""))
+	if w.Code != 200 {
+		t.Fatal("B outage blocked the snapshot")
 	}
 }

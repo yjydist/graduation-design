@@ -1,8 +1,8 @@
 # 基于区块链的智能体跨域认证与委托授权
 
-T 认证 A/B/C 三个企业域及各域身份签发资格. A 将采购任务委托给 B 的智能体, B 携带身份出示和逐跳委托访问 C, C 核对 Fabric 登记状态, 锁定报价并执行风险策略. 演示分别采用资源方预授权和采购方权威授权. 每种模式下, 单笔限额 1000 元时, P1 的 800 元订单通过, P2 的 1200 元订单返回 `POLICY_DENIED`, 原因为 `AMOUNT_LIMIT_EXCEEDED`.
+A 想把选品交给 B 提供的智能体, 又要让供应商 C 能核对它到底获准做什么. 演示只运行一个智能体 B1. A1 代表采购方签发委托, B0 负责把权限转授给 B1. T 认证各域的签发资格, C 在每次访问时检查身份, 委托状态和业务策略.
 
-毕设交付范围固定为 Fabric 许可链, 两种根授权, 询价与模拟订单, 四组实验. 框架把根签发规则与业务准入分开, 扩展边界见 [委托授权与策略](docs/DESIGN.md#3-委托授权与策略). 真机演示使用现有 MCP 客户端, 无需在控制台内运行模型.
+通用框架处理认证, 委托与准入. 场景装配选择采购处理器, Fabric 账本, SQLite 存储和 OPA 策略. 订单为模拟交易, 限制针对单笔金额. 见 [系统设计](docs/DESIGN.md) 和 [接口契约](docs/IMPLEMENTATION.md).
 
 ## 构建和离线验证
 
@@ -11,21 +11,63 @@ mise run build
 mise run test
 ```
 
-根 `go.mod` 要求 Go 1.27.5, 构建 `build/grad` 与 Linux arm64 的 `build/authregistry`. 离线测试使用模拟 Fabric 账本和 SQLite. 可用 `node --test internal/web/demo.test.mjs` 额外验证控制台的商品切换, 两个改派入口的交替重试, 报价归属, 任务到期提示及异常响应后的刷新恢复. 真链演示需要 arm64 主机与 Docker Compose, 初次启动会准备 Fabric 3.1.5 工具和镜像.
+根 `go.mod` 要求 Go 1.27.5, 构建 `build/grad` 与 Linux arm64 的 `build/authregistry`. 离线测试使用模拟 Fabric 账本和 SQLite. `node --test internal/web/demo.test.mjs` 单独验证前端状态与交互. 构建和 Go 单测不要求 Node 或模型. 真链演示需要 arm64 主机与 Docker Compose, 初次启动会准备 Fabric 3.1.5 工具和镜像.
 
 ## 三域演示
 
 ```sh
 mise run demo
+```
+
+该命令先构建, 再执行 `./build/grad up --open`. 默认启动或恢复持久实例 `demo`, 四个域和控制台就绪后用默认浏览器打开本机操作会话. 指定其他实例可用 `mise run demo -- --name demo2`. 再次运行会保留钱包和审计历史. 打开页面不会自动下单或调用模型. 没有模型时可直接运行三种预设.
+
+### 模型采购
+
+在启动前设置以下环境变量, 或将相同的三项写入仓库根目录的本地 `.env`. 示例均为占位值, 不要提交密钥. 环境变量优先. B 在基础地址后追加 `/chat/completions`, 使用支持函数调用的兼容接口.
+
+```sh
+export LLM_BASE_URL='https://example.invalid/v1'
+export LLM_MODEL='<模型名>'
+export LLM_API_KEY='<本地密钥>'
+mise run demo
+```
+
+1. 首页选择"模型采购", 保留目标"在授权额度内采购 1 台显示器, 优先选择分辨率较高的商品.", 单笔授权 1000 元, 点击"授权并采购".
+2. 保持目标不变, 把授权改为 1300 元并重新发起. 对照 B1 的目录查询, 选品, 询价和 C 的订单回执. P1 为 800 元, P2 为 1200 元. 模型可自行停止, 不保证选择特定商品.
+3. 如果登记委托期间另一页启动了采购, 本页会提示"委托已登记, 采购尚未启动". 等实例空闲后, 保持原授权模式和额度, 点击"用当前委托启动". 页面不会自动启动或重新登记.
+4. "取消运行"停止后续调用. 已成交的订单保留, 即使取消回执晚于另一轮的状态到达, 本页仍会同时显示取消和成交. 启动回执中断后, 本页查到原采购仍在运行时可继续取消. 整页刷新后只可回看. 模型不可用时单独报告, 不自动运行预设.
+5. 如果启动回执中断, 运行终态未知或订单待核对, 先在"审计"中查原任务, 按已有报价和请求摘要核对订单. 无法排除已下单时, 页面禁用"用当前委托重试", 仍可另建任务. 确认未下单或下单被拒后, 可在原授权设置下手动重试.
+
+### 无需模型的预设
+
+选择"资源方预授权"或"采购方权威授权", 再选以下场景. 点"一键演练"完整运行, 或用"逐步执行"讲解每一步. 每次新演练独立创建任务, 额度固定为 1000 元.
+
+| 场景 | 应核对的 C 域证据 |
+| --- | --- |
+| 正常采购 | P1 报价和 800 元订单, 决策为 `ALLOW`. |
+| 超额采购 | P2 可以询价, 下单被 `POLICY_DENIED` 拒绝, 原因为 `AMOUNT_LIMIT_EXCEEDED`. |
+| 询价后撤权 | 撤销 A1 到 B0 的委托, 等待 C 观测到对应登记事件. B1 用原 P1 报价下单, 返回 `ANCESTOR_INACTIVE`, `REVOKED` 和该父委托 ID. |
+
+选中时间线步骤查看披露字段, 摘要, 耗时和回执. 报价有效期 30 秒, 超时后重新演练. "信任与授权"可查看委托树, 调整风控及管理身份. "审计"可查决策, 订单与 Fabric 事件.
+
+### 实例管理
+
+在无桌面环境或浏览器未打开时, 服务仍会运行. 执行 `./build/grad console --name demo` 获取含操作凭据的地址, 仅在同一台机器的浏览器中打开, 请勿分享. 使用命名实例时替换命令中的 `demo`. 普通 `./build/grad up` 只显示只读入口和手动命令. 临时实例没有控制台, 不能使用 `--open`.
+
+运行中的服务继续使用启动时的程序和模型配置. 更新旧服务或修改配置后, 先执行 `./build/grad down --name demo`, 再执行 `mise run demo`. 命名实例重启时为两条命令分别指定相同实例名.
+
+以下命令分别用于盘点实例, 另行演练两种根授权, 查询记录和停机.
+
+```sh
 ./build/grad ps
 ./build/grad scenario run
 ./build/grad inspect
 ./build/grad down
 ```
 
-`up` 和 `down` 默认使用 `demo`, 支持用 `--name` 指定其他实例. 实例数据和 `mcp.json` 位于 `.local/instances/<name>/`. `down` 保留账本和钱包, `destroy --name <name>` 必须显式指定实例, 将删除账本卷和钱包. 验证请使用 `./build/grad up --ephemeral`, 完成后清理临时实例.
+`up` 和 `down` 默认使用 `demo`, 支持用 `--name` 指定其他实例. 实例数据位于 `.local/instances/<name>/`. `down` 保留账本和钱包, `destroy --name <name>` 必须显式指定实例, 将删除账本卷和钱包. 验证请使用 `./build/grad up --ephemeral`, 完成后清理临时实例.
 
-Docker 资源按工作区隔离. `grad ps` 将缺少归属的旧实例显示为 `unowned`. 操作命令与令牌同步会拒绝未归属的实例. 同名的不同分配分别盘点, 清理临时资源时保留当前命名实例. 实例目录缺少 `instance.json` 时, `grad ps` 显示 `missing-metadata`, 临时属性显示为 `-`. 即使没有 Docker 资源, `clean` 和 `destroy` 也会报告错误并保留目录. 请先恢复该分配的原元数据. 已部署实例缺少 `data/t.db` 或 `registry/root.json` 时应从该实例的备份恢复原文件. 旧实例数据需要在原工作区用原版 CLI 管理. 使用当前版本可另选实例名, 如 `./build/grad up --name demo-new`.
+Docker 资源按工作区隔离. `grad ps` 将缺少归属的旧实例显示为 `unowned`. 操作命令会拒绝未归属的实例. 同名的不同分配分别盘点, 清理临时资源时保留当前命名实例. 实例目录缺少 `instance.json` 时, `grad ps` 显示 `missing-metadata`, 临时属性显示为 `-`. 即使没有 Docker 资源, `clean` 和 `destroy` 也会报告错误并保留目录. 请先恢复该分配的原元数据. 已部署实例缺少 `data/t.db` 或 `registry/root.json` 时应从该实例的备份恢复原文件. 旧实例元数据缺少 `buyers` 时不会自动迁移, 使用原版 CLI 管理原数据. 使用当前版本可另选实例名, 如 `./build/grad up --name demo-new`.
 
 链码构建忽略 Git 版本戳. 首次切换构建方式可能需要升级既有副本. 当前链码构建与实例副本不一致时, 先运行 `./build/grad down --name <name>`, 再运行 `./build/grad up --name <name> --upgrade-chaincode`. 分域前台进程需先退出. 更新复用原账本和钱包.
 
@@ -38,19 +80,9 @@ Docker 资源按工作区隔离. `grad ps` 将缺少归属的旧实例显示为 
 ./build/grad serve --name demo --domain C
 ```
 
-四个域的 `GET /health` 均返回 200 后, 可继续使用原来的 MCP 配置或执行 `./build/grad scenario run --name demo`. 分域运行结束后, 在四个终端按 Ctrl-C, 再用 `grad down` 停止该实例的 Fabric. 分域进程运行期间, 停止, 销毁和升级命令会提示先退出这些进程.
+四个域的 `GET /health` 均返回 200 后, 可执行 `./build/grad scenario run --name demo`. 分域运行结束后, 在四个终端按 Ctrl-C, 再用 `grad down` 停止该实例的 Fabric. 分域进程运行期间, 停止, 销毁和升级命令会提示先退出这些进程.
 
-### 在控制台演练一笔采购
-
-运行 `./build/grad console --name demo`, 在浏览器打开输出的操作会话地址. 该地址含实例操作者凭据, 请仅在本机使用. 四条泳道依次展示 A 域委托, Fabric 登记与事件, B 域钱包出示和 C 域网关决策. `grad up` 输出的普通地址可用于只读查看.
-
-1. 选择授权模式和 P1, 保留单笔上限 1000 元, 3 跳和 B1. 依次创建委托, 询价, 再在报价的 30 秒有效期内下单. 展开决策证据可核对请求摘要, 区块号与 800 元成交回执.
-2. 改派后新询价使用新买家, 原报价仍绑定旧买家, 下单必须重新通过授权核验. 切换商品会清除旧报价, 需要重新询价. 选 P2 并一键演练. 1200 元的报价可以取得, 下单时返回 `POLICY_DENIED`, 业务原因为 `AMOUNT_LIMIT_EXCEEDED`.
-3. 要观察动态干预, 新建任务并询价, 在下单前将任务风控升至 `ELEVATED`, 或撤销父委托. 要演示身份恢复, 轮换 B1 密钥后用原任务再次访问, 查看 `KEY_VERSION_STALE`. 为 B1 重签凭证, 再创建新任务向 B1 签发有效委托, 即可重新采购.
-
-域签发者换钥后, 域的 `GET /health` 用 `reissueRequired` 标明待重签主体. 旧认证过期后仍可重启并在信任层级选择"重新认证并重签域内凭证". 如果中途失败, `reissueRequired` 保留到域内凭证全部交付. 重试同一操作, 完成后新建委托恢复采购. 辅助区可独立翻阅决策与订单历史.
-
-保持页面打开, 从外部 MCP 客户端调用 `request_quote` 与 `create_order`, 或运行 `grad scenario run --name <name>`, 可观察泳道与审计随活动流刷新. 辅助区提供本实例的 `mcp.json` 路径和各角色端点. [MCP 接入说明](docs/AGENT.md)
+### 实验与清理
 
 ```sh
 mise run exp -- --suite all --out .local/exp-verify
@@ -63,6 +95,5 @@ mise run exp -- --suite all --out .local/exp-verify
 | [任务书](毕设要求.md) | R1-R5 研究问题和具体任务. |
 | [系统设计](docs/DESIGN.md) | 架构, 信任边界与 R1-R5 追踪. |
 | [实现契约](docs/IMPLEMENTATION.md) | 链码, 协议, HTTP 与审计. |
-| [MCP 接入](docs/AGENT.md) | 从标准 MCP 客户端接入角色工具. |
 | [实验](experiments/README.md) | Exp-1 至 Exp-4 和输出文件. |
 | [Fabric 运维](infra/fabric/README.md) | 隔离实例和 SmartBFT 验证. |

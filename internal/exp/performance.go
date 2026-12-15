@@ -160,7 +160,7 @@ func performance(ctx context.Context, app *lifecycle.App, out string, sampleCoun
 		if cfg.name == "B1" {
 			depthGateway = gateway
 		}
-		samples, err := paired(ctx, app.Scene, gateway, task, cfg.name, sampleCount)
+		samples, err := paired(ctx, app.Scene, gateway, commerce, task, cfg.name, sampleCount)
 		if err != nil {
 			return suiteReport{}, err
 		}
@@ -293,7 +293,7 @@ func (r *countedDIDs) ResolveDID(ctx context.Context, did string) ([]byte, error
 	return r.DIDResolver.ResolveDID(ctx, did)
 }
 
-func paired(ctx context.Context, scene *procurement.Scene, gateway procurement.Gateway, task, name string, sampleCount int) ([]measurement, error) {
+func paired(ctx context.Context, scene *procurement.Scene, gateway procurement.Gateway, orders procurement.GatewayStore, task, name string, sampleCount int) ([]measurement, error) {
 	dids := countedDIDs{DIDResolver: gateway.Verifier.DIDs}
 	if gateway.Verifier.Documents != nil {
 		gateway.Verifier.DIDs = &dids
@@ -301,6 +301,7 @@ func paired(ctx context.Context, scene *procurement.Scene, gateway procurement.G
 	cluster := *scene
 	cluster.Access = gateway
 	var samples []measurement
+	denied := make(map[string]bool)
 	for sample := -performanceWarmups; sample < sampleCount; sample++ {
 		for _, product := range []string{"P1", "P2"} {
 			quote, err := cluster.Quote(ctx, "B1", task, product, 1)
@@ -323,6 +324,9 @@ func paired(ctx context.Context, scene *procurement.Scene, gateway procurement.G
 			if err := checkFunctionalOrder(product, quote.Quote, execution, err); err != nil {
 				return nil, fmt.Errorf("%s: %w", name, err)
 			}
+			if product == "P2" {
+				denied[quote.Quote.ID] = true
+			}
 			if sample >= 0 {
 				if gateway.Verifier.Documents != nil && (!execution.Decision.CacheHit || dids.lookups != before) {
 					return nil, fmt.Errorf("%s %s sample missed a warm cache: snapshot hit=%t, DID lookups=%d",
@@ -335,7 +339,17 @@ func paired(ctx context.Context, scene *procurement.Scene, gateway procurement.G
 			}
 		}
 	}
+	if err := checkPairedOrders(ctx, orders, task, denied); err != nil {
+		return nil, fmt.Errorf("%s P2: %w", name, err)
+	}
 	return samples, nil
+}
+
+// Read the measured configuration's own store once after all warmups and
+// samples. The remote C domain has no orders from this isolated gateway.
+func checkPairedOrders(ctx context.Context, store procurement.GatewayStore, task string, denied map[string]bool) error {
+	audit := &procurement.Scene{Local: framework.Node{Domain: "C"}, GatewayStore: store}
+	return checkDeniedOrders(ctx, audit, task, denied)
 }
 
 func snapshotRecords(view protocol.VerifiedChainSnapshot) (map[string][]byte, error) {

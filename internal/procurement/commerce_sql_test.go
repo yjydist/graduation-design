@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"grad/internal/accesshttp"
+	"grad/internal/demoagent"
 	"grad/internal/framework"
 	"grad/internal/procurement"
 	"grad/internal/protocol"
@@ -200,6 +201,83 @@ func checkOrderRetries(t *testing.T, scene *procurement.Scene, gateway procureme
 	}
 	if count != 1 {
 		t.Fatalf("orders for retry-check: %d", count)
+	}
+}
+
+func TestOrderReceiptHashOnCommitAndReplay(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(10000, 0)
+	net := bootstrapNetwork(t, &now)
+	buyer, c := net.nodes["B"], net.nodes["C"]
+	const task = procurement.ResourceTask
+	did, _, err := buyer.BuyerAssignment(ctx, "B1", task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var status int
+	client := &http.Client{Transport: testRoundTripper(func(req *http.Request) (*http.Response, error) {
+		resp, err := buyer.Peers.Client.Transport.RoundTrip(req)
+		if err == nil && req.URL.Path == "/access/execute" {
+			status = resp.StatusCode
+		}
+		return resp, err
+	})}
+	buyer.Access = procurement.HTTPAccess{Base: buyer.Peers.Base["C"], Client: client, ChallengeToken: procurement.ChallengeTokens(buyer.Peers.Token)}
+	round := demoagent.NewRound(buyer, task, did)
+	q := round.Call(ctx, "request_quote", `{"productId":"P1"}`)
+	if q.Code != "ALLOW" {
+		t.Fatal(q)
+	}
+	first, err := buyer.Order(ctx, "B1", task, q.QuoteID)
+	if err != nil || first.Order == nil || !protocol.ValidDigest(first.SubmittedHash) ||
+		first.RequestHash != first.SubmittedHash || first.Order.RequestHash != first.SubmittedHash {
+		t.Fatalf("first order: %+v, %v", first, err)
+	}
+	db := c.Local.Wallet.(*store.DB)
+	var raw []byte
+	if err := db.WithTx(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, "SELECT receipt FROM access_receipts WHERE request_hash=?", first.SubmittedHash).Scan(&raw)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var stored procurement.Order
+	if err := protocol.Decode(raw, &stored); err != nil || stored != *first.Order {
+		t.Errorf("committed receipt differs from returned order: %+v, %v", stored, err)
+	}
+	replay, err := buyer.Order(ctx, "B1", task, q.QuoteID)
+	if err != nil || replay.Order == nil || *replay.Order != *first.Order {
+		t.Fatalf("replay: %+v, %v", replay, err)
+	}
+
+	// Only corrupt the stored receipt. The committed order and its idempotency key stay intact.
+	for _, hash := range []string{"", "invalid", protocol.DigestBytes([]byte("another request"))} {
+		receipt := *first.Order
+		receipt.RequestHash = hash
+		raw, err := json.Marshal(receipt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.WithTx(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, "UPDATE access_receipts SET receipt=? WHERE request_hash=?", raw, first.SubmittedHash)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		status = 0
+		out, err := buyer.Order(ctx, "B1", task, q.QuoteID)
+		if status != http.StatusServiceUnavailable || protocol.CodeOf(err) != protocol.StateUnavailable ||
+			out.Order != nil || !out.HasDecision() || !out.Allow || out.Code != "ALLOW" || out.RequestHash != first.SubmittedHash {
+			t.Errorf("receipt hash %q: HTTP %d, decision %s, order %v, error %v", hash, status, out.Code, out.Order, err)
+		}
+	}
+	args := fmt.Sprintf(`{"quoteId":%q}`, q.QuoteID)
+	step := round.Call(ctx, "create_order", args)
+	if step.Code != "UNCONFIRMED" || step.Execution != nil || step.RequestHash != first.SubmittedHash {
+		t.Errorf("unconfirmed replay: %+v", step)
+	}
+	orders, err := c.GatewayStore.Orders(ctx, did)
+	if err != nil || len(orders) != 1 || orders[0] != *first.Order {
+		t.Fatalf("expected just the original order, got %+v, %v", orders, err)
 	}
 }
 

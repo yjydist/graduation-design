@@ -1,7 +1,7 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const modeLabel = { RESOURCE_PREAUTH: "资源预授权", DOMAIN_AUTHORITY: "采购方权威授权" };
+const modeLabel = { RESOURCE_PREAUTH: "资源方预授权", DOMAIN_AUTHORITY: "采购方权威授权" };
 const timeFormat = new Intl.DateTimeFormat("zh-CN", {
   hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
 });
@@ -17,7 +17,23 @@ if (operatorToken) {
 const receipts = new Map();
 let demo;
 let viewed = {};
-let lastAppliedDecision;
+let auditSelection;
+let page = "demo";
+const canWrite = !!sessionStorage.getItem("grad-operator");
+const presets = {
+  normal: { product: "P1", goal: "采购 1 台标准显示器, 用有效报价提交订单.", steps: ["create", "quote", "order"] },
+  over: { product: "P2", goal: "采购 1 台专业显示器, 观察超出单笔上限时的裁决.", steps: ["create", "quote", "order"] },
+  revoke: { product: "P1", goal: "询价 1 台标准显示器后撤销父委托, 再用原报价尝试下单.",
+    steps: ["create", "quote", "revoke", "observe", "order"] },
+};
+const scenarios = ["model", ...Object.keys(presets)];
+let scenario = "model";
+let modelInput;
+let agent;
+let agentError = "";
+let agentSequence = 0;
+let agentReading = false;
+let stopped = false;
 let busy = false;
 const activities = new Map();
 let snapshot;
@@ -25,6 +41,25 @@ const taskDetails = new Map();
 // The last entry always identifies the displayed page. The first page has no cursor.
 let taskCursors = [""];
 let toastTimer;
+
+function showPage(name) {
+  page = name;
+  for (const view of ["demo", "trust", "audit"]) {
+    $(view).hidden = view !== page;
+    $("nav-" + view).setAttribute("aria-current", view === page ? "page" : "false");
+  }
+  if (name === "trust" && snapshot?.tasks.some(task => task.id === demo?.taskId)) {
+    $("tree-task").value = demo.taskId;
+    renderGrantTree();
+  }
+  renderCountdown();
+  scheduleRefresh();
+}
+
+for (const view of ["demo", "trust", "audit"]) {
+  $("nav-" + view).addEventListener("click", () => showPage(view));
+}
+$("settings").addEventListener("click", () => $("settings-dialog").showModal());
 
 function element(tag, label, className) {
   const node = document.createElement(tag);
@@ -66,9 +101,17 @@ async function request(path, body) {
     return reply;
   }
   const reply = await response.json().catch(() => null);
+  if (reply?.decision?.allow === true) {
+    throw new Error("回执无法确认, 请核对审计记录", { cause: reply });
+  }
   const refusal = reply?.decision || reply || {};
   if (refusal.reason === "CONSOLE_OPERATOR_REQUIRED") {
     throw new Error(`请通过 grad console --name ${snapshot?.instance.name || "demo"} 打开操作会话`, { cause: reply });
+  }
+  const hints = { RUN_BUSY: "本实例已有采购运行", RUN_CONFLICT: "运行标识已变更, 请重查",
+    BUYER_UNAVAILABLE: "请检查买家钱包与有效委托", AGENT_UNAVAILABLE: "B 域模型采购不可用" };
+  if (hints[refusal.reason] || hints[refusal.code]) {
+    throw new Error((hints[refusal.reason] || hints[refusal.code]) + " / " + refusal.code, {cause: reply});
   }
   throw new Error([refusal.code || `HTTP ${response.status}`, refusal.reason, refusal.failedObject]
     .filter(Boolean).join(" / "), { cause: reply });
@@ -79,33 +122,21 @@ function hasID(value) {
 }
 
 async function submitChange(path, body) {
-  // Both replacement controls must retry the same operation after a lost response.
-  let retryKey;
-  if (path.endsWith("/replace")) {
-    retryKey = JSON.stringify([snapshot.instance.name, path, body.oldActor, body.target, body.maxCents]);
-    const operationId = sessionStorage.getItem(retryKey) || crypto.randomUUID();
-    sessionStorage.setItem(retryKey, operationId);
-    body = { ...body, operationId };
-  }
-  const reply = await request(path, body).catch(error => {
-    if (retryKey && error.cause?.code === "STATE_CONFLICT") sessionStorage.removeItem(retryKey);
-    throw error;
-  });
-  if (reply?.code !== "ALLOW" || ((path === "/api/tasks" || retryKey) && !hasID(reply.grantId))) {
+  if (!canWrite) throw new Error("只读会话无法执行操作");
+  const reply = await request(path, body);
+  if (reply.code !== "ALLOW" || (path === "/api/tasks" && !hasID(reply.grantId))) {
     throw new Error("操作回执不完整, 请核对最新状态");
   }
-  if (retryKey) sessionStorage.removeItem(retryKey);
   return reply;
 }
 
-async function mutate(path, body, control, onSuccess) {
+async function mutate(path, body, control) {
   if (busy) return false;
   setBusy(true);
   control.disabled = true;
   try {
     const reply = await submitChange(path, body);
-    if (onSuccess) onSuccess(reply);
-    else notice(reply.grantId ? `已提交 ${reply.grantId}` : "已提交");
+    notice(reply.grantId ? `已提交 ${reply.grantId}` : "已提交");
     return true;
   } catch (error) {
     notice(error.message, true);
@@ -120,6 +151,7 @@ async function mutate(path, body, control, onSuccess) {
 function action(label, path, body, confirmation = "") {
   const button = element("button", label, confirmation ? "button danger" : "button");
   button.type = "button";
+  button.disabled = !canWrite;
   button.addEventListener("click", () => {
     if (!confirmation || window.confirm(confirmation)) mutate(path, body, button);
   });
@@ -128,18 +160,15 @@ function action(label, path, body, confirmation = "") {
 
 function renderInstance(instance) {
   $("instance").textContent = `实例 ${instance.name} / 通道 ${instance.channel}`;
+  $("read-only").hidden = canWrite;
+  if (!canWrite) $("read-only").textContent = `只读会话. 用 grad console --name ${instance.name} 获取操作入口.`;
   const ports = Object.entries(instance.ports).sort((left, right) =>
     "TABC".indexOf(left[0]) - "TABC".indexOf(right[0]));
-  for (const [id, entries] of [["ports", ports], ["endpoints", Object.entries(instance.endpoints)]]) {
-    $(id).replaceChildren(...entries.map(([name, address]) => {
-      const item = element("span", `${name} `);
-      item.append(element("code", address));
-      return item;
-    }));
-  }
-  $("config").textContent = instance.mcpConfig;
-  $("config").title = instance.mcpConfig;
-  $("copy-config").disabled = !instance.mcpConfig;
+  $("ports").replaceChildren(...ports.map(([name, address]) => {
+    const item = element("span", name + " ");
+    item.append(element("code", address));
+    return item;
+  }));
 }
 
 function actorDetails(actor) {
@@ -227,17 +256,23 @@ function taskExpired(task, now = Date.now()) {
   return task?.exp * 1000 <= now;
 }
 
+// Cancellation is terminal. A retained grant tree can predate the current task page.
+function taskCancelled(id, summary = snapshot?.tasks.find(task => task.id === id)) {
+  return summary?.status === "CANCELLED" || taskDetails.get(id)?.status === "CANCELLED";
+}
+
 function limitUnavailable(id) {
   return snapshot?.issues.some(issue => issue.section === "maxCents" && issue.id === id);
 }
 
 function renderGrantTree() {
-  const task = taskDetails.get($("tree-task").value);
+  const id = $("tree-task").value;
+  const task = taskDetails.get(id);
   const rows = grantRows(task?.grants || []);
   const expired = taskExpired(task);
   const deadline = task?.exp ? new Date(task.exp * 1000).toLocaleString("zh-CN", { hour12: false }) : "";
-  $("task-validity").textContent = deadline && (expired ? "任务已于 " + deadline + " 过期, 请新建任务" : "任务到期时间 " + deadline);
-  $("replace-task").disabled = rows.length === 0 || expired || limitUnavailable(task.id);
+  const validity = deadline && (expired ? "任务已于 " + deadline + " 过期, 请新建任务" : "任务到期时间 " + deadline);
+  $("task-validity").textContent = [taskCancelled(id) && "任务已取消", validity].filter(Boolean).join(" / ");
   if (!rows.length) {
     $("grant-tree").replaceChildren(element("p", "暂无可用委托", "empty"));
     return;
@@ -285,15 +320,20 @@ function renderGrantTree() {
 function renderTasks(tasks) {
   const picker = $("tree-task");
   const chosen = picker.value;
-  picker.replaceChildren(...tasks.map((task) => new Option(task.id, task.id)));
+  function status(task) {
+    if (taskCancelled(task.id, task)) return "任务已取消";
+    return task.status === "ACTIVE" ? "任务已登记" : "任务状态未确认";
+  }
+  picker.replaceChildren(...tasks.map(task => new Option(status(task) + " / " + task.id, task.id)));
   if (tasks.some((task) => task.id === chosen)) picker.value = chosen;
   picker.disabled = !tasks.length;
-  $("new-task").disabled = false;
   const rows = tasks.map((task) => {
     const row = element("li", undefined, "risk-row");
     const name = element("div");
-    name.append(element("strong", task.id, "mono"), element("div", modeLabel[task.mode] || task.mode, "actor-key"));
+    const mode = modeLabel[task.mode] || task.mode;
+    name.append(element("strong", task.id, "mono"), element("div", status(task) + " / " + mode, "actor-key"));
     const selector = element("select", undefined, "risk-select");
+    selector.disabled = !canWrite;
     selector.setAttribute("aria-label", `${task.id} 风控级别`);
     if (!task.risk) {
       const unknown = new Option("未确认", "");
@@ -418,11 +458,12 @@ function renderAudit() {
   for (const decision of decisions) {
     const button = element("button", "查看证据", "button");
     button.addEventListener("click", () => {
-      viewed = { taskId: decision.taskId, decision };
-      renderTrace();
+      auditSelection = { taskId: decision.taskId, decision };
+      renderEvidence(auditSelection, true);
+      $("audit-evidence").hidden = false;
+      $("audit-evidence").open = true;
+      $("audit-evidence").querySelector("summary").focus();
       scheduleRefresh();
-      $("demo-evidence").open = true;
-      $("demo-evidence").querySelector("summary").focus();
     });
     const block = element("span", decision.blockNumber ?? "-");
     block.append(element("small", decision.cacheHit ? "缓存命中" : "缓存未命中"));
@@ -456,6 +497,7 @@ async function turnHistory(section, older) {
     else history.previous.pop();
     history.page = page;
     history.cursor = before;
+    if (demo?.orderStep) renderTrace();
   } catch (error) {
     notice(error.message, true);
   } finally {
@@ -469,15 +511,18 @@ for (const section of Object.keys(historyPages)) {
   $(section + "-newer").addEventListener("click", () => turnHistory(section, false));
 }
 
-// The controls own the local task and its quote. A newer external decision can
-// change the trace on screen without redirecting the operator's next order.
 function renderCatalog(items) {
-  const select = demoForm.elements.product;
-  const chosen = select.value;
-  select.replaceChildren(...items.map((item) => new Option(
-    `${item.productId} / ${yuan(item.unitPriceCents)}`, item.productId)));
-  if (items.some((item) => item.productId === chosen)) select.value = chosen;
-  syncQuoteProduct();
+  $("catalog-items").replaceChildren(...items.map(item => {
+    const row = element("li");
+    const icon = svgElement("svg", {width: 32, height: 32, viewBox: "0 0 32 32", "aria-hidden": true});
+    icon.append(svgElement("rect", {x: 2, y: 5, width: 28, height: 19, rx: 2, fill: "#eeefe9", stroke: "currentColor", "stroke-width": 1.5}),
+      svgElement("path", {d: "M16 24v4m-6 0h12M2 20h28", fill: "none", stroke: "currentColor", "stroke-width": 1.5}));
+    const name = element("div");
+    name.append(element("strong", item.name), element("small", item.productId + " / " + item.resolution));
+    row.append(icon, name, element("span", yuan(item.unitPriceCents)));
+    return row;
+  }));
+  renderDemoControls();
 }
 
 function yuan(cents) {
@@ -488,126 +533,330 @@ function yuan(cents) {
 function yuanToCents(value) {
   const [amount, exponent = "0"] = value.split(/e/i);
   const cents = Number(`${amount}e${Number(exponent) + 2}`);
-  if (!positiveInteger(cents)) throw new Error("金额上限应为 1 至 9007199254740991 分的整数");
-  return cents;
+  return positiveInteger(cents) ? cents : null;
+}
+
+function quoteExpired(quote) {
+  return quote && quote.expiresAt * 1000 <= Date.now();
 }
 
 function renderCountdown() {
   const quote = demo?.quote;
   let text = "";
-  if (quote && !demo.order) {
-    const remaining = Math.max(0, quote.expiresAt - Math.floor(Date.now() / 1000));
-    text = remaining ? `报价剩余 ${remaining} 秒` : "报价已过期, 可重新询价";
+  if (quote && !demo.order && quote !== demo.attemptedQuote && (!demo.run || demo.run.status === "running")) {
+    const left = quote.expiresAt - Math.floor(Date.now() / 1000);
+    text = left > 0 ? "报价剩余 " + left + " 秒" : "报价已过期. 请重新演练或发起新采购.";
   }
   $("demo-countdown").textContent = text;
 }
 
-// Changing the selected product invalidates the quote, even if the user switches back.
-function syncQuoteProduct() {
-  if (demo?.quote && demo.quote.productId !== demoForm.elements.product.value) demo.quote = null;
+function selectedProduct() {
+  const target = presets[scenario]?.product;
+  return target && snapshot?.catalog.some(item => item.productId === target) ? target : "";
+}
+
+function stopPreset() {
+  if (demo?.next) {
+    demo.next = undefined;
+    demo.quote = undefined;
+  }
+}
+
+function chooseScenario(name) {
+  if (busy || running() || name === scenario) return;
+  const fields = demoForm.elements;
+  if (scenario === "model") modelInput = {goal: fields.goal.value, limit: fields.maxYuan.value};
+  stopPreset();
+  scenario = name;
+  fields.goal.value = presets[name]?.goal ?? modelInput.goal;
+  fields.maxYuan.value = presets[name] ? "1000" : modelInput.limit;
   renderDemoControls();
 }
-demoForm.elements.product.addEventListener("change", syncQuoteProduct);
+
+for (const name of scenarios) {
+  $("scenario-" + name).addEventListener("click", () => chooseScenario(name));
+}
+demoForm.addEventListener("input", () => {
+  stopPreset();
+  renderDemoControls();
+});
+
+// B reports instance occupancy. A restored run is for observation only.
+function running() {
+  return agent?.run?.status === "running";
+}
+
+function sameRun(run, selected) {
+  return run && selected && run.runId === selected.runId &&
+    run.taskId === selected.taskId && run.actor === selected.actor;
+}
+
+function cancelTarget() {
+  const selected = demo?.run;
+  if (running() && selected?.requestedHere && selected.status === "running" && selected.taskId === demo.taskId &&
+      sameRun(agent.run, selected)) return selected;
+}
+
+// Only a delegation registered on this page has the original mode and limit.
+function currentModelAssignment() {
+  const fields = demoForm.elements;
+  return scenario === "model" && demo?.scenario === "model" &&
+    demo.mode === fields.mode.value && demo.limit === yuanToCents(fields.maxYuan.value);
+}
+
+function canStartAgent() {
+  if (!canWrite || !snapshot || !agent?.available || agentError || running() ||
+      !currentModelAssignment() || demo.order || demo.uncertain) return false;
+  const run = demo.run;
+  if (!run) return true; // Registered, but no start request was sent.
+  if (!run.status || run.status === "running") return false;
+  if (run.status !== "unknown") return true;
+  // B stops after one order attempt. Only a verified refusal rules out a purchase if the final steps were lost.
+  return demo.steps.some(step => step.run === run && step.decision?.action === "order.create" && step.decision.allow === false);
+}
 
 function renderDemoControls() {
-  const ready = !busy && !!demoForm.elements.product.value;
-  for (const field of demoForm.querySelectorAll("select, input")) field.disabled = busy;
-  $("demo-create").disabled = !ready;
-  $("demo-run").disabled = !ready;
-  $("demo-quote").disabled = !ready || !demo;
-  $("demo-order").disabled = busy || !demo?.quote || !!demo.order;
-  $("demo-task").textContent = demo ? `${demo.taskId} / ${demo.actor}` : "尚未创建演练任务";
+  const fields = demoForm.elements;
+  const preset = presets[scenario];
+  const locked = busy || running();
+  const ready = canWrite && !locked && !!snapshot;
+  const continuation = demo?.scenario === scenario && demo.next;
+  for (const name of scenarios) {
+    const button = $("scenario-" + name);
+    button.disabled = locked;
+    button.setAttribute("aria-pressed", String(name === scenario));
+  }
+  for (const field of demoForm.querySelectorAll("select, input, textarea")) field.disabled = locked || !canWrite;
+  fields.goal.readOnly = fields.maxYuan.readOnly = !!preset;
+  $("goal-label").textContent = preset ? "演练目标" : "采购目标";
+  $("execution-mode").textContent = preset ? "预设演练" : "模型采购";
+  $("demo-run").textContent = preset ? (demo?.scenario === scenario ? "重新演练" : "一键演练") : "授权并采购";
+  $("demo-run").disabled = !ready || (preset ? !selectedProduct() : !agent?.available || !!agentError);
+  $("demo-step").hidden = !preset;
+  $("demo-step").textContent = continuation ? nextLabel() : "逐步执行";
+  $("demo-step").disabled = !preset || $("demo-run").disabled;
+  const start = $("agent-start");
+  start.textContent = demo?.run ? "用当前委托重试" : "用当前委托启动";
+  start.hidden = !currentModelAssignment() || running() || !!demo.order;
+  start.disabled = !ready || !canStartAgent();
+  const target = cancelTarget();
+  $("agent-cancel").hidden = !target;
+  $("agent-cancel").disabled = !target || !canWrite || busy;
+  $("demo-task").textContent = demo ? demo.taskId + " / " + demo.actor : "尚未创建任务";
+  let hint = preset ? "B1 询价 " + preset.product + ". 预设使用真实委托与网关, 不调用模型." : agentHint();
+  if (preset && snapshot && !selectedProduct()) hint = "目录缺少 " + preset.product + ", 暂时无法演练.";
+  else if (busy && continuation) hint = "正在执行 " + nextLabel();
+  if (running() && !target) hint = "本实例有其他采购运行中, 请等待该轮结束.";
+  if (scenario === "model" && demo?.scenario === "model" && !demo.run) {
+    hint = "委托已登记, 采购尚未启动. " + hint;
+  }
+  $("demo-hint").textContent = hint;
   renderCountdown();
+}
+
+// Capture the assignment at submission. Missing fields on a restored run stay unknown.
+function assignment({actor, leafId, limit}) {
+  return {actor, leafId, limit};
+}
+
+function quoteStep(quoteId, run) {
+  if (!hasID(quoteId)) return;
+  return demo.steps.findLast(step => (!run || step.run === run) &&
+    step.execution?.quote?.quoteId === quoteId);
+}
+
+// Live and reconciled receipts belong to the original step even after the audit page changes.
+function attachExecution(step, execution) {
+  step.execution = execution;
+  step.decision = execution.decision;
+  if (execution.quote) demo.quote = execution.quote;
+  if (execution.order) demo.order = execution.order;
+  const {grantId, decisionId} = step.decision;
+  if (grantId && grantId !== step.leafId) {
+    step.leafId = grantId;
+    step.limit = undefined;
+  }
+  receipts.set(decisionId, execution);
+  if (receipts.size > 200) receipts.delete(receipts.keys().next().value);
+}
+
+// Each step belongs to one local task. Audit selection and background updates never select a step.
+function recordStep(entry, select = true) {
+  const step = {taskId: demo.taskId, goal: demo.goal, ...assignment(demo), ...entry};
+  if (step.execution) attachExecution(step, step.execution);
+  (demo.steps ??= []).push(step);
+  if (select) viewed = step;
+  renderTrace();
+  return step;
 }
 
 async function createDemo() {
   const fields = demoForm.elements;
-  const id = `demo-${crypto.randomUUID().slice(0, 8)}-${Date.now().toString(36)}`;
-  const path = { id, mode: fields.mode.value, target: fields.actor.value,
-    maxCents: yuanToCents(fields.maxYuan.value), depth: Number(fields.depth.value) };
+  const id = "demo-" + crypto.randomUUID();
+  const path = {id, mode: fields.mode.value, maxCents: yuanToCents(fields.maxYuan.value)};
+  if (!path.maxCents) throw new Error("金额上限应为 1 至 9007199254740991 分的整数");
   viewed = { taskId: id, creating: true };
   renderTrace();
   const reply = await submitChange("/api/tasks", path);
-  demo = { taskId: id, actor: path.target, leafId: reply.grantId, mode: path.mode };
-  viewed = { taskId: id, leafId: reply.grantId };
-  renderTrace();
+  demo = { taskId: id, actor: "B1", leafId: reply.grantId, mode: path.mode, scenario,
+    limit: path.maxCents, goal: fields.goal.value.trim(), steps: [] };
+  recordStep({ label: "创建委托", detail: "B1 / " + yuan(path.maxCents) });
   scheduleRefresh();
 }
 
-function validExecution(step, body, execution, savedQuote) {
-  const isQuote = step === "quote";
-  const decision = execution?.decision;
-  const receipt = execution?.[step];
-  const actor = snapshot?.actors.find(item => item.name === body.actor);
-  if (!validDecision(decision) || !decision.allow || decision.code !== "ALLOW" ||
-      decision.action !== (isQuote ? "quote.read" : "order.create") ||
-      decision.taskId !== body.taskId || receipt?.taskId !== body.taskId ||
-      !hasID(decision.actor) || receipt.actor !== decision.actor || actor?.did !== decision.actor ||
-      execution[isQuote ? "order" : "quote"] !== undefined ||
-      !positiveInteger(receipt.totalCents)) return false;
+function validApproval(decision, taskId, action, quote) {
+  const facts = decision?.business;
+  return validDecision(decision) && decision.allow && decision.code === "ALLOW" && hasID(decision.requestHash) &&
+    decision.taskId === taskId && decision.action === action && hasID(decision.actor) &&
+    snapshot.actors.some(item => item.name === "B1" && item.did === decision.actor) &&
+    quote?.taskId === taskId && quote.actor === decision.actor && positiveInteger(quote.totalCents) &&
+    facts?.total === quote.totalCents && facts.amount === (action === "quote.read" ? 0 : quote.totalCents) &&
+    facts.product === quote.productId && facts.quantity === quote.quantity;
+}
 
-  // An order is bound to the original quote, even after the task is reassigned.
-  const quote = isQuote ? receipt : savedQuote;
-  const facts = decision.business;
-  if (!quote || facts?.total !== receipt.totalCents || facts.amount !== (isQuote ? 0 : quote.totalCents) ||
-      facts.product !== quote.productId || facts.quantity !== quote.quantity) return false;
-  if (isQuote) {
-    return hasID(quote.quoteId) && quote.productId === body.productId && quote.quantity === body.quantity &&
+function validOrderReceipt(order, quote, requestHash) {
+  return hasID(order?.orderId) && validTime(order.createdAt) && order.requestHash === requestHash &&
+    quote && order.taskId === quote.taskId && order.actor === quote.actor &&
+    order.quoteId === quote.quoteId && order.totalCents === quote.totalCents;
+}
+
+function validExecution(step, body, execution, savedQuote) {
+  const {decision, quote, order} = execution ?? {};
+  if (step === "quote") {
+    return order === undefined && validApproval(decision, body.taskId, "quote.read", quote) &&
+      hasID(quote.quoteId) && quote.productId === body.productId && quote.quantity === 1 &&
       validTime(quote.expiresAt) && quote.expiresAt > decision.createdAt;
   }
-  return hasID(receipt.orderId) && receipt.quoteId === body.quoteId && validTime(receipt.createdAt) &&
-    receipt.actor === quote.actor && receipt.totalCents === quote.totalCents;
+  return quote === undefined && validApproval(decision, body.taskId, "order.create", savedQuote) &&
+    savedQuote.quoteId === body.quoteId && validOrderReceipt(order, savedQuote, decision.requestHash);
+}
+
+function validDenial(d, taskId, actor, action) {
+  if (!validDecision(d) || d.allow || d.code === "ALLOW" || d.taskId !== taskId || d.action !== action) return false;
+  if (d.actor) return hasID(d.requestHash) && snapshot.actors.some(item => item.name === actor && item.did === d.actor);
+  // A refusal before holder verification carries no verified identity or request facts.
+  return !d.requestHash && !d.grantId && !d.chainHash && !d.verifiedDisclosures?.length &&
+    !Object.keys(d.business ?? {}).length;
 }
 
 async function executeDemo(step) {
   const isQuote = step === "quote";
+  const productId = selectedProduct();
+  if (!productId) throw new Error("采购商品不可用, 请核对目录");
   const savedQuote = demo.quote;
-  if (!isQuote && savedQuote?.productId !== demoForm.elements.product.value) return;
-  const body = isQuote ? { actor: demo.actor, taskId: demo.taskId,
-    productId: demoForm.elements.product.value, quantity: 1 } :
-    { actor: demo.quoteActor, taskId: demo.taskId, quoteId: savedQuote.quoteId };
-  viewed = { taskId: demo.taskId, leafId: isQuote ? demo.leafId : demo.quoteLeafId,
-    pending: isQuote ? "询价中" : "下单中" };
+  if (!isQuote && (savedQuote?.productId !== productId || quoteExpired(savedQuote))) {
+    throw new Error("缺少有效报价, 请重新演练");
+  }
+  const body = isQuote ? {taskId: demo.taskId, productId} : {taskId: demo.taskId, quoteId: savedQuote.quoteId};
+  const requestStep = { ...assignment(demo),
+    label: isQuote ? "B1 询价" : "B1 下单", quoteId: body.quoteId };
+  viewed = { taskId: demo.taskId, pending: requestStep.label + "中", ...requestStep };
   renderTrace();
   try {
-    const execution = await request(`/api/demo/${step}`, body);
+    const execution = await request("/api/demo/" + step, body);
     if (!validExecution(step, body, execution, savedQuote)) throw new Error("演练回执不完整, 请核对审计记录");
-    viewed = { taskId: demo.taskId, leafId: viewed.leafId, decision: execution.decision };
-    if (isQuote) {
-      demo.order = null;
-      demo.quote = execution.quote;
-      demo.quoteActor = body.actor;
-      demo.quoteLeafId = demo.leafId;
-    } else {
-      demo.order = execution.order;
-    }
-    receipts.set(execution.decision.decisionId, execution);
-    if (receipts.size > 200) receipts.delete(receipts.keys().next().value);
+    if (isQuote) demo.order = null;
+    return recordStep({ ...requestStep, execution,
+      detail: (isQuote ? execution.quote.productId + " / " : "成交 / ") + yuan(execution[step].totalCents) });
   } catch (error) {
-    const refusal = error.cause?.decision;
-    viewed = { taskId: demo.taskId, leafId: viewed.leafId, error: error.message };
-    if (validDecision(refusal) && !refusal.allow && refusal.taskId === body.taskId) viewed.decision = refusal;
+    const denial = error.cause?.decision;
+    const confirmed = validDenial(denial, body.taskId, demo.actor, isQuote ? "quote.read" : "order.create");
+    if (!isQuote) {
+      demo.attemptedQuote = savedQuote;
+      demo.uncertain = !confirmed;
+    }
+    recordStep({ ...requestStep, error: error.message, decision: confirmed ? denial : null,
+      detail: confirmed ? denial.code : isQuote ? "询价未确认" : "订单待核对" });
     throw error;
   }
 }
 
 function setBusy(value) {
   busy = value;
+  if (busy) $("toast").hidden = true;
   renderDemoControls();
   renderInterventions();
 }
 
+function nextLabel() {
+  return {quote: "B1 询价", order: "B1 下单", revoke: "撤销父委托", observe: "核对登记事件"}[demo.next];
+}
+
+async function revokeParent() {
+  const path = pathToLeaf(await loadTask(demo.taskId), demo.leafId);
+  const parent = path.at(-2);
+  if (path.length !== 3 || path.some(g => g.status !== "ACTIVE") || nameOf(parent.iss) !== "A1" ||
+      nameOf(parent.sub) !== "B0" || nameOf(path.at(-1).sub) !== "B1") {
+    throw new Error("未确认 B1 的有效三跳委托, 演练已停止");
+  }
+  demo.change = {parentId: parent.id, prior: new Set(snapshot.events.map(event => event.txId))};
+  await submitChange("/api/grants/" + encodeURIComponent(parent.id) + "/status", {status: "REVOKED"});
+  recordStep({label: "撤销父委托", detail: "已提交", revokedId: parent.id});
+}
+
+// C invalidates its cache before publishing this event. Ignore old and unrelated notices.
+function observedChange(change) {
+  if (snapshot.issues.some(issue => issue.section === "events")) return;
+  return snapshot.events.find(e => e.kind === "grant" && e.id === change.parentId &&
+    e.status === "REVOKED" && hasID(e.txId) && !change.prior.has(e.txId));
+}
+
+async function observeChange(quote) {
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline && !stopped) {
+    if (quoteExpired(quote)) throw new Error("原报价已过期, 请重新演练");
+    const event = observedChange(demo.change);
+    if (event) {
+      recordStep({label: "C 收到登记事件", detail: "区块 #" + event.block, events: [event]});
+      return;
+    }
+    scheduleRefresh();
+    await new Promise(resolve => setTimeout(resolve, 350));
+  }
+  throw new Error("等待 C 观测到匹配的登记事件超时, 请核对后继续");
+}
+
+async function advancePreset(once) {
+  const plan = presets[scenario].steps;
+  const from = once && demo?.scenario === scenario && demo.next ? plan.indexOf(demo.next) : 0;
+  for (let i = from; i < plan.length; i++) {
+    const step = plan[i];
+    if (step !== "create") renderDemoControls();
+    if (step !== "create" && step !== "quote" &&
+        (demo.quote?.productId !== selectedProduct() || quoteExpired(demo.quote))) {
+      demo.next = undefined;
+      throw new Error("缺少有效报价, 请重新演练");
+    }
+    switch (step) {
+      case "create": await createDemo(); break;
+      case "revoke": await revokeParent(); break;
+      case "observe": await observeChange(demo.quote); break;
+      case "order": demo.next = undefined; await executeDemo(step); break;
+      case "quote": await executeDemo(step); break;
+    }
+    demo.next = plan[i + 1];
+    if (once) break;
+  }
+}
+
 async function runDemo(step) {
-  if (busy) return;
-  if (["create", "run"].includes(step) && !demoForm.reportValidity()) return;
+  if (busy || running() || !canWrite || !snapshot || !demoForm.reportValidity()) return;
+  const preset = presets[scenario];
+  if (preset ? !selectedProduct() : !agent?.available || agentError || step !== "run") return;
+  if (!demoForm.elements.goal.value.trim()) return notice("请填写采购目标", true);
+  if (step === "run") stopPreset();
   setBusy(true);
   try {
-    if (step === "create" || step === "run") await createDemo();
-    if (step === "quote" || step === "run") await executeDemo("quote");
-    if (step === "order" || step === "run") await executeDemo("order");
+    if (preset) await advancePreset(step === "step");
+    else {
+      await createDemo();
+      await startAgent();
+    }
   } catch (error) {
     if (viewed.creating) viewed.error = error.message;
-    notice(error.message, true);
+    // The verdict already explains a confirmed refusal. A second, floating
+    // error would obscure the timeline and outlive the next demonstration.
+    if (!error.cause?.decision || error.cause.decision !== viewed.decision) notice(error.message, true);
   } finally {
     setBusy(false);
     renderTrace();
@@ -615,10 +864,8 @@ async function runDemo(step) {
   }
 }
 
-for (const step of ["quote", "order", "run"]) {
-  $("demo-" + step).addEventListener("click", () => runDemo(step));
-}
-demoForm.addEventListener("submit", (event) => { event.preventDefault(); runDemo("create"); });
+$("demo-step").addEventListener("click", () => runDemo("step"));
+demoForm.addEventListener("submit", event => { event.preventDefault(); runDemo("run"); });
 
 // Expiry emits no ledger event. Only redraw controls whose task crossed its deadline.
 let lastTick = Date.now();
@@ -627,7 +874,6 @@ setInterval(() => {
   const now = Date.now();
   const changed = task => taskExpired(task, lastTick) !== taskExpired(task, now);
   if (changed(taskDetails.get($("tree-task").value))) renderGrantTree();
-  if (changed(taskDetails.get(demo?.taskId))) renderInterventions();
   lastTick = now;
 }, 1000);
 
@@ -674,12 +920,6 @@ function renderInterventions() {
       if (!await mutate(`/api/tasks/${encodeURIComponent(task.id)}/risk`, { risk: risk.value }, risk)) risk.value = task.risk;
     });
     group("任务风控", risk);
-    const oldActor = demo.actor;
-    const replace = element("button", "改派给 " + replaceTarget(oldActor), "button");
-    replace.addEventListener("click", () => replaceBuyer(task.id, oldActor,
-      path.at(-1)?.rights.constraints?.["business.amount"]?.max, replace));
-    replace.disabled = !path.length || taskExpired(task) || limitUnavailable(task.id);
-    group("代理", replace);
   }
   const domain = snapshot?.domains.find((item) => item.id === "B");
   if (domain) {
@@ -688,68 +928,404 @@ function renderInterventions() {
     group("B1", ...identityActions("B1"));
   }
   controls.replaceChildren(...groups);
-  if (busy) for (const control of controls.querySelectorAll("button, select")) control.disabled = true;
+  $("intervention").hidden = !demo;
+  if (!canWrite || busy) for (const control of controls.querySelectorAll("button, select")) control.disabled = true;
 }
 
-function setLane(id, state, status, detail) {
-  const lane = $("lane-" + id);
-  lane.dataset.state = state;
-  lane.querySelector(".lane-status").textContent = status;
-  lane.querySelector(".lane-detail").textContent = detail;
+const runLabels = { running: "运行中", completed: "已结束", failed: "运行失败", timeout: "已超时", cancelled: "已取消" };
+const stageLabels = { model: "模型服务", tools: "工具调用", tool_limit: "超过工具调用上限" };
+const issueLabels = { INVALID_ENDPOINT: "LLM_BASE_URL 格式无效", INVALID_MODEL: "LLM_MODEL 格式无效",
+  CONFIG_UNREADABLE: "无法读取 .env" };
+
+function agentHint() {
+  if (agentError) return agentError;
+  if (!agent) return "正在读取模型配置";
+  if (agent.available) return agent.model + " / B1 自主选品, 无合适商品时可停止采购.";
+  const why = agent.missing?.length ? "缺少 " + agent.missing.join(", ") : issueLabels[agent.issue] || "模型不可用";
+  return why + ". 配置后重启实例, 也可选预设演练.";
+}
+
+// A damaged tool name cannot rule out submission. Keep the reported name for
+// display and use the original quote and wallet hash to resolve the outcome.
+function isOrderAttempt({tool, code, quoteId, requestHash, execution}) {
+  if (code === "UNCONFIRMED" || execution?.order || execution?.decision?.action === "order.create") return true;
+  if (tool === "create_order") {
+    return !!(requestHash || execution) || (code !== "TOOL_REJECTED" && code !== "STATE_UNAVAILABLE");
+  }
+  return tool !== "request_quote" && !execution?.quote && !!(quoteId && requestHash);
+}
+
+function validOrderIntent({quoteId, requestHash}, quote) {
+  return quote && quote.quoteId === quoteId && typeof requestHash === "string" && /^[0-9a-f]{64}$/.test(requestHash);
+}
+
+function validAgentExecution(step, run, quote) {
+  const {tool, code, quoteId, productId, requestHash, execution} = step;
+  const d = execution?.decision;
+  if (!d || d.code !== code || !hasID(requestHash) || (d.actor && d.requestHash !== requestHash)) return false;
+  const kind = tool === "request_quote" ? "quote" : tool === "create_order" ? "order" : null;
+  if (!kind || (kind === "order" && !validOrderIntent(step, quote))) return false;
+  if (!d.allow) {
+    return !execution.order && !execution.quote &&
+      validDenial(d, run.taskId, run.actor, kind === "quote" ? "quote.read" : "order.create");
+  }
+  return validExecution(kind, {taskId: run.taskId, productId, quoteId}, execution, quote) &&
+    (kind !== "quote" || execution.quote.quoteId === quoteId);
+}
+
+function agentDetail({productId, code, execution}) {
+  if (execution?.order) return "成交 / " + yuan(execution.order.totalCents);
+  if (execution?.quote) return productId + " / " + yuan(execution.quote.totalCents);
+  if (code === "TOOL_REJECTED") return "工具范围拒绝";
+  return [productId, code].filter(Boolean).join(" / ");
+}
+
+function agentStep(step, run) {
+  // Keep an earlier run selected while recording new evidence for the active run.
+  const select = !run.attempted && (!viewed.run || viewed.run === run);
+  const { tool, code, quoteId, requestHash, execution } = step;
+  const title = {list_catalog: "查询目录", request_quote: "询价", create_order: "下单"}[tool] || "工具调用";
+  const attempted = isOrderAttempt(step);
+  const quoted = attempted ? quoteStep(quoteId, run) : undefined;
+  const entry = { label: run.actor + " " + title, ...assignment(quoted || run), run, tool, code, quoteId, requestHash };
+  if (validAgentExecution(step, run, quoted?.execution.quote)) entry.execution = execution;
+  else if (execution && !attempted) throw new Error("模型采购回执不匹配");
+  if (attempted && !entry.execution) {
+    entry.code = "UNCONFIRMED";
+    entry.detail = "订单待核对";
+    demo.uncertain = true;
+  } else {
+    entry.detail = agentDetail(step);
+  }
+  if (attempted) {
+    entry.index = run.stepCount;
+    run.attempted = true;
+    demo.attemptedQuote = quoted?.execution.quote;
+  }
+  const recorded = recordStep(entry, select);
+  if (attempted) demo.orderStep = recorded;
+}
+
+// Timeline entries keep this run even when demo.run moves to the next purchase.
+function trackRun(runId) {
+  demo.orderStep = undefined;
+  demo.run = {runId, taskId: demo.taskId, ...assignment(demo), stepCount: 0};
+}
+
+// A later snapshot can complete the same tool call without appending a step.
+function completeOrderStep(entry, step) {
+  if (demo.order || step?.tool !== "create_order" ||
+      step.quoteId !== entry.quoteId || step.requestHash !== entry.requestHash ||
+      !validAgentExecution(step, entry.run, demo.attemptedQuote)) return;
+  if (!step.execution.order && (entry.audit || entry.decision)) return;
+  attachExecution(entry, step.execution);
+  entry.code = step.code;
+  entry.detail = agentDetail(step);
+  entry.reconciled = false;
+  demo.uncertain = false;
+}
+
+function mergeRun(selected, run) {
+  if (selected.stepCount > run.steps.length) return false;
+  if (selected.status === "unknown") {
+    if (run.status === "running") return false;
+  } else if (selected.status && selected.status !== "running" && selected.status !== run.status) {
+    return false;
+  }
+  const order = demo.orderStep;
+  if (order?.run === selected) completeOrderStep(order, run.steps[order.index]);
+  for (const step of run.steps.slice(selected.stepCount)) {
+    agentStep(step, selected);
+    selected.stepCount++;
+  }
+  selected.status = run.status;
+  selected.stage = run.stage;
+  return true;
+}
+
+function applyAgent(next, replyTo) {
+  const run = next.run;
+  if (typeof next.available !== "boolean" || ((next.available || running()) && !hasID(next.nextRunId)) ||
+      (run != null && (!hasID(run.taskId) || !hasID(run.runId) || run.actor !== "B1" ||
+        !Object.hasOwn(runLabels, run.status) || !Array.isArray(run.steps)))) throw new Error("运行状态不完整");
+  if (replyTo && !sameRun(run, replyTo)) throw new Error("运行回执待核对");
+  if (run && !demo && snapshot && !busy && scenario === "model") {
+    demo = {taskId: run.taskId, actor: run.actor, scenario: "model", steps: []};
+    trackRun(run.runId);
+    recordStep({label: "模型采购", run: demo.run, detail: run.actor});
+  }
+  const selected = demo?.run;
+  let late = false;
+  if (sameRun(run, selected)) {
+    // The first status read can discover a run. Later replies can only advance
+    // occupancy while B still offers this ID or reports this run.
+    const firstRead = !replyTo && !selected.status;
+    late = !firstRead && agent.nextRunId !== run.runId && !sameRun(agent.run, run);
+    if (late && run.status === "running") {
+      selected.status ??= "unknown";
+    } else if (!mergeRun(selected, run)) return;
+  } else if (selected?.status === "running") {
+    // B retains only the latest run. A successful read can prove it is gone, not how it ended.
+    selected.status = "unknown";
+  }
+  if (!late) {
+    agent = next;
+    agentError = "";
+    $("agent-status").textContent = agentHint();
+  }
+  renderDemoControls();
+  renderTrace();
+}
+
+async function refreshAgent() {
+  if (agentReading || stopped) return;
+  agentReading = true;
+  const version = ++agentSequence;
+  try {
+    const next = await request("/api/demo/agent");
+    if (stopped) return;
+    if (version === agentSequence) {
+      applyAgent(next);
+    } else if (sameRun(next?.run, demo?.run) && next.run.status !== "running") {
+      // A control reply supersedes the poll for occupancy, but this run can still finish.
+      applyAgent(next, demo.run);
+    }
+  } catch {
+    if (version !== agentSequence || stopped) return;
+    agentError = "B 域模型状态暂不可用, 请稍后重查.";
+    $("agent-status").textContent = agentError;
+    renderDemoControls();
+  } finally {
+    agentReading = false;
+  }
+}
+
+async function startAgent() {
+  if (!canStartAgent()) return;
+  const goal = demoForm.elements.goal.value.trim();
+  if (!goal) throw new Error("请填写采购目标");
+  const body = {runId: agent.nextRunId, taskId: demo.taskId, goal};
+  ++agentSequence;
+  trackRun(body.runId);
+  demo.goal = goal;
+  demo.quote = demo.order = null;
+  const run = demo.run;
+  // Either the start reply or a later matching status read can confirm acceptance.
+  run.requestedHere = true;
+  recordStep({label: "请求模型采购", run, detail: demo.actor});
+  try {
+    const reply = await request("/api/demo/runs", body);
+    ++agentSequence;
+    applyAgent(reply, run);
+  } catch (error) {
+    if (!run.status) {
+      // AGENT_UNAVAILABLE also covers a lost response between B and C.
+      const {code, reason} = error.cause ?? {};
+      const refused = ["RUN_BUSY", "RUN_CONFLICT", "BUYER_UNAVAILABLE"].includes(reason) ||
+        code === "INVALID_SCHEMA" || code === "UNAUTHORIZED";
+      if (refused) run.status = "rejected";
+      recordStep({label: refused ? "运行未受理" : "启动回执异常", run, error: error.message, detail: error.message});
+    }
+    throw error;
+  }
+}
+
+async function controlAgent(cancel) {
+  if (busy || !canWrite) return;
+  const target = cancelTarget();
+  if (cancel ? !target : !canStartAgent()) return;
+  setBusy(true);
+  try {
+    if (cancel) {
+      ++agentSequence;
+      const next = await request("/api/demo/runs/" + encodeURIComponent(target.runId) + "/cancel", {});
+      ++agentSequence;
+      applyAgent(next, target);
+    } else {
+      await startAgent();
+    }
+  } catch (error) {
+    notice(error.message, true);
+  } finally {
+    setBusy(false);
+    scheduleRefresh();
+  }
+}
+$("agent-start").addEventListener("click", () => controlAgent(false));
+$("agent-cancel").addEventListener("click", () => controlAgent(true));
+
+function auditRows(section) {
+  return [...snapshot[section], ...(historyPages[section].page?.[section] ?? [])];
+}
+
+// Decisions and orders page independently. Retain evidence for this one intent
+// across page changes, even if a refusal was the first record we saw.
+function reconcileOrder(step) {
+  const quote = demo.attemptedQuote;
+  if (demo.order || !validOrderIntent(step, quote)) return;
+  const did = snapshot.actors.find(item => item.name === step.actor)?.did;
+  const matches = row => did && row.taskId === step.taskId && row.actor === did && row.requestHash === step.requestHash;
+  const decisions = auditRows("decisions").filter(d => matches(d) && d.action === "order.create");
+  const orders = auditRows("orders").filter(o => matches(o) && o.quoteId === step.quoteId);
+  if (step.audit || orders.length || decisions.some(d => d.allow)) {
+    const audit = step.audit ??= {};
+    audit.decision ??= decisions.find(d => validApproval(d, step.taskId, "order.create", quote));
+    audit.order ??= orders.find(o => validOrderReceipt(o, quote, step.requestHash));
+    if (!audit.decision || !audit.order) {
+      if (demo.uncertain) return;
+      step.execution = step.decision = undefined;
+      step.code = "UNCONFIRMED";
+      step.detail = "订单待核对";
+      demo.uncertain = true;
+      renderDemoControls();
+      return;
+    }
+    attachExecution(step, audit);
+    step.detail = "审计核对 / 成交 / " + yuan(audit.order.totalCents);
+  } else {
+    if (!demo.uncertain) return;
+    const decision = decisions.find(d => validDenial(d, step.taskId, step.actor, "order.create"));
+    if (!decision) return;
+    attachExecution(step, {decision});
+    step.detail = "审计核对 / 下单被拒绝 / " + decision.code;
+  }
+  step.reconciled = true;
+  demo.uncertain = false;
+  renderDemoControls();
+}
+
+function renderVerdict(step) {
+  const d = step.decision;
+  const run = step.run;
+  const status = run?.status === "unknown" ? "终态未知, 请核对审计记录" : runLabels[run?.status];
+  const progress = status ? [run.actor + " / " + status, stageLabels[run.stage]].filter(Boolean).join(" / ") : "";
+  $("agent-progress").textContent = progress;
+  function display(state, title, body, code = "") {
+    $("verdict").dataset.state = state;
+    $("result-heading").textContent = title;
+    $("result-detail").textContent = body;
+    $("result-code").textContent = code;
+  }
+  if (step.creating) return display("active", step.error ? "委托未确认" : "正在登记委托", step.error || step.taskId);
+  if (step.pending) return display("active", step.pending, "等待 C 返回决策与回执.");
+  if (d && !d.allow) {
+    const reasons = {
+      AMOUNT_LIMIT_EXCEEDED: yuan(d.business?.total) + " 超出单笔授权上限" + (step.limit ? " " + yuan(step.limit) : "") + ".",
+      REVOKED: "委托已撤销, 原报价不能授权下单.",
+      TASK_RISK_ELEVATED: "任务风控已提高.",
+      QUOTE_EXPIRED: "报价已过期.",
+    };
+    const reason = reasons[d.reason] || (d.code === "KEY_VERSION_STALE" ? "身份凭证密钥版本已过期." : "本次请求未通过网关核验.");
+    return display("denied", d.action === "quote.read" ? "询价被拒绝" : "下单被拒绝",
+      step.reconciled ? "已通过审计核对. " + reason : reason,
+      [d.code, d.reason, d.failedObject].filter(Boolean).join(" / "));
+  }
+  if (d?.allow && step.execution?.order) {
+    const order = step.execution.order;
+    return display("approved", yuan(order.totalCents) + " 成交",
+      [step.actor, d.business.product, step.reconciled ? "已通过审计核对" : "模拟订单已确认"].join(" / "), order.orderId);
+  }
+  if (step.code === "UNCONFIRMED" || (step.error && step.quoteId)) {
+    return display("pending", "订单待核对", "请按原请求核对审计和订单, 不会自动重下.", step.quoteId);
+  }
+  if (step.code === "TOOL_REJECTED") return display("denied", "工具拒绝调用", "调用超出本轮范围, 未交给 C.", step.code);
+  if (run?.status === "rejected") return display("denied", "运行未受理", step.error || step.detail);
+  if (step.error && run && !run.status) return display("pending", "运行受理未确认", step.error + ". 请核对审计记录.");
+  if (run?.status === "running" && !step.tool) return display("active", "运行已受理", run.actor + " 正在执行采购.");
+  if ((step.error && !run) || (step.tool && !d && step.code !== "ALLOW")) {
+    return display("pending", "没有网关回执", step.error || "采购工具执行失败.", step.code);
+  }
+  if (run && !run.attempted && runLabels[run.status] && run.status !== "running") {
+    return display("idle", run.status === "completed" ? "模型未下单" : "未提交订单", "已完成的步骤可在时间线中核对.");
+  }
+  if (d?.allow && step.execution?.quote) {
+    const quote = step.execution.quote;
+    return display("active", "报价 " + yuan(quote.totalCents), step.actor + " / " + quote.productId + ", 下单时再次核验.", quote.quoteId);
+  }
+  if (step.taskId) return display("active", step.label || "等待采购", step.detail || "等待下一步操作.");
+  display("idle", "等待采购请求", "报价和订单均须通过 C 的独立核验.");
+}
+
+function renderTimeline() {
+  const steps = demo?.steps || [];
+  const list = $("timeline");
+  if (!steps.length) {
+    list.replaceChildren(element("li", "选择演练方式并创建委托后, 可逐步查看证据.", "empty"));
+    return;
+  }
+  if (list.firstChild?.step !== steps[0]) list.replaceChildren();
+  for (let i = list.children.length; i < steps.length; i++) {
+    const step = steps[i];
+    const row = element("li");
+    row.step = step;
+    const button = element("button");
+    const text = element("div");
+    row.detail = element("small");
+    text.append(element("strong", step.label), row.detail);
+    button.append(element("span", String(i + 1).padStart(2, "0")), text);
+    button.addEventListener("click", () => {
+      viewed = step;
+      renderTrace();
+      $("demo-evidence").open = true;
+    });
+    row.append(button);
+    list.append(row);
+  }
+  for (const row of list.children) {
+    row.firstChild.setAttribute("aria-pressed", String(row.step === viewed));
+    if (row.detail.textContent !== row.step.detail) row.detail.textContent = row.step.detail;
+  }
+}
+
+function pathStatus(step, path) {
+  if (taskCancelled(step.taskId)) return "任务已取消";
+  if (path.length) return path.every(g => g.status === "ACTIVE") ? "已登记" : "路径失效";
+  if (step.creating) return "登记中";
+  return step.taskId ? "等待路径" : "等待委托";
 }
 
 function renderTrace() {
   if (!snapshot) return;
-  const d = viewed.decision;
-  const task = taskDetails.get(viewed.taskId) || snapshot.tasks.find((item) => item.id === viewed.taskId);
-  const local = demo?.taskId === viewed.taskId ? demo : null;
-  const path = pathToLeaf(task, d?.grantId || viewed.leafId);
-  const receipt = receipts.get(d?.decisionId) || {};
-  const order = receipt.order || (d?.allow && d.action === "order.create" && d.requestHash &&
-    [snapshot.orders, historyPages.orders.page?.orders ?? []].flat()
-      .find((item) => item.actor === d.actor && item.taskId === d.taskId && item.requestHash === d.requestHash));
-  const recent = [...activities.values()].sort((a, b) => b.id - a.id);
-  const mcpA = recent.find((event) => event.source === "A-MCP");
-  const mcpB = recent.find((event) => event.source === "B-MCP");
-  const actor = d ? nameOf(d.actor) : local?.actor;
-  const block = d?.blockNumber;
-  const event = snapshot.events.findLast((item) => (!viewed.taskId && !d) ||
-    (item.kind === "task" && item.id === viewed.taskId) ||
-    (item.kind === "grant" && (item.id === d?.grantId || task?.grants?.some((grant) => grant.id === item.id))));
-  const aDetails = [viewed.taskId, modeLabel[task?.mode || local?.mode], mcpA && `最近 MCP / ${mcpA.action}`];
-  if (viewed.creating) {
-    setLane("a", viewed.error ? "denied" : "active", viewed.error ? "登记未确认" : "登记中", viewed.error || viewed.taskId);
-  } else {
-    const status = task || local ? "已登记委托" : mcpA ? "MCP 活动" : "待登记";
-    setLane("a", task || local || mcpA ? "done" : "idle", status,
-      aDetails.filter(Boolean).join(" / ") || "登记采购任务与委托范围");
+  if (demo?.orderStep) reconcileOrder(demo.orderStep);
+  const step = viewed;
+  const d = step.decision;
+  const task = taskDetails.get(step.taskId);
+  const path = pathToLeaf(task, d?.grantId || step.leafId);
+  for (const domain of snapshot.domains) {
+    const node = $("node-" + domain.id);
+    if (node) {
+      node.dataset.state = domain.status === "ACTIVE" ? "active" : "denied";
+      const details = [domain.id, domain.status, domain.certificationId].filter(Boolean).join(" / ");
+      node.setAttribute("aria-label", details);
+    }
   }
-  const anchored = block || event || path.length;
-  const ledgerStatus = d ? (block ? `决策观测区块 #${block}` : "决策观测区块未记录") : anchored ? "已登记" : "待锚定";
-  const ledgerDetail = event ?
-    [`最近登记事件区块 #${event.block}`, event.kind, event.id, event.status].filter(Boolean).join(" / ") :
-    path.length ? `已读取 ${path.length} 跳委托` : "等待账本状态或登记事件";
-  setLane("fabric", anchored ? "done" : "idle", ledgerStatus, ledgerDetail);
-
-  const quoteDetail = receipt.quote && `${receipt.quote.productId} / ${yuan(receipt.quote.totalCents)}`;
-  const walletDetail = [quoteDetail || d?.action || "隔离钱包持证访问", mcpB && `最近 MCP / ${mcpB.action}`];
-  const walletStatus = d ? (actor ? `${actor} / 已验证` : "身份未验证") : actor || (mcpB ? "MCP 活动" : "待出示");
-  setLane("b", viewed.pending ? "active" : d || mcpB ? "done" : "idle", viewed.pending || walletStatus,
-    walletDetail.filter(Boolean).join(" / "));
-  if (d) {
-    const detail = [d.action, d.reason, d.failedObject, order && `成交 ${yuan(order.totalCents)}`];
-    setLane("c", d.allow ? "done" : "denied", d.code, detail.filter(Boolean).join(" / "));
-  } else {
-    const failure = !viewed.creating && viewed.error;
-    setLane("c", "idle", failure ? "无决策回执" : "待决策", failure || "核验凭证, 检查风控与金额");
-  }
-  renderEvidence(task, path, receipt.quote, order);
+  $("flow-status").textContent = (path.length ? path.length + " 跳 / " : "") + pathStatus(step, path);
+  if (path.length) {
+    const names = [nameOf(path[0].iss), ...path.map(g => nameOf(g.sub))];
+    $("grant-path").replaceChildren(...names.flatMap((name, i) => [i ? " -> " : "", element("span", name)]));
+  } else $("grant-path").textContent = "创建委托后显示签发主体与持有者.";
+  const event = step.events?.[0] || snapshot.events.findLast(e =>
+    e.kind === "grant" && path.some(g => e.id === g.id));
+  const alerts = snapshot.domains.filter(domain => domain.status !== "ACTIVE")
+    .map(domain => domain.id + " 域 " + (domain.status || "状态未知"));
+  const ledger = [...alerts, d && (d.blockNumber ? "决策观测区块 #" + d.blockNumber : "决策观测区块未记录"),
+    event && "登记事件 #" + event.block + " / " + event.status].filter(Boolean);
+  $("ledger-status").textContent = ledger.join(" / ");
+  $("node-fabric").dataset.state = d?.blockNumber || event ? "active" : "idle";
+  renderTimeline();
+  renderVerdict(step);
+  renderEvidence(step);
 }
 
-function renderEvidence(task, path, quote, order) {
-  const d = viewed.decision;
-  const summary = $("evidence-summary");
-  summary.textContent = [viewed.taskId, d?.code || viewed.error].filter(Boolean).join(" / ") || "等待演练或外部 MCP 活动";
+function renderEvidence(step, audit = false) {
+  const d = step.decision;
+  const task = taskDetails.get(step.taskId);
+  const path = pathToLeaf(task, d?.grantId || step.leafId);
+  const execution = step.execution || receipts.get(d?.decisionId);
+  const order = execution?.order || (d?.allow && d.action === "order.create" && d.requestHash &&
+    auditRows("orders").find(item => item.actor === d.actor && item.taskId === d.taskId && item.requestHash === d.requestHash));
+  const quote = execution?.quote;
+  if (!audit) $("evidence-summary").textContent = [step.label, d?.code || step.error || step.detail].filter(Boolean).join(" / ") || "等待演练";
   const list = element("dl", undefined, "evidence-list");
   function field(label, value) {
     const detail = element("dd");
@@ -757,7 +1333,19 @@ function renderEvidence(task, path, quote, order) {
     else detail.textContent = value ?? "未记录";
     list.append(element("dt", label), detail);
   }
-  if (viewed.taskId) {
+  if (step.taskId) {
+    field("任务", step.taskId);
+    if (step.goal) field("采购目标", step.goal);
+    const limit = step.limit ?? path.at(-1)?.rights.constraints?.["business.amount"]?.max;
+    if (limit || step.run) field("单笔授权上限", yuan(limit));
+    if (step.run) field("模型运行", step.run.runId);
+    if (step.actor) field("请求方", step.actor);
+    if (step.tool) field("工具", step.tool + " / " + step.code);
+    if (step.requestHash) field("钱包原请求摘要", step.requestHash);
+    if (step.quoteId) field("关联报价", step.quoteId);
+    if (step.leafId || step.run) field("委托 ID", step.leafId);
+    if (step.revokedId) field("撤销的父委托", step.revokedId);
+    for (const e of step.events || []) field("登记事件 #" + e.block, [e.id, e.status, e.txId].join(" / "));
     const chain = element("ol", undefined, "scope-list");
     for (const grant of path) {
       const rights = grant.rights;
@@ -768,6 +1356,7 @@ function renderEvidence(task, path, quote, order) {
   }
   if (d) {
     field("决策 ID", d.decisionId);
+    field("已验证主体", nameOf(d.actor) || "未完成身份验证");
     const stage = d.requestHash ? "证据验证通过" : d.cryptoMillis > 0 ? "证据验证阶段拦截" :
       d.stateMillis > 0 ? "链上状态核验阶段拦截" : "挑战检查阶段拦截";
     field("验证阶段", stage);
@@ -782,8 +1371,8 @@ function renderEvidence(task, path, quote, order) {
     if (d.business?.total != null) field("商品 / 金额", `${d.business.product} / ${yuan(d.business.total)}`);
     if (quote || order) field("报价", quote?.quoteId || order.quoteId);
     if (order) field("订单", order.orderId);
-  } else if (viewed.error) field("请求失败 (无网关审计回执)", viewed.error);
-  $("evidence-body").replaceChildren(list.children.length ? list : element("p", "创建委托或在审计表中选择一条决策.", "empty"));
+  } else if (step.error) field("请求失败 (无网关审计回执)", step.error);
+  $(audit ? "audit-body" : "evidence-body").replaceChildren(list.children.length ? list : element("p", "选择已完成的步骤查看证据.", "empty"));
 }
 
 function validTime(seconds) {
@@ -807,7 +1396,7 @@ function validActivity(event) {
 // Live receipts and audit rows share the same evidence renderer.
 function validDecision(d) {
   return hasID(d?.decisionId) && hasID(d.code) && typeof d.allow === "boolean" &&
-    validTime(d.createdAt) && [d.stateMillis, d.cryptoMillis, d.transactionMillis].every(Number.isFinite) &&
+    validTime(d.createdAt) && [d.stateMillis, d.cryptoMillis, d.transactionMillis].every(ms => Number.isFinite(ms) && ms >= 0) &&
     (d.verifiedDisclosures == null || (Array.isArray(d.verifiedDisclosures) && d.verifiedDisclosures.every(hasID))) &&
     (d.business?.total == null || Number.isSafeInteger(d.business.total));
 }
@@ -835,7 +1424,7 @@ function validGrant(grant, taskId) {
 
 // Validate whole sections before publishing a snapshot or moving a history cursor.
 const validRow = {
-  catalog: (item) => hasID(item.productId) && Number.isSafeInteger(item.unitPriceCents),
+  catalog: (item) => hasID(item.productId) && hasID(item.name) && hasID(item.resolution) && positiveInteger(item.unitPriceCents),
   domains: (domain) => hasID(domain.id) && hasID(domain.did),
   actors: (actor) => hasID(actor.name) && hasID(actor.domain) && hasID(actor.did),
   tasks: (task) => hasID(task.id) && hasID(task.mode) && task.grants === undefined &&
@@ -891,33 +1480,48 @@ let refreshing = false;
 let refreshQueued = false;
 
 function scheduleRefresh() {
-  if (refreshTimer !== undefined) return;
+  if (stopped || refreshTimer !== undefined) return;
   refreshTimer = setTimeout(() => {
     refreshTimer = undefined;
     refresh();
+    refreshAgent();
   }, 200);
 }
 
+// A slower background read cannot overwrite a newer path fetched for an intervention.
+const taskReads = new Map();
+async function loadTask(id) {
+  const read = Symbol();
+  taskReads.set(id, read);
+  const task = await request(`/api/tasks?taskId=${encodeURIComponent(id)}`);
+  if (task?.id !== id || !validTime(task.exp) ||
+      (task.grants !== undefined && (!Array.isArray(task.grants) || !task.grants.every((grant) => validGrant(grant, id))))) {
+    throw new Error("任务详情不完整");
+  }
+  if (taskReads.get(id) === read && !stopped) taskDetails.set(id, task);
+  return task;
+}
+
 async function refreshTaskDetails() {
-  const selected = $("task-workbench").open ? $("tree-task").value : "";
-  const ids = new Set([selected, viewed.creating ? "" : viewed.taskId, demo?.taskId].filter(Boolean));
+  const selected = page === "trust" ? $("tree-task").value : "";
+  const ids = new Set([selected, viewed.creating ? "" : viewed.taskId, demo?.taskId, auditSelection?.taskId].filter(Boolean));
   for (const id of taskDetails.keys()) if (!ids.has(id)) taskDetails.delete(id);
+  for (const id of taskReads.keys()) if (!ids.has(id)) taskReads.delete(id);
   const failures = await Promise.all([...ids].map(async (id) => {
     if (limitUnavailable(id)) return "";
     try {
-      const task = await request(`/api/tasks?taskId=${encodeURIComponent(id)}`);
-      if (task?.id !== id || !validTime(task.exp) ||
-          (task.grants !== undefined && (!Array.isArray(task.grants) || !task.grants.every((grant) => validGrant(grant, id))))) {
-        throw new Error("任务详情不完整");
-      }
-      taskDetails.set(id, task);
+      await loadTask(id);
       return "";
     } catch (error) {
       return `${id} ${error.message}`;
     }
   }));
-  renderGrantTree();
+  // The detail read may be the first to observe a cancellation after the page was drawn.
+  const pageChanged = snapshot.tasks.some(task => task.status !== "CANCELLED" && taskCancelled(task.id, task));
+  if (pageChanged) renderTasks(snapshot.tasks);
+  else renderGrantTree();
   renderTrace();
+  if (auditSelection) renderEvidence(auditSelection, true);
   renderInterventions();
   return failures.filter(Boolean);
 }
@@ -931,6 +1535,7 @@ function validNextCursor(value, before) {
 }
 
 async function refresh(cursors = taskCursors) {
+  if (stopped) return;
   if (refreshing) {
     refreshQueued = true;
     return;
@@ -942,8 +1547,8 @@ async function refresh(cursors = taskCursors) {
   try {
     const before = cursors.at(-1);
     const next = await request(`/api/state?before=${encodeURIComponent(before)}`);
-    if (!hasID(next?.instance?.name) || !validMap(next.instance.ports, Number.isSafeInteger) ||
-        !validMap(next.instance.endpoints, hasID)) {
+    if (stopped) return;
+    if (!hasID(next?.instance?.name) || !validMap(next.instance.ports, Number.isSafeInteger)) {
       throw new Error("实例信息不完整");
     }
     if (!validNextCursor(next.tasksBefore, before)) throw new Error("任务分页游标无效");
@@ -954,12 +1559,6 @@ async function refresh(cursors = taskCursors) {
     snapshot = keepAvailable(next, snapshot, next.issues);
     // A degraded response can update other sections while retaining the old task page.
     if (!next.issues.some(issue => issue.section === "tasks")) taskCursors = cursors;
-    const latest = snapshot.decisions[0];
-    // A refresh during a local operation must leave the newest decision pending.
-    if (!busy && latest && latest.decisionId !== lastAppliedDecision) {
-      lastAppliedDecision = latest.decisionId;
-      viewed = { taskId: latest.taskId, decision: latest };
-    }
     renderInstance(snapshot.instance);
     renderTrust(snapshot.domains, snapshot.actors);
     renderTasks(snapshot.tasks);
@@ -970,11 +1569,10 @@ async function refresh(cursors = taskCursors) {
     renderCatalog(snapshot.catalog);
     renderTrace();
     renderInterventions();
-    renderDemoControls();
     const issues = next.issues.map(issue => issue.section === "maxCents" ?
       `${issue.id} 金额上限不可用` : `${issue.id || issue.section} ${issue.code}`);
     issues.push(...await refreshTaskDetails());
-    warning.textContent = issues.length ? `部分状态暂不可用, 已保留可用信息. ${issues.join(", ")}` : "";
+    warning.textContent = issues.length ? `部分状态暂不可用, 已保留可用信息. ${[...new Set(issues)].join(", ")}` : "";
     warning.hidden = !issues.length;
   } catch (error) {
     warning.textContent = `状态读取失败. ${error.message}`;
@@ -994,7 +1592,6 @@ $("tree-task").addEventListener("change", () => {
   renderGrantTree();
   scheduleRefresh();
 });
-$("task-workbench").addEventListener("toggle", scheduleRefresh);
 $("tasks-older").addEventListener("click", () => {
   if (refreshing || !snapshot?.tasksBefore) return;
   refresh([...taskCursors, snapshot.tasksBefore]);
@@ -1003,81 +1600,6 @@ $("tasks-newer").addEventListener("click", () => {
   if (refreshing || taskCursors.length === 1) return;
   refresh(taskCursors.slice(0, -1));
 });
-$("copy-config").addEventListener("click", async () => {
-  try {
-    await navigator.clipboard.writeText(snapshot.instance.mcpConfig);
-    notice("已复制 MCP 配置路径");
-  } catch {
-    notice("复制失败, 可选中路径手动复制", true);
-  }
-});
-
-function handleForm(id, apply) {
-  const form = $(id);
-  form.addEventListener("submit", async (event) => {
-    if (event.submitter.value !== "save") return;
-    event.preventDefault();
-    const body = Object.fromEntries(new FormData(form));
-    body.maxCents = Number(body.maxCents);
-    if (body.depth !== undefined) body.depth = Number(body.depth);
-    if (await apply(body, event.submitter)) form.closest("dialog").close();
-  });
-}
-
-$("new-task").addEventListener("click", () => {
-  $("create-form").reset();
-  $("create-dialog").showModal();
-});
-handleForm("create-form", (body, button) => {
-  if (new TextEncoder().encode(body.id).length > 236) {
-    notice("任务 ID 最多 236 字节", true);
-    return false;
-  }
-  return mutate("/api/tasks", body, button);
-});
-
-const replaceForm = $("replace-form");
-function replaceTarget(actor) {
-  return actor === "B1" ? "B2" : "B1";
-}
-
-// Only future quotes move to the new buyer. A saved quote stays bound to its signer.
-function replaceBuyer(taskId, oldActor, maxCents, control) {
-  if (limitUnavailable(taskId)) {
-    notice("任务金额上限不可用", true);
-    return false;
-  }
-  // A dialog opened while valid may still be on screen when the task expires.
-  if (taskExpired(taskDetails.get(taskId))) {
-    notice("任务已过期, 请新建任务", true);
-    return false;
-  }
-  const target = replaceTarget(oldActor);
-  return mutate("/api/tasks/" + encodeURIComponent(taskId) + "/replace", { oldActor, target, maxCents }, control, ({ grantId }) => {
-    if (demo?.taskId === taskId && demo.actor === oldActor) {
-      demo.actor = target;
-      demo.leafId = grantId;
-    }
-    notice("已改派给 " + target + ", 已持有的报价仍由原代理提交");
-  });
-}
-
-function showReplaceTarget() {
-  $("replace-target").textContent = replaceTarget(replaceForm.elements.oldActor.value);
-}
-replaceForm.elements.oldActor.addEventListener("change", showReplaceTarget);
-$("replace-task").addEventListener("click", () => {
-  const task = snapshot.tasks.find(({ id }) => id === $("tree-task").value);
-  if (!task || limitUnavailable(task.id)) return;
-  replaceForm.reset();
-  replaceForm.elements.maxCents.value = task.maxCents ?? "";
-  $("replace-task-id").textContent = task.id;
-  if (task.id === demo?.taskId) replaceForm.elements.oldActor.value = demo.actor;
-  showReplaceTarget();
-  $("replace-dialog").showModal();
-});
-handleForm("replace-form", (body, button) =>
-  replaceBuyer($("replace-task-id").textContent, body.oldActor, body.maxCents, button));
 
 const stream = new EventSource("/api/stream");
 const connection = $("connection");
@@ -1102,4 +1624,16 @@ stream.addEventListener("error", () => {
   connection.textContent = "活动流重连中";
   connection.dataset.connected = "false";
 });
-refresh();
+const agentPoll = setInterval(() => {
+  if (!stopped && running()) refreshAgent();
+}, 1000);
+window.addEventListener("pagehide", () => {
+  stopped = true;
+  clearTimeout(refreshTimer);
+  clearInterval(agentPoll);
+  stream.close();
+});
+window.addEventListener("pageshow", event => {
+  if (event.persisted) location.reload();
+});
+refresh().then(refreshAgent);

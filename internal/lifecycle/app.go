@@ -16,9 +16,9 @@ import (
 	"sync"
 	"time"
 
+	"grad/internal/demoagent"
 	"grad/internal/fabric"
 	"grad/internal/framework"
-	tool "grad/internal/mcp"
 	"grad/internal/policy"
 	"grad/internal/procurement"
 	"grad/internal/protocol"
@@ -70,10 +70,10 @@ func (l ledgerClients) Submit(ctx context.Context, manager protocol.Management, 
 	return client.Submit(ctx, method, input)
 }
 
-var fabricUsers = []struct{ actor, org, user string }{
-	{"T", "t", "User1"}, {"IA", "a", "Admin"}, {"IB", "b", "Admin"}, {"IC", "c", "Admin"},
-	{"A0", "a", "User1"}, {"A1", "a", "User2"}, {"B0", "b", "User1"},
-	{"B1", "b", "User2"}, {"B2", "b", "User3"}, {"C0", "c", "User1"},
+// The scene selects participants. This adapter only maps their local signing identities.
+var fabricUsers = map[string]string{
+	"T": "User1", "IA": "Admin", "IB": "Admin", "IC": "Admin",
+	"A0": "User1", "A1": "User2", "B0": "User1", "B1": "User2", "B2": "User3", "C0": "User1",
 }
 
 // lockTokens pins the allocation until the caller closes the file. A reused
@@ -95,14 +95,17 @@ func (m Manager) checkAllocation(i Instance) error {
 	if err != nil {
 		return err
 	}
-	if current.AllocationID() != i.AllocationID() || current.HTTPBase != i.HTTPBase || current.FabricBase != i.FabricBase || current.Ephemeral != i.Ephemeral {
+	if current.AllocationID() != i.AllocationID() || current.HTTPBase != i.HTTPBase || current.FabricBase != i.FabricBase || current.Ephemeral != i.Ephemeral || current.Roster != i.Roster {
 		return fmt.Errorf("instance %s allocation changed", i.Name)
+	}
+	if err := current.checkRoster(); err != nil {
+		return err
 	}
 	return m.checkOwner(current)
 }
 
 func (m Manager) Open(ctx context.Context, i Instance) (*App, error) {
-	app := &App{Instance: i, manager: m, Scene: &procurement.Scene{Ports: i.Ports()}}
+	app := &App{Instance: i, manager: m, Scene: &procurement.Scene{Roster: i.Roster, Ports: i.Ports()}}
 	keys, err := app.readTokens()
 	if err != nil {
 		return nil, err
@@ -221,7 +224,7 @@ func (m Manager) openDomainWith(ctx context.Context, i Instance, domain string, 
 	}
 	app := &App{domain: domain, Instance: i, manager: m, Logger: slog.New(slog.NewTextHandler(os.Stderr, nil)),
 		connections: make(map[protocol.Management]*fabric.Client)}
-	scene := &procurement.Scene{Local: framework.Node{Capabilities: procurement.DomainCapabilities(domain), Domain: domain}, Ports: i.Ports(), Managers: make(map[string]protocol.Management)}
+	scene := &procurement.Scene{Roster: i.Roster, Local: framework.Node{Capabilities: procurement.DomainCapabilities(domain), Domain: domain}, Ports: i.Ports(), Managers: make(map[string]protocol.Management)}
 	app.Scene = scene
 	fail := func(err error) (*App, error) { return nil, errors.Join(err, app.Close()) }
 	db, err := open(filepath.Join(app.dir(), "data", strings.ToLower(domain)+".db"))
@@ -230,15 +233,12 @@ func (m Manager) openDomainWith(ctx context.Context, i Instance, domain string, 
 	}
 	scene.Local.Wallet = db
 	app.wallet = db
-	for _, user := range fabricUsers {
-		if strings.ToUpper(user.org) != domain {
-			continue
-		}
-		manager, client, err := app.openFabric(user.org, user.user)
+	for _, actor := range scene.Actors(domain) {
+		manager, client, err := app.openFabric(strings.ToLower(domain), fabricUsers[actor])
 		if err != nil {
 			return fail(err)
 		}
-		scene.Managers[user.actor], app.connections[manager] = manager, client
+		scene.Managers[actor], app.connections[manager] = manager, client
 	}
 	reader := "I" + domain
 	if domain == "T" {
@@ -379,19 +379,11 @@ func peerCA(dir, org string) string {
 }
 
 type tokens map[string]string
-type mcpConfig struct {
-	Servers map[string]mcpEndpoint `json:"mcpServers"`
-}
-type mcpEndpoint struct {
-	Type    string            `json:"type"`
-	URL     string            `json:"url"`
-	Headers map[string]string `json:"headers"`
-}
 
 var domainTokens = map[string][]string{
-	"T": {"ADMIN"}, "A": {"ADMIN", "A1"}, "B": {"ADMIN", "AUDIT_B", "B1", "B2"}, "C": {"ADMIN", "AUDIT_B"},
+	"T": {"ADMIN"}, "A": {"ADMIN"}, "B": {"ADMIN", "AUDIT_B"}, "C": {"ADMIN", "AUDIT_B"},
 }
-var operatorTokens = []string{"ADMIN", "AUDIT_B", "A1", "B1", "B2"}
+var operatorTokens = []string{"ADMIN", "AUDIT_B"}
 
 func (app *App) readTokens() (tokens, error) {
 	lock, err := app.manager.lockTokens(app.Instance)
@@ -399,10 +391,6 @@ func (app *App) readTokens() (tokens, error) {
 		return nil, err
 	}
 	defer lock.Close()
-	return app.readTokensLocked()
-}
-
-func (app *App) readTokensLocked() (tokens, error) {
 	names := operatorTokens
 	filename := "tokens.env"
 	if app.domain != "" {
@@ -437,15 +425,6 @@ func readTokenFile(path string, names []string) (tokens, error) {
 }
 
 func (m Manager) issueTokens(i Instance) error {
-	return m.syncTokenConfig(i, true)
-}
-
-// SyncTokenConfig publishes the operator projection of the per-domain token files.
-func (m Manager) SyncTokenConfig(i Instance) error {
-	return m.syncTokenConfig(i, false)
-}
-
-func (m Manager) syncTokenConfig(i Instance, initialize bool) error {
 	lock, err := m.lockTokens(i)
 	if err != nil {
 		return err
@@ -455,9 +434,6 @@ func (m Manager) syncTokenConfig(i Instance, initialize bool) error {
 	keys, err := readTokenFile(filepath.Join(app.dir(), "tokens.env"), operatorTokens)
 	missingOperator := errors.Is(err, os.ErrNotExist)
 	if missingOperator {
-		if !initialize {
-			return nil
-		}
 		keys = make(tokens)
 	} else if err != nil {
 		return err
@@ -475,7 +451,7 @@ func (m Manager) syncTokenConfig(i Instance, initialize bool) error {
 			return err
 		}
 		for _, name := range names {
-			if (name == "ADMIN" || name == "AUDIT_B") && keys[name] != "" && keys[name] != local[name] {
+			if keys[name] != "" && keys[name] != local[name] {
 				return fmt.Errorf("inconsistent shared token %s in domain %s", name, domain)
 			}
 			keys[name] = local[name]
@@ -486,21 +462,13 @@ func (m Manager) syncTokenConfig(i Instance, initialize bool) error {
 			keys[name] = protocol.GenerateNonce()
 		}
 	}
-	if err := app.writeTokenFile("tokens.env", operatorTokens, keys); err != nil {
-		return err
-	}
-	if initialize {
-		for _, domain := range missingDomains {
-			if err := app.writeTokenFile("tokens-"+domain+".env", domainTokens[domain], keys); err != nil {
-				return err
-			}
+	if missingOperator {
+		if err := app.writeTokenFile("tokens.env", operatorTokens, keys); err != nil {
+			return err
 		}
 	}
-	if err := writeJSON(filepath.Join(app.dir(), "mcp.json"), app.mcpConfig(keys)); err != nil {
-		return err
-	}
-	for _, domain := range []string{"A", "B"} {
-		if err := os.Remove(app.tokenConfigPending(domain)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	for _, domain := range missingDomains {
+		if err := app.writeTokenFile("tokens-"+domain+".env", domainTokens[domain], keys); err != nil {
 			return err
 		}
 	}
@@ -515,83 +483,16 @@ func (app *App) writeTokenFile(filename string, names []string, keys tokens) err
 	return writeFile(filepath.Join(app.dir(), filename), []byte(lines.String()), 0o600)
 }
 
-func (app *App) tokenConfigPending(domain string) string {
-	return filepath.Join(app.dir(), "tokens-"+domain+".pending")
-}
-
-// The wallet process reads only its domain file. A separate operator invocation publishes the combined config.
-func (m Manager) refreshRoleTokens(ctx context.Context, app *App) (bool, error) {
-	lock, err := m.lockTokens(app.Instance)
-	if err != nil {
-		return false, err
-	}
-	defer lock.Close()
-	keys, err := app.readTokensLocked()
-	if err != nil {
-		return false, err
-	}
-	now := time.Now()
-	changed := false
-	for _, name := range domainTokens[app.domain] {
-		if name == "ADMIN" || name == "AUDIT_B" {
-			continue
-		}
-		expired, err := app.wallet.TokenExpired(ctx, keys[name], now.Unix())
-		if err != nil {
-			return false, err
-		}
-		if expired {
-			keys[name], changed = protocol.GenerateNonce(), true
-		}
-		if err := app.Scene.IssueToken(ctx, name, keys[name], now.Add(30*24*time.Hour).Unix()); err != nil {
-			return false, err
-		}
-	}
-	if changed {
-		if err := writeFile(app.tokenConfigPending(app.domain), nil, 0o600); err != nil {
-			return false, err
-		}
-		if err := app.writeTokenFile("tokens-"+app.domain+".env", domainTokens[app.domain], keys); err != nil {
-			return false, err
-		}
-	}
-	_, err = os.Stat(app.tokenConfigPending(app.domain))
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	return err == nil, err
-}
-
-func (app *App) mcpConfig(keys tokens) mcpConfig {
-	config := mcpConfig{Servers: make(map[string]mcpEndpoint)}
-	for _, name := range []string{"A1", "B1", "B2"} {
-		config.Servers["grad-"+strings.ToLower(name)] = mcpEndpoint{Type: "http", URL: app.URL(name[:1]) + "/mcp",
-			Headers: map[string]string{"Authorization": "Bearer " + keys[name]}}
-	}
-	return config
-}
-
-func (app *App) Token(name string) (string, error) {
-	keys, err := app.readTokens()
-	if err != nil {
-		return "", err
-	}
-	if keys[name] == "" {
-		return "", fmt.Errorf("unknown token alias %s", name)
-	}
-	return keys[name], nil
-}
-
 // ConsoleURL opens an operator session using a URL fragment kept on the browser side.
 func (app *App) ConsoleURL() (string, error) {
 	if app.Instance.Ephemeral {
 		return "", fmt.Errorf("instance %s has no console", app.Instance.Name)
 	}
-	admin, err := app.Token("ADMIN")
+	keys, err := app.readTokens()
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("http://127.0.0.1:%d/#operator=%s", app.Instance.ConsolePort(), consoleToken(admin)), nil
+	return fmt.Sprintf("http://127.0.0.1:%d/#operator=%s", app.Instance.ConsolePort(), consoleToken(keys["ADMIN"])), nil
 }
 
 func consoleToken(admin string) string {
@@ -645,27 +546,43 @@ func (m Manager) ServeForeground(ctx context.Context, i Instance, domain string)
 
 // Serve runs the same domain runtime in both process layouts.
 func (m Manager) Serve(ctx context.Context, i Instance, domain string) error {
+	if err := i.checkRoster(); err != nil {
+		return err
+	}
 	if err := m.checkOwner(i); err != nil {
 		return err
 	}
 	if err := m.stageChaincodeBinary(i, false); err != nil {
 		return err
 	}
-	domains := []string{domain}
-	if domain == "" {
-		domains = []string{"A", "B", "C", "T"}
+	serve := func(ctx context.Context, domain string) error {
+		app, err := m.openDomain(ctx, i, domain)
+		if err != nil {
+			return err
+		}
+		return errors.Join(m.serveNode(ctx, app), app.Close())
 	}
+	if domain != "" {
+		return serve(ctx, domain)
+	}
+	return i.serveDomains(ctx, serve)
+}
+
+// On normal shutdown, keep the other domains available until B has drained
+// its admitted order. A domain failure still stops the whole instance.
+func (i Instance) serveDomains(ctx context.Context, serve func(context.Context, string) error) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	peers, stopPeers := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopPeers()
+	domains := i.Ports()
 	done := make(chan error, len(domains))
-	for _, d := range domains {
-		go func() {
-			app, err := m.openDomain(ctx, i, d)
-			if err == nil {
-				err = errors.Join(m.serveNode(ctx, app), app.Close())
-			}
-			done <- err
-		}()
+	for d := range domains {
+		nodeCtx := ctx
+		if !i.Ephemeral && d != "B" {
+			nodeCtx = peers
+		}
+		go func() { done <- serve(nodeCtx, d) }()
 	}
 	var first error
 	for range domains {
@@ -674,6 +591,7 @@ func (m Manager) Serve(ctx context.Context, i Instance, domain string) error {
 			first = err
 		}
 		cancel()
+		stopPeers()
 	}
 	return first
 }
@@ -684,51 +602,17 @@ func (m Manager) serveNode(ctx context.Context, app *App) error {
 		return err
 	}
 	app.enableDelivery(keys)
-	refreshTokens := func(ctx context.Context) error {
-		publish, err := m.refreshRoleTokens(ctx, app)
-		if err != nil || !publish {
-			return err
-		}
-		executable, err := os.Executable()
-		if err != nil {
-			return err
-		}
-		_, err = m.run(ctx, executable, []string{"sync-mcp", "--name", app.Instance.Name})
-		return err
-	}
-	if app.Scene.Local.WalletClient {
-		if err := refreshTokens(ctx); err != nil {
-			return err
-		}
-	}
-
 	ctx, cancel := context.WithCancel(ctx)
 	var workers sync.WaitGroup
 	defer func() { cancel(); workers.Wait() }()
 	logger := app.Logger
-	if app.Scene.Local.WalletClient {
-		workers.Go(func() {
-			ticker := time.NewTicker(time.Minute)
-			defer ticker.Stop()
-			for {
-				select {
-				case <-ctx.Done():
-					return
-				case <-ticker.C:
-					if err := refreshTokens(ctx); err != nil {
-						app.Logger.WarnContext(ctx, "MCP token maintenance pending", "error", err)
-					}
-				}
-			}
-		})
-	}
 	var hub *web.Hub
 	if !app.Instance.Ephemeral && app.domain == "C" {
 		hub = web.NewHub()
 		defer hub.Close()
 		logger = slog.New(consoleLogHandler{Handler: logger.Handler(), publish: hub.Publish})
 	}
-	if !app.Instance.Ephemeral && app.Scene.Local.WalletClient {
+	if !app.Instance.Ephemeral && app.domain == "B" {
 		endpoint := "http://127.0.0.1:" + strconv.Itoa(app.Instance.ConsolePort())
 		logger = slog.New(consoleLogHandler{Handler: logger.Handler(), publish: remoteActivity(endpoint, keys["ADMIN"])})
 	}
@@ -770,27 +654,34 @@ func (m Manager) serveNode(ctx context.Context, app *App) error {
 			}
 		})
 	}
-	return serveHTTP(ctx, listeners, hub)
+	return serveHTTP(ctx, listeners)
 }
+
+const httpShutdownTimeout = 5 * time.Second
 
 type httpListener struct {
 	net.Listener
 	server *http.Server
+	// Stop long-lived work before HTTP drains and the domain closes its wallet.
+	stop func()
 }
 
 // listenHTTP owns one domain port and, for persistent C, the console port.
 func (app *App) listenHTTP(keys tokens, logger *slog.Logger, hub *web.Hub) ([]httpListener, error) {
 	var listeners []httpListener
-	bind := func(port int, srv *http.Server) error {
+	bind := func(port int, srv *http.Server, stop func()) error {
 		address := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 		ln, err := net.Listen("tcp4", address)
 		if err != nil {
+			if stop != nil {
+				stop()
+			}
 			for _, bound := range listeners {
 				bound.Close()
 			}
 			return err
 		}
-		listeners = append(listeners, httpListener{ln, srv})
+		listeners = append(listeners, httpListener{ln, srv, stop})
 		return nil
 	}
 	ports := app.Instance.Ports()
@@ -806,24 +697,27 @@ func (app *App) listenHTTP(keys tokens, logger *slog.Logger, hub *web.Hub) ([]ht
 	if !ok {
 		return nil, fmt.Errorf("unknown domain %q", app.domain)
 	}
-	var tools http.Handler
-	if app.Scene.Local.WalletClient {
-		tools = tool.Handler(app.domain, app.Scene, logger)
+	handler := procurement.HTTPDomain(app.domain, app.Scene, &app.Gateway, keys["ADMIN"])
+	var stop func()
+	if !app.Instance.Ephemeral && app.domain == "B" {
+		runner := demoagent.New(demoagent.Options{
+			Root: app.manager.Root, Allocation: allocation, Wallet: app.Scene, Logger: logger,
+		})
+		handler = runner.Handler(keys["ADMIN"], handler)
+		stop = runner.Close
 	}
-	handler := procurement.HTTPDomain(app.domain, app.Scene, &app.Gateway, keys["ADMIN"], tools)
 	srv := &http.Server{Handler: owned(handler), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second}
-	if err := bind(port, srv); err != nil {
+	if err := bind(port, srv, stop); err != nil {
 		return nil, err
 	}
 	if !app.Instance.Ephemeral && app.domain == "C" {
-		view := web.InstanceView{
-			Name: app.Instance.Name, Channel: app.Instance.Channel, Ports: ports, MCPConfig: filepath.Join(app.dir(), "mcp.json"),
-			Endpoints: map[string]string{"A1": app.URL("A") + "/mcp", "B1": app.URL("B") + "/mcp", "B2": app.URL("B") + "/mcp"},
-		}
-		console := &procurement.Scene{Peers: app.Scene.Peers, Ports: ports, Access: app.Scene.Access}
-		srv := &http.Server{Handler: owned(consoleActivity(web.Handler(console, view, app.Scene.Peers, hub, consoleToken(keys["ADMIN"])), hub, keys["ADMIN"])),
+		view := web.InstanceView{Name: app.Instance.Name, Channel: app.Instance.Channel, Ports: ports}
+		console := &procurement.Scene{Roster: app.Instance.Roster, Peers: app.Scene.Peers, Ports: ports, Access: app.Scene.Access}
+		agent := demoagent.NewClient(app.URL("B"), keys["ADMIN"], allocation)
+		page := web.Handler(console, view, app.Scene.Peers, hub, consoleToken(keys["ADMIN"]), agent)
+		srv := &http.Server{Handler: owned(consoleActivity(page, hub, keys["ADMIN"])),
 			ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, WriteTimeout: 0}
-		if err := bind(app.Instance.ConsolePort(), srv); err != nil {
+		if err := bind(app.Instance.ConsolePort(), srv, hub.Close); err != nil {
 			return nil, fmt.Errorf("console port %d: %w", app.Instance.ConsolePort(), err)
 		}
 	}
@@ -832,7 +726,7 @@ func (app *App) listenHTTP(keys tokens, logger *slog.Logger, hub *web.Hub) ([]ht
 
 // net/http gives a newly accepted connection several seconds to send its first
 // header during Shutdown. Close preconnections promptly and drain active requests.
-func serveHTTP(ctx context.Context, listeners []httpListener, hub *web.Hub) error {
+func serveHTTP(ctx context.Context, listeners []httpListener) error {
 	var mu sync.Mutex
 	waiting := make(map[net.Conn]bool)
 	draining := false
@@ -862,8 +756,10 @@ func serveHTTP(ctx context.Context, listeners []httpListener, hub *web.Hub) erro
 			err = nil
 		}
 	}
-	if hub != nil {
-		hub.Close()
+	for _, bound := range listeners {
+		if bound.stop != nil {
+			bound.stop()
+		}
 	}
 	mu.Lock()
 	draining = true
@@ -871,7 +767,7 @@ func serveHTTP(ctx context.Context, listeners []httpListener, hub *web.Hub) erro
 		conn.Close()
 	}
 	mu.Unlock()
-	shutdown, end := context.WithTimeout(context.Background(), 5*time.Second)
+	shutdown, end := context.WithTimeout(context.Background(), httpShutdownTimeout)
 	defer end()
 	for _, bound := range listeners {
 		if shutdownErr := bound.server.Shutdown(shutdown); shutdownErr != nil {

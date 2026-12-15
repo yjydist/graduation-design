@@ -82,6 +82,7 @@ func (c *Scene) Observe(ctx context.Context, before string) (Observation, error)
 	ledgerCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
+	profiles := c.profiles()
 	view := Observation{
 		Domains: make([]DomainSummary, 0, 4), Actors: make([]ActorSummary, 0, len(profiles)),
 		Tasks: []TaskOverview{}, Decisions: []framework.Decision{}, Orders: []Order{}, Issues: []ObservationIssue{},
@@ -102,6 +103,7 @@ func (c *Scene) Observe(ctx context.Context, before string) (Observation, error)
 		did := c.actorDID(profile)
 		actor := ActorSummary{Name: profile.name, Domain: profile.domain, Role: profile.role, DID: did}
 		if profile.name == "T" {
+			view.recordIssue("actor", profile.name, rootErr)
 			actor.Status, actor.KeyVersion = rootStatus, root.KeyVersion
 		} else {
 			identity, err := getLedger[protocol.Identity](ledgerCtx, c, "identity/"+did)
@@ -173,8 +175,9 @@ func (c *Scene) taskSummary(ctx context.Context, id string) (TaskSummary, error)
 const taskPageSize = 20
 
 type TaskIndexEntry struct {
-	ID   string `json:"id"`
-	Mode string `json:"mode"`
+	ID     string `json:"id"`
+	Mode   string `json:"mode"`
+	Status string `json:"status"`
 }
 
 type TaskIndexPage struct {
@@ -182,27 +185,23 @@ type TaskIndexPage struct {
 	Before string           `json:"before,omitempty"`
 }
 
-// TaskIndex returns a bounded summary for terminal inspection.
+// TaskIndex lists current ledger states without sending task constraints to the terminal.
 func (c *Scene) TaskIndex(ctx context.Context, before string) (TaskIndexPage, error) {
-	cursor, err := framework.PageCursor(before)
-	if err != nil {
-		return TaskIndexPage{}, err
-	}
 	if c.Local.Domain != "A" {
+		if _, err := framework.PageCursor(before); err != nil {
+			return TaskIndexPage{}, err
+		}
 		var page TaskIndexPage
 		err := c.Peers.get(ctx, "A", "/scene/tasks?before="+url.QueryEscape(before), &page)
 		return page, err
 	}
-	tasks, err := c.Local.Wallet.TaskPage(ctx, cursor, taskPageSize)
+	tasks, err := c.Local.CurrentTasks(ctx, before)
 	if err != nil {
 		return TaskIndexPage{}, err
 	}
-	page := TaskIndexPage{Tasks: make([]TaskIndexEntry, 0, len(tasks.Tasks))}
+	page := TaskIndexPage{Tasks: make([]TaskIndexEntry, 0, len(tasks.Tasks)), Before: tasks.Next}
 	for _, task := range tasks.Tasks {
-		page.Tasks = append(page.Tasks, TaskIndexEntry{ID: task.ID, Mode: task.Mode})
-	}
-	if tasks.Before > 0 {
-		page.Before = strconv.FormatInt(tasks.Before, 10)
+		page.Tasks = append(page.Tasks, TaskIndexEntry{ID: task.ID, Mode: task.Mode, Status: task.Status})
 	}
 	return page, nil
 }

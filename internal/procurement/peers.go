@@ -83,12 +83,12 @@ type grantStep struct {
 
 // IssueRootGrant asks the issuing domain to register a root grant for an existing task.
 // The registry decides whether the issuer has the authority to sign it.
-func (h *DomainHTTP) IssueRootGrant(ctx context.Context, task, id, issuer, delegate string, remainingDepth int) error {
-	profile, ok := actorProfileOf(issuer)
+func (c *Scene) IssueRootGrant(ctx context.Context, task, id, issuer, delegate string, remainingDepth int) error {
+	profile, ok := c.actorProfileOf(issuer)
 	if !ok {
 		return protocol.Reject(protocol.Unauthorized, issuer)
 	}
-	_, err := h.issueGrant(ctx, profile.domain, grantStep{Task: task, ID: id, From: issuer, To: delegate, Depth: remainingDepth})
+	_, err := c.Peers.issueGrant(ctx, profile.domain, grantStep{Task: task, ID: id, From: issuer, To: delegate, Depth: remainingDepth})
 	return err
 }
 
@@ -141,7 +141,7 @@ func (c *Scene) publish(ctx context.Context, kind, id, token string) error {
 }
 
 func (c *Scene) assigned(ctx context.Context, actor, task string) (assignedPath, error) {
-	p, ok := actorProfileOf(actor)
+	p, ok := c.actorProfileOf(actor)
 	if !ok || !protocol.ValidRecordID(task) {
 		return assignedPath{}, protocol.Reject(protocol.InvalidSchema, task)
 	}
@@ -182,7 +182,7 @@ func (c *Scene) stageAssignment(ctx context.Context, actor, task, leaf string) (
 }
 
 func (c *Scene) assign(ctx context.Context, in pathAssignment) error {
-	profile, ok := actorProfileOf(in.Actor)
+	profile, ok := c.actorProfileOf(in.Actor)
 	if !ok {
 		return protocol.Reject(protocol.Unauthorized, in.Actor)
 	}
@@ -194,7 +194,7 @@ func (c *Scene) assign(ctx context.Context, in pathAssignment) error {
 
 // installPath verifies the committed chain and updates only the expected wallet path.
 func (c *Scene) installPath(ctx context.Context, domain string, in pathAssignment) error {
-	profile, ok := actorProfileOf(in.Actor)
+	profile, ok := c.actorProfileOf(in.Actor)
 	if !ok || profile.domain != domain || !protocol.ValidRecordID(in.Task) || !protocol.ValidRecordID(in.Leaf) {
 		return protocol.Reject(protocol.InvalidSchema, in.Actor)
 	}
@@ -247,7 +247,7 @@ func (c *Scene) installPath(ctx context.Context, domain string, in pathAssignmen
 }
 
 func (c *Scene) issueStep(ctx context.Context, domain string, in grantStep) (protocol.GrantInput, error) {
-	p, ok := actorProfileOf(in.From)
+	p, ok := c.actorProfileOf(in.From)
 	if !ok || p.domain != domain {
 		return protocol.GrantInput{}, protocol.Reject(protocol.Unauthorized, in.From)
 	}
@@ -308,7 +308,7 @@ func (c *Scene) controlRoutes(mux *http.ServeMux, domain string, protect func(ht
 		return c.GrantStatus(ctx, in.ID, in.Status)
 	}))
 	route("POST /scene/rotate", controlAction(func(ctx context.Context, name string) error {
-		p, ok := actorProfileOf(name)
+		p, ok := c.actorProfileOf(name)
 		if !ok || p.domain != domain {
 			return protocol.Reject(protocol.Unauthorized, name)
 		}
@@ -316,7 +316,7 @@ func (c *Scene) controlRoutes(mux *http.ServeMux, domain string, protect func(ht
 	}))
 	route("GET /scene/credential/{actor}", readResult(func(r *http.Request) (string, error) {
 		name := r.PathValue("actor")
-		p, ok := actorProfileOf(name)
+		p, ok := c.actorProfileOf(name)
 		if !ok || p.domain != domain {
 			return "", protocol.Reject(protocol.InvalidSchema, name)
 		}
@@ -326,7 +326,7 @@ func (c *Scene) controlRoutes(mux *http.ServeMux, domain string, protect func(ht
 		return c.renewLocalCredentials(ctx)
 	}))
 	route("POST /scene/credential", controlAction(func(ctx context.Context, in credentialRequest) error {
-		p, ok := actorProfileOf(in.Actor)
+		p, ok := c.actorProfileOf(in.Actor)
 		if !ok || p.domain != domain {
 			return protocol.Reject(protocol.Unauthorized, in.Actor)
 		}
@@ -339,7 +339,7 @@ func (c *Scene) controlRoutes(mux *http.ServeMux, domain string, protect func(ht
 		return c.SetDomainAuthority(ctx, domain, *actor)
 	}))
 	route("POST /scene/reissue", controlAction(func(ctx context.Context, name string) error {
-		p, ok := actorProfileOf(name)
+		p, ok := c.actorProfileOf(name)
 		if !ok || p.domain != domain {
 			return protocol.Reject(protocol.Unauthorized, name)
 		}
@@ -367,7 +367,7 @@ func (c *Scene) controlRoutes(mux *http.ServeMux, domain string, protect func(ht
 	}))
 	route("GET /materials/path/{actor}/{task}", func(w http.ResponseWriter, r *http.Request) {
 		actor := r.PathValue("actor")
-		p, ok := actorProfileOf(actor)
+		p, ok := c.actorProfileOf(actor)
 		if !ok || p.domain != domain {
 			accesshttp.WriteError(w, protocol.Reject(protocol.InvalidSchema, actor))
 			return
@@ -578,7 +578,7 @@ func (c *Scene) activeCertification(ctx context.Context) (issuerCertification, e
 	if err != nil || cert.Status != protocol.Active {
 		return issuerCertification{}, err
 	}
-	issuer, _ := actorProfileOf("I" + c.Local.Domain)
+	issuer, _ := c.actorProfileOf("I" + c.Local.Domain)
 	wallet, err := c.wallet(ctx, issuer.name)
 	if err != nil {
 		return issuerCertification{}, err
@@ -615,7 +615,7 @@ func (c *Scene) renewLocalCredentials(ctx context.Context) error {
 func (c *Scene) expiringCredentials(ctx context.Context, expire func(string) error) error {
 	now := c.now().Unix()
 	var renewErr error
-	for _, p := range profiles {
+	for _, p := range c.profiles() {
 		if p.domain != c.Local.Domain || p.role == "issuer" {
 			continue
 		}

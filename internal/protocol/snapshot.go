@@ -24,9 +24,7 @@ func ReadRecord[T any](get func(string) ([]byte, error), key string) (T, error) 
 	return record, err
 }
 
-// ReadChainSnapshot checks a path against a caller-supplied state view. The
-// Fabric chaincode supplies its transaction simulator. B0 supplies individual
-// remote reads and C0 supplies one local transaction.
+// ReadChainSnapshot checks a path against the caller's registry view.
 func ReadChainSnapshot(get func(string) ([]byte, error), leafID string, now int64) (VerifiedChainSnapshot, error) {
 	view := snapshotReader{
 		get: get, at: now,

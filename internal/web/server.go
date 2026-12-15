@@ -12,6 +12,7 @@ import (
 	"slices"
 
 	"grad/internal/accesshttp"
+	"grad/internal/demoagent"
 	"grad/internal/framework"
 	"grad/internal/procurement"
 	"grad/internal/protocol"
@@ -25,7 +26,6 @@ type Console interface {
 	Quote(ctx context.Context, actor, task, product string, quantity int64) (procurement.Execution, error)
 	Order(ctx context.Context, actor, task, quote string) (procurement.Execution, error)
 	GrantStatus(context.Context, string, string) error
-	Replace(ctx context.Context, actor, task, oldActor, target string, limit int64, operationID string) (string, error)
 	CreatePath(ctx context.Context, task, mode string, limit int64, depth int, target string) (string, error)
 	SetTaskRisk(context.Context, string, string) error
 	SetDomainStatus(context.Context, string, string) error
@@ -33,13 +33,18 @@ type Console interface {
 	ReissueIdentity(context.Context, string) error
 }
 
+// Agent is the remote buyer service. Model configuration stays in B.
+type Agent interface {
+	Status(context.Context) (demoagent.State, error)
+	Start(context.Context, demoagent.Request) (demoagent.State, error)
+	Cancel(context.Context, string) (demoagent.State, error)
+}
+
 // InstanceView contains connection metadata safe to share with the browser.
 type InstanceView struct {
-	Name      string            `json:"name"`
-	Channel   string            `json:"channel"`
-	Ports     map[string]int    `json:"ports"`
-	MCPConfig string            `json:"mcpConfig"`
-	Endpoints map[string]string `json:"endpoints"`
+	Name    string         `json:"name"`
+	Channel string         `json:"channel"`
+	Ports   map[string]int `json:"ports"`
 }
 
 type stateView struct {
@@ -90,7 +95,7 @@ var embedded embed.FS
 
 // Handler serves the embedded console and public snapshot. Its caller binds to
 // IPv4 loopback and owns Hub closure before shutting down the HTTP server.
-func Handler(console Console, instance InstanceView, events framework.EventLog, hub *Hub, operatorToken string) http.Handler {
+func Handler(console Console, instance InstanceView, events framework.EventLog, hub *Hub, operatorToken string, agent Agent) http.Handler {
 	mux := http.NewServeMux()
 	assets, err := fs.Sub(embedded, "static")
 	if err != nil {
@@ -100,6 +105,10 @@ func Handler(console Console, instance InstanceView, events framework.EventLog, 
 	mux.Handle("GET /{$}", files)
 	mux.Handle("GET /static/{asset}", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.PathValue("asset") {
+		case "ibm-plex-sans.woff2":
+			w.Header().Set("Content-Type", "font/woff2")
+		case "ibm-plex-sans-LICENSE.txt":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		case "app.css":
 			w.Header().Set("Content-Type", "text/css; charset=utf-8")
 		case "app.js":
@@ -167,19 +176,12 @@ func Handler(console Console, instance InstanceView, events framework.EventLog, 
 		func(ctx context.Context, id string, body statusInput) (string, error) {
 			return "", console.GrantStatus(ctx, id, body.Status)
 		}))
-	mux.HandleFunc("POST /api/tasks/{id}/replace", mutation(hub, "task.replace",
-		func(ctx context.Context, id string, body replaceInput) (string, error) {
-			if !validLimit(body.MaxCents) {
-				return "", protocol.Reject(protocol.InvalidSchema, id)
-			}
-			return console.Replace(ctx, "A1", id, body.OldActor, body.Target, body.MaxCents, body.OperationID)
-		}))
 	mux.HandleFunc("POST /api/tasks", mutation(hub, "task.create",
 		func(ctx context.Context, _ string, body taskInput) (string, error) {
 			if !validLimit(body.MaxCents) || (body.Mode != protocol.ResourcePreauth && body.Mode != protocol.DomainAuthority) {
 				return "", protocol.Reject(protocol.InvalidSchema, body.ID)
 			}
-			return console.CreatePath(ctx, body.ID, body.Mode, body.MaxCents, body.Depth, body.Target)
+			return console.CreatePath(ctx, body.ID, body.Mode, body.MaxCents, 3, demoBuyer)
 		}))
 	mux.HandleFunc("POST /api/tasks/{id}/risk", mutation(hub, "task.risk",
 		func(ctx context.Context, id string, body riskInput) (string, error) {
@@ -197,20 +199,44 @@ func Handler(console Console, instance InstanceView, events framework.EventLog, 
 		func(ctx context.Context, id string, _ struct{}) (string, error) {
 			return "", console.ReissueIdentity(ctx, id)
 		}))
+	mux.HandleFunc("GET /api/demo/agent", func(w http.ResponseWriter, req *http.Request) {
+		if agent == nil {
+			accesshttp.WriteError(w, protocol.Reject(protocol.StateUnavailable, ""))
+			return
+		}
+		state, err := agent.Status(req.Context())
+		writeAgent(w, state, err)
+	})
+	mux.HandleFunc("POST /api/demo/runs", jsonPost(func(w http.ResponseWriter, ctx context.Context, _ string, in demoagent.Request) {
+		if agent == nil {
+			accesshttp.WriteError(w, protocol.Reject(protocol.StateUnavailable, ""))
+			return
+		}
+		state, err := agent.Start(ctx, in)
+		writeAgent(w, state, err)
+	}))
+	mux.HandleFunc("POST /api/demo/runs/{id}/cancel", jsonPost(func(w http.ResponseWriter, ctx context.Context, id string, _ struct{}) {
+		if agent == nil {
+			accesshttp.WriteError(w, protocol.Reject(protocol.StateUnavailable, ""))
+			return
+		}
+		state, err := agent.Cancel(ctx, id)
+		writeAgent(w, state, err)
+	}))
 	mux.HandleFunc("POST /api/demo/quote", jsonPost(func(w http.ResponseWriter, ctx context.Context, _ string, body quoteInput) {
-		if !body.valid() || !protocol.ValidRecordID(body.Product) || body.Quantity <= 0 || body.Quantity > 10000 {
+		if !protocol.ValidRecordID(body.Task) || !protocol.ValidRecordID(body.Product) {
 			accesshttp.WriteError(w, protocol.Reject(protocol.InvalidSchema, ""))
 			return
 		}
-		out, err := console.Quote(ctx, body.Actor, body.Task, body.Product, body.Quantity)
+		out, err := console.Quote(ctx, demoBuyer, body.Task, body.Product, 1)
 		writeExecution(w, hub, out, err)
 	}))
 	mux.HandleFunc("POST /api/demo/order", jsonPost(func(w http.ResponseWriter, ctx context.Context, _ string, body orderInput) {
-		if !body.valid() || !protocol.ValidRecordID(body.Quote) {
+		if !protocol.ValidRecordID(body.Task) || !protocol.ValidRecordID(body.Quote) {
 			accesshttp.WriteError(w, protocol.Reject(protocol.InvalidSchema, ""))
 			return
 		}
-		out, err := console.Order(ctx, body.Actor, body.Task, body.Quote)
+		out, err := console.Order(ctx, demoBuyer, body.Task, body.Quote)
 		writeExecution(w, hub, out, err)
 	}))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -231,6 +257,14 @@ func Handler(console Console, instance InstanceView, events framework.EventLog, 
 	})
 }
 
+func writeAgent(w http.ResponseWriter, state demoagent.State, err error) {
+	if err != nil {
+		accesshttp.WriteError(w, err)
+		return
+	}
+	accesshttp.WriteJSON(w, http.StatusOK, state)
+}
+
 type statusInput struct {
 	Status string `json:"status"`
 }
@@ -239,38 +273,22 @@ type riskInput struct {
 	Risk string `json:"risk"`
 }
 
-type replaceInput struct {
-	OperationID string `json:"operationId"`
-	OldActor    string `json:"oldActor"`
-	Target      string `json:"target"`
-	MaxCents    int64  `json:"maxCents"`
-}
+// The demo has a single procurement agent. Only experiment fixtures select another buyer.
+const demoBuyer = "B1"
 
 type taskInput struct {
 	ID       string `json:"id"`
 	Mode     string `json:"mode"`
 	MaxCents int64  `json:"maxCents"`
-	Depth    int    `json:"depth"`
-	Target   string `json:"target"`
-}
-
-type demoTask struct {
-	Actor string `json:"actor"`
-	Task  string `json:"taskId"`
-}
-
-func (d demoTask) valid() bool {
-	return (d.Actor == "B1" || d.Actor == "B2") && protocol.ValidRecordID(d.Task)
 }
 
 type quoteInput struct {
-	demoTask
-	Product  string `json:"productId"`
-	Quantity int64  `json:"quantity"`
+	Task    string `json:"taskId"`
+	Product string `json:"productId"`
 }
 
 type orderInput struct {
-	demoTask
+	Task  string `json:"taskId"`
 	Quote string `json:"quoteId"`
 }
 

@@ -4,13 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/subtle"
-	"grad/internal/procurement"
-	"grad/internal/protocol"
 	"io"
 	"log/slog"
 	"net/http"
 	"time"
 
+	"grad/internal/procurement"
+	"grad/internal/protocol"
 	"grad/internal/web"
 )
 
@@ -27,10 +27,8 @@ func (h consoleLogHandler) Handle(ctx context.Context, record slog.Record) error
 	switch record.Message {
 	case "[FABRIC-EV]":
 		source, action = "FABRIC-EV", "kind"
-	case "[A-MCP]":
-		source, action = "A-MCP", "tool"
-	case "[B-MCP]":
-		source, action = "B-MCP", "tool"
+	case "[B-AGENT]":
+		source, action = "B-AGENT", "action"
 	case "[C-GATEWAY]":
 		source, action = "C-GATEWAY", "action"
 	default:
@@ -59,7 +57,7 @@ func (h consoleLogHandler) WithGroup(name string) slog.Handler {
 	return consoleLogHandler{Handler: h.Handler.WithGroup(name), publish: h.publish}
 }
 
-// remoteActivity bridges only public MCP activity to the console owned by C.
+// remoteActivity bridges public run activity to the console owned by C.
 func remoteActivity(endpoint, token string) func(web.Activity) {
 	client := procurement.LocalHTTPClient()
 	client.Timeout = time.Second
@@ -79,6 +77,23 @@ func remoteActivity(endpoint, token string) func(web.Activity) {
 	}
 }
 
+func validRemoteActivity(event web.Activity) bool {
+	if event.Source == "B-AGENT" {
+		for key := range event.Details {
+			switch key {
+			case "actor", "task", "id", "code":
+			default:
+				return false
+			}
+		}
+		switch event.Action {
+		case "start", "step", "completed", "failed", "cancelled", "timeout":
+			return true
+		}
+	}
+	return false
+}
+
 func consoleActivity(next http.Handler, hub *web.Hub, token string) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("/", next)
@@ -89,7 +104,7 @@ func consoleActivity(next http.Handler, hub *web.Hub, token string) http.Handler
 		}
 		wire, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 4096))
 		var event web.Activity
-		if err != nil || protocol.Decode(wire, &event) != nil || (event.Source != "A-MCP" && event.Source != "B-MCP") {
+		if err != nil || protocol.Decode(wire, &event) != nil || !validRemoteActivity(event) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}

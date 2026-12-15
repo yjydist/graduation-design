@@ -1,4 +1,4 @@
-package framework_test
+package procurement_test
 
 import (
 	"context"
@@ -38,7 +38,7 @@ func TestNodeHTTPDeliveryIsolation(t *testing.T) {
 		t.Cleanup(func() { db.Close() })
 		wallets[id] = db
 		scene := &procurement.Scene{Local: framework.Node{Domain: id, Capabilities: procurement.DomainCapabilities(id), Wallet: db, Registry: ledger}, Ledger: ledger, Peers: &peers}
-		srv := httptest.NewServer(procurement.HTTPDomain(id, scene, nil, peers.Token, nil))
+		srv := httptest.NewServer(procurement.HTTPDomain(id, scene, nil, peers.Token))
 		t.Cleanup(srv.Close)
 		peers.Base[id] = srv.URL
 		resp, err := srv.Client().Get(srv.URL + "/health")

@@ -20,7 +20,6 @@ const walletSchema = `
 CREATE TABLE IF NOT EXISTS account_salts (domain TEXT NOT NULL, account TEXT NOT NULL, salt BLOB NOT NULL, PRIMARY KEY(domain, account));
 CREATE TABLE IF NOT EXISTS wallet_materials (id TEXT PRIMARY KEY, material BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS wallet_grants_by_task ON wallet_materials(json_extract(CAST(material AS TEXT), '$.claims.taskId'), id) WHERE id GLOB 'grant/*';
-CREATE TABLE IF NOT EXISTS mcp_tokens (hash TEXT PRIMARY KEY, domain TEXT NOT NULL, actor TEXT NOT NULL, did TEXT NOT NULL, role TEXT NOT NULL, expires INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS tasks_local (id TEXT PRIMARY KEY, task BLOB NOT NULL);
 `
 
@@ -225,30 +224,6 @@ func (d *DB) TaskPage(ctx context.Context, before int64, limit int) (framework.T
 		page.Tasks = append(page.Tasks, framework.WalletTask{Task: task, Cursor: row})
 	}
 	return page, rows.Err()
-}
-
-func (d *DB) PutToken(ctx context.Context, token string, scope framework.TokenScope, expires int64) error {
-	if protocol.ValidateNonce(token) != nil || scope.Actor == "" || scope.Role == "" || scope.Domain == "" {
-		return protocol.Reject(protocol.InvalidSchema, "")
-	}
-	_, err := d.conn.ExecContext(ctx, `INSERT INTO mcp_tokens(hash,domain,actor,did,role,expires) VALUES(?,?,?,?,?,?)
-		ON CONFLICT(hash) DO NOTHING`, protocol.DigestBytes([]byte(token)), scope.Domain, scope.Actor, scope.DID, scope.Role, expires)
-	return err
-}
-
-// TokenExpired distinguishes rotation from an explicit revocation or first issue.
-func (d *DB) TokenExpired(ctx context.Context, token string, now int64) (bool, error) {
-	var expired bool
-	err := d.conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM mcp_tokens WHERE hash=? AND revoked=0 AND expires<=?)`,
-		protocol.DigestBytes([]byte(token)), now).Scan(&expired)
-	return expired, err
-}
-
-func (d *DB) Token(ctx context.Context, token string, now int64) (framework.TokenScope, error) {
-	var scope framework.TokenScope
-	err := d.conn.QueryRowContext(ctx, `SELECT domain,actor,did,role FROM mcp_tokens WHERE hash=? AND revoked=0 AND expires>?`,
-		protocol.DigestBytes([]byte(token)), now).Scan(&scope.Domain, &scope.Actor, &scope.DID, &scope.Role)
-	return scope, missing(err, protocol.Unauthorized, "")
 }
 
 func (d *DB) PutChallenge(ctx context.Context, challenge protocol.Challenge) error {

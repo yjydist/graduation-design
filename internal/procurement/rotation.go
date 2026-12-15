@@ -13,7 +13,7 @@ type walletKeys struct {
 }
 
 func (c *Scene) localKeys(ctx context.Context, name string) (walletKeys, error) {
-	profile, ok := actorProfileOf(name)
+	profile, ok := c.actorProfileOf(name)
 	if !ok || c.Local.Domain != profile.domain {
 		return walletKeys{}, protocol.Reject(protocol.Unauthorized, name)
 	}
@@ -57,7 +57,7 @@ func (c *Scene) wallet(ctx context.Context, name string) (walletActor, error) {
 
 // Rotate persists the candidate before submission so retries and restarted nodes can recover it.
 func (c *Scene) Rotate(ctx context.Context, name string) error {
-	profile, ok := actorProfileOf(name)
+	profile, ok := c.actorProfileOf(name)
 	if !ok {
 		return protocol.Reject(protocol.InvalidSchema, name)
 	}

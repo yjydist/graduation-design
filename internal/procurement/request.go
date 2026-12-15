@@ -40,8 +40,24 @@ func ParseRequest(req protocol.AccessRequest) (Attributes, error) {
 }
 
 type CatalogItem struct {
-	ID        string `json:"productId"`
-	UnitPrice int64  `json:"unitPriceCents"`
+	ID         string `json:"productId"`
+	Name       string `json:"name"`
+	Resolution string `json:"resolution"`
+	UnitPrice  int64  `json:"unitPriceCents"`
 }
 
-func CatalogItems() []CatalogItem { return []CatalogItem{{"P1", 80000}, {"P2", 120000}} }
+func CatalogItems() []CatalogItem {
+	return []CatalogItem{
+		{ID: "P1", Name: "标准显示器", Resolution: "1920x1080", UnitPrice: 80000},
+		{ID: "P2", Name: "专业显示器", Resolution: "3840x2160", UnitPrice: 120000},
+	}
+}
+
+func ProductPrice(id string) (int64, bool) {
+	for _, item := range CatalogItems() {
+		if item.ID == id {
+			return item.UnitPrice, true
+		}
+	}
+	return 0, false
+}

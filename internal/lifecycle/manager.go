@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"grad/internal/procurement"
 	"grad/internal/protocol"
 
 	"golang.org/x/sys/unix"
@@ -27,14 +28,24 @@ import (
 var instanceName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 
 type Instance struct {
-	Name        string    `json:"name"`
-	Workspace   string    `json:"workspace"`
-	Ephemeral   bool      `json:"ephemeral"`
-	FabricBase  int       `json:"fabricBase"`
-	HTTPBase    int       `json:"httpBase"`
-	Channel     string    `json:"channel"`
-	CreatedAt   time.Time `json:"createdAt"`
-	RootPending bool      `json:"rootPending,omitempty"`
+	Roster      procurement.Roster `json:"buyers"`
+	Name        string             `json:"name"`
+	Workspace   string             `json:"workspace"`
+	Ephemeral   bool               `json:"ephemeral"`
+	FabricBase  int                `json:"fabricBase"`
+	HTTPBase    int                `json:"httpBase"`
+	Channel     string             `json:"channel"`
+	CreatedAt   time.Time          `json:"createdAt"`
+	RootPending bool               `json:"rootPending,omitempty"`
+}
+
+// Earlier allocations do not declare their wallet roster. Do not bring up a
+// different set of identities on an existing ledger or reuse an older server.
+func (i Instance) checkRoster() error {
+	if i.Roster == procurement.SingleBuyer || i.Ephemeral && i.Roster == procurement.TwoBuyers {
+		return nil
+	}
+	return fmt.Errorf("实例 %s 的采购主体配置不兼容, 请用原程序管理或另选新实例名", i.Name)
 }
 
 const instanceHTTPPorts = 5
@@ -55,6 +66,11 @@ func (i Instance) AllocationID() string {
 type Manager struct {
 	Root     string
 	Progress io.Writer
+	// When set, Up requires a persistent allocation and hands its operator
+	// session to the browser while still holding the instance lock.
+	OpenBrowser func(context.Context, string) error
+	// SecondBuyer only affects new temporary experiment allocations.
+	SecondBuyer bool
 }
 
 func FindRoot(start string) (string, error) {
@@ -235,7 +251,11 @@ func (m Manager) reserve(name string, temporary bool) (Instance, error) {
 	if err != nil {
 		return Instance{}, err
 	}
-	i := Instance{Name: name, Workspace: m.workspace(), Ephemeral: temporary, FabricBase: fabricBase, HTTPBase: httpBase,
+	roster := procurement.SingleBuyer
+	if temporary && m.SecondBuyer {
+		roster = procurement.TwoBuyers
+	}
+	i := Instance{Name: name, Workspace: m.workspace(), Ephemeral: temporary, Roster: roster, FabricBase: fabricBase, HTTPBase: httpBase,
 		Channel: protocol.Channel, CreatedAt: time.Now().UTC(), RootPending: true}
 	if err := os.MkdirAll(m.Dir(""), 0o700); err != nil {
 		return Instance{}, err
@@ -341,6 +361,9 @@ func (m Manager) say(message string) {
 
 // Up provisions the named instance and reports whether this call allocated its metadata.
 func (m Manager) Up(ctx context.Context, name string, temporary, upgradeChaincode bool) (Instance, bool, error) {
+	if m.OpenBrowser != nil && temporary {
+		return Instance{}, false, errors.New("--open 不能与 --ephemeral 同时使用")
+	}
 	generated := temporary && name == ""
 	if name == "" {
 		name = "demo"
@@ -368,7 +391,13 @@ func (m Manager) Up(ctx context.Context, name string, temporary, upgradeChaincod
 	if temporary && !i.Ephemeral {
 		return i, created, fmt.Errorf("%s is a persistent instance", name)
 	}
+	if m.OpenBrowser != nil && i.Ephemeral {
+		return i, created, fmt.Errorf("--open 不能打开临时实例 %s", i.Name)
+	}
 	if err := m.checkOwner(i); err != nil {
+		return i, created, err
+	}
+	if err := i.checkRoster(); err != nil {
 		return i, created, err
 	}
 	if err := m.requireNoForeground(i); err != nil {
@@ -395,6 +424,12 @@ func (m Manager) Up(ctx context.Context, name string, temporary, upgradeChaincod
 	if err := m.stageChaincodeBinary(i, upgradeChaincode); err != nil {
 		return i, created, err
 	}
+	finish := func(err error) (Instance, bool, error) {
+		if err == nil && m.OpenBrowser != nil {
+			err = m.openConsole(ctx, i)
+		}
+		return i, created, err
+	}
 	if !upgradeChaincode && !i.RootPending && protocolsReady(ctx, i) {
 		if err := m.verifyRunningRoot(ctx, i); err != nil {
 			return i, created, err
@@ -405,9 +440,9 @@ func (m Manager) Up(ctx context.Context, name string, temporary, upgradeChaincod
 		}
 		if running {
 			if i.Ephemeral || portHealth(ctx, i, i.ConsolePort(), true) {
-				return i, created, nil
+				return finish(nil)
 			}
-			return i, created, m.restartForConsole(ctx, i)
+			return finish(m.restartForConsole(ctx, i))
 		}
 	}
 	packageID := ""
@@ -444,10 +479,7 @@ func (m Manager) Up(ctx context.Context, name string, temporary, upgradeChaincod
 	if err = m.issueTokens(i); err != nil {
 		return i, created, err
 	}
-	if err = m.startService(ctx, i); err != nil {
-		return i, created, err
-	}
-	return i, created, nil
+	return finish(m.startService(ctx, i))
 }
 
 // HTTP reads can still succeed when the ordering service cannot commit.

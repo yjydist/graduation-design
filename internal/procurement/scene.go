@@ -27,6 +27,7 @@ type Access interface {
 // Scene runs procurement use cases on one local node. An operator client has
 // no wallet and dispatches its operations through the instance endpoints.
 type Scene struct {
+	Roster
 	Peers          *DomainHTTP
 	Audit          HTTPAccess
 	AuditReadToken string
@@ -50,10 +51,45 @@ type actorProfile struct {
 	role   string
 }
 
-var profiles = []actorProfile{
-	{"T", "T", "root"}, {"IA", "A", "issuer"}, {"IB", "B", "issuer"}, {"IC", "C", "issuer"},
-	{"A0", "A", "owner"}, {"A1", "A", "delegate"}, {"B0", "B", "broker"},
-	{"B1", "B", "buyer"}, {"B2", "B", "buyer"}, {"C0", "C", "owner"},
+// Roster selects the participants provisioned for one allocation. Only tests
+// and experiments comparing two independent buyers add a second wallet.
+type Roster uint8
+
+const (
+	SingleBuyer Roster = 1
+	TwoBuyers   Roster = 2
+)
+
+func (r Roster) profiles() []actorProfile {
+	actors := []actorProfile{
+		{"T", "T", "root"}, {"IA", "A", "issuer"}, {"IB", "B", "issuer"}, {"IC", "C", "issuer"},
+		{"A0", "A", "owner"}, {"A1", "A", "delegate"}, {"B0", "B", "broker"},
+		{"B1", "B", "buyer"}, {"C0", "C", "owner"},
+	}
+	if r == TwoBuyers {
+		actors = append(actors, actorProfile{"B2", "B", "buyer"})
+	}
+	return actors
+}
+
+func (r Roster) actorProfileOf(name string) (actorProfile, bool) {
+	for _, profile := range r.profiles() {
+		if profile.name == name {
+			return profile, true
+		}
+	}
+	return actorProfile{}, false
+}
+
+// Actors lists the identities a domain needs, including its issuer.
+func (r Roster) Actors(domain string) []string {
+	var names []string
+	for _, actor := range r.profiles() {
+		if actor.domain == domain {
+			names = append(names, actor.name)
+		}
+	}
+	return names
 }
 
 const (
@@ -85,15 +121,6 @@ func (c *Scene) now() time.Time {
 		return c.Clock()
 	}
 	return time.Now()
-}
-
-func actorProfileOf(name string) (actorProfile, bool) {
-	for _, profile := range profiles {
-		if profile.name == name {
-			return profile, true
-		}
-	}
-	return actorProfile{}, false
 }
 
 func getLedger[T any](ctx context.Context, c *Scene, key string) (T, error) {
@@ -229,7 +256,7 @@ func (c *Scene) checkRestoredActor(ctx context.Context, p actorProfile, actor wa
 // Prepare provisions this domain only. The T node also returns the public root
 // and document used to configure chaincode and offline trust verification.
 func (c *Scene) Prepare(ctx context.Context) (protocol.Root, []byte, error) {
-	for _, profile := range profiles {
+	for _, profile := range c.profiles() {
 		if c.Local.Domain != profile.domain {
 			continue
 		}
@@ -390,7 +417,7 @@ func (c *Scene) bootstrapTrust(ctx context.Context) error {
 
 func (c *Scene) bootstrapIdentities(ctx context.Context, domain string, window protocol.Window) error {
 	issuer := "I" + domain
-	for _, profile := range profiles {
+	for _, profile := range c.profiles() {
 		if profile.domain != domain {
 			continue
 		}
@@ -402,7 +429,7 @@ func (c *Scene) bootstrapIdentities(ctx context.Context, domain string, window p
 			return err
 		}
 	}
-	for _, profile := range profiles {
+	for _, profile := range c.profiles() {
 		if profile.domain != domain || profile.role == "issuer" {
 			continue
 		}
@@ -430,7 +457,7 @@ func (c *Scene) bootstrapIdentities(ctx context.Context, domain string, window p
 
 // publicIdentity returns only the committed or locally provisioned public descriptor.
 func (c *Scene) publicIdentity(ctx context.Context, name string) (protocol.Identity, error) {
-	p, ok := actorProfileOf(name)
+	p, ok := c.actorProfileOf(name)
 	if !ok {
 		return protocol.Identity{}, protocol.Reject(protocol.InvalidSchema, name)
 	}
@@ -524,7 +551,7 @@ func (c *Scene) credentialWindow() protocol.Window {
 // ReissueIdentity renews a holder credential or restores a rotated issuer's domain.
 // Issuer recovery republishes the current certification before reissuing local holder credentials.
 func (c *Scene) ReissueIdentity(ctx context.Context, name string) error {
-	profile, ok := actorProfileOf(name)
+	profile, ok := c.actorProfileOf(name)
 	if !ok || profile.role == "root" {
 		return protocol.Reject(protocol.InvalidSchema, name)
 	}
@@ -547,7 +574,7 @@ func (c *Scene) ReissueIdentity(ctx context.Context, name string) error {
 	if err := c.recertifyIssuer(ctx, profile, window); err != nil {
 		return err
 	}
-	for _, holder := range profiles {
+	for _, holder := range c.profiles() {
 		if holder.domain == profile.domain && holder.role != "issuer" {
 			if err := c.IssueIdentity(ctx, holder.name, window); err != nil {
 				return err
@@ -592,7 +619,7 @@ func (c *Scene) recertifyIssuer(ctx context.Context, profile actorProfile, windo
 
 // credentialFor selects the last published credential without changing older grant bindings.
 func (c *Scene) credentialFor(ctx context.Context, name string) (string, error) {
-	profile, ok := actorProfileOf(name)
+	profile, ok := c.actorProfileOf(name)
 	if !ok {
 		return "", protocol.Reject(protocol.InvalidSchema, name)
 	}
@@ -621,7 +648,7 @@ func (c *Scene) currentCredential(ctx context.Context, base string) (string, err
 }
 
 func (c *Scene) IssueIdentity(ctx context.Context, name string, window protocol.Window) error {
-	p, ok := actorProfileOf(name)
+	p, ok := c.actorProfileOf(name)
 	if !ok {
 		return protocol.Reject(protocol.InvalidSchema, name)
 	}
@@ -721,7 +748,7 @@ func (c *Scene) IssueIdentity(ctx context.Context, name string, window protocol.
 }
 
 func (c *Scene) WalletView(ctx context.Context, name string) (WalletView, error) {
-	profile, ok := actorProfileOf(name)
+	profile, ok := c.actorProfileOf(name)
 	if !ok {
 		return WalletView{}, protocol.Reject(protocol.InvalidSchema, name)
 	}
@@ -743,7 +770,7 @@ func (c *Scene) DIDDocument(ctx context.Context, domain, path string) ([]byte, e
 			return nil, protocol.Reject(protocol.PathInvalid, "")
 		}
 	}
-	profile, ok := actorProfileOf(name)
+	profile, ok := c.actorProfileOf(name)
 	if !ok || profile.domain != domain || path != "/.well-known/did.json" && (profile.role == "issuer" || profile.role == "root") {
 		return nil, protocol.Reject(protocol.PathInvalid, "")
 	}
@@ -772,7 +799,7 @@ func (c *Scene) SetDomainStatus(ctx context.Context, domain, status string) erro
 // An empty actor withdraws the binding without changing the domain's status.
 func (c *Scene) SetDomainAuthority(ctx context.Context, domain, actor string) error {
 	if actor != "" {
-		profile, ok := actorProfileOf(actor)
+		profile, ok := c.actorProfileOf(actor)
 		if !ok || profile.domain != domain {
 			return protocol.Reject(protocol.Unauthorized, actor)
 		}

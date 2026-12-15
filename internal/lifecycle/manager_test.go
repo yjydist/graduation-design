@@ -1,6 +1,7 @@
 package lifecycle
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"grad/internal/procurement"
@@ -149,7 +151,7 @@ func TestUnownedInstanceMetadataIsPreserved(t *testing.T) {
 		app.Close()
 		t.Fatal("opened unowned instance")
 	}
-	if err := manager.SyncTokenConfig(instance); err == nil {
+	if err := manager.issueTokens(instance); err == nil {
 		t.Fatal("published unowned tokens")
 	}
 	if _, _, err := manager.Up(t.Context(), instance.Name, false, false); err == nil {
@@ -177,6 +179,61 @@ func TestFaultProbeRejectsStaleAllocation(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "allocation changed") {
 		t.Fatalf("stale fault probe: %v", err)
 	}
+}
+
+func TestStopWaitsForOrderAndHTTPDrain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, stop := context.WithCancel(t.Context())
+		receipt := make(chan struct{})
+		done := make(chan error, 1)
+		go func() {
+			done <- (Instance{}).serveDomains(ctx, func(ctx context.Context, domain string) error {
+				<-ctx.Done()
+				if domain == "B" {
+					time.Sleep(12 * time.Second)
+					close(receipt)
+				} else {
+					select {
+					case <-receipt:
+					default:
+						t.Errorf("%s stopped before B got its order receipt", domain)
+					}
+				}
+				time.Sleep(5 * time.Second) // Active HTTP requests drain after the runner.
+				return nil
+			})
+		}()
+		synctest.Wait()
+		stop()
+		err := waitServiceExit(t.Context(), func(context.Context) (bool, error) {
+			select {
+			case err := <-done:
+				return false, err
+			default:
+				return true, nil
+			}
+		})
+		if err != nil {
+			t.Errorf("manager abandoned the draining service: %v", err)
+			<-done
+		}
+	})
+}
+
+func TestDomainFailureStopsPeers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		failure := errors.New("gateway unavailable")
+		err := (Instance{}).serveDomains(t.Context(), func(ctx context.Context, domain string) error {
+			if domain == "C" {
+				return failure
+			}
+			<-ctx.Done()
+			return nil
+		})
+		if !errors.Is(err, failure) {
+			t.Fatalf("domain failure: %v", err)
+		}
+	})
 }
 
 func TestStopPreservesPIDWhenInspectionFails(t *testing.T) {
@@ -266,13 +323,8 @@ func TestChaincodeChangeRequiresExplicitUpdate(t *testing.T) {
 	}
 }
 
-func TestReadinessChecksConsoleOnlyForPersistentInstances(t *testing.T) {
-	manager := Manager{Root: t.TempDir()}
-	instance, err := manager.reserve("readiness", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	listen := func(port int, allocation string) {
+func healthListener(t *testing.T, instance Instance) func(int, string) {
+	return func(port int, allocation string) {
 		t.Helper()
 		ln, err := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(port))
 		if err != nil {
@@ -293,6 +345,15 @@ func TestReadinessChecksConsoleOnlyForPersistentInstances(t *testing.T) {
 		})
 		go server.Serve(ln)
 	}
+}
+
+func TestReadinessChecksConsoleOnlyForPersistentInstances(t *testing.T) {
+	manager := Manager{Root: t.TempDir()}
+	instance, err := manager.reserve("readiness", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listen := healthListener(t, instance)
 	for _, port := range instance.Ports() {
 		listen(port, instance.AllocationID())
 	}
@@ -330,7 +391,87 @@ func TestReadinessChecksConsoleOnlyForPersistentInstances(t *testing.T) {
 	}
 }
 
-func TestExternalPortAndClientRendering(t *testing.T) {
+func TestOpenRequiresReadyPersistentAllocation(t *testing.T) {
+	var log bytes.Buffer
+	m := Manager{Root: t.TempDir(), Progress: &log}
+	ctx := t.Context()
+	i, err := m.reserve("demo-review", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i, app := provisionTestRoot(t, m, i)
+	if err := m.issueTokens(i); err != nil {
+		t.Fatal(err)
+	}
+	expected, err := app.ConsoleURL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Exercise the same root and service reuse checks as a real second up.
+	bin := filepath.Join(m.Root, "build")
+	if err := os.MkdirAll(bin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for file, content := range map[string]string{
+		"authregistry": "test",
+		"docker":       "#!/bin/sh\necho peer-a peer-b peer-c orderer-a orderer-b orderer-c orderer-d chaincode\n",
+	} {
+		if err := os.WriteFile(filepath.Join(bin, file), []byte(content), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin)
+	listen := healthListener(t, i)
+	for _, port := range i.Ports() {
+		listen(port, i.AllocationID())
+	}
+	calls := 0
+	open := func(_ context.Context, address string) error {
+		calls++
+		if address != expected {
+			t.Fatal("unexpected browser target")
+		}
+		if calls == 2 {
+			return errors.New(address)
+		}
+		return nil
+	}
+	m.OpenBrowser = open
+	if err := m.openConsole(ctx, i); err == nil || calls != 0 {
+		t.Fatal("handed off an unready console")
+	}
+	listen(i.ConsolePort(), i.AllocationID())
+	for attempt := range 3 {
+		m.OpenBrowser = nil
+		if attempt != 0 {
+			m.OpenBrowser = open
+		}
+		current, created, err := m.Up(ctx, i.Name, false, false)
+		if err != nil || created || current != i || calls != attempt {
+			t.Fatalf("up %d: created=%v calls=%d err=%v", attempt, created, calls, err)
+		}
+	}
+	if strings.Contains(log.String(), "#operator=") || !strings.Contains(log.String(), "grad console --name "+i.Name) {
+		t.Fatal("browser failure should provide only a manual command")
+	}
+	stale := i
+	stale.CreatedAt = i.CreatedAt.Add(time.Second)
+	if err := writeJSON(filepath.Join(m.Dir(i.Name), "instance.json"), stale); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.openConsole(ctx, i); err == nil || calls != 2 {
+		t.Fatal("handed off a session after reallocation")
+	}
+	temp, err := m.reserve("existing-temp", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, created, err := m.Up(ctx, temp.Name, false, false); err == nil || !strings.Contains(err.Error(), "--open") || created || calls != 2 {
+		t.Fatalf("existing temporary allocation: created=%v err=%v", created, err)
+	}
+}
+
+func TestExternalPortAndChaincodePackage(t *testing.T) {
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -340,12 +481,6 @@ func TestExternalPortAndClientRendering(t *testing.T) {
 	free, err := freeRange(port, 1, nil)
 	if err != nil || free == port {
 		t.Fatalf("assigned port = %d %v", free, err)
-	}
-	app := App{Instance: Instance{HTTPBase: 18100}}
-	mcp := app.mcpConfig(tokens{"A1": "one", "B1": "two", "B2": "three"})
-	if mcp.Servers["grad-b2"].URL != "http://127.0.0.1:18102/mcp" ||
-		mcp.Servers["grad-b2"].Headers["Authorization"] != "Bearer three" {
-		t.Fatal("B2 client configuration is incorrect")
 	}
 	id, _, err := chaincodePackage()
 	if err != nil {
@@ -702,5 +837,78 @@ func TestDestroyRequiresAnIdentifiableAllocation(t *testing.T) {
 	check("")
 	if err := m.Destroy(ctx, i.Name); err != nil {
 		t.Fatalf("repeated destroy: %v", err)
+	}
+}
+
+func TestRosterIsBoundToTheAllocation(t *testing.T) {
+	root := t.TempDir()
+	for _, tc := range []struct {
+		name              string
+		temporary, second bool
+		want              procurement.Roster
+	}{
+		{"demo", false, true, procurement.SingleBuyer},
+		{"temporary", true, false, procurement.SingleBuyer},
+		{"pair", true, true, procurement.TwoBuyers},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := Manager{Root: root, SecondBuyer: tc.second}
+			i, err := m.reserve(tc.name, tc.temporary)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.issueTokens(i); err != nil {
+				t.Fatal(err)
+			}
+			restart := Manager{Root: root}
+			loaded, err := restart.Load(tc.name)
+			if err != nil || loaded.Roster != tc.want {
+				t.Fatalf("roster = %v, err = %v", loaded.Roster, err)
+			}
+			client, err := restart.Open(t.Context(), loaded)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.Close()
+			for _, domain := range []string{"T", "A", "B", "C"} {
+				for _, actor := range client.Scene.Actors(domain) {
+					if fabricUsers[actor] == "" {
+						t.Fatalf("missing signing identity for %s", actor)
+					}
+				}
+			}
+			_, err = client.Scene.WalletView(t.Context(), "B2")
+			if (err == nil) != (tc.want == procurement.TwoBuyers) {
+				t.Fatalf("operator roster differs for %s: %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestOldServiceAndWalletAreNotAdopted(t *testing.T) {
+	m := Manager{Root: t.TempDir()}
+	i, err := m.reserve("old", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i.Roster = 0
+	i.RootPending = false
+	if err := writeJSON(filepath.Join(m.Dir(i.Name), "instance.json"), i); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(m.Dir(i.Name), "tokens.env")
+	if err := os.WriteFile(path, []byte("legacy"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	listen := healthListener(t, i)
+	for _, port := range i.Ports() {
+		listen(port, i.AllocationID())
+	}
+	listen(i.ConsolePort(), i.AllocationID())
+	if _, created, err := m.Up(t.Context(), i.Name, false, false); created || err == nil || !strings.Contains(err.Error(), "另选新实例名") {
+		t.Fatalf("reused legacy allocation: %v", err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "legacy" {
+		t.Fatalf("legacy credentials changed: %v", err)
 	}
 }

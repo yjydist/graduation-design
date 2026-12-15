@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -54,7 +55,7 @@ func (l *replacementRace) Read(ctx context.Context, key string) ([]byte, error) 
 func TestReplacementConflictWithUnknownCommit(t *testing.T) {
 	ctx := t.Context()
 	now := time.Unix(10000, 0)
-	net := bootstrapNetwork(t, &now)
+	net := bootstrapWithRoster(t, &now, procurement.TwoBuyers)
 	a, c := net.nodes["A"], net.nodes["C"]
 	replace := func() (string, error) {
 		return c.Replace(ctx, "A1", procurement.ResourceTask, "B1", "B2", 100000, "move")
@@ -186,7 +187,7 @@ func TestBootstrapRejectsBrokenParentOnLiveTask(t *testing.T) {
 func TestRetryBindsOriginalAuthorization(t *testing.T) {
 	ctx := t.Context()
 	now := time.Unix(10000, 0)
-	net := bootstrapNetwork(t, &now)
+	net := bootstrapWithRoster(t, &now, procurement.TwoBuyers)
 	a, c, root := net.nodes["A"], net.nodes["C"], net.nodes["T"]
 	window := protocol.Window{NotBefore: now.Unix() - 1, Expires: now.Unix() + 3600}
 	claims := []string{"domain", "role", "department"}
@@ -262,7 +263,7 @@ func TestConcurrentTaskReservation(t *testing.T) {
 func TestReassignmentAfterRecipientRevocation(t *testing.T) {
 	ctx := t.Context()
 	now := time.Unix(10000, 0)
-	net := bootstrapNetwork(t, &now)
+	net := bootstrapWithRoster(t, &now, procurement.TwoBuyers)
 	c := net.nodes["C"]
 	net.ledger.eventErr = errors.New("event unavailable")
 	replace := func() (string, error) {
@@ -327,14 +328,43 @@ func TestBoundedTaskViews(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if _, err := net.ledger.Submit(ctx, net.nodes["A"].Managers["IA"], "CancelTask", protocol.Mutation{ID: "big-1", ExpectedRevision: 1}); err != nil {
+		t.Fatal(err)
+	}
 	operator := &procurement.Scene{Peers: c.Peers}
 	overview, err := operator.Observe(ctx, "")
 	if err != nil || len(overview.Tasks) != 16 {
 		t.Fatalf("overview returned %d tasks: %v", len(overview.Tasks), err)
 	}
+	if !slices.ContainsFunc(overview.Tasks, func(task procurement.TaskOverview) bool {
+		return task.ID == "big-1" && task.Status == protocol.Cancelled
+	}) {
+		t.Fatal("task list did not refresh the cancelled task")
+	}
 	details, err := operator.ObserveTask(ctx, "big-1")
 	if err != nil || len(details.Rights.Constraints["request.note"].In) != 1 {
 		t.Fatalf("missing task detail: %v", err)
+	}
+	if details.Status != protocol.Cancelled || len(details.Grants) != 2 {
+		t.Fatalf("expected cancelled task and both grants, got %s and %d grants", details.Status, len(details.Grants))
+	}
+	for _, grant := range details.Grants {
+		if grant.Status != protocol.Active {
+			t.Fatalf("cancellation changed grant %s to %s", grant.ID, grant.Status)
+		}
+	}
+	first, err := operator.TaskIndex(ctx, "")
+	if err != nil || first.Before == "" {
+		t.Fatalf("missing task index cursor for large records: %v", err)
+	}
+	older, err := operator.TaskIndex(ctx, first.Before)
+	if err != nil || older.Before != "" || len(first.Tasks)+len(older.Tasks) != len(overview.Tasks) {
+		t.Fatalf("incomplete task index: %d + %d tasks, %v", len(first.Tasks), len(older.Tasks), err)
+	}
+	if !slices.ContainsFunc(older.Tasks, func(task procurement.TaskIndexEntry) bool {
+		return task.ID == "big-1" && task.Status == protocol.Cancelled
+	}) {
+		t.Fatal("older task index page did not refresh the cancelled task")
 	}
 	n := net.nodes["B"].Local
 	seen := map[string]bool{}
@@ -348,6 +378,9 @@ func TestBoundedTaskViews(t *testing.T) {
 			t.Fatalf("invalid task page: %d bytes, %v", len(raw), err)
 		}
 		for _, task := range page.Tasks {
+			if task.ID == "big-1" && task.Status != protocol.Cancelled {
+				t.Fatal("wallet returned stale task state")
+			}
 			if seen[task.ID] || task.ID == "newer" {
 				t.Fatalf("unexpected task %s", task.ID)
 			}
@@ -417,7 +450,7 @@ func TestInterruptedReplacementAfterKeyRotation(t *testing.T) {
 		t.Run(actor, func(t *testing.T) {
 			ctx := t.Context()
 			now := time.Unix(10000, 0)
-			net := bootstrapNetwork(t, &now)
+			net := bootstrapWithRoster(t, &now, procurement.TwoBuyers)
 			a, operator := net.nodes["A"], net.nodes["C"]
 			replace := func(operation string) (string, error) {
 				return operator.Replace(ctx, "A1", procurement.ResourceTask, "B1", "B2", 100000, operation)
@@ -458,7 +491,7 @@ func TestInterruptedReplacementAfterKeyRotation(t *testing.T) {
 func TestRejectedReplacementWithoutRotation(t *testing.T) {
 	ctx := t.Context()
 	now := time.Unix(10000, 0)
-	net := bootstrapNetwork(t, &now)
+	net := bootstrapWithRoster(t, &now, procurement.TwoBuyers)
 	a := net.nodes["A"]
 	replace := func() error {
 		_, err := a.Replace(ctx, "A1", procurement.ResourceTask, "B1", "B2", 100000, "move")

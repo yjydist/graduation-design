@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#14332e">
-  <title>玻璃箱采购透视台</title>
+  <meta name="theme-color" content="#fdfdf8">
+  <title>跨域采购实验台</title>
   <link rel="stylesheet" href="/static/app.css">
   <script src="/static/app.js" defer></script>
 </head>
@@ -12,103 +12,186 @@
   <header class="masthead">
     <div class="wrap masthead-top">
       <div class="brand">
-        <span class="brand-mark" aria-hidden="true"></span>
-        <div><h1>玻璃箱采购透视台</h1><p class="instance" id="instance">正在读取实例</p></div>
+        <svg class="brand-mark" viewBox="0 0 32 32" width="32" height="32" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round">
+          <path d="M2 9 16 2 30 9 16 16Z" fill="currentColor"/><path d="m2 15 14 7 14-7M2 22l14 7 14-7"/>
+        </svg>
+        跨域采购实验台
       </div>
-      <div class="connection" id="connection" role="status" data-connected="false">正在连接活动流</div>
+      <nav class="nav" aria-label="主导航">
+        <button id="nav-demo" aria-current="page" aria-controls="demo">演示</button>
+        <button id="nav-trust" aria-controls="trust">信任与授权</button>
+        <button id="nav-audit" aria-controls="audit">审计</button>
+      </nav>
+      <div class="toolbar">
+        <span class="connection" id="connection" role="status" data-connected="false">正在连接</span>
+        <button class="button" id="settings" aria-haspopup="dialog">设置</button>
+      </div>
     </div>
   </header>
 
   <main class="wrap dashboard">
+    <p id="read-only" class="warning" role="status" hidden></p>
     <p id="state-warning" class="warning" role="status" hidden></p>
-    <section class="panel console" aria-labelledby="demo-title">
-      <h2 id="demo-title">采购演练</h2>
-      <form id="demo-form" class="demo-form">
-        <label>授权模式
-          <select name="mode" id="demo-mode">
-            <option value="RESOURCE_PREAUTH">资源预授权</option>
-            <option value="DOMAIN_AUTHORITY">采购方权威授权</option>
-          </select>
-        </label>
-        <label>采购商品 <select name="product" id="demo-product" required></select></label>
-        <label>单笔上限 (元) <input name="maxYuan" id="demo-maxYuan" type="number" value="1000" min=".01" max="90071992547409.91" step=".01" required></label>
-        <label>委托跳数 <input name="depth" id="demo-depth" type="number" value="3" min="2" max="8" required></label>
-        <label>B 域代理 <select name="actor" id="demo-actor"><option>B1</option><option>B2</option></select></label>
-      </form>
-      <div class="demo-actions">
-        <div class="step-actions" aria-label="步进演练">
-          <button id="demo-create" class="button" type="submit" form="demo-form" disabled>1. 创建委托</button>
-          <button id="demo-quote" class="button" type="button" disabled>2. B 询价</button>
-          <button id="demo-order" class="button" type="button" disabled>3. B 下单</button>
+    <section id="demo" class="view" aria-labelledby="demo-title">
+      <div class="view-head">
+        <div>
+          <h1 id="demo-title">第三方智能体采购</h1>
+          <p>你代表企业 A 授权, 服务商 B 的智能体 B1 负责选购, 供应商 C 独立决定是否成交.</p>
         </div>
-        <button id="demo-run" class="button primary run" type="button" disabled>一键演练</button>
+        <span class="instance" id="instance">正在读取实例</span>
       </div>
+      <div class="scenarios" role="group" aria-label="选择执行方式">
+        <button id="scenario-model" aria-pressed="true">模型采购</button>
+        <span class="scenario-label">预设演练</span>
+        <button id="scenario-normal" aria-pressed="false">正常采购</button>
+        <button id="scenario-over" aria-pressed="false">超额采购</button>
+        <button id="scenario-revoke" aria-pressed="false">询价后撤权</button>
+      </div>
+      <div class="demo-grid">
+        <section class="panel console" aria-labelledby="goal-title">
+          <div class="subheading"><h2 id="goal-title">目标与授权</h2><span class="badge" id="execution-mode">模型采购</span></div>
+          <form id="demo-form" class="demo-form">
+            <label><span id="goal-label">采购目标</span>
+              <textarea id="demo-goal" name="goal" rows="3" maxlength="300" required>在授权额度内采购 1 台显示器, 优先选择分辨率较高的商品.</textarea>
+            </label>
+            <label>单笔授权上限 (元)
+              <input name="maxYuan" id="demo-maxYuan" type="number" value="1000" min=".01" max="90071992547409.91" step=".01" required>
+            </label>
+            <label>根授权模式
+              <select name="mode" id="demo-mode">
+                <option value="RESOURCE_PREAUTH">资源方预授权</option>
+                <option value="DOMAIN_AUTHORITY">采购方权威授权</option>
+              </select>
+            </label>
+          </form>
+          <p class="hint" id="demo-hint"></p>
+          <div class="demo-actions">
+            <button class="button primary run" id="demo-run" type="submit" form="demo-form" disabled>授权并采购</button>
+            <button class="button" id="demo-step" hidden disabled>逐步执行</button>
+            <button class="button" id="agent-start" hidden disabled>用当前委托重试</button>
+            <button class="button danger" id="agent-cancel" hidden disabled>取消运行</button>
+          </div>
+        </section>
+
+        <section class="panel flow" aria-labelledby="flow-title">
+          <div class="subheading"><h2 id="flow-title">跨域关系</h2><span class="badge" id="flow-status">等待委托</span></div>
+          <svg class="topology" id="topology" viewBox="0 0 440 320" role="img" aria-label="T 认证企业域, A 委托 B, B 向 C 出示, C 核验 Fabric 登记">
+            <defs>
+              <marker id="arrow" markerWidth="5" markerHeight="6" refX="5" refY="3" orient="auto">
+                <path d="M0 0 5 3 0 6Z" fill="currentColor"/>
+              </marker>
+            </defs>
+            <g fill="none" stroke="currentColor" stroke-width="1.5" marker-end="url(#arrow)">
+              <path class="cert-link" stroke-dasharray="4 3" d="M220 54V80H58V121"/>
+              <path class="cert-link" stroke-dasharray="4 3" d="M220 54V121"/>
+              <path class="cert-link" stroke-dasharray="4 3" d="M220 80H382V121"/>
+              <path class="business-link" d="M112 163H166"/>
+              <path class="business-link" d="M274 163H328"/>
+              <path class="ledger-link" d="M58 205V286H134"/>
+              <path class="ledger-link" d="M220 205V261"/>
+              <path class="ledger-link" d="M382 205V286H306"/>
+            </g>
+            <g class="link-labels" text-anchor="middle" fill="currentColor" font-size="13">
+              <text x="139" y="72">身份认证</text><text x="139" y="155">委托</text><text x="301" y="155">出示</text>
+              <text x="96" y="277">登记</text><text x="247" y="238">转授</text><text x="344" y="277">核验</text>
+            </g>
+            <g class="map-node" id="node-T">
+              <rect x="134" y="6" width="172" height="48" rx="6"/>
+              <path d="M154 21 164 17 174 21V29Q174 36 164 42Q154 36 154 29ZM159 29l4 4 7-8"/>
+              <text x="187" y="36">T 身份信任根</text>
+            </g>
+            <g class="map-node" id="node-A">
+              <rect x="4" y="122" width="108" height="82" rx="6"/>
+              <path d="M25 158v-21h15v21m0-14h8v14m-27 0h31m-22-15h5m-5 5h5"/>
+              <text x="68" y="155">A</text>
+              <text class="node-label" x="58" y="187">委托企业</text>
+            </g>
+            <g class="map-node" id="node-B">
+              <rect x="166" y="122" width="108" height="82" rx="6"/>
+              <path d="M188 143v-2q0-3 3-3h16v5m-19 0h24v16h-24Zm24 5h-7v6h7"/>
+              <text x="230" y="155">B</text>
+              <text class="node-label" x="220" y="187">B1 智能体</text>
+            </g>
+            <g class="map-node" id="node-C">
+              <rect x="328" y="122" width="108" height="82" rx="6"/>
+              <path d="M349 146h26l-3-9h-20Zm3 0v13h20v-13m-13 13v-8h6v8"/>
+              <text x="392" y="155">C</text>
+              <text class="node-label" x="382" y="187">供应商网关</text>
+            </g>
+            <g class="map-node" id="node-fabric">
+              <rect x="134" y="262" width="172" height="48" rx="6"/>
+              <path d="m154 281 11-6 11 6-11 6Zm0 6 11 6 11-6m-22 6 11 6 11-6"/>
+              <text x="188" y="292">Fabric 账本</text>
+            </g>
+          </svg>
+          <div class="path-info">
+            <h3>实际委托路径</h3>
+            <p class="grant-path" id="grant-path">创建委托后显示签发主体与持有者.</p>
+            <p class="hint" id="ledger-status"></p>
+          </div>
+        </section>
+
+        <section class="panel result" aria-labelledby="result-title">
+          <div class="subheading"><h2 id="result-title">网关裁决</h2><span class="badge">C 域</span></div>
+          <div class="verdict" id="verdict" role="status">
+            <h3 id="result-heading">等待采购请求</h3>
+            <p id="result-detail">报价和订单均须通过 C 的独立核验.</p>
+            <code id="result-code"></code>
+          </div>
+          <p class="hint" id="agent-progress" role="status"></p>
+          <p id="demo-countdown" role="timer"></p>
+          <div class="catalog">
+            <h3>供应商目录</h3>
+            <ul id="catalog-items"></ul>
+          </div>
+        </section>
+      </div>
+      <section class="panel timeline-panel" aria-labelledby="timeline-title">
+        <div class="subheading"><h2 id="timeline-title">本轮时间线</h2><span id="demo-task" class="mono">尚未创建任务</span></div>
+        <ol class="timeline" id="timeline" aria-label="选择步骤查看协议证据"></ol>
+        <details class="drawer evidence-drawer" id="demo-evidence">
+          <summary>协议证据 <span id="evidence-summary" class="fold-note">等待演练</span></summary>
+          <div class="drawer-content" id="evidence-body"></div>
+        </details>
+      </section>
+      <section class="panel intervention" id="intervention" aria-label="动态干预" hidden>
+        <h2>动态干预</h2>
+        <div id="interventions" class="toolbar"></div>
+      </section>
     </section>
 
-    <section class="flow" aria-labelledby="flow-title">
-      <div class="flow-head">
-        <h2 id="flow-title">跨域采购流程</h2>
-        <div class="flow-context"><span id="demo-task">尚未选择任务</span><span id="demo-countdown" role="timer"></span></div>
-      </div>
-      <div class="lanes">
-        <article id="lane-a" class="lane" data-state="idle">
-          <h3><span class="domain-id">A 域</span>委托签发</h3>
-          <div class="lane-status">待登记</div><p class="lane-detail">登记采购任务, 逐跳收缩委托权限.</p>
-        </article>
-        <article id="lane-fabric" class="lane" data-state="idle">
-          <h3><span class="domain-id">Fabric</span>账本与事件</h3>
-          <div class="lane-status">待锚定</div><p class="lane-detail">记录委托状态, 发布链上变更事件.</p>
-        </article>
-        <article id="lane-b" class="lane" data-state="idle">
-          <h3><span class="domain-id">B 域</span>钱包代理</h3>
-          <div class="lane-status">待出示</div><p class="lane-detail">从隔离钱包出示凭证, 绑定本次请求.</p>
-        </article>
-        <article id="lane-c" class="lane" data-state="idle">
-          <h3><span class="domain-id">C 域</span>网关定案</h3>
-          <div class="lane-status">待裁决</div><p class="lane-detail">核验签名与链上状态, 裁决报价和订单.</p>
-        </article>
-      </div>
-    </section>
-
-    <section class="panel intervention" aria-labelledby="intervention-title">
-      <h2 id="intervention-title">动态干预</h2>
-      <div id="interventions" class="toolbar"><span class="empty">创建委托后可调整授权与风控.</span></div>
-    </section>
-    <details class="drawer evidence-drawer" id="demo-evidence">
-      <summary>协议证据 <span id="evidence-summary" class="fold-note">等待采购决策</span></summary>
-      <div class="drawer-content" id="evidence-body"><p class="empty">询价或下单后可查看网关核验结果.</p></div>
-    </details>
-
-    <section class="auxiliary" aria-labelledby="ops-title">
-      <h2 id="ops-title">运维与观测</h2>
-      <details class="drawer" id="task-workbench">
-        <summary>信任层级, 委托树与任务风控</summary>
-        <div class="drawer-content workbench">
+    <section class="view" id="trust" aria-labelledby="trust-title" hidden>
+      <div class="view-head"><h1 id="trust-title">信任与授权</h1></div>
+      <div class="panel" id="task-workbench">
+        <div class="workbench">
           <div>
             <h3>信任层级</h3><div id="trust-tree" class="trust-tree"></div>
             <div class="subheading"><h3>委托树</h3><div class="toolbar">
               <button id="tasks-newer" class="button" type="button" disabled>较新任务</button>
               <button id="tasks-older" class="button" type="button" disabled>更早任务</button>
               <select id="tree-task" aria-label="选择要查看的委托任务" disabled></select>
-              <button id="replace-task" class="button" type="button" disabled>原子改派</button>
             </div></div>
             <div id="task-validity" class="actor-key"></div>
             <div class="graph" id="grant-tree"></div>
           </div>
           <section aria-labelledby="risk-title">
-            <div class="subheading"><h3 id="risk-title">任务风控</h3>
-              <button id="new-task" class="button" type="button" disabled>新建任务</button>
-            </div>
+            <h3 id="risk-title">任务风控</h3>
             <ul class="risk-list" id="risk-list"></ul>
           </section>
         </div>
+      </div>
+    </section>
+    <section class="view" id="audit" aria-labelledby="audit-title" hidden>
+      <div class="view-head"><h1 id="audit-title">审计</h1></div>
+      <details class="drawer evidence-drawer" id="audit-evidence" hidden>
+        <summary>决策证据</summary>
+        <div class="drawer-content" id="audit-body"></div>
       </details>
-      <details class="drawer">
-        <summary>决策审计与成交订单</summary>
-        <div class="drawer-content audit">
-          <section aria-labelledby="audit-title">
+      <div class="panel">
+        <div class="audit">
+          <section aria-labelledby="decision-title">
             <div class="subheading">
-              <h3 id="audit-title">C 网关决策审计</h3>
+              <h3 id="decision-title">C 网关决策审计</h3>
               <ul class="legend" aria-label="耗时图例">
                 <li class="state-time">状态读取</li><li class="crypto-time">证据验证</li><li class="txn-time">最终事务</li>
               </ul>
@@ -134,64 +217,22 @@
             </div>
           </section>
         </div>
-      </details>
-      <details class="drawer">
+      </div>
+      <details class="drawer" open>
         <summary>活动流与 Fabric 登记事件</summary>
         <div class="drawer-content workbench">
-          <section><h3>实时活动</h3><ol class="feed" id="activity-feed" aria-label="近期 MCP 和 Fabric 活动"></ol></section>
+          <section><h3>实时活动</h3><ol class="feed" id="activity-feed" aria-label="近期采购和登记活动"></ol></section>
           <section id="event-history"><h3>Fabric 登记事件 <span id="event-count"></span></h3><ol class="feed" id="fabric-feed"></ol></section>
-        </div>
-      </details>
-      <details class="drawer">
-        <summary>外部 MCP 接入</summary>
-        <div class="drawer-content connections">
-          <div class="config"><h3>mcp.json 配置路径</h3>
-            <div class="config-path"><code id="config">待加载</code>
-              <button class="button copy" type="button" id="copy-config" disabled>复制路径</button>
-            </div>
-          </div>
-          <div><h3>外部 MCP 端点</h3><div class="endpoints" id="endpoints"></div></div>
-          <div><h3>协议域端口</h3><div class="endpoints" id="ports"></div></div>
         </div>
       </details>
     </section>
   </main>
 
-  <dialog id="create-dialog" aria-labelledby="create-title">
-    <form id="create-form" method="dialog">
-      <h2 id="create-title">新建演示任务</h2>
-      <label>任务 ID (最多 236 字节) <input name="id" maxlength="236" required></label>
-      <label>根授权模式
-        <select name="mode">
-          <option value="RESOURCE_PREAUTH">资源预授权</option>
-          <option value="DOMAIN_AUTHORITY">采购方权威授权</option>
-        </select>
-      </label>
-      <div class="form-pair">
-        <label>金额上限 (分) <input name="maxCents" type="number" min="1" max="9007199254740991" value="100000" required></label>
-        <label>委托路径长度 <input name="depth" type="number" min="2" max="8" value="3" required></label>
-      </div>
-      <label>接收主体 <select name="target"><option>B1</option><option>B2</option></select></label>
-      <div class="dialog-actions">
-        <button type="submit" value="cancel" class="button" formnovalidate>取消</button>
-        <button type="submit" value="save" class="button primary">创建任务</button>
-      </div>
-    </form>
-  </dialog>
-
-  <dialog id="replace-dialog" aria-labelledby="replace-title">
-    <form id="replace-form" method="dialog">
-      <h2 id="replace-title">原子改派</h2>
-      <p id="replace-task-id"></p>
-      <div class="form-pair">
-        <label>原主体 <select name="oldActor"><option>B1</option><option>B2</option></select></label>
-        <label>新主体 <output id="replace-target">B2</output></label>
-      </div>
-      <label>金额上限 (分) <input name="maxCents" type="number" min="1" max="9007199254740991" required></label>
-      <div class="dialog-actions">
-        <button type="submit" value="cancel" class="button" formnovalidate>取消</button>
-        <button type="submit" value="save" class="button primary">确认改派</button>
-      </div>
+  <dialog id="settings-dialog" aria-labelledby="settings-title">
+    <form method="dialog">
+      <div class="subheading"><h2 id="settings-title">实例设置</h2><button class="button">关闭</button></div>
+      <div><h3>模型采购</h3><p id="agent-status" class="hint"></p></div>
+      <div><h3>协议域端口</h3><div class="ports" id="ports"></div></div>
     </form>
   </dialog>
 

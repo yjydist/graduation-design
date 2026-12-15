@@ -42,7 +42,8 @@ func TestOnlyFreshAllocationCanCreateRoot(t *testing.T) {
 	}
 }
 
-func TestRootVerificationBeforeServiceReuse(t *testing.T) {
+func provisionTestRoot(t *testing.T, m Manager, i Instance) (Instance, *App) {
+	t.Helper()
 	ctx := t.Context()
 	check := func(err error) {
 		t.Helper()
@@ -50,9 +51,6 @@ func TestRootVerificationBeforeServiceReuse(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	m := Manager{Root: t.TempDir()}
-	i, err := m.reserve("root-check", true)
-	check(err)
 	dir := m.Dir(i.Name)
 	// The gateway opens lazily. A local MSP fixture is enough to exercise
 	// both startup paths against a real SQLite wallet, without a live peer.
@@ -74,11 +72,28 @@ func TestRootVerificationBeforeServiceReuse(t *testing.T) {
 	write(peerCA(dir, "c"), "CERTIFICATE", cert)
 	app, err := m.openDomain(ctx, i, "T")
 	check(err)
-	defer app.Close()
+	t.Cleanup(func() { app.Close() })
 	check(os.MkdirAll(filepath.Join(dir, "registry"), 0o700))
 	path := filepath.Join(dir, "registry/root.json")
 	check(writeJSON(path, app.Root))
 	i.RootPending = false
+	check(writeJSON(filepath.Join(dir, "instance.json"), i))
+	return i, app
+}
+
+func TestRootVerificationBeforeServiceReuse(t *testing.T) {
+	ctx := t.Context()
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := Manager{Root: t.TempDir()}
+	i, err := m.reserve("root-check", true)
+	check(err)
+	i, app := provisionTestRoot(t, m, i)
+	path := filepath.Join(m.Dir(i.Name), "registry/root.json")
 	check(m.verifyRunningRoot(ctx, i))
 
 	rejectMismatch := func() {
@@ -93,6 +108,8 @@ func TestRootVerificationBeforeServiceReuse(t *testing.T) {
 			t.Fatalf("cold start did not report a root mismatch: %v", err)
 		}
 	}
+	key, err := protocol.GenerateKey()
+	check(err)
 	other := app.Root
 	other.PublicKey, err = protocol.EncodePublicKey(&key.PublicKey)
 	check(err)

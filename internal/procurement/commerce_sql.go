@@ -56,7 +56,7 @@ func preparePurchase(ctx context.Context, tx *sql.Tx, req protocol.AccessRequest
 	var amount int64
 	var apply func() (json.RawMessage, error)
 	if req.Action == QuoteRead {
-		price, ok := productPrice(attrs.Product)
+		price, ok := ProductPrice(attrs.Product)
 		if !ok {
 			return framework.Operation{}, protocol.Reject(protocol.InvalidSchema, req.TaskID)
 		}
@@ -88,8 +88,12 @@ func preparePurchase(ctx context.Context, tx *sql.Tx, req protocol.AccessRequest
 			if used {
 				return nil, protocol.Reject(protocol.StateConflict, q.ID)
 			}
-			order := Order{ID: protocol.GenerateNonce(), Actor: q.Actor, TaskID: q.TaskID, QuoteID: q.ID, Total: q.Total, CreatedAt: audit.CreatedAt}
-			_, err := tx.ExecContext(ctx, "INSERT INTO orders VALUES(?,?,?,?,?,?,?,?,?)", order.ID, order.Actor, order.TaskID, req.Action, req.IdempotencyKey, audit.RequestHash, q.ID, order.Total, order.CreatedAt)
+			order := Order{
+				ID: protocol.GenerateNonce(), Actor: q.Actor, TaskID: q.TaskID, QuoteID: q.ID,
+				RequestHash: audit.RequestHash, Total: q.Total, CreatedAt: audit.CreatedAt,
+			}
+			_, err := tx.ExecContext(ctx, "INSERT INTO orders VALUES(?,?,?,?,?,?,?,?,?)", order.ID, order.Actor, order.TaskID,
+				req.Action, req.IdempotencyKey, order.RequestHash, order.QuoteID, order.Total, order.CreatedAt)
 			if err != nil {
 				return nil, err
 			}

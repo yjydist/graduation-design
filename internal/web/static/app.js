@@ -61,8 +61,24 @@ function showPage(name) {
   scheduleRefresh();
 }
 
+const menu = $("menu-toggle");
+function closeMenu() {
+  if (menu.ariaExpanded === "true") {
+    menu.ariaExpanded = "false";
+    menu.focus();
+  }
+}
+menu.addEventListener("click", () => {
+  menu.ariaExpanded = String(menu.ariaExpanded !== "true");
+});
+$("masthead").addEventListener("keydown", event => {
+  if (event.key === "Escape") closeMenu();
+});
 for (const view of ["demo", "trust", "audit"]) {
-  $("nav-" + view).addEventListener("click", () => showPage(view));
+  $("nav-" + view).addEventListener("click", () => {
+    showPage(view);
+    closeMenu();
+  });
 }
 $("settings").addEventListener("click", () => $("settings-dialog").showModal());
 
@@ -97,8 +113,10 @@ function svgElement(tag, attributes) {
 }
 
 function badge(label, rejected = false) {
-  const node = element("span", label || "未确认", rejected ? "badge reject" : "badge");
+  const status = {ACTIVE: "已启用", SUSPENDED: "已挂起", REVOKED: "已撤销"};
+  const node = element("span", status[label] || label || "未确认", rejected ? "badge reject" : "badge");
   node.dataset.value = label || "";
+  if (status[label]) node.title = label;
   return node;
 }
 
@@ -275,7 +293,7 @@ function renderTrust(domains, actors) {
   updateRegion($("trust-tree"), [domains, actors], root, groups);
 }
 
-function grantRows(grants) {
+function grantList(grants, renderRow) {
   const children = new Map();
   const ids = new Set(grants.map((grant) => grant.id));
   for (const grant of grants) {
@@ -283,18 +301,21 @@ function grantRows(grants) {
     if (!children.has(parent)) children.set(parent, []);
     children.get(parent).push(grant);
   }
-  const rows = [];
+  const tree = element("ul");
   const visited = new Set();
-  function visit(grant, level, parentRow) {
+  function visit(grant, list) {
     if (visited.has(grant.id)) return;
     visited.add(grant.id);
-    const row = rows.length;
-    rows.push({ grant, level, parentRow });
-    for (const child of children.get(grant.id) || []) visit(child, level + 1, row);
+    const item = element("li");
+    item.append(renderRow(grant));
+    const branch = element("ul");
+    for (const child of children.get(grant.id) || []) visit(child, branch);
+    if (branch.firstChild) item.append(branch);
+    list.append(item);
   }
-  for (const grant of children.get(null) || []) visit(grant, 0, null);
-  for (const grant of grants) visit(grant, 0, null);
-  return rows;
+  for (const grant of children.get(null) || []) visit(grant, tree);
+  for (const grant of grants) visit(grant, tree);
+  return tree;
 }
 
 function taskExpired(task, now = Date.now()) {
@@ -313,58 +334,45 @@ function limitUnavailable(id) {
 
 function renderGrantTree() {
   const id = $("tree-task").value;
+  $("task-selection").textContent = id ? "当前查看 / " + id : "";
+  for (const row of $("risk-list").children) {
+    row.setAttribute("aria-current", String(row.dataset.taskId === id));
+  }
   const task = taskDetails.get(id);
-  const rows = grantRows(task?.grants || []);
   const expired = taskExpired(task);
   const deadline = task?.exp ? new Date(task.exp * 1000).toLocaleString("zh-CN", { hour12: false }) : "";
   const validity = deadline && (expired ? "任务已于 " + deadline + " 过期, 请新建任务" : "任务到期时间 " + deadline);
   $("task-validity").textContent = [taskCancelled(id) && "任务已取消", validity].filter(Boolean).join(" / ");
-  if (!rows.length) {
+  if (!task?.grants?.length) {
     updateRegion($("grant-tree"), null, element("p", "暂无可用委托", "empty"));
     return;
   }
   const names = new Map(snapshot.actors.map(({ did, name }) => [did, name]));
-  const width = 620;
-  const rowHeight = 42;
-  const inset = 10;
-  const left = (level) => inset + Math.min(level, 8) * 20;
-  const top = (row) => row * rowHeight + 4;
-  const svg = svgElement("svg", {
-    viewBox: `0 0 ${width} ${rows.length * rowHeight + 2}`, role: "group", "aria-label": `${task.id} 委托树`,
-  });
-  rows.forEach(({ level, parentRow }, row) => {
-    if (parentRow === null) return;
-    const startX = left(rows[parentRow].level) + 7;
-    const endX = left(level);
-    svg.append(svgElement("path", { d: `M ${startX} ${top(parentRow) + 35} V ${top(row) + 18} H ${endX}` }));
-  });
-  rows.forEach(({ grant, level }, row) => {
-    const x = left(level);
-    const card = svgElement("foreignObject", { x, y: top(row), width: width - x - inset, height: 36 });
+  const tree = grantList(task.grants, grant => {
     const content = element("div", undefined, "grant-row");
-    const descriptor = element("div", undefined, "grant-description");
     const route = `/api/grants/${encodeURIComponent(grant.id)}/status`;
     const amount = grant.rights?.constraints?.["business.amount"]?.max;
     const from = names.get(grant.iss) || grant.iss;
     const to = names.get(grant.sub) || grant.sub;
     const name = element("strong", `${from} -> ${to}`, "grant-name");
     name.title = `${grant.id} / rev ${grant.revision}`;
-    descriptor.append(name, badge(grant.status), element("span",
-      amount == null ? "无金额上限" : `${numberFormat.format(amount)} 分`, "grant-amount mono"));
-    const actions = element("div", undefined, "grant-actions");
+    const cap = element("span", amount == null ? "无金额上限" : "上限 " + yuan(amount), "grant-amount");
+    if (amount != null) cap.title = numberFormat.format(amount) + " 分";
+    content.append(name, badge(grant.status), cap);
     const change = statusAction(route, grant.status);
     if (change) {
+      const actions = element("div", undefined, "grant-actions");
       actions.append(change, action("吊销", route, { status: "REVOKED" }, `吊销 ${grant.id} 及其下游访问权限?`));
+      content.append(actions);
     }
-    content.append(descriptor, actions);
-    card.append(content);
-    svg.append(card);
+    return content;
   });
-  updateRegion($("grant-tree"), [id, task.grants, [...names]], svg);
+  tree.setAttribute("aria-label", `${task.id} 委托树`);
+  updateRegion($("grant-tree"), [id, task.grants, [...names]], tree);
 }
 
-function riskSelector(task, compact = false) {
-  const selector = element("select", undefined, compact ? "" : "risk-select");
+function riskSelector(task) {
+  const selector = element("select", undefined, "risk-select");
   const path = `/api/tasks/${encodeURIComponent(task.id)}/risk`;
   selector.dataset.focus = path;
   selector.disabled = !canWrite || busy;
@@ -376,7 +384,7 @@ function riskSelector(task, compact = false) {
     selector.add(unknown);
   }
   for (const [code, label] of [["NORMAL", "正常"], ["ELEVATED", "提高"], ["BLOCKED", "阻断"]]) {
-    selector.add(new Option(compact ? code : label, code));
+    selector.add(new Option(label, code));
   }
   selector.value = value;
   selector.addEventListener("change", async () => {
@@ -401,15 +409,21 @@ function renderTasks(tasks) {
     if (taskCancelled(task.id, task)) return "任务已取消";
     return task.status === "ACTIVE" ? "任务已登记" : "任务状态未确认";
   }
-  const options = tasks.map(task => [status(task) + " / " + task.id, task.id]);
+  const options = tasks.map(task => [
+    (task.id === demo?.taskId ? "本轮演示 / " : "") + status(task) + " / " + task.id, task.id,
+  ]);
   updateRegion(picker, options, ...options.map(([label, value]) => new Option(label, value)));
   if (tasks.some((task) => task.id === chosen)) picker.value = chosen;
   picker.disabled = !tasks.length;
+  $("risk-hint").textContent = canWrite && tasks.length ? "更改级别后立即提交" : "";
   const rows = tasks.map((task) => {
     const row = element("li", undefined, "risk-row");
+    row.dataset.taskId = task.id;
     const name = element("div");
-    const mode = modeLabel[task.mode] || task.mode;
-    name.append(element("strong", task.id, "mono"), element("div", status(task) + " / " + mode, "actor-key"));
+    const title = element("strong", modeLabel[task.mode] || task.mode);
+    title.append(element("span", "当前查看", "selected-task"));
+    const info = [task.id === demo?.taskId && "本轮演示", status(task), task.maxCents && yuan(task.maxCents)];
+    name.append(title, element("div", info.filter(Boolean).join(" / ")), element("code", task.id, "actor-key"));
     row.append(name, riskSelector(task));
     return row;
   });
@@ -453,10 +467,15 @@ function renderFabric(events) {
   $("fabric-feed").replaceChildren(...(rows.length ? rows : [element("li", "暂无登记事件", "empty")]));
 }
 
-function tableRow(...values) {
+// The same column names label each entry when the table stacks on small screens.
+const decisionColumns = $("decision-table").querySelectorAll("th");
+const orderColumns = $("order-table").querySelectorAll("th");
+
+function tableRow(columns, ...values) {
   const row = element("tr");
-  for (const value of values) {
+  for (const [index, value] of values.entries()) {
     const cell = element("td");
+    if (columns[index]) cell.dataset.label = columns[index].textContent;
     if (value instanceof Node) cell.append(value);
     else cell.textContent = value ?? "";
     row.append(cell);
@@ -465,8 +484,8 @@ function tableRow(...values) {
 }
 
 function emptyRow(label, columns) {
-  const row = tableRow(label);
-  row.firstChild.colSpan = columns;
+  const row = tableRow([], label);
+  row.firstChild.colSpan = columns.length;
   row.firstChild.className = "empty";
   return row;
 }
@@ -522,10 +541,10 @@ function renderAudit() {
   const actors = snapshot.actors;
   const names = new Map(actors.map(({ did, name }) => [did, name]));
   const subject = (record) => {
-    const label = element("span", record.taskId);
-    const actor = element("small", names.get(record.actor) || record.actor || "身份未验证");
-    actor.title = record.actor;
-    label.append(actor);
+    const actor = names.get(record.actor) || record.actor || "身份未验证";
+    const label = element("span", record.taskId === demo?.taskId ? "本轮演示 / " + actor : actor);
+    label.title = record.actor || "";
+    label.append(element("small", record.taskId));
     return label;
   };
   const scale = Math.max(1, ...decisions.map((row) => row.stateMillis + row.cryptoMillis + row.transactionMillis));
@@ -543,14 +562,24 @@ function renderAudit() {
     });
     const block = element("span", decision.blockNumber ?? "-");
     block.append(element("small", cacheStatus(decision)));
-    rows.push(tableRow(time(decision.createdAt), subject(decision), decision.action,
-      badge(decision.code, !decision.allow), block, timing(decision, scale), button));
+    const action = {"order.create": "下单", "quote.read": "询价"}[decision.action];
+    const operation = element("span", action || decision.action);
+    if (action) operation.append(element("small", decision.action));
+    const verdict = element("div");
+    const result = badge(decision.code, !decision.allow);
+    result.textContent = decision.allow ? "放行" : "拒绝";
+    verdict.append(result, element("small", decision.code));
+    rows.push(tableRow(decisionColumns, time(decision.createdAt), subject(decision), operation,
+      verdict, block, timing(decision, scale), button));
   }
-  updateRegion($("decisions"), [decisions, [...names]], ...(rows.length ? rows : [emptyRow("暂无网关决策", 7)]));
-  updateRegion($("orders"), [orders, [...names]], ...(orders.length ? orders.map((order) => tableRow(
-    time(order.createdAt), orderIdentifier(order.orderId), subject(order),
-    orderIdentifier(order.quoteId), numberFormat.format(order.totalCents),
-  )) : [emptyRow("暂无成交订单", 5)]));
+  updateRegion($("decisions"), [decisions, [...names], demo?.taskId], ...(rows.length ? rows : [emptyRow("暂无网关决策", decisionColumns)]));
+  const purchases = orders.map(order => {
+    const amount = element("strong", yuan(order.totalCents));
+    amount.title = numberFormat.format(order.totalCents) + " 分";
+    return tableRow(orderColumns, time(order.createdAt), orderIdentifier(order.orderId), subject(order),
+      orderIdentifier(order.quoteId), amount);
+  });
+  updateRegion($("orders"), [orders, [...names], demo?.taskId], ...(purchases.length ? purchases : [emptyRow("暂无成交订单", orderColumns)]));
   for (const [section, history] of Object.entries(historyPages)) {
     $(section + "-newer").disabled = history.loading || !history.previous.length;
     $(section + "-older").disabled = history.loading || !(history.page ? history.page.before : snapshot[section + "Before"]);
@@ -591,15 +620,30 @@ for (const section of Object.keys(historyPages)) {
 function renderCatalog(items) {
   $("catalog-items").replaceChildren(...items.map(item => {
     const row = element("li");
-    const icon = svgElement("svg", {width: 32, height: 32, viewBox: "0 0 32 32", "aria-hidden": true});
-    icon.append(svgElement("rect", {x: 2, y: 5, width: 28, height: 19, rx: 2, fill: "#eeefe9", stroke: "currentColor", "stroke-width": 1.5}),
-      svgElement("path", {d: "M16 24v4m-6 0h12M2 20h28", fill: "none", stroke: "currentColor", "stroke-width": 1.5}));
+    const icon = svgElement("svg", {viewBox: "0 0 48 40", "aria-hidden": true, fill: "none",
+      stroke: "currentColor", "stroke-width": 1.6, "stroke-linejoin": "round", "stroke-linecap": "round"});
+    icon.append(svgElement("rect", {x: 3, y: 3, width: 42, height: 28, rx: 2, fill: "var(--surface)"}),
+      svgElement("path", {d: "M3 25l11-11 9 7 9-10 13 12v3H3Z", fill: "var(--line)"}),
+      svgElement("circle", {cx: 21, cy: 11, r: 2.5, fill: "#d4c9b8"}),
+      svgElement("path", {d: "M21 31l-1 6h8l-1-6M15 37h18M3 26h42"}));
     const name = element("div");
     name.append(element("strong", item.name), element("small", item.productId + " / " + item.resolution));
-    row.append(icon, name, element("span", yuan(item.unitPriceCents)));
+    row.price = item.unitPriceCents;
+    row.comparison = element("small");
+    row.append(icon, name, element("span", yuan(row.price)), row.comparison);
     return row;
   }));
   renderDemoControls();
+}
+
+// Compare one catalog item with the form, independent of any past gateway decision.
+function comparePrices(limit) {
+  $("catalog-basis").textContent = limit ? "单价对比上限 " + yuan(limit) : "";
+  for (const row of $("catalog-items").children) {
+    const over = limit && row.price > limit;
+    row.comparison.textContent = !limit ? "" : over ? "超出 " + yuan(row.price - limit) : "额度内";
+    row.comparison.className = over ? "over-limit" : "";
+  }
 }
 
 function yuan(cents) {
@@ -634,7 +678,8 @@ function renderCountdown() {
   let text = "";
   if (quote && !demo.order && quote !== demo.attemptedQuote && (!demo.run || demo.run.status === "running")) {
     const left = quote.expiresAt - Math.floor(Date.now() / 1000);
-    text = left > 0 ? "报价剩余 " + left + " 秒" : "报价已过期. 请重新演练或发起新采购.";
+    text = left > 0 ? "报价 " + yuan(quote.totalCents) + ", 剩余 " + left + " 秒" :
+      demo.next ? "报价已过期. 重置步骤后可从头逐步演练." : "报价已过期. 请重新演练或发起新采购.";
   }
   $("demo-countdown").textContent = text;
 }
@@ -665,6 +710,15 @@ function chooseScenario(name) {
 for (const name of scenarios) {
   $("scenario-" + name).addEventListener("click", () => chooseScenario(name));
 }
+$("try-preset").addEventListener("click", () => {
+  chooseScenario("normal");
+  $("scenario-normal").focus();
+});
+$("reset-steps").addEventListener("click", () => {
+  stopPreset();
+  renderDemoControls();
+  $("demo-step").focus();
+});
 demoForm.addEventListener("input", () => {
   stopPreset();
   renderDemoControls();
@@ -710,12 +764,10 @@ function canStartAgent() {
   return demo.steps.some(step => step.run === run && step.decision?.action === "order.create" && step.decision.allow === false);
 }
 
-function renderDemoControls() {
+function renderAssignment(preset, locked) {
   const fields = demoForm.elements;
-  const preset = presets[scenario];
-  const locked = busy || running();
-  const ready = canWrite && !locked && !!snapshot;
-  const continuation = demo?.scenario === scenario && demo.next;
+  const limit = yuanToCents(fields.maxYuan.value);
+  comparePrices(limit);
   for (const name of scenarios) {
     const button = $("scenario-" + name);
     button.disabled = locked;
@@ -723,13 +775,42 @@ function renderDemoControls() {
   }
   for (const field of demoForm.querySelectorAll("select, input, textarea")) field.disabled = locked || !canWrite;
   fields.goal.readOnly = fields.maxYuan.readOnly = !!preset;
-  $("goal-label").textContent = preset ? "演练目标" : "采购目标";
-  $("execution-mode").textContent = preset ? "预设演练" : "模型采购";
-  $("demo-run").textContent = preset ? (demo?.scenario === scenario ? "重新演练" : "一键演练") : "授权并采购";
-  $("demo-run").disabled = !ready || (preset ? !selectedProduct() : !agent?.available || !!agentError);
-  $("demo-step").hidden = !preset;
-  $("demo-step").textContent = continuation ? nextLabel() : "逐步执行";
-  $("demo-step").disabled = !preset || $("demo-run").disabled;
+  $("model-fields").hidden = !!preset;
+  $("preset-fields").hidden = !preset;
+  if (preset) {
+    const item = snapshot?.catalog.find(item => item.productId === preset.product);
+    $("preset-goal").textContent = fields.goal.value;
+    $("preset-product").textContent = item ? item.productId + " / " + yuan(item.unitPriceCents) : preset.product;
+    $("preset-limit").textContent = yuan(limit);
+  }
+}
+
+function renderDemoControls() {
+  const preset = presets[scenario];
+  const locked = busy || running();
+  const ready = canWrite && !locked && !!snapshot;
+  const continuation = demo?.scenario === scenario && demo.next;
+  const expired = continuation && quoteExpired(demo.quote);
+  const next = continuation && !expired;
+  const unavailable = !preset && (agentError || agent?.available === false);
+  const offerPreset = ready && unavailable && !demo && snapshot.catalog.some(item => item.productId === presets.normal.product);
+  renderAssignment(preset, locked);
+  let mode = preset ? "预设演练" : "自主选品";
+  if (unavailable) mode = "模型不可用";
+  if (next) mode = "下一步 " + (preset.steps.indexOf(continuation) + 1) + " / " + preset.steps.length;
+  $("execution-mode").textContent = mode;
+  $("try-preset").hidden = !offerPreset;
+  const run = $("demo-run");
+  const step = $("demo-step");
+  run.className = continuation || offerPreset ? "button" : "button primary run";
+  run.textContent = preset ? (demo?.scenario === scenario ? "一键重新演练" : "一键演练") : "授权并采购";
+  run.disabled = !ready || (preset ? !selectedProduct() : !agent?.available || !!agentError);
+  step.className = next ? "button primary run" : "button";
+  step.hidden = !preset || !!expired;
+  step.textContent = continuation ? nextLabel() : "逐步执行";
+  step.disabled = !preset || run.disabled || !!expired;
+  $("reset-steps").hidden = !expired;
+  $("reset-steps").disabled = run.disabled;
   const start = $("agent-start");
   start.textContent = demo?.run ? "用当前委托重试" : "用当前委托启动";
   start.hidden = !currentModelAssignment() || running() || !!demo.order;
@@ -737,10 +818,10 @@ function renderDemoControls() {
   const target = cancelTarget();
   $("agent-cancel").hidden = !target;
   $("agent-cancel").disabled = !target || !canWrite || busy;
-  $("demo-task").textContent = demo ? demo.taskId + " / " + demo.actor : "尚未创建任务";
-  let hint = preset ? "B1 询价 " + preset.product + ". 预设使用真实委托与网关, 不调用模型." : agentHint();
+  let hint = preset ? "预设不调用模型. 逐步执行可在询价 " + preset.product + " 后暂停." : agentHint();
   if (preset && snapshot && !selectedProduct()) hint = "目录缺少 " + preset.product + ", 暂时无法演练.";
   else if (busy && continuation) hint = "正在执行 " + nextLabel();
+  else if (next) hint = "切换场景或授权会中止本轮. 重新演练将新建任务.";
   if (running() && !target) hint = "本实例有其他采购运行中, 请等待该轮结束.";
   if (scenario === "model" && demo?.scenario === "model" && !demo.run) {
     hint = "委托已登记, 采购尚未启动. " + hint;
@@ -748,6 +829,7 @@ function renderDemoControls() {
   if (currentModelAssignment() && assignmentEnded()) hint = assignmentEnded() + ", 请新建任务.";
   if (viewed.registrationFailed && demo) hint = "新委托未确认. 时间线仅保留上一任务 " + demo.taskId + ", 可选择原步骤查看.";
   $("demo-hint").textContent = hint;
+  renderResultContext();
   renderCountdown();
 }
 
@@ -969,7 +1051,18 @@ async function runDemo(step) {
   }
 }
 
-$("demo-step").addEventListener("click", () => runDemo("step"));
+// Busy controls lose focus. Keep keyboard users on the next action without
+// letting a held Enter key advance into another step.
+$("demo-step").addEventListener("keydown", event => {
+  if (event.key === "Enter" && event.repeat) event.preventDefault();
+});
+$("demo-step").addEventListener("click", async event => {
+  await runDemo("step");
+  if (event.detail === 0 && page === "demo" && document.activeElement === document.body) {
+    const step = $("demo-step");
+    (demo?.next && !step.disabled ? step : $("result-heading")).focus();
+  }
+});
 demoForm.addEventListener("submit", event => { event.preventDefault(); runDemo("run"); });
 
 // Expiry emits no ledger event. Only redraw controls whose task crossed its deadline.
@@ -979,7 +1072,8 @@ setInterval(() => {
   const now = Date.now();
   const changed = task => taskExpired(task, lastTick) !== taskExpired(task, now);
   if (changed(taskDetails.get($("tree-task").value))) renderGrantTree();
-  if (changed(taskDetails.get(demo?.taskId))) renderDemoControls();
+  const deadline = demo?.next && demo.quote?.expiresAt * 1000;
+  if (changed(taskDetails.get(demo?.taskId)) || (lastTick < deadline && deadline <= now)) renderDemoControls();
   lastTick = now;
 }, 1000);
 
@@ -1018,7 +1112,7 @@ function renderInterventions() {
         action("撤销", route, { status: "REVOKED" }, `撤销父委托 ${parent.id}?`));
       else group("父委托", badge(parent.status));
     }
-    group("任务风控", riskSelector(task, true));
+    group("任务风控", riskSelector(task));
   }
   const domain = snapshot?.domains.find((item) => item.id === "B");
   if (domain) {
@@ -1038,9 +1132,9 @@ const issueLabels = { INVALID_ENDPOINT: "LLM_BASE_URL 格式无效", INVALID_MOD
 function agentHint() {
   if (agentError) return agentError;
   if (!agent) return "正在读取模型配置";
-  if (agent.available) return agent.model + " / B1 自主选品, 无合适商品时可停止采购.";
+  if (agent.available) return "B1 使用 " + agent.model + " 选品, 无合适商品时可停止采购.";
   const why = agent.missing?.length ? "缺少 " + agent.missing.join(", ") : issueLabels[agent.issue] || "模型不可用";
-  return why + ". 配置后重启实例, 也可选预设演练.";
+  return why + ". 配置后重启实例. 预设演练无需模型.";
 }
 
 // A damaged tool name cannot rule out submission. Keep the reported name for
@@ -1299,40 +1393,63 @@ function reconcileOrder(step) {
   renderDemoControls();
 }
 
-function renderVerdict(step) {
+function renderResultContext() {
+  const fields = demoForm.elements;
+  const recorded = demo?.scenario && viewed.taskId === demo.taskId;
+  const name = demo?.scenario && $("scenario-" + demo.scenario).textContent?.trim();
+  let context = "C 域";
+  if (recorded && demo.steps?.includes(viewed)) {
+    if (viewed !== demo.steps.at(-1)) context = ["回看", name, viewed.label].filter(Boolean).join(" / ");
+    else if (!demo.mode) context = "恢复查看 / " + name;
+    else if (scenario !== demo.scenario || demo.mode !== fields.mode.value ||
+      demo.limit !== yuanToCents(fields.maxYuan.value) || demo.goal !== fields.goal.value.trim()) context = "上轮 / " + name;
+    else if (quoteExpired(viewed.execution?.quote)) context = "报价已过期";
+    else if (presets[demo.scenario] && viewed.execution?.quote && !demo.next && !busy) context = "上轮报价";
+  }
+  $("result-context").textContent = context;
+  $("timeline-title").textContent = (name || "本轮") + "时间线";
+}
+
+function renderVerdict(step, path) {
   const d = step.decision;
   const run = step.run;
   const status = run?.status === "unknown" ? "终态未知, 请核对审计记录" : runLabels[run?.status];
   const progress = status ? [run.actor + " / " + status, stageLabels[run.stage]].filter(Boolean).join(" / ") : "";
   $("agent-progress").textContent = progress;
-  function display(state, title, body, code = "") {
+  function display(state, title, body, code = "", label = "结果码") {
     $("verdict").dataset.state = state;
+    const info = $("result-info");
+    if ($("result-code").textContent !== code) info.open = false;
+    info.hidden = !code;
     $("result-heading").textContent = title;
     $("result-detail").textContent = body;
+    $("result-label").textContent = code ? label : "";
     $("result-code").textContent = code;
   }
-  if (step.registrationFailed) return display("pending", "委托未确认", step.error, step.taskId);
+  if (step.registrationFailed) return display("pending", "委托未确认", step.error, step.taskId, "任务 ID");
   if (step.creating) return display("active", "正在登记委托", step.taskId);
   if (step.pending) return display("active", step.pending, "等待 C 返回决策与回执.");
   if (d && !d.allow) {
+    const parent = path.at(-2);
+    const revokedParent = d.failedObject && (parent?.id === d.failedObject || demo?.change?.parentId === d.failedObject);
     const reasons = {
       AMOUNT_LIMIT_EXCEEDED: yuan(d.business?.total) + " 超出单笔授权上限" + (step.limit ? " " + yuan(step.limit) : "") + ".",
-      REVOKED: "委托已撤销, 原报价不能授权下单.",
+      REVOKED: (revokedParent ? "父委托" : "委托") + "已撤销, 原报价不能授权下单.",
       TASK_RISK_ELEVATED: "任务风控已提高.",
       QUOTE_EXPIRED: "报价已过期.",
     };
     const reason = reasons[d.reason] || (d.code === "KEY_VERSION_STALE" ? "身份凭证密钥版本已过期." : "本次请求未通过网关核验.");
     return display("denied", d.action === "quote.read" ? "询价被拒绝" : "下单被拒绝",
       step.reconciled ? "已通过审计核对. " + reason : reason,
-      [d.code, d.reason, d.failedObject].filter(Boolean).join(" / "));
+      [d.code, d.reason, d.failedObject].filter(Boolean).join(" "), "拒绝详情");
   }
   if (d?.allow && step.execution?.order) {
     const order = step.execution.order;
     return display("approved", yuan(order.totalCents) + " 成交",
-      [step.actor, d.business.product, step.reconciled ? "已通过审计核对" : "模拟订单已确认"].join(" / "), order.orderId);
+      [step.actor, d.business.product, step.reconciled ? "已通过审计核对" : "模拟订单已确认"].join(" / "), order.orderId, "订单 ID");
   }
   if (step.code === "UNCONFIRMED" || (step.error && step.quoteId)) {
-    return display("pending", "订单待核对", "请按原请求核对审计和订单, 不会自动重下.", step.quoteId);
+    return display("pending", "订单待核对", "请按原请求核对审计和订单, 不会自动重下.", step.quoteId, "报价 ID");
   }
   if (step.code === "TOOL_REJECTED") return display("denied", "工具拒绝调用", "调用超出本轮范围, 未交给 C.", step.code);
   if (run?.status === "rejected") return display("denied", "运行未受理", step.error || step.detail);
@@ -1346,7 +1463,7 @@ function renderVerdict(step) {
   }
   if (d?.allow && step.execution?.quote) {
     const quote = step.execution.quote;
-    return display("active", "报价 " + yuan(quote.totalCents), step.actor + " / " + quote.productId + ", 下单时再次核验.", quote.quoteId);
+    return display("active", "报价 " + yuan(quote.totalCents), step.actor + " / " + quote.productId + ", 下单时再次核验.", quote.quoteId, "报价 ID");
   }
   if (step.taskId) return display("active", step.label || "等待采购", step.detail || "等待下一步操作.");
   display("idle", "等待采购请求", "报价和订单均须通过 C 的独立核验.");
@@ -1355,10 +1472,9 @@ function renderVerdict(step) {
 function renderTimeline() {
   const steps = demo?.steps || [];
   const list = $("timeline");
-  if (!steps.length) {
-    list.replaceChildren(element("li", "选择演练方式并创建委托后, 可逐步查看证据.", "empty"));
-    return;
-  }
+  $("timeline-panel").hidden = !steps.length && !viewed.taskId;
+  $("demo-task").textContent = steps.length ? "选择步骤查看协议证据" : "";
+  if (!steps.length) return list.replaceChildren();
   if (list.firstChild?.step !== steps[0]) list.replaceChildren();
   for (let i = list.children.length; i < steps.length; i++) {
     const step = steps[i];
@@ -1380,7 +1496,9 @@ function renderTimeline() {
   }
   for (const row of list.children) {
     row.firstChild.setAttribute("aria-pressed", String(row.step === viewed));
-    if (row.detail.textContent !== row.step.detail) row.detail.textContent = row.step.detail;
+    const {decision, detail} = row.step;
+    const text = decision && !decision.allow && detail === decision.code ? "网关已拒绝" : detail;
+    if (row.detail.textContent !== text) row.detail.textContent = text;
   }
 }
 
@@ -1410,7 +1528,12 @@ function renderTrace() {
   $("flow-status").textContent = (path.length ? path.length + " 跳 / " : "") + pathStatus(step, path);
   if (path.length) {
     const names = [nameOf(path[0].iss), ...path.map(g => nameOf(g.sub))];
-    $("grant-path").replaceChildren(...names.flatMap((name, i) => [i ? " -> " : "", element("span", name)]));
+    $("grant-path").replaceChildren(...names.flatMap((name, i) => {
+      const status = path[i - 1]?.status;
+      const label = { REVOKED: "已撤销", SUSPENDED: "已挂起" }[status];
+      const link = label ? element("strong", label, "inactive-link") : i ? " -> " : "";
+      return [link, element("span", name)];
+    }));
   } else $("grant-path").textContent = "创建委托后显示签发主体与持有者.";
   const event = step.events?.[0] || snapshot.events.findLast(e =>
     e.kind === "grant" && path.some(g => e.id === g.id));
@@ -1421,7 +1544,8 @@ function renderTrace() {
   $("ledger-status").textContent = ledger.join(" / ");
   $("node-fabric").dataset.state = d?.blockNumber || event ? "active" : "idle";
   renderTimeline();
-  renderVerdict(step);
+  renderResultContext();
+  renderVerdict(step, path);
   renderEvidence(step);
 }
 

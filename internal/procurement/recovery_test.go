@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"grad/internal/framework"
 	"grad/internal/procurement"
 	"grad/internal/protocol"
 )
@@ -149,7 +150,10 @@ func TestBootstrapResumesWithExpiredCredentialOnLiveTask(t *testing.T) {
 				restore()
 				now = now.Add(2 * time.Hour)
 				net.ledger.now = now
-				if err := root.BootstrapNodes(ctx); err != nil || !root.Bootstrapped(ctx) {
+				if err := root.BootstrapNodes(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if ready, err := root.Bootstrapped(ctx); !ready || err != nil {
 					t.Fatalf("bootstrap after renewal: %v", err)
 				}
 				if _, err := net.ledger.Snapshot(ctx, last, now.Unix()); protocol.CodeOf(err) != protocol.GrantExpired {
@@ -179,7 +183,7 @@ func TestBootstrapRejectsBrokenParentOnLiveTask(t *testing.T) {
 	if !errors.As(err, &missing) || missing.Code != protocol.PathInvalid || missing.Object != parent {
 		t.Fatalf("invalid parent was not reported: %v", err)
 	}
-	if net.ledger.state[parent] != nil || root.Bootstrapped(ctx) {
+	if ready, err := root.Bootstrapped(ctx); err != nil || net.ledger.state[parent] != nil || ready {
 		t.Fatal("bootstrap replaced an unverified parent or marked the broken chain ready")
 	}
 }
@@ -521,5 +525,38 @@ func TestRejectedReplacementWithoutRotation(t *testing.T) {
 	}
 	if err := replace(); protocol.CodeOf(err) != protocol.Unauthorized {
 		t.Fatalf("bad signature misclassified as key rotation: %v", err)
+	}
+}
+
+type grantReadCounter struct {
+	framework.WalletStore
+	reads int
+}
+
+func (w *grantReadCounter) Material(ctx context.Context, key string) (json.RawMessage, error) {
+	if strings.HasPrefix(key, "grant/") {
+		w.reads++
+	}
+	return w.WalletStore.Material(ctx, key)
+}
+
+func TestDelegateReadsOnlyMatchingParent(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(10000, 0)
+	net := bootstrapWithRoster(t, &now, procurement.TwoBuyers)
+	a := net.nodes["A"]
+	count := &grantReadCounter{WalletStore: a.Local.Wallet}
+	a.Local.Wallet = count
+	for i := range 9 {
+		count.reads = 0
+		if _, err := a.Delegate(ctx, "A1", procurement.ResourceTask, "B2", 100000, fmt.Sprint(i)); err != nil || count.reads != 1 {
+			t.Fatalf("issuance %d read %d parent materials: %v", i, count.reads, err)
+		}
+	}
+	if err := a.GrantStatus(ctx, procurement.ResourceTask+"-G0", protocol.Suspended); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Delegate(ctx, "A1", procurement.ResourceTask, "B2", 100000, "paused"); protocol.CodeOf(err) != protocol.PathInvalid {
+		t.Fatalf("suspended parent: %v", err)
 	}
 }

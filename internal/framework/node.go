@@ -128,7 +128,7 @@ func (n *Node) GrantPage(ctx context.Context, task, after string) (GrantPage, er
 	if task != "" && !protocol.ValidRecordID(task) || after != "" && !protocol.ValidRecordID(after) {
 		return GrantPage{}, protocol.Reject(protocol.InvalidSchema, "")
 	}
-	keys, err := n.Wallet.GrantKeys(ctx, task, after, pageSize+1)
+	keys, err := n.Wallet.GrantKeys(ctx, task, "", after, pageSize+1)
 	if err != nil {
 		return GrantPage{}, err
 	}

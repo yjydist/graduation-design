@@ -49,9 +49,11 @@ type assignmentRequest struct {
 }
 type statusChange struct{ ID, Status string }
 type certRequest struct {
-	Domain, ID string
-	Window     protocol.Window
-	Claims     []string
+	Domain, ID    string
+	Window        protocol.Window
+	Claims        []string
+	IssuerVersion uint64
+	PreviousID    string
 }
 type credentialRequest struct {
 	Actor  string
@@ -287,9 +289,7 @@ func (c *Scene) controlRoutes(mux *http.ServeMux, domain string, protect func(ht
 	route("GET /bootstrap/live", func(w http.ResponseWriter, r *http.Request) { accesshttp.WriteJSON(w, http.StatusOK, domain) })
 	if c.Local.TrustRoot {
 		route("POST /scene/domain-status", controlAction(func(ctx context.Context, in statusChange) error { return c.SetDomainStatus(ctx, in.ID, in.Status) }))
-		route("POST /scene/certification", controlAction(func(ctx context.Context, in certRequest) error {
-			return c.Certify(ctx, in.Domain, in.ID, in.Window, in.Claims)
-		}))
+		route("POST /scene/certification", controlAction(c.certify))
 		return
 	}
 	route("POST /bootstrap/complete", controlAction(c.completeBootstrap))
@@ -483,9 +483,21 @@ func (c *Scene) completeBootstrap(ctx context.Context, fixtures []string) error 
 	return saveMaterial(ctx, wallet, "bootstrap/complete", true)
 }
 
-func (c *Scene) Bootstrapped(ctx context.Context) bool {
-	ready, err := loadMaterial[bool](ctx, c.Local.Wallet, "bootstrap/complete")
-	return err == nil && ready
+// Bootstrapped permits initialization only on a missing or explicitly false
+// marker. Read and decoding failures must be retried without creating tasks.
+func (c *Scene) Bootstrapped(ctx context.Context) (bool, error) {
+	const key = "bootstrap/complete"
+	ready, err := loadMaterial[*bool](ctx, c.Local.Wallet, key)
+	if missingAnchor(err, key) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if ready == nil {
+		return false, protocol.Reject(protocol.InvalidSchema, key)
+	}
+	return *ready, nil
 }
 
 // Ready reports service readiness. Purchase authorization always checks the live chain.
@@ -497,7 +509,11 @@ func (c *Scene) Ready(ctx context.Context) bool {
 // readiness names the issuer needing explicit reissue so the operator can recover
 // even after the superseded certification expires.
 func (c *Scene) readiness(ctx context.Context) (string, error) {
-	if !c.Bootstrapped(ctx) {
+	ready, err := c.Bootstrapped(ctx)
+	if err != nil {
+		return "", err
+	}
+	if !ready {
 		return "", protocol.Reject(protocol.StateUnavailable, c.Local.Domain)
 	}
 	if c.Local.TrustRoot {
@@ -514,7 +530,7 @@ func (c *Scene) readiness(ctx context.Context) (string, error) {
 	if _, err := loadMaterial[string](ctx, c.Local.Wallet, "certification/"+cert.ID); err != nil {
 		return "", err
 	}
-	return "", c.expiringCredentials(ctx, func(name string) error {
+	return "", c.forCredentials(ctx, cert.version, false, func(name, _ string) error {
 		return protocol.Reject(protocol.GrantExpired, name)
 	})
 }
@@ -566,6 +582,7 @@ func (c *Scene) deliverCertification(ctx context.Context, id string) error {
 type issuerCertification struct {
 	protocol.Certification
 	issuer  actorProfile
+	version uint64
 	reissue string
 }
 
@@ -584,11 +601,17 @@ func (c *Scene) activeCertification(ctx context.Context) (issuerCertification, e
 		return issuerCertification{}, err
 	}
 	active := issuerCertification{Certification: cert, issuer: issuer}
-	complete, err := loadMaterial[bool](ctx, c.Local.Wallet, reissueKey(wallet.Identity))
-	if err != nil && protocol.CodeOf(err) != protocol.PathInvalid {
+	if _, current := cert.Scope(wallet.Identity.DID, wallet.Identity.KeyVersion); !current {
+		active.reissue = issuer.name
+		return active, nil
+	}
+	active.version = wallet.Identity.KeyVersion
+	key := reissueKey(wallet.Identity)
+	pending, err := loadMaterial[reissueBatch](ctx, c.Local.Wallet, key)
+	if err != nil && !missingAnchor(err, key) {
 		return issuerCertification{}, err
 	}
-	if _, current := cert.Scope(wallet.Identity.DID, wallet.Identity.KeyVersion); !current || (err == nil && !complete) {
+	if pending != "" {
 		active.reissue = issuer.name
 	}
 	return active, nil
@@ -596,7 +619,9 @@ func (c *Scene) activeCertification(ctx context.Context) (issuerCertification, e
 
 func (c *Scene) renewLocalCredentials(ctx context.Context) error {
 	cert, err := c.activeCertification(ctx)
-	if err != nil || cert.ID == "" || cert.reissue != "" {
+	// A pending batch does not block independent renewal under a
+	// certified issuer key. Never certify a rotated key implicitly.
+	if err != nil || cert.version == 0 {
 		return err
 	}
 	window := c.credentialWindow()
@@ -605,36 +630,73 @@ func (c *Scene) renewLocalCredentials(ctx context.Context) error {
 		return deliveryErr
 	}
 	if cert.Expires <= c.now().Unix() || deliveryErr != nil {
-		if err := c.recertifyIssuer(ctx, cert.issuer, window); err != nil {
+		if err := c.recertifyIssuer(ctx, cert.issuer, cert.version, window); err != nil {
 			return err
 		}
 	}
-	return c.expiringCredentials(ctx, func(name string) error { return c.IssueIdentity(ctx, name, window) })
+	return c.forCredentials(ctx, cert.version, false, func(name, base string) error { return c.issueLocal(ctx, name, window, base) })
 }
 
-func (c *Scene) expiringCredentials(ctx context.Context, expire func(string) error) error {
-	now := c.now().Unix()
-	var renewErr error
-	for _, p := range c.profiles() {
-		if p.domain != c.Local.Domain || p.role == "issuer" {
-			continue
-		}
-		id, err := c.credentialFor(ctx, p.name)
-		if err != nil {
-			return err
-		}
-		anchor, err := getLedger[protocol.Credential](ctx, c, "credential/"+id)
-		if protocol.CodeOf(err) == protocol.PathInvalid {
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		if anchor.Status == protocol.Active && anchor.Expires <= now {
-			renewErr = errors.Join(renewErr, expire(p.name))
+// forCredentials selects active holders for explicit reissue or maintenance.
+// An interrupted publication can resume from a committed anchor, but only an
+// explicit request may register the initial credential after a key change.
+func (c *Scene) forCredentials(ctx context.Context, version uint64, reissue bool, visit func(name, base string) error) error {
+	profiles := c.profiles()
+	needed := make([]string, len(profiles))
+	failures := make([]error, len(profiles))
+	var reads []func()
+	for i, p := range profiles {
+		if p.domain == c.Local.Domain && p.role != "issuer" {
+			reads = append(reads, func() { needed[i], failures[i] = c.credentialToIssue(ctx, p, version, reissue) })
 		}
 	}
-	return renewErr
+	runReads(reads)
+	// Visits may publish a credential. Keep writes serial and in roster order.
+	for i, p := range profiles {
+		if failures[i] == nil && needed[i] != "" {
+			failures[i] = visit(p.name, needed[i])
+		}
+	}
+	return errors.Join(failures...)
+}
+
+// Keep the exact holder and issuer versions selected for the later serial write.
+func (c *Scene) credentialToIssue(ctx context.Context, p actorProfile, version uint64, reissue bool) (string, error) {
+	key := "identity/" + c.actorDID(p)
+	holder, err := getLedger[protocol.Identity](ctx, c, key)
+	if !reissue && missingAnchor(err, key) {
+		// The first bootstrap renews domain certification before registering holders.
+		if ready, readErr := c.Bootstrapped(ctx); !ready || readErr != nil {
+			return "", readErr
+		}
+	}
+	if err != nil || holder.Status != protocol.Active {
+		return "", err
+	}
+	base := credentialID(holder, version)
+	published, err := c.currentCredential(ctx, base)
+	if err != nil {
+		return "", err
+	}
+	id := published
+	if id == "" {
+		id = base
+	}
+	anchor, err := getLedger[protocol.Credential](ctx, c, "credential/"+id)
+	if published == "" && missingAnchor(err, "credential/"+id) {
+		if reissue {
+			return base, nil
+		}
+		return "", nil
+	}
+	if err != nil || anchor.Status != protocol.Active {
+		return "", err
+	}
+	// A publication pointer is also the durable receipt for this holder.
+	if published == "" || anchor.Expires <= c.now().Unix() {
+		return base, nil
+	}
+	return "", nil
 }
 
 // BootstrapNodes completes all participants only after both fixture paths exist.
@@ -667,8 +729,8 @@ func (c *Scene) BootstrapNodes(ctx context.Context) error {
 	return c.completeBootstrap(ctx, fixtures)
 }
 
-// Fresh credentials cannot repair a signed grant, even an uncommitted draft.
-// Keep each failed fixture and derive its successor from the immutable task expiry.
+// A confirmed prefix retains its original credential bindings. When one
+// expires, derive the next fixture ID from the immutable task expiry.
 func (c *Scene) bootstrapTask(ctx context.Context, base, mode string) (string, error) {
 	id := base
 	var previousExpiry int64

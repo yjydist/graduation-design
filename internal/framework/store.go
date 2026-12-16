@@ -30,6 +30,7 @@ type Decision struct {
 	Reason              string              `json:"reason,omitempty"`
 	FailedObject        string              `json:"failedObject,omitempty"`
 	BlockNumber         uint64              `json:"blockNumber,omitempty"`
+	StateRead           *bool               `json:"stateRead,omitempty"` // Absent on audit records predating this observation.
 	CacheHit            bool                `json:"cacheHit"`
 	StateMillis         float64             `json:"stateMillis"`
 	CryptoMillis        float64             `json:"cryptoMillis"`
@@ -57,8 +58,9 @@ type WalletStore interface {
 	// ReplaceMaterial atomically changes the expected bytes. Repeating the same replacement succeeds.
 	ReplaceMaterial(ctx context.Context, id string, expected, replacement json.RawMessage) error
 	Material(context.Context, string) (json.RawMessage, error)
-	// GrantKeys returns ordered wallet keys strictly after a grant ID. A zero limit reads all.
-	GrantKeys(ctx context.Context, task, after string, limit int) ([]string, error)
+	// GrantKeys returns ordered wallet keys strictly after a grant ID. Empty
+	// task or subject omits that filter. A zero limit reads all matching keys.
+	GrantKeys(ctx context.Context, task, subject, after string, limit int) ([]string, error)
 	PutTask(context.Context, protocol.Task) error
 	Task(context.Context, string) (protocol.Task, error)
 	TaskPage(ctx context.Context, before int64, limit int) (TaskPage, error)
@@ -107,6 +109,7 @@ type BusinessHandler func(context.Context, protocol.AccessRequest, Decision) (Op
 
 type Operation struct {
 	Facts protocol.Attributes
+	// Apply returns an optional JSON value. A refusal discards all writes and the receipt.
 	Apply func() (json.RawMessage, error)
 }
 

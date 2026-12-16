@@ -20,6 +20,7 @@ const walletSchema = `
 CREATE TABLE IF NOT EXISTS account_salts (domain TEXT NOT NULL, account TEXT NOT NULL, salt BLOB NOT NULL, PRIMARY KEY(domain, account));
 CREATE TABLE IF NOT EXISTS wallet_materials (id TEXT PRIMARY KEY, material BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS wallet_grants_by_task ON wallet_materials(json_extract(CAST(material AS TEXT), '$.claims.taskId'), id) WHERE id GLOB 'grant/*';
+CREATE INDEX IF NOT EXISTS wallet_grants_by_subject ON wallet_materials(json_extract(CAST(material AS TEXT), '$.claims.taskId'), json_extract(CAST(material AS TEXT), '$.claims.sub'), id) WHERE id GLOB 'grant/*';
 CREATE TABLE IF NOT EXISTS tasks_local (id TEXT PRIMARY KEY, task BLOB NOT NULL);
 `
 
@@ -31,7 +32,8 @@ CREATE INDEX IF NOT EXISTS pending_by_actor ON challenges(json_extract(CAST(chal
 CREATE TABLE IF NOT EXISTS risk_contexts (task_id TEXT PRIMARY KEY, risk TEXT NOT NULL CHECK(risk IN ('NORMAL', 'ELEVATED', 'BLOCKED')));
 CREATE TABLE IF NOT EXISTS decisions (id TEXT PRIMARY KEY, actor TEXT NOT NULL, created INTEGER NOT NULL, decision BLOB NOT NULL);
 CREATE INDEX IF NOT EXISTS decisions_by_time ON decisions(created);
-CREATE INDEX IF NOT EXISTS decisions_by_actor ON decisions(actor, created DESC);
+CREATE INDEX IF NOT EXISTS decisions_by_actor_time ON decisions(actor, created);
+DROP INDEX IF EXISTS decisions_by_actor;
 `
 
 type DB struct {
@@ -384,13 +386,17 @@ func missing(err error, code, id string) error {
 	return err
 }
 
-func (d *DB) GrantKeys(ctx context.Context, task, after string, limit int) ([]string, error) {
+func (d *DB) GrantKeys(ctx context.Context, task, subject, after string, limit int) ([]string, error) {
 	query := `SELECT id FROM wallet_materials WHERE id GLOB 'grant/*'`
 	query += " AND id>?"
 	args := []any{"grant/" + after}
 	if task != "" {
 		query += ` AND json_extract(CAST(material AS TEXT), '$.claims.taskId')=?`
 		args = append(args, task)
+	}
+	if subject != "" {
+		query += ` AND json_extract(CAST(material AS TEXT), '$.claims.sub')=?`
+		args = append(args, subject)
 	}
 	query += " ORDER BY id"
 	if limit > 0 {

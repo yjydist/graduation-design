@@ -78,13 +78,13 @@ var fabricUsers = map[string]string{
 
 // lockTokens pins the allocation until the caller closes the file. A reused
 // name must never supply a stale client with another allocation's credentials.
-func (m Manager) lockTokens(i Instance) (*os.File, error) {
-	lock, err := m.lock("tokens-" + i.Name)
+func (m Manager) lockTokens(ctx context.Context, i Instance) (*os.File, error) {
+	lock, err := m.lock(ctx, "tokens-"+i.Name)
 	if err != nil {
 		return nil, err
 	}
 	if err := m.checkAllocation(i); err != nil {
-		lock.Close()
+		m.unlock(i.Name, lock)
 		return nil, err
 	}
 	return lock, nil
@@ -106,7 +106,7 @@ func (m Manager) checkAllocation(i Instance) error {
 
 func (m Manager) Open(ctx context.Context, i Instance) (*App, error) {
 	app := &App{Instance: i, manager: m, Scene: &procurement.Scene{Roster: i.Roster, Ports: i.Ports()}}
-	keys, err := app.readTokens()
+	keys, err := app.readTokens(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -116,11 +116,11 @@ func (m Manager) Open(ctx context.Context, i Instance) (*App, error) {
 
 // WithFaultProbe holds the lifecycle lock through the drill, including its recovery.
 func (m Manager) WithFaultProbe(ctx context.Context, i Instance, drill func(*fabric.Client, func(context.Context, ...string) error) error) error {
-	lock, err := m.lockInstance(i.Name)
+	lock, err := m.lockInstance(ctx, i.Name)
 	if err != nil {
 		return err
 	}
-	defer lock.Close()
+	defer m.unlock(i.Name, lock)
 	current, err := m.Load(i.Name)
 	if err != nil {
 		return err
@@ -385,8 +385,8 @@ var domainTokens = map[string][]string{
 }
 var operatorTokens = []string{"ADMIN", "AUDIT_B"}
 
-func (app *App) readTokens() (tokens, error) {
-	lock, err := app.manager.lockTokens(app.Instance)
+func (app *App) readTokens(ctx context.Context) (tokens, error) {
+	lock, err := app.manager.lockTokens(ctx, app.Instance)
 	if err != nil {
 		return nil, err
 	}
@@ -424,8 +424,8 @@ func readTokenFile(path string, names []string) (tokens, error) {
 	return result, nil
 }
 
-func (m Manager) issueTokens(i Instance) error {
-	lock, err := m.lockTokens(i)
+func (m Manager) issueTokens(ctx context.Context, i Instance) error {
+	lock, err := m.lockTokens(ctx, i)
 	if err != nil {
 		return err
 	}
@@ -462,6 +462,9 @@ func (m Manager) issueTokens(i Instance) error {
 			keys[name] = protocol.GenerateNonce()
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if missingOperator {
 		if err := app.writeTokenFile("tokens.env", operatorTokens, keys); err != nil {
 			return err
@@ -484,11 +487,11 @@ func (app *App) writeTokenFile(filename string, names []string, keys tokens) err
 }
 
 // ConsoleURL opens an operator session using a URL fragment kept on the browser side.
-func (app *App) ConsoleURL() (string, error) {
+func (app *App) ConsoleURL(ctx context.Context) (string, error) {
 	if app.Instance.Ephemeral {
 		return "", fmt.Errorf("instance %s has no console", app.Instance.Name)
 	}
-	keys, err := app.readTokens()
+	keys, err := app.readTokens(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -520,7 +523,7 @@ func (app *App) enableDelivery(keys tokens) {
 // ServeForeground ties any manually started service to the current allocation
 // before it opens the instance directory or starts accepting requests.
 func (m Manager) ServeForeground(ctx context.Context, i Instance, domain string) error {
-	instanceLock, err := m.lockInstance(i.Name)
+	instanceLock, err := m.lockInstance(ctx, i.Name)
 	if err != nil {
 		return err
 	}
@@ -532,7 +535,7 @@ func (m Manager) ServeForeground(ctx context.Context, i Instance, domain string)
 		err = m.checkOwner(current)
 	}
 	if err != nil {
-		instanceLock.Close()
+		m.unlock(i.Name, instanceLock)
 		return err
 	}
 	foreground, err := m.foregroundLock(current, unix.LOCK_SH)
@@ -597,7 +600,7 @@ func (i Instance) serveDomains(ctx context.Context, serve func(context.Context, 
 }
 
 func (m Manager) serveNode(ctx context.Context, app *App) error {
-	keys, err := app.readTokens()
+	keys, err := app.readTokens(ctx)
 	if err != nil {
 		return err
 	}
@@ -635,11 +638,13 @@ func (m Manager) serveNode(ctx context.Context, app *App) error {
 		workers.Go(func() {
 			for ctx.Err() == nil {
 				delay := time.Second
-				var err error
-				if !app.Scene.Bootstrapped(ctx) {
-					err = app.Scene.BootstrapNodes(ctx)
-				} else {
-					err = app.Scene.RefreshCredentials(ctx)
+				ready, err := app.Scene.Bootstrapped(ctx)
+				if err == nil {
+					if ready {
+						err = app.Scene.RefreshCredentials(ctx)
+					} else {
+						err = app.Scene.BootstrapNodes(ctx)
+					}
 				}
 				if err != nil {
 					logger.WarnContext(ctx, "credential maintenance pending", "error", err)

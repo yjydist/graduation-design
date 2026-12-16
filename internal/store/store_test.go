@@ -199,6 +199,14 @@ func TestBuyerAuditUsesIndexAndExcludesUnverifiedHistory(t *testing.T) {
 	if rows, err := db.Decisions(ctx, ""); err != nil || len(rows) != 1 || rows[0].Actor != "" {
 		t.Fatalf("operator audit: %+v, %v", rows, err)
 	}
+	for _, id := range []string{"first", "second"} {
+		if err := db.RecordDecision(ctx, framework.Decision{ID: id, Actor: "B1", Allow: true, CreatedAt: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rows, err := db.Decisions(ctx, "B1"); err != nil || len(rows) != 2 || rows[0].ID != "second" || rows[1].ID != "first" {
+		t.Fatalf("same-second decisions: %+v, %v", rows, err)
+	}
 	plan, err := db.conn.QueryContext(ctx, "EXPLAIN QUERY PLAN "+actorDecisions, "B1")
 	if err != nil {
 		t.Fatal(err)
@@ -213,7 +221,7 @@ func TestBuyerAuditUsesIndexAndExcludesUnverifiedHistory(t *testing.T) {
 		}
 		details = append(details, detail)
 	}
-	if err := plan.Err(); err != nil || !strings.Contains(strings.Join(details, " "), "SEARCH decisions USING INDEX decisions_by_actor") {
+	if err := plan.Err(); err != nil || !strings.Contains(strings.Join(details, " "), "SEARCH decisions USING INDEX decisions_by_actor_time") || strings.Contains(strings.Join(details, " "), "TEMP B-TREE") {
 		t.Fatalf("query plan: %v, %v", details, err)
 	}
 }
@@ -274,11 +282,11 @@ func TestTaskPagesAndGrantIndex(t *testing.T) {
 	if err != nil || len(older.Tasks) != 1 || older.Tasks[0].ID != "older" || older.Before != 0 {
 		t.Fatalf("older page: %+v %v", older, err)
 	}
-	keys, err := db.GrantKeys(ctx, "", "first", 1)
+	keys, err := db.GrantKeys(ctx, "", "", "first", 1)
 	if err != nil || len(keys) != 1 || keys[0] != "grant/older" {
 		t.Fatalf("grant cursor: %v %v", keys, err)
 	}
-	keys, err = db.GrantKeys(ctx, "first", "", 0)
+	keys, err = db.GrantKeys(ctx, "first", "", "", 0)
 	if err != nil || len(keys) != 1 || keys[0] != "grant/first" {
 		t.Fatalf("task grant keys: %v %v", keys, err)
 	}

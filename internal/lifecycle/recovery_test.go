@@ -18,7 +18,7 @@ import (
 
 func TestOnlyFreshAllocationCanCreateRoot(t *testing.T) {
 	m := Manager{Root: t.TempDir()}
-	i, err := m.reserve("restore", false)
+	i, err := m.reserve(t.Context(), "restore", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func TestRootVerificationBeforeServiceReuse(t *testing.T) {
 		}
 	}
 	m := Manager{Root: t.TempDir()}
-	i, err := m.reserve("root-check", true)
+	i, err := m.reserve(t.Context(), "root-check", true)
 	check(err)
 	i, app := provisionTestRoot(t, m, i)
 	path := filepath.Join(m.Dir(i.Name), "registry/root.json")
@@ -135,7 +135,7 @@ func TestRootVerificationBeforeServiceReuse(t *testing.T) {
 
 func TestFabricRunningRequiresCompleteAllocation(t *testing.T) {
 	m := Manager{Root: t.TempDir()}
-	i, err := m.reserve("running", true)
+	i, err := m.reserve(t.Context(), "running", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +164,7 @@ esac
 // first file and require a fresh directory for the next attempt.
 func TestInterruptedCryptogenDoesNotPublishPartialIdentity(t *testing.T) {
 	m := Manager{Root: t.TempDir()}
-	i, err := m.reserve("crypto", true)
+	i, err := m.reserve(t.Context(), "crypto", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -215,5 +215,126 @@ touch "$FABRIC_CFG_PATH/genesis.tmp"
 	t.Setenv("FAIL_CRYPTO", "no")
 	if _, err := m.fabric(t.Context(), i, "init"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestStopReservedAndDamagedAllocations(t *testing.T) {
+	m := Manager{Root: t.TempDir()}
+	ctx := t.Context()
+	i, _, err := m.Up(ctx, "reserved", false, false)
+	if err == nil || !i.RootPending {
+		t.Fatalf("expected initial build failure, got %v", err)
+	}
+	if err := m.Down(ctx, i.Name); err != nil {
+		t.Fatalf("unused reservation: %v", err)
+	}
+	i.RootPending = false
+	path := filepath.Join(m.Dir(i.Name), "instance.json")
+	if err := writeJSON(path, i); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Down(ctx, i.Name); !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "network.env") {
+		t.Fatalf("missing deployment: %v", err)
+	}
+	state := emptyDocker(t)
+	container := "id reserved true running " + i.Workspace + " " + i.AllocationID() + "\n"
+	if err := os.WriteFile(filepath.Join(state, "containers"), []byte(container), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	invalid := i
+	invalid.FabricBase = 65529
+	oversize := i
+	oversize.HTTPBase = 65532
+	overlap := i
+	overlap.HTTPBase = i.FabricBase + 7
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	duplicate := strings.Replace(string(raw), "{", `{"ephemeral":true,`, 1)
+	for _, data := range []any{invalid, oversize, overlap, "{", duplicate} {
+		if text, ok := data.(string); ok {
+			err = os.WriteFile(path, []byte(text), 0o600)
+		} else {
+			err = writeJSON(path, data)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := m.List(ctx)
+		if err != nil || len(rows) != 1 || rows[0].State != InvalidMetadata || rows[0].RunningContainers != 1 {
+			t.Fatalf("damaged allocation: %+v %v", rows, err)
+		}
+		if err := m.Clean(ctx, true); err == nil || !strings.Contains(err.Error(), "metadata") {
+			t.Fatalf("undetected damage: %v", err)
+		}
+		if _, err := m.reserve(ctx, "next", true); err == nil {
+			t.Fatal("reserved ports despite unknown ownership")
+		}
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Down(ctx, i.Name); !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "foreground") {
+		t.Fatalf("missing metadata: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(state, "containers")); err != nil || string(data) != container {
+		t.Fatalf("damaged instance resources changed: %q %v", data, err)
+	}
+}
+
+func TestCleanupReportsVanishedAllocationAndRetiresLocks(t *testing.T) {
+	m := Manager{Root: t.TempDir()}
+	ctx := t.Context()
+	i, err := m.reserve(ctx, "moved", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.issueTokens(ctx, i); err != nil {
+		t.Fatal(err)
+	}
+	state := emptyDocker(t)
+	volume := "wallet moved true volume " + i.Workspace + " " + i.AllocationID() + "\n"
+	if err := os.WriteFile(filepath.Join(state, "volumes"), []byte(volume), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := m.List(ctx)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("initial inventory: %+v %v", rows, err)
+	}
+	if err := os.Rename(m.Dir(i.Name), filepath.Join(m.Root, "saved")); err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range []error{m.DestroyCreated(ctx, i), m.destroy(ctx, i.Name, &rows[0], false)} {
+		if err == nil || !strings.Contains(err.Error(), i.AllocationID()) || !strings.Contains(err.Error(), "volume=wallet") {
+			t.Fatalf("unreported residual: %v", err)
+		}
+	}
+	replacement, err := m.reserve(ctx, i.Name, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.DestroyCreated(ctx, i); err == nil || !strings.Contains(err.Error(), i.AllocationID()) {
+		t.Fatalf("replacement hid residual: %v", err)
+	}
+	if got, err := m.Load(i.Name); err != nil || got != replacement {
+		t.Fatalf("replacement changed: %+v %v", got, err)
+	}
+	if err := os.Rename(m.Dir(i.Name), filepath.Join(m.Root, "replacement")); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Clean(ctx, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Open(ctx, i); err == nil {
+		t.Fatal("stale client reopened")
+	}
+	if err := m.Down(ctx, i.Name); err != nil {
+		t.Fatal(err)
+	}
+	for _, prefix := range []string{"tokens-", "instance-"} {
+		if _, err := os.Stat(filepath.Join(m.Root, ".local", "locks", prefix+i.Name)); !os.IsNotExist(err) {
+			t.Fatalf("retired lock %s: %v", prefix, err)
+		}
 	}
 }

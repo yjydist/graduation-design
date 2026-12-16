@@ -347,7 +347,7 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 			}
 		}
 	}
-	check := func(code string, err error) {
+	check := func(t *testing.T, code string, err error) {
 		t.Helper()
 		if protocol.CodeOf(err) != code {
 			t.Fatalf("code %s, wanted %s: %v", protocol.CodeOf(err), code, err)
@@ -365,17 +365,17 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 	tampered := proof()
 	tampered.Request.Attributes["quantity"] = 2
 	denied, err := gateway.Execute(ctx, tampered)
-	check(protocol.Unauthorized, err)
+	check(t, protocol.Unauthorized, err)
 	if denied.Decision.Actor != "" {
 		t.Fatalf("unverified refusal attributed to %q", denied.Decision.Actor)
 	}
 	all, err := gateway.Store.Decisions(ctx, "")
-	check("ALLOW", err)
+	check(t, "ALLOW", err)
 	if len(all) < 2 || all[0].ID != denied.Decision.ID || all[0].Actor != "" {
 		t.Fatal("missing operator refusal")
 	}
 	buyer, err := gateway.Store.Decisions(ctx, all[1].Actor)
-	check("ALLOW", err)
+	check(t, "ALLOW", err)
 	if len(buyer) == 0 || buyer[0].ID != all[1].ID || buyer[0].Allow || buyer[0].Actor == "" {
 		t.Fatal("expected only verified buyer decisions including policy denials")
 	}
@@ -385,51 +385,51 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 		for _, scene := range []*procurement.Scene{cluster, &localBuyer} {
 			for range 64 {
 				_, err := scene.Quote(ctx, "B1", "unassigned", "P1", 1)
-				check(protocol.PathInvalid, err)
+				check(t, protocol.PathInvalid, err)
 			}
 			_, err := scene.Quote(ctx, "B1", procurement.ResourceTask, "P1", 1)
-			check("ALLOW", err)
+			check(t, "ALLOW", err)
 		}
 	})
 	tampered = proof()
 	tampered.Grants[0], tampered.Grants[1] = tampered.Grants[1], tampered.Grants[0]
 	_, err = gateway.Execute(ctx, tampered)
-	check(protocol.PathInvalid, err)
+	check(t, protocol.PathInvalid, err)
 	// SG3 consumes a verified challenge only once.
 	replayed := proof()
 	_, err = gateway.Execute(ctx, replayed)
-	check("ALLOW", err)
+	check(t, "ALLOW", err)
 	_, err = gateway.Execute(ctx, replayed)
-	check(protocol.ChallengeReplay, err)
+	check(t, protocol.ChallengeReplay, err)
 	// SG4 uses dynamic ancestor state and key versions.
 	g1 := procurement.ResourceTask + "-G1"
-	check("ALLOW", cluster.GrantStatus(ctx, g1, protocol.Suspended))
+	check(t, "ALLOW", cluster.GrantStatus(ctx, g1, protocol.Suspended))
 	inactive, err := gateway.Execute(ctx, proof())
-	check(protocol.AncestorInactive, err)
+	check(t, protocol.AncestorInactive, err)
 	if inactive.Decision.Reason != protocol.Suspended || inactive.Decision.FailedObject != g1 || inactive.Decision.VerifiedDisclosures != nil {
 		t.Fatalf("inactive grant audit: %+v", inactive.Decision)
 	}
-	check("ALLOW", cluster.GrantStatus(ctx, g1, protocol.Active))
+	check(t, "ALLOW", cluster.GrantStatus(ctx, g1, protocol.Active))
 	// SG5 uses the quote owner, not the caller's claimed price.
 	quote, err := cluster.Quote(ctx, "B1", procurement.ResourceTask, "P2", 1)
-	check("ALLOW", err)
+	check(t, "ALLOW", err)
 	_, err = cluster.Order(ctx, "B1", procurement.ResourceTask, "altered")
-	check(protocol.Unauthorized, err)
+	check(t, protocol.Unauthorized, err)
 	// SG6 evaluates the latest C risk before committing.
-	check("ALLOW", cluster.GatewayStore.SetRisk(ctx, procurement.ResourceTask, framework.Elevated))
+	check(t, "ALLOW", cluster.GatewayStore.SetRisk(ctx, procurement.ResourceTask, framework.Elevated))
 	elevated, err := cluster.Order(ctx, "B1", procurement.ResourceTask, quote.Quote.ID)
-	check(protocol.PolicyDenied, err)
+	check(t, protocol.PolicyDenied, err)
 	if elevated.Decision.Reason != "TASK_RISK_ELEVATED" || !slices.Equal(elevated.Decision.VerifiedDisclosures, []string{"domain", "role"}) {
 		t.Fatalf("elevated order audit: %+v", elevated.Decision)
 	}
 	_, err = cluster.Quote(ctx, "B1", procurement.ResourceTask, "P1", 1)
-	check("ALLOW", err)
-	check("ALLOW", cluster.GatewayStore.SetRisk(ctx, procurement.ResourceTask, framework.Blocked))
+	check(t, "ALLOW", err)
+	check(t, "ALLOW", cluster.GatewayStore.SetRisk(ctx, procurement.ResourceTask, framework.Blocked))
 	_, err = cluster.Quote(ctx, "B1", procurement.ResourceTask, "P1", 1)
-	check(protocol.PolicyDenied, err)
+	check(t, protocol.PolicyDenied, err)
 	checkRotationRecovery(t, cluster, nodes["B"], buyerDB)
 	_, err = gateway.Execute(ctx, proof())
-	check(protocol.KeyVersionStale, err)
+	check(t, protocol.KeyVersionStale, err)
 	orders, err := cluster.GatewayStore.Orders(ctx, "")
 	if err != nil || len(orders) != 2 {
 		t.Fatalf("order count %d: %v", len(orders), err)
@@ -478,60 +478,60 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 
 	// Verify A1 Delegate and Replace operate solely with A1's own issued hops and key.
 	// Issue a fresh credential for B1 since B1 rotated its key above.
-	check("ALLOW", cluster.ReissueIdentity(ctx, "B1"))
+	check(t, "ALLOW", cluster.ReissueIdentity(ctx, "B1"))
 	a1View, err := cluster.WalletView(ctx, "A1")
-	check("ALLOW", err)
+	check(t, "ALLOW", err)
 	if _, err := cluster.CreatePath(ctx, "delegate-boundary", protocol.ResourcePreauth, 100000, 3, "B1"); err != nil {
 		t.Fatal(err)
 	}
 	_, err = cluster.Delegate(ctx, "B1", "delegate-boundary", "B2", 90000, "wrong-role")
-	check(protocol.Unauthorized, err)
+	check(t, protocol.Unauthorized, err)
 	_, err = cluster.Delegate(ctx, "A1", "delegate-boundary", "B2", 120000, "over-limit")
-	check(protocol.DelegationExpansion, err)
+	check(t, protocol.DelegationExpansion, err)
 	delegatedID, err := cluster.Delegate(ctx, "A1", "delegate-boundary", "B2", 90000, "within-limit")
-	check("ALLOW", err)
+	check(t, "ALLOW", err)
 	rawGrant, err := ledger.Read(ctx, "grant/"+delegatedID)
-	check("ALLOW", err)
+	check(t, "ALLOW", err)
 	var delegated protocol.Grant
-	check("ALLOW", protocol.Decode(rawGrant, &delegated))
+	check(t, "ALLOW", protocol.Decode(rawGrant, &delegated))
 	if delegated.Issuer != a1View.DID {
 		t.Fatalf("delegated grant issuer = %s, want A1 %s", delegated.Issuer, a1View.DID)
 	}
 	_, err = cluster.Quote(ctx, "B2", "delegate-boundary", "P1", 1)
-	check("ALLOW", err)
+	check(t, "ALLOW", err)
 
 	t.Run("delegation delivery keeps the newer wallet path", func(t *testing.T) {
 		task := "assignment-retry"
 		_, err := cluster.CreatePath(ctx, task, protocol.ResourcePreauth, 100000, 3, "B1")
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		first, err := cluster.Delegate(ctx, "A1", task, "B2", 90000, "first")
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		retry, err := cluster.Delegate(ctx, "A1", task, "B2", 90000, "first")
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		if retry != first {
 			t.Fatal("same operation changed grant ID")
 		}
 		_, err = cluster.Delegate(ctx, "A1", task, "B2", 80000, "first")
-		check(protocol.StateConflict, err)
+		check(t, protocol.StateConflict, err)
 		newer, err := cluster.Delegate(ctx, "A1", task, "B2", 80000, "second")
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		_, err = cluster.Delegate(ctx, "A1", task, "B2", 90000, "first")
-		check(protocol.StateConflict, err)
+		check(t, protocol.StateConflict, err)
 		quote, err := cluster.Quote(ctx, "B2", task, "P1", 1)
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		if quote.Decision.GrantID != newer {
 			t.Fatalf("buyer used %q, want %q", quote.Decision.GrantID, newer)
 		}
-		check("ALLOW", nodes["A"].RevokeDelegation(ctx, "A1", newer))
+		check(t, "ALLOW", nodes["A"].RevokeDelegation(ctx, "A1", newer))
 		_, err = cluster.Delegate(ctx, "A1", task, "B2", 80000, "second")
-		check(protocol.AncestorInactive, err)
+		check(t, protocol.AncestorInactive, err)
 		reissued, err := cluster.Delegate(ctx, "A1", task, "B2", 80000, "reissue")
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		if reissued == newer {
 			t.Fatal("reissued grant reused a revoked ID")
 		}
 		quote, err = cluster.Quote(ctx, "B2", task, "P1", 1)
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		if quote.Decision.GrantID != reissued {
 			t.Fatalf("buyer used %q, want %q", quote.Decision.GrantID, reissued)
 		}
@@ -540,18 +540,18 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 	t.Run("a fresh replacement ignores abandoned delivery expectations", func(t *testing.T) {
 		const task = "abandoned"
 		_, err := cluster.CreatePath(ctx, task, protocol.ResourcePreauth, 100000, 3, "B1")
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		a := nodes["A"]
 		a.Ledger = interruptedIssuance{Ledger: ledger, method: "ReplaceGrant"}
 		_, err = cluster.Replace(ctx, "A1", task, "B1", "B2", 100000, "before")
 		a.Ledger = ledger
-		check(protocol.StateUnavailable, err)
+		check(t, protocol.StateUnavailable, err)
 		_, err = cluster.Delegate(ctx, "A1", task, "B2", 90000, "separate")
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		id, err := cluster.Replace(ctx, "A1", task, "B1", "B2", 100000, "after")
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		quote, err := cluster.Quote(ctx, "B2", task, "P1", 1)
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		if quote.GrantID != id {
 			t.Fatalf("installed %q instead of %q", quote.GrantID, id)
 		}
@@ -559,23 +559,23 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 	t.Run("replacement retry preserves a newer source grant", func(t *testing.T) {
 		const task = "replacement-retry"
 		_, err := cluster.CreatePath(ctx, task, protocol.ResourcePreauth, 100000, 3, "B1")
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		offline := *nodes["A"]
 		offline.Ledger = unavailableLedger{ledger}
 		_, err = offline.Delegate(ctx, "A1", task, "B1", 90000, "offline")
-		check(protocol.StateUnavailable, err)
+		check(t, protocol.StateUnavailable, err)
 		_, err = cluster.Replace(ctx, "A1", task, "B1", "B2", 100000, "")
-		check(protocol.InvalidSchema, err)
+		check(t, protocol.InvalidSchema, err)
 		first, err := cluster.Replace(ctx, "A1", task, "B1", "B2", 100000, "move")
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		newer, err := cluster.Delegate(ctx, "A1", task, "B1", 90000, "new-source")
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		_, err = cluster.Replace(ctx, "A1", task, "B1", "B2", 90000, "move")
-		check(protocol.StateConflict, err)
+		check(t, protocol.StateConflict, err)
 		retry, err := cluster.Replace(ctx, "A1", task, "B1", "B2", 100000, "move")
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		quote, err := cluster.Quote(ctx, "B1", task, "P1", 1)
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		if retry != first || quote.Decision.GrantID != newer {
 			t.Fatalf("retry %q changed original %q or replaced newer source %q", retry, first, newer)
 		}
@@ -585,34 +585,34 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 		limit := procurement.MaxTaskIDBytes
 		for _, id := range []string{".", "..", strings.Repeat("a", limit+1), strings.Repeat("测", limit/3+1)} {
 			_, err := cluster.CreatePath(ctx, id, protocol.ResourcePreauth, 100000, 2, "B1")
-			check(protocol.InvalidSchema, err)
+			check(t, protocol.InvalidSchema, err)
 			_, err = ledger.Read(ctx, "task/"+id)
-			check(protocol.PathInvalid, err)
+			check(t, protocol.PathInvalid, err)
 		}
 		id := strings.Repeat("a", limit)
 		_, err := cluster.CreatePath(ctx, id, protocol.ResourcePreauth, 100000, 2, "B1")
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		stored, err := nodes["A"].Local.Wallet.Task(ctx, id)
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		if stored.ID != id || stored.Status != protocol.Active || stored.Revision != 1 {
 			t.Fatal("registering wallet lost the committed state")
 		}
 		grantID, err := cluster.Delegate(ctx, "A1", id, "B2", 90000, "issue")
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		if len(grantID) != protocol.MaxRecordIDBytes {
 			t.Fatalf("derived grant is %d bytes", len(grantID))
 		}
 		raw, err := ledger.Read(ctx, "task/"+id)
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		var legacy protocol.Task
-		check("ALLOW", protocol.Decode(raw, &legacy))
+		check(t, "ALLOW", protocol.Decode(raw, &legacy))
 		legacy.ID = "."
 		legacy.State = protocol.State{}
 		_, err = ledger.Submit(ctx, nodes["A"].Managers["IA"], "RegisterTask", legacy)
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		operator := &procurement.Scene{Roster: cluster.Roster, Peers: peers}
 		details, err := operator.ObserveTask(ctx, legacy.ID)
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		if details.ID != legacy.ID || details.Status != protocol.Active {
 			t.Fatalf("legacy task not reachable by query: %+v", details.Task)
 		}
@@ -640,9 +640,9 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 		}
 		peers.Client.Transport = original
 		_, err = cluster.Quote(ctx, "B1", "replace-fresh", "P1", 1)
-		check(protocol.AncestorInactive, err)
+		check(t, protocol.AncestorInactive, err)
 		retried, err := cluster.Replace(ctx, "A1", "replace-fresh", "B1", "B2", 100000, "forward")
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		if retried != id {
 			t.Fatalf("committed replacement %q retried as %q", id, retried)
 		}
@@ -681,28 +681,28 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 		}
 	})
 	replacedID, err := cluster.Replace(ctx, "A1", "replace-fresh", "B1", "B2", 100000, "forward")
-	check("ALLOW", err)
+	check(t, "ALLOW", err)
 	rawReplaced, err := ledger.Read(ctx, "grant/"+replacedID)
-	check("ALLOW", err)
+	check(t, "ALLOW", err)
 	var replaced protocol.Grant
-	check("ALLOW", protocol.Decode(rawReplaced, &replaced))
+	check(t, "ALLOW", protocol.Decode(rawReplaced, &replaced))
 	if replaced.Issuer != a1View.DID {
 		t.Fatalf("replaced grant issuer = %s, want A1 %s", replaced.Issuer, a1View.DID)
 	}
 	_, err = cluster.Quote(ctx, "B1", "replace-fresh", "P1", 1)
-	check(protocol.AncestorInactive, err)
+	check(t, protocol.AncestorInactive, err)
 	_, err = cluster.Quote(ctx, "B2", "replace-fresh", "P1", 1)
-	check("ALLOW", err)
+	check(t, "ALLOW", err)
 
 	revertedID, err := cluster.Replace(ctx, "A1", "replace-fresh", "B2", "B1", 100000, "back")
-	check("ALLOW", err)
+	check(t, "ALLOW", err)
 	if revertedID == replacedID {
 		t.Fatalf("expected distinct replacement grant ID")
 	}
 	_, err = cluster.Quote(ctx, "B2", "replace-fresh", "P1", 1)
-	check(protocol.AncestorInactive, err)
+	check(t, protocol.AncestorInactive, err)
 	_, err = cluster.Quote(ctx, "B1", "replace-fresh", "P1", 1)
-	check("ALLOW", err)
+	check(t, "ALLOW", err)
 	t.Run("reverse reassignment permanently ends the first delivery", func(t *testing.T) {
 		id, err := cluster.Replace(ctx, "A1", "replace-fresh", "B1", "B2", 100000, "forward")
 		var conflict *protocol.Error
@@ -827,35 +827,35 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 		})
 		_, err := cluster.CreatePath(ctx, task, protocol.ResourcePreauth, 100000, 3, "B1")
 		peers.Client.Transport = original
-		check(protocol.StateUnavailable, err)
+		check(t, protocol.StateUnavailable, err)
 		_, err = ledger.Read(ctx, "task/"+task)
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		_, err = cluster.CreatePath(ctx, task, protocol.ResourcePreauth, 100000, 3, "B2")
-		check(protocol.StateConflict, err)
+		check(t, protocol.StateConflict, err)
 		_, err = cluster.CreatePath(ctx, task, protocol.ResourcePreauth, 100000, 4, "B1")
-		check(protocol.StateConflict, err)
+		check(t, protocol.StateConflict, err)
 		_, err = cluster.CreatePath(ctx, task, protocol.ResourcePreauth, 100000, 3, "B1")
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 	})
 	t.Run("task retry keeps its original parameters", func(t *testing.T) {
 		id := "task-retry"
 		leaf, err := cluster.CreatePath(ctx, id, protocol.ResourcePreauth, 100000, 3, "B1")
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		retry, err := cluster.CreatePath(ctx, id, protocol.ResourcePreauth, 100000, 3, "B1")
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		if leaf != retry {
 			t.Fatal("identical request did not reuse its leaf")
 		}
 		_, err = cluster.CreatePath(ctx, id, protocol.ResourcePreauth, 50000, 3, "B1")
-		check(protocol.StateConflict, err)
+		check(t, protocol.StateConflict, err)
 		_, err = cluster.CreatePath(ctx, id, protocol.ResourcePreauth, 100000, 4, "B1")
-		check(protocol.StateConflict, err)
+		check(t, protocol.StateConflict, err)
 		_, err = cluster.CreatePath(ctx, id, protocol.ResourcePreauth, 100000, 3, "B2")
-		check(protocol.StateConflict, err)
+		check(t, protocol.StateConflict, err)
 		_, err = cluster.CreatePath(ctx, "one-hop-authority", protocol.DomainAuthority, 100000, 1, "B1")
-		check(protocol.InvalidSchema, err)
+		check(t, protocol.InvalidSchema, err)
 		_, err = ledger.Read(ctx, "task/one-hop-authority")
-		check(protocol.PathInvalid, err)
+		check(t, protocol.PathInvalid, err)
 	})
 
 	t.Run("buyer quotes at each path depth", func(t *testing.T) {
@@ -883,10 +883,10 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 		const task = "large-tree"
 		const count = 343
 		_, err := cluster.CreatePath(ctx, task, protocol.ResourcePreauth, 100000, 3, "B1")
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		// Reuse a registered record to isolate pagination from issuance time.
 		var grant protocol.Grant
-		check("ALLOW", protocol.Decode(ledger.state["grant/"+task+"-G2"], &grant))
+		check(t, "ALLOW", protocol.Decode(ledger.state["grant/"+task+"-G2"], &grant))
 		for i := 3; i < count; i++ {
 			grant.ID = fmt.Sprintf("%s-%04d", task, i)
 			if i == 3 {
@@ -896,15 +896,15 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 			}
 			key := "grant/" + grant.ID
 			raw, err := protocol.MarshalCanonical(grant)
-			check("ALLOW", err)
+			check(t, "ALLOW", err)
 			ledger.state[key] = raw
 			material, err := protocol.MarshalCanonical(protocol.GrantInput{Claims: grant.GrantClaims})
-			check("ALLOW", err)
-			check("ALLOW", nodes["A"].Local.Wallet.PutMaterial(ctx, key, material))
+			check(t, "ALLOW", err)
+			check(t, "ALLOW", nodes["A"].Local.Wallet.PutMaterial(ctx, key, material))
 		}
 		for _, scene := range []*procurement.Scene{cluster, {Peers: peers}} {
 			detail, err := scene.ObserveTask(ctx, task)
-			check("ALLOW", err)
+			check(t, "ALLOW", err)
 			if len(detail.Grants) != count {
 				t.Fatalf("received %d grants", len(detail.Grants))
 			}
@@ -917,61 +917,56 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 	})
 	t.Run("order retries", func(t *testing.T) { checkOrderRetries(t, cluster, gateway, &now) })
 	t.Run("expiry renews certificates and credentials without key rotation", func(t *testing.T) {
-		check := func(want string, err error) {
-			t.Helper()
-			if protocol.CodeOf(err) != want {
-				t.Fatalf("code %s, wanted %s: %v", protocol.CodeOf(err), want, err)
-			}
-		}
 		initial, err := ledger.Read(ctx, "domain/B")
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		var before protocol.Domain
-		check("ALLOW", protocol.Decode(initial, &before))
-		prior := "buyer-depth-2-G1"
+		check(t, "ALLOW", protocol.Decode(initial, &before))
+		prior, err := cluster.CreatePath(ctx, "prior-to-renewal", protocol.ResourcePreauth, 100000, 2, "B1")
+		check(t, "ALLOW", err)
 
 		now = now.Add(25 * time.Hour)
 		ledger.now = now
 		if nodes["B"].Ready(ctx) {
 			t.Fatal("expired certification reported ready")
 		}
-		check("ALLOW", nodes["T"].Local.Wallet.PutMaterial(ctx, "bootstrap/complete", []byte("false")))
-		check("ALLOW", nodes["T"].BootstrapNodes(ctx))
-		if !nodes["T"].Bootstrapped(ctx) {
+		check(t, "ALLOW", nodes["T"].Local.Wallet.PutMaterial(ctx, "bootstrap/complete", []byte("false")))
+		check(t, "ALLOW", nodes["T"].BootstrapNodes(ctx))
+		if ready, err := nodes["T"].Bootstrapped(ctx); !ready || err != nil {
 			t.Fatal("expired bootstrap never became ready")
 		}
 		for _, base := range []string{procurement.ResourceTask, procurement.AuthorityTask} {
 			raw, err := ledger.Read(ctx, "task/"+base)
-			check("ALLOW", err)
+			check(t, "ALLOW", err)
 			var original protocol.Task
-			check("ALLOW", protocol.Decode(raw, &original))
+			check(t, "ALLOW", protocol.Decode(raw, &original))
 			_, err = cluster.Quote(ctx, "B1", fmt.Sprintf("%s-renew-%d", base, original.Expires), "P1", 1)
-			check("ALLOW", err)
+			check(t, "ALLOW", err)
 		}
-		check("ALLOW", nodes["T"].RefreshCredentials(ctx))
+		check(t, "ALLOW", nodes["T"].RefreshCredentials(ctx))
 		if !nodes["B"].Ready(ctx) {
 			t.Fatal("renewed domain did not become ready")
 		}
 		leaf, err := cluster.CreatePath(ctx, "after-renewal", protocol.ResourcePreauth, 100000, 3, "B1")
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		loadGrant := func(id string) protocol.Grant {
 			raw, err := ledger.Read(ctx, "grant/"+id)
-			check("ALLOW", err)
+			check(t, "ALLOW", err)
 			var grant protocol.Grant
-			check("ALLOW", protocol.Decode(raw, &grant))
+			check(t, "ALLOW", protocol.Decode(raw, &grant))
 			return grant
 		}
 		if loadGrant(prior).SubjectCredential == loadGrant(leaf).SubjectCredential {
 			t.Fatal("new task still uses the expired credential")
 		}
 		current, err := ledger.Read(ctx, "domain/B")
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 		var after protocol.Domain
-		check("ALLOW", protocol.Decode(current, &after))
+		check(t, "ALLOW", protocol.Decode(current, &after))
 		if before.Certification == after.Certification {
 			t.Fatal("domain certification ID did not change")
 		}
 		_, err = cluster.Quote(ctx, "B1", "after-renewal", "P1", 1)
-		check("ALLOW", err)
+		check(t, "ALLOW", err)
 	})
 	t.Run("expired uncommitted drafts can be signed again", func(t *testing.T) {
 		buyer, root := nodes["B"], nodes["T"]

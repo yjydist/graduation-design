@@ -1,14 +1,19 @@
 package web
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"grad/internal/accesshttp"
 	"grad/internal/demoagent"
@@ -17,8 +22,32 @@ import (
 	"grad/internal/protocol"
 )
 
+const exampleBuyer = "did:web:127.0.0.1%3A18302:subjects:B1"
+
+// The browser tests consume these same HTTP responses, including empty sections.
+func checkBrowserResponse(t *testing.T, name string, response []byte) {
+	t.Helper()
+	raw, err := os.ReadFile("testdata/console.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var examples map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &examples); err != nil {
+		t.Fatal(err)
+	}
+	want, err := protocol.CanonicalJSON(examples[name])
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := protocol.CanonicalJSON(response)
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("%s differs from the browser fixture: %s (%v)", name, response, err)
+	}
+}
+
 type demoConsole struct {
 	Console
+	healthy   bool
 	calls     []any
 	err       error
 	execution procurement.Execution
@@ -27,15 +56,19 @@ type demoConsole struct {
 }
 
 func (s *demoConsole) Observe(context.Context, string) (procurement.Observation, error) {
-	return procurement.Observation{
-		Tasks:  s.tasks,
-		Actors: []procurement.ActorSummary{{Name: "B1", DID: "did:web:127.0.0.1%3A18302:subjects:B1", KeyVersion: 2}},
-		Decisions: []framework.Decision{{ID: "D1", Code: protocol.PolicyDenied, Reason: procurement.AmountLimitExceeded,
-			FailedObject: "Q1", BlockNumber: 42, CacheHit: true, RequestHash: "request-digest", ChainHash: "chain-digest",
+	view := procurement.Observation{
+		Tasks:  append([]procurement.TaskOverview{}, s.tasks...),
+		Actors: []procurement.ActorSummary{{Name: "B1", Domain: "B", Role: "buyer", Status: protocol.Active, DID: exampleBuyer, KeyVersion: 2}},
+		Decisions: []framework.Decision{{ID: "D0", Actor: exampleBuyer, TaskID: "T0", Action: procurement.OrderCreate, CreatedAt: 90,
+			Code: protocol.PolicyDenied, Reason: procurement.AmountLimitExceeded, FailedObject: "Q1", BlockNumber: 42, CacheHit: true, RequestHash: "request-digest", ChainHash: "chain-digest",
 			VerifiedDisclosures: []string{"domain", "role"}, StateMillis: 0.2, CryptoMillis: 1.5, TransactionMillis: 0.4}},
 		DecisionsBefore: "42",
 		Issues:          []procurement.ObservationIssue{{Section: "domain", ID: "A", Code: protocol.StateUnavailable}},
-	}, s.err
+	}
+	if s.healthy {
+		view.Issues = []procurement.ObservationIssue{}
+	}
+	return view, s.err
 }
 
 func (s *demoConsole) ObserveTask(_ context.Context, id string) (procurement.TaskSummary, error) {
@@ -87,7 +120,7 @@ func (s *demoConsole) Order(_ context.Context, actor, task, quote string) (procu
 type testEvents struct{}
 
 func (testEvents) Events(context.Context) ([]framework.EventNotice, error) {
-	return []framework.EventNotice{{TxID: "tx123", Block: 8}}, nil
+	return []framework.EventNotice{{TxID: "tx123", Block: 8, Kind: "grant", ID: "G1", Status: protocol.Active, ObservedUnixNs: 100000000000}}, nil
 }
 
 func testHandler(console Console, hub *Hub) http.Handler {
@@ -107,7 +140,7 @@ func consoleRequest(method, path, body string) *http.Request {
 func TestEventReadFailureKeepsObservation(t *testing.T) {
 	w := httptest.NewRecorder()
 	Handler(&demoConsole{}, InstanceView{Name: "demo"}, &procurement.DomainHTTP{}, NewHub(), "operator", nil).ServeHTTP(w, consoleRequest("GET", "/api/state", ""))
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"section":"events"`) || !strings.Contains(w.Body.String(), `"decisionId":"D1"`) {
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"section":"events"`) || !strings.Contains(w.Body.String(), `"decisionId":"D0"`) {
 		t.Fatalf("event outage: %s", w.Body.String())
 	}
 }
@@ -115,12 +148,13 @@ func TestEventReadFailureKeepsObservation(t *testing.T) {
 func TestConsoleReturnsDegradedSnapshotWithRecentEvents(t *testing.T) {
 	hub := NewHub()
 	defer hub.Close()
-	hub.Publish(Activity{Source: "FABRIC-EV", Action: "grant"})
+	hub.Publish(Activity{Source: "FABRIC-EV", Action: "grant", Time: time.Unix(100, 0).UTC()})
 	w := httptest.NewRecorder()
 	testHandler(&demoConsole{}, hub).ServeHTTP(w, consoleRequest("GET", "/api/state", ""))
 	if w.Code != http.StatusOK || w.Header().Get("X-Grad-Instance") != "demo" {
 		t.Fatalf("GET /api/state: %d %v", w.Code, w.Header())
 	}
+	checkBrowserResponse(t, "degraded", w.Body.Bytes())
 	for _, expected := range []string{`"name":"B1"`, `"keyVersion":2`, `"stateMillis":0.2`,
 		`"code":"STATE_UNAVAILABLE"`, `"txId":"tx123"`, `"source":"FABRIC-EV"`,
 		`"verifiedDisclosures":["domain","role"]`, `"decisionsBefore":"42"`,
@@ -138,9 +172,23 @@ func TestConsoleReturnsDegradedSnapshotWithRecentEvents(t *testing.T) {
 	}
 }
 
+func TestConsoleTaskSnapshot(t *testing.T) {
+	hub := NewHub()
+	defer hub.Close()
+	w := httptest.NewRecorder()
+	testHandler(&demoConsole{healthy: true, tasks: []procurement.TaskOverview{{
+		ID: "T1", Mode: protocol.ResourcePreauth, Risk: framework.Normal,
+		State: protocol.State{Status: protocol.Active, Revision: 1}, MaxCents: new(int64(100000)),
+	}}}, hub).ServeHTTP(w, consoleRequest("GET", "/api/state", ""))
+	if w.Code != http.StatusOK {
+		t.Fatal(w.Body.String())
+	}
+	checkBrowserResponse(t, "state", w.Body.Bytes())
+}
+
 func (s *demoConsole) AuditHistory(_ context.Context, section, before string) (procurement.AuditPage, error) {
 	s.calls = []any{section, before}
-	return procurement.AuditPage{Decisions: []framework.Decision{{ID: "older"}}, Before: "2"}, nil
+	return procurement.AuditPage{Decisions: []framework.Decision{{ID: "older", Code: protocol.PolicyDenied}}, Before: "2"}, nil
 }
 
 func TestConsoleReadsOlderAudit(t *testing.T) {
@@ -149,6 +197,7 @@ func TestConsoleReadsOlderAudit(t *testing.T) {
 	console := &demoConsole{}
 	w := httptest.NewRecorder()
 	testHandler(console, hub).ServeHTTP(w, consoleRequest("GET", "/api/history/decisions?before=42", ""))
+	checkBrowserResponse(t, "history", w.Body.Bytes())
 	var page procurement.AuditPage
 	if w.Code != 200 || protocol.Decode(w.Body.Bytes(), &page) != nil || page.Before != "2" ||
 		len(page.Decisions) != 1 || page.Decisions[0].ID != "older" || !reflect.DeepEqual(console.calls, []any{"decisions", "42"}) {
@@ -247,7 +296,10 @@ func TestConsoleIsolatesUnsafeStoredLimits(t *testing.T) {
 	hub := NewHub()
 	defer hub.Close()
 	safe, unsafe := int64(9007199254740991), int64(9007199254740992)
-	console := &demoConsole{tasks: []procurement.TaskOverview{{ID: "old", MaxCents: &unsafe}, {ID: "new", MaxCents: &safe}}}
+	console := &demoConsole{tasks: []procurement.TaskOverview{
+		{ID: "old", Mode: protocol.ResourcePreauth, MaxCents: &unsafe},
+		{ID: "new", Mode: protocol.ResourcePreauth, MaxCents: &safe},
+	}}
 	handler := testHandler(console, hub)
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, consoleRequest("GET", "/api/state", ""))
@@ -276,7 +328,12 @@ func TestConsoleIsolatesUnsafeStoredLimits(t *testing.T) {
 
 func TestConsoleDemoRoutesKeepReceiptsAndAuditedRefusals(t *testing.T) {
 	quoteBody := `{"taskId":"T1","productId":"P1"}`
-	orderBody := `{"taskId":"T2","quoteId":"Q2"}`
+	orderBody := `{"taskId":"T1","quoteId":"Q1"}`
+	approved := func(id, action string, amount int64) framework.Decision {
+		return framework.Decision{ID: id, Allow: true, Code: "ALLOW", Actor: exampleBuyer, TaskID: "T1",
+			Action: action, StateRead: new(true), CreatedAt: 100, RequestHash: protocol.DigestBytes([]byte(id)),
+			Business: protocol.Attributes{"total": json.Number("80000"), "amount": json.Number(fmt.Sprint(amount)), "product": "P1", "quantity": json.Number("1")}}
+	}
 	cases := []struct {
 		name, path, body string
 		calls            []any
@@ -285,13 +342,16 @@ func TestConsoleDemoRoutesKeepReceiptsAndAuditedRefusals(t *testing.T) {
 		status           int
 	}{
 		{"quote", "/api/demo/quote", quoteBody, []any{"B1", "T1", "P1", int64(1)},
-			procurement.Execution{Decision: framework.Decision{ID: "D1", Allow: true, Code: "ALLOW"}, Quote: &procurement.Quote{ID: "Q1", Expires: 100, Total: 80000}}, nil, 200},
-		{"order", "/api/demo/order", orderBody, []any{"B1", "T2", "Q2"},
-			procurement.Execution{Decision: framework.Decision{ID: "D2", Allow: true, Code: "ALLOW"}, Order: &procurement.Order{ID: "O2", QuoteID: "Q2", Total: 80000}}, nil, 200},
+			procurement.Execution{Decision: approved("D1", procurement.QuoteRead, 0),
+				Quote: &procurement.Quote{ID: "Q1", Expires: 130, Total: 80000, Actor: exampleBuyer, TaskID: "T1", Product: "P1", Quantity: 1}}, nil, 200},
+		{"order", "/api/demo/order", orderBody, []any{"B1", "T1", "Q1"},
+			procurement.Execution{Decision: approved("D2", procurement.OrderCreate, 80000),
+				Order: &procurement.Order{ID: "O2", QuoteID: "Q1", Total: 80000, Actor: exampleBuyer, TaskID: "T1",
+					CreatedAt: 100, RequestHash: protocol.DigestBytes([]byte("D2"))}}, nil, 200},
 		{"stale quote", "/api/demo/quote", quoteBody, []any{"B1", "T1", "P1", int64(1)},
 			procurement.Execution{Decision: framework.Decision{ID: "D3", Code: protocol.KeyVersionStale, FailedObject: "B1"}}, protocol.Reject(protocol.KeyVersionStale, "B1"), 422},
-		{"over-limit order", "/api/demo/order", orderBody, []any{"B1", "T2", "Q2"},
-			procurement.Execution{Decision: framework.Decision{ID: "D4", Code: protocol.PolicyDenied, Reason: procurement.AmountLimitExceeded, RequestHash: "digest"}}, protocol.Deny(procurement.AmountLimitExceeded, "Q2"), 422},
+		{"over-limit order", "/api/demo/order", orderBody, []any{"B1", "T1", "Q1"},
+			procurement.Execution{Decision: framework.Decision{ID: "D4", Code: protocol.PolicyDenied, Reason: procurement.AmountLimitExceeded, RequestHash: "digest"}}, protocol.Deny(procurement.AmountLimitExceeded, "Q1"), 422},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -302,6 +362,9 @@ func TestConsoleDemoRoutesKeepReceiptsAndAuditedRefusals(t *testing.T) {
 			r.Header.Set("Content-Type", "application/json")
 			w := httptest.NewRecorder()
 			testHandler(console, hub).ServeHTTP(w, r)
+			if tc.status == http.StatusOK {
+				checkBrowserResponse(t, tc.name, w.Body.Bytes())
+			}
 			var got procurement.Execution
 			if w.Code != tc.status || protocol.Decode(w.Body.Bytes(), &got) != nil || !reflect.DeepEqual(got, tc.execution) ||
 				!reflect.DeepEqual(console.calls, tc.calls) || len(hub.snapshot()) != 1 {
@@ -408,7 +471,7 @@ func TestConsoleServesOnlyEmbeddedPageAndAssets(t *testing.T) {
 
 func TestAgentControlUsesProtectedBuyerService(t *testing.T) {
 	const token = "test-operator"
-	runID := protocol.GenerateNonce()
+	runID := base64.RawURLEncoding.EncodeToString(make([]byte, protocol.NonceBytes))
 	start := `{"runId":"` + runID + `","taskId":"test","goal":"private-goal"}`
 	route := "/api/demo/runs"
 	cancel := route + "/" + runID + "/cancel"
@@ -425,7 +488,15 @@ func TestAgentControlUsesProtectedBuyerService(t *testing.T) {
 				t.Error("incorrect parameters")
 			}
 		}
-		accesshttp.WriteJSON(w, 200, demoagent.State{NextRunID: runID, Capability: demoagent.Capability{Available: true, Model: "example"}})
+		state := demoagent.State{NextRunID: runID, Capability: demoagent.Capability{Available: true, Model: "example"}}
+		if r.Method == "POST" {
+			state.NextRunID = base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{1}, protocol.NonceBytes))
+			state.Run = &demoagent.Run{RunID: runID, Actor: "B1", TaskID: "test", Status: "running", Steps: []demoagent.Step{}}
+			if strings.HasSuffix(r.URL.Path, "/cancel") {
+				state.Run.Status = "cancelled"
+			}
+		}
+		accesshttp.WriteJSON(w, 200, state)
 	}))
 	defer service.Close()
 	hub := NewHub()
@@ -446,6 +517,7 @@ func TestAgentControlUsesProtectedBuyerService(t *testing.T) {
 			t.Fatalf("unexpected response to %s: %d", path, w.Code)
 		}
 		if want == 200 {
+			checkBrowserResponse(t, map[string]string{"/api/demo/agent": "agent", route: "start", cancel: "cancel"}[path], w.Body.Bytes())
 			if got := <-seen; got != strings.Replace(path, "/api/", "/internal/", 1) || !strings.Contains(w.Body.String(), runID) {
 				t.Fatalf("invalid forwarding: %s", got)
 			}

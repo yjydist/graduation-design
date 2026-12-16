@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -67,12 +68,13 @@ func command(manager lifecycle.Manager) *cobra.Command {
 		i, created, err := startup.Up(cmd.Context(), upName, ephemeral, upgradeChaincode)
 		if err != nil {
 			if created && i.Ephemeral {
-				return errors.Join(err, manager.DestroyCreated(context.WithoutCancel(cmd.Context()), i))
+				cleanup, cancel := context.WithTimeout(context.WithoutCancel(cmd.Context()), 45*time.Second)
+				defer cancel()
+				return errors.Join(err, manager.DestroyCreated(cleanup, i))
 			}
 			return err
 		}
-		writeUpSummary(cmd.OutOrStdout(), manager, i)
-		return nil
+		return writeUpSummary(cmd.OutOrStdout(), manager, i)
 	}
 	var serveDomain string
 	var allocation string
@@ -108,15 +110,16 @@ func command(manager lifecycle.Manager) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		fmt.Fprintln(cmd.OutOrStdout(), "NAME\tSTATE\tEPHEMERAL\tCONTAINERS")
+		out := bufio.NewWriter(cmd.OutOrStdout())
+		fmt.Fprintln(out, "NAME\tHTTP\tEPHEMERAL\tRUNNING\tCONTAINERS")
 		for _, row := range rows {
 			temporary := strconv.FormatBool(row.Ephemeral)
-			if row.State == lifecycle.MissingMetadata {
+			if row.State == lifecycle.MissingMetadata || row.State == lifecycle.InvalidMetadata {
 				temporary = "-"
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "%s\t%s\t%s\t%d\n", row.Name, row.State, temporary, row.Containers)
+			fmt.Fprintf(out, "%s\t%s\t%s\t%d\t%d\n", row.Name, row.State, temporary, row.RunningContainers, row.Containers)
 		}
-		return nil
+		return out.Flush()
 	}}
 	clean := &cobra.Command{Use: "clean", Short: "清理托管实例", Args: cobra.NoArgs}
 	var all, tempOnly bool
@@ -125,42 +128,43 @@ func command(manager lifecycle.Manager) *cobra.Command {
 	clean.MarkFlagsMutuallyExclusive("all", "ephemeral")
 	clean.RunE = func(cmd *cobra.Command, _ []string) error { return manager.Clean(cmd.Context(), all) }
 	root.AddCommand(ps, clean)
-	root.AddCommand(appCommand(manager, "inspect", "检视当前信任链与委托树", cobra.NoArgs, inspect))
+	root.AddCommand(appCommand(manager, "inspect", "检视信任链与 A 域钱包业务任务的委托树, 不含链上容错探针", cobra.NoArgs, inspect))
 	root.AddCommand(appCommand(manager, "console", "输出控制台操作会话地址", cobra.NoArgs,
 		func(cmd *cobra.Command, app *lifecycle.App, _ []string) error {
-			address, err := app.ConsoleURL()
+			address, err := app.ConsoleURL(cmd.Context())
 			if err != nil {
 				return err
 			}
-			_, err = fmt.Fprintln(cmd.OutOrStdout(), address)
-			return err
+			return printResult(cmd, address)
 		}))
-	scenario := &cobra.Command{Use: "scenario", Short: "演练采购和动态授权"}
+	group := func(name, description string) *cobra.Command {
+		return &cobra.Command{Use: name, Short: description, Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() }}
+	}
+	scenario := group("scenario", "演练采购和动态授权")
 	scenario.AddCommand(appCommand(manager, "run", "演练两种根授权模式", cobra.NoArgs, runScenario))
 	scenario.AddCommand(appCommand(manager, "fault", "演练 SmartBFT 排序节点容错与恢复", cobra.NoArgs,
 		func(cmd *cobra.Command, app *lifecycle.App, _ []string) error {
 			return exp.FaultTolerance(cmd.Context(), manager, app, cmd.OutOrStdout())
 		}))
 	root.AddCommand(scenario)
-	grant := &cobra.Command{
-		Use: "grant", Short: "调整注册委托", Args: cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error { return cmd.Help() },
-	}
+	grant := group("grant", "调整注册委托")
 	for _, change := range []struct{ name, state string }{{"suspend", protocol.Suspended}, {"resume", protocol.Active}, {"revoke", protocol.Revoked}} {
 		grant.AddCommand(appCommand(manager, change.name+" <grantId>", "更新委托状态", cobra.ExactArgs(1),
 			func(cmd *cobra.Command, app *lifecycle.App, args []string) error {
 				if err := app.Scene.GrantStatus(cmd.Context(), args[0], change.state); err != nil {
 					return err
 				}
-				fmt.Fprintln(cmd.OutOrStdout(), args[0], change.state)
+				if err := printResult(cmd, args[0], change.state); err != nil {
+					return fmt.Errorf("委托 %s 已更新为 %s, 输出失败, 请用 grad inspect 核对: %w", args[0], change.state, err)
+				}
 				return nil
 			}))
 	}
-	risk := &cobra.Command{Use: "risk", Short: "查询和调整任务风控"}
-	risk.AddCommand(appCommand(manager, "get <taskId>", "查询风控等级", cobra.ExactArgs(1), func(cmd *cobra.Command, app *lifecycle.App, args []string) error {
+	risk := group("risk", "查询和调整任务风控")
+	risk.AddCommand(appCommand(manager, "get <taskId>", "查询本地风控等级, 无记录时为 NORMAL, 不核实任务是否存在", cobra.ExactArgs(1), func(cmd *cobra.Command, app *lifecycle.App, args []string) error {
 		level, err := app.Scene.Risk(cmd.Context(), args[0])
 		if err == nil {
-			fmt.Fprintln(cmd.OutOrStdout(), args[0], level)
+			return printResult(cmd, args[0], level)
 		}
 		return err
 	}))
@@ -181,6 +185,12 @@ func command(manager lifecycle.Manager) *cobra.Command {
 	experiment.RunE = func(cmd *cobra.Command, _ []string) error { return exp.Run(cmd.Context(), manager, options) }
 	root.AddCommand(experiment)
 	return root
+}
+
+func printResult(cmd *cobra.Command, values ...any) error {
+	out := bufio.NewWriter(cmd.OutOrStdout())
+	fmt.Fprintln(out, values...)
+	return out.Flush()
 }
 
 func withName(name, summary string, run func(context.Context, string) error) *cobra.Command {
@@ -211,7 +221,7 @@ func appCommand(manager lifecycle.Manager, name, summary string, args cobra.Posi
 }
 
 func inspect(cmd *cobra.Command, app *lifecycle.App, _ []string) error {
-	ctx, out := cmd.Context(), cmd.OutOrStdout()
+	ctx, out := cmd.Context(), bufio.NewWriter(cmd.OutOrStdout())
 	fmt.Fprintln(out, "T")
 	for _, domain := range []string{"A", "B", "C"} {
 		issuer := "I" + domain
@@ -250,6 +260,9 @@ func inspect(cmd *cobra.Command, app *lifecycle.App, _ []string) error {
 				}
 			}
 			branch("", "")
+			if err := out.Flush(); err != nil {
+				return err
+			}
 		}
 		if page.Before == "" {
 			break
@@ -267,14 +280,15 @@ func inspect(cmd *cobra.Command, app *lifecycle.App, _ []string) error {
 		}
 		fmt.Fprintf(out, "%s\t%s\t%s\t%s\n", decision.Actor, decision.Action, decision.Code, decision.Reason)
 	}
-	return nil
+	return out.Flush()
 }
 
 func runScenario(cmd *cobra.Command, app *lifecycle.App, _ []string) error {
 	return exp.Demonstrate(cmd.Context(), app, cmd.OutOrStdout())
 }
 
-func writeUpSummary(out io.Writer, manager lifecycle.Manager, i lifecycle.Instance) {
+func writeUpSummary(w io.Writer, manager lifecycle.Manager, i lifecycle.Instance) error {
+	out := bufio.NewWriter(w)
 	fmt.Fprintf(out, "实例 %s | %s | Fabric %d-%d\n", i.Name, i.Channel, i.FabricBase, i.FabricBase+7)
 	for _, domain := range []string{"T", "A", "B", "C"} {
 		fmt.Fprintf(out, "%s  http://127.0.0.1:%d\n", domain, i.Ports()[domain])
@@ -284,4 +298,8 @@ func writeUpSummary(out io.Writer, manager lifecycle.Manager, i lifecycle.Instan
 		fmt.Fprintf(out, "控制台操作会话 grad console --name %s\n", i.Name)
 	}
 	fmt.Fprintf(out, "演练 grad scenario run --name %s\n日志 %s\n", i.Name, filepath.Join(manager.Dir(i.Name), "serve.log"))
+	if err := out.Flush(); err != nil {
+		return fmt.Errorf("实例 %s 已就绪, 摘要输出失败, 请用 grad ps 核对: %w", i.Name, err)
+	}
+	return nil
 }

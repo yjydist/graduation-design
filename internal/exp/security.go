@@ -28,6 +28,10 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 	events := &eventObserver{log: app.Scene.Peers}
 
 	cluster := app.Scene
+	buyer, err := cluster.WalletView(ctx, "B1")
+	if err != nil {
+		return suiteReport{}, err
+	}
 	gateway := cluster.Access
 	testID := "security-" + protocol.GenerateNonce()[:9]
 	if _, err := cluster.CreatePath(ctx, testID, protocol.ResourcePreauth, 100000, 3, "B1"); err != nil {
@@ -38,13 +42,13 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 		return suiteReport{}, err
 	}
 	expiring, err := cluster.Quote(ctx, "B1", expiryID, "P1", 1)
-	if err != nil {
+	if err := checkFunctionalQuote(buyer.DID, expiryID, "P1", expiring, err); err != nil {
 		return suiteReport{}, err
 	}
 
 	// Keep the expiry probe independent of whether a quote has already been consumed.
 	seedQuote, err := cluster.Quote(ctx, "B1", expiryID, "P1", 1)
-	if err := checkFunctionalQuote(expiryID, "P1", seedQuote, err); err != nil {
+	if err := checkFunctionalQuote(buyer.DID, expiryID, "P1", seedQuote, err); err != nil {
 		return suiteReport{}, err
 	}
 	// Seed one authorized order so the conflict case has an existing
@@ -56,8 +60,8 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 		return suiteReport{}, err
 	}
 	seed, err := gateway.Execute(ctx, orderProof)
-	if err != nil || seed.Order == nil {
-		return suiteReport{}, fmt.Errorf("seed idempotency: %v", err)
+	if err := checkFunctionalOrder("P1", seedQuote.Quote, seed, err); err != nil {
+		return suiteReport{}, fmt.Errorf("seed idempotency: %w", err)
 	}
 	initialOrders, err := cluster.AuditOrders(ctx)
 	if err != nil {
@@ -83,8 +87,11 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 		return suiteReport{}, err
 	}
 	repeated, err := gateway.Execute(ctx, retry)
-	if err != nil || repeated.Order == nil || repeated.Order.ID != seed.Order.ID {
-		return suiteReport{}, fmt.Errorf("order retry did not preserve the original order: %v", err)
+	if err := checkFunctionalOrder("P1", seedQuote.Quote, repeated, err); err != nil {
+		return suiteReport{}, fmt.Errorf("order retry: %w", err)
+	}
+	if repeated.Order.ID != seed.Order.ID {
+		return suiteReport{}, fmt.Errorf("order retry did not preserve the original order")
 	}
 	if err := record("SG6", "idempotent-retry", "ALLOW", err); err != nil {
 		return suiteReport{}, err
@@ -100,7 +107,7 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 		return suiteReport{}, err
 	}
 	other, err := cluster.Quote(ctx, "B1", expiryID, "P2", 1)
-	if err != nil {
+	if err := checkFunctionalQuote(buyer.DID, expiryID, "P2", other, err); err != nil {
 		return suiteReport{}, err
 	}
 	overLimit, err := cluster.Order(ctx, "B1", expiryID, other.Quote.ID)
@@ -119,13 +126,13 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 	if err := record("SG6", "idempotency-conflict", protocol.IdempotencyConflict, err); err != nil {
 		return suiteReport{}, err
 	}
-	if err := securityAuthority(ctx, cluster, events, testID+"-authority", record); err != nil {
+	if err := securityAuthority(ctx, cluster, events, testID+"-authority", buyer.DID, record); err != nil {
 		return suiteReport{}, err
 	}
-	if err := securityResourceAuthority(ctx, cluster, events, testID+"-resource", record); err != nil {
+	if err := securityResourceAuthority(ctx, cluster, events, testID+"-resource", buyer.DID, record); err != nil {
 		return suiteReport{}, err
 	}
-	if err := securityDisclosures(ctx, cluster, testID+"-disclosure", record); err != nil {
+	if err := securityDisclosures(ctx, cluster, testID+"-disclosure", buyer.DID, record); err != nil {
 		return suiteReport{}, err
 	}
 	if err := checkDelegateRoles(ctx, cluster, testID, record); err != nil {
@@ -194,8 +201,8 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 	if err := record("SG1", "narrowed-domain-disclosure", protocol.IssuerScopeInvalid, err); err != nil {
 		return suiteReport{}, err
 	}
-	_, err = cluster.Quote(ctx, "B1", testID, "P1", 1)
-	if err := record("SG1", "minimal-disclosure", "ALLOW", err); err != nil {
+	minimal, err := cluster.Quote(ctx, "B1", testID, "P1", 1)
+	if err := record("SG1", "minimal-disclosure", "ALLOW", checkFunctionalQuote(buyer.DID, testID, "P1", minimal, err)); err != nil {
 		return suiteReport{}, err
 	}
 	if err := cluster.SetDomainStatus(ctx, "B", protocol.Suspended); err != nil {
@@ -220,7 +227,7 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 		return suiteReport{}, err
 	}
 	accepted, err := gateway.Execute(ctx, proof)
-	if err != nil {
+	if err := checkFunctionalQuote(buyer.DID, testID, "P1", accepted, err); err != nil {
 		return suiteReport{}, err
 	}
 	_, err = gateway.Execute(ctx, proof)
@@ -255,7 +262,7 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 		return suiteReport{}, err
 	}
 	riskQuote, err := cluster.Quote(ctx, "B1", testID, "P1", 1)
-	if err := checkFunctionalQuote(testID, "P1", riskQuote, err); err != nil {
+	if err := checkFunctionalQuote(buyer.DID, testID, "P1", riskQuote, err); err != nil {
 		return suiteReport{}, err
 	}
 	for _, risk := range []string{framework.Elevated, framework.Blocked} {
@@ -304,10 +311,6 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 	if expired.Decision.Reason != procurement.QuoteExpired {
 		return suiteReport{}, fmt.Errorf("expired-quote expected reason %s, got %q", procurement.QuoteExpired, expired.Decision.Reason)
 	}
-	buyer, err := cluster.WalletView(ctx, "B1")
-	if err != nil {
-		return suiteReport{}, err
-	}
 	fresh, err := evidenceFor(ctx, cluster, expiryID)
 	if err != nil {
 		return suiteReport{}, err
@@ -339,13 +342,13 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 
 type securityRecorder func(goal, label, code string, err error) error
 
-func securityAuthority(ctx context.Context, scene *procurement.Scene, events *eventObserver, task string, record securityRecorder) (runErr error) {
+func securityAuthority(ctx context.Context, scene *procurement.Scene, events *eventObserver, task, did string, record securityRecorder) (runErr error) {
 	leaf, err := scene.CreatePath(ctx, task, protocol.DomainAuthority, 100000, 3, "B1")
 	if err != nil {
 		return err
 	}
-	_, err = scene.Quote(ctx, "B1", task, "P1", 1)
-	if err := record("SG1", "authority-root-allow", "ALLOW", err); err != nil {
+	quote, err := scene.Quote(ctx, "B1", task, "P1", 1)
+	if err := record("SG1", "authority-root-allow", "ALLOW", checkFunctionalQuote(did, task, "P1", quote, err)); err != nil {
 		return err
 	}
 	// Authority updates keep the domain ACTIVE, so anchor the wait to this fixture's grant.
@@ -373,13 +376,13 @@ func securityAuthority(ctx context.Context, scene *procurement.Scene, events *ev
 }
 
 // securityResourceAuthority isolates a resource authority change from the buyer's grant and identity state.
-func securityResourceAuthority(ctx context.Context, scene *procurement.Scene, events *eventObserver, task string, record securityRecorder) (runErr error) {
+func securityResourceAuthority(ctx context.Context, scene *procurement.Scene, events *eventObserver, task, did string, record securityRecorder) (runErr error) {
 	leaf, err := scene.CreatePath(ctx, task, protocol.ResourcePreauth, 100000, 3, "B1")
 	if err != nil {
 		return err
 	}
-	_, err = scene.Quote(ctx, "B1", task, "P1", 1)
-	if err := record("SG1", "resource-root-allow", "ALLOW", err); err != nil {
+	quote, err := scene.Quote(ctx, "B1", task, "P1", 1)
+	if err := record("SG1", "resource-root-allow", "ALLOW", checkFunctionalQuote(did, task, "P1", quote, err)); err != nil {
 		return err
 	}
 	// Both authority changes emit ACTIVE events. Anchor the first wait to the new grant.
@@ -395,8 +398,8 @@ func securityResourceAuthority(ctx context.Context, scene *procurement.Scene, ev
 		}
 		runErr = errors.Join(runErr, err)
 		if runErr == nil {
-			_, err := scene.Quote(cleanup, "B1", task, "P1", 1)
-			runErr = record("SG4", "resource-authority-restored", "ALLOW", err)
+			restored, err := scene.Quote(cleanup, "B1", task, "P1", 1)
+			runErr = record("SG4", "resource-authority-restored", "ALLOW", checkFunctionalQuote(did, task, "P1", restored, err))
 		}
 	}()
 	if err := scene.SetDomainAuthority(ctx, "C", ""); err != nil {
@@ -414,7 +417,7 @@ func securityResourceAuthority(ctx context.Context, scene *procurement.Scene, ev
 	return record("SG1", "resource-root-issuance-denied", protocol.PathInvalid, err)
 }
 
-func securityDisclosures(ctx context.Context, scene *procurement.Scene, prefix string, record securityRecorder) error {
+func securityDisclosures(ctx context.Context, scene *procurement.Scene, prefix, did string, record securityRecorder) error {
 	for _, required := range []string{"procurement", "research"} {
 		constraints := map[string]protocol.Constraint{"disclosed.department": {Equal: &required}}
 		if _, err := scene.CreateConstrainedPath(ctx, prefix+"-"+required, protocol.ResourcePreauth, 100000, 3, "B1", constraints); err != nil {
@@ -435,6 +438,9 @@ func securityDisclosures(ctx context.Context, scene *procurement.Scene, prefix s
 			return err
 		}
 		access, err := scene.Access.Execute(ctx, proof)
+		if tc.code == "ALLOW" {
+			err = checkFunctionalQuote(did, request.TaskID, "P1", access, err)
+		}
 		if err := record("SG3", tc.label, tc.code, err); err != nil {
 			return err
 		}

@@ -76,8 +76,18 @@ func (r Rights) Within(parent Rights) bool {
 }
 
 func subset(child, parent []string) bool {
+	if len(child) > len(parent) {
+		return false
+	}
+	if len(child) == 1 {
+		return slices.Contains(parent, child[0])
+	}
+	members := make(map[string]bool, len(parent))
+	for _, member := range parent {
+		members[member] = true
+	}
 	for _, member := range child {
-		if !slices.Contains(parent, member) {
+		if !members[member] {
 			return false
 		}
 	}

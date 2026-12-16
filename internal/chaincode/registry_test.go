@@ -1,6 +1,7 @@
 package chaincode
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
@@ -98,6 +99,7 @@ func testRegistry(t *testing.T, mode string) {
 			write(issuer, protocol.InvalidSchema, "RegisterCredential", credential)
 		}
 	}
+	write(admins[resourceDomain], protocol.Unauthorized, "SetDomainAuthority", protocol.AuthorityInput{Mutation: protocol.Mutation{ID: resourceDomain, ExpectedRevision: 2}, Scope: "catalog", Subject: admins[resourceDomain].identity.DID})
 	write(admins[resourceDomain], "", "SetDomainAuthority", protocol.AuthorityInput{Mutation: protocol.Mutation{ID: resourceDomain, ExpectedRevision: 2}, Scope: "catalog", Subject: c1.identity.DID})
 	limit := int64(100000)
 	rights := protocol.Rights{Resources: []string{"catalog"}, Actions: []string{"read", "write"},
@@ -131,6 +133,64 @@ func testRegistry(t *testing.T, mode string) {
 		}
 		return protocol.GrantInput{Claims: claims, Token: token}
 	}
+	// Registration has to leave enough room for cancellation and history.
+	large := task
+	large.ID = "large"
+	large.Rights.Constraints = map[string]protocol.Constraint{"request.note": {In: []string{"x"}}}
+	large.State = initialState()
+	wire, err := protocol.MarshalCanonical(large)
+	if err != nil {
+		t.Fatal(err)
+	}
+	large.State = protocol.State{}
+	// Include an HTML-escaped character. It shrinks in canonical storage.
+	large.Rights.Constraints["request.note"].In[0] = "<" + strings.Repeat("x", maxRecordBytes-len(wire)-7)
+	write(admins[principalDomain], protocol.InvalidSchema, "RegisterTask", large)
+	large.Rights.Constraints["request.note"].In[0] = "<" + strings.Repeat("x", maxRecordBytes-len(wire)-8)
+	write(admins[principalDomain], "", "RegisterTask", large)
+	write(admins[principalDomain], "", "CancelTask", protocol.Mutation{ID: large.ID, ExpectedRevision: 1})
+	invoke(root, "", "GetHistoryForKey", "task/large")
+
+	// The first grant fits. A second copy of these legal constraints
+	// would make the leaf impossible to query.
+	oldTask, oldRights, oldDigest := task, rights, taskDigest
+	task.ID = "wide"
+	rights.Constraints = map[string]protocol.Constraint{"request.note": {In: []string{strings.Repeat("z", 90000)}}}
+	task.Rights = rights
+	taskDigest, err = task.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(admins[principalDomain], "", "RegisterTask", task)
+	wide := makeGrant("wide-root", 1, rootIssuer, a1, protocol.GrantInput{})
+	write(rootIssuer, "", "RegisterGrant", wide)
+	write(a1, protocol.InvalidSchema, "RegisterGrant", makeGrant("wide-child", 0, a1, b1, wide))
+	invoke(b1, protocol.PathInvalid, "Read", "grant/wide-child")
+	if mode == protocol.ResourcePreauth {
+		// Exercise the independent gateway's same-domain owner, issuer and
+		// holder roles, alongside an existing unrelated grant in the domain.
+		admin := admins[principalDomain]
+		write(admin, "", "SetDomainAuthority", protocol.AuthorityInput{Mutation: protocol.Mutation{ID: principalDomain, ExpectedRevision: 2}, Scope: "records", Subject: a0.identity.DID})
+		rights = protocol.Rights{Resources: []string{"record"}, Actions: []string{"read"}, Audiences: []string{"host"}}
+		task = protocol.Task{ID: "archive", Mode: mode, PrincipalDomain: principalDomain, Delegate: a1.identity.DID,
+			ResourceDomain: principalDomain, ResourceOwner: a0.identity.DID, AuthorityScope: "records", Rights: rights, Window: window}
+		taskDigest, err = task.Digest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(admin, "", "RegisterTask", task)
+		write(a0, "", "RegisterGrant", makeGrant("read-record", 0, a0, a1, protocol.GrantInput{}))
+		var archive protocol.VerifiedChainSnapshot
+		if err := protocol.Decode(invoke(a1, "", "VerifyChainState", "read-record", "20"), &archive); err != nil || archive.Domains[principalDomain].Authorities["records"] != a0.identity.DID {
+			t.Fatal("missing archive owner", err)
+		}
+	}
+	var current protocol.VerifiedChainSnapshot
+	if err := protocol.Decode(invoke(b1, "", "VerifyChainState", "wide-root", "20"), &current); err != nil || current.Domains[principalDomain].Authorities["records"] != "" {
+		t.Fatal("unrelated scope expanded the snapshot", err)
+	}
+	task, rights, taskDigest = oldTask, oldRights, oldDigest
+
 	boundary := makeGrant("boundary", protocol.MaxDepth-1, rootIssuer, a1, protocol.GrantInput{})
 	write(rootIssuer, "", "RegisterGrant", boundary)
 	boundary.Claims.Depth++
@@ -248,10 +308,10 @@ func testRegistry(t *testing.T, mode string) {
 	write(b1, protocol.DomainInactive, "RotateKey", protocol.RotateInput{Mutation: protocol.Mutation{ID: b1.identity.DID, ExpectedRevision: 2}})
 	write(admins[buyerDomain], protocol.DomainInactive, "SetDomainAuthority", protocol.AuthorityInput{Mutation: protocol.Mutation{ID: buyerDomain, ExpectedRevision: 3}, Scope: "catalog"})
 	invoke(b2, protocol.DomainInactive, "VerifyChainState", "G2", "20")
-	var history []protocol.HistoryEntry
+	var page protocol.HistoryPage
 	raw = invoke(root, "", "GetHistoryForKey", "grant/G0")
-	if err := protocol.Decode(raw, &history); err != nil || len(history) != 3 ||
-		history[0].TxID != "RegisterGrant" || history[1].TxID != "SuspendGrant" || history[2].TxID != "ResumeGrant" {
+	if err := protocol.Decode(raw, &page); err != nil || len(page.Entries) != 3 || page.Before != "" ||
+		page.Entries[0].TxID != "RegisterGrant" || page.Entries[1].TxID != "SuspendGrant" || page.Entries[2].TxID != "ResumeGrant" {
 		t.Fatalf("history = %s, %v", raw, err)
 	}
 	write(root, "", "SetDomainStatus", protocol.StatusInput{Mutation: protocol.Mutation{ID: buyerDomain, ExpectedRevision: 3}, Status: protocol.Active})
@@ -302,6 +362,7 @@ func testRegistry(t *testing.T, mode string) {
 		t.Fatalf("task cancel event = %s, %v", s.event, err)
 	}
 	invoke(b2, protocol.TaskCancelled, "VerifyChainState", "G2", "20")
+	invoke(b2, protocol.TaskCancelled, "VerifyChainState", "G2", "100")
 
 	newOwner := newActor(t, resourceDomain, "owner2", "owner")
 	write(admins[resourceDomain], "", "RegisterIdentity", newOwner.identity)
@@ -319,4 +380,70 @@ func testRegistry(t *testing.T, mode string) {
 	write(registrar, protocol.StateConflict, "SetIdentityStatus", protocol.StatusInput{Mutation: protocol.Mutation{ID: registrar.identity.DID, ExpectedRevision: 1}, Status: protocol.Suspended})
 	write(registrar, "", "SetIdentityStatus", protocol.StatusInput{Mutation: protocol.Mutation{ID: registrar.identity.DID, ExpectedRevision: 1}, Status: protocol.Revoked})
 	write(registrar, protocol.Unauthorized, "RegisterIdentity", newActor(t, principalDomain, "late", "buyer").identity)
+}
+
+func TestHistoryPagesPreserveSameSecondCommits(t *testing.T) {
+	s := &ledgerStub{at: 20, state: make(map[string][]byte), history: make(map[string][]*queryresult.KeyModification)}
+	const key = "grant/sample"
+	for i := range 350 {
+		s.method = strconv.Itoa(i)
+		s.writes = map[string][]byte{key: []byte(`{"id":"` + strings.Repeat("x", 1024) + `"}`)}
+		s.commit()
+	}
+	tx := transaction{stub: s}
+	count, cursor := 350, ""
+	for pages := 0; ; pages++ {
+		raw, err := tx.history(key, cursor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var page protocol.HistoryPage
+		if err := protocol.Decode(raw, &page); err != nil || len(page.Entries) == 0 {
+			t.Fatal(len(raw), err)
+		}
+		count -= len(page.Entries)
+		for i, entry := range page.Entries {
+			if entry.TxID != strconv.Itoa(count+i) || entry.Unix != 20 {
+				t.Fatal(i, entry.TxID)
+			}
+		}
+		if page.Before == "" {
+			if pages == 0 || count != 0 {
+				t.Fatal(pages, count)
+			}
+			break
+		}
+		cursor = page.Before
+		s.method = "new"
+		s.commit()
+	}
+	if _, err := tx.history(key, "missing"); protocol.CodeOf(err) != protocol.InvalidSchema {
+		t.Fatal(err)
+	}
+}
+
+func TestHistoryAtRecordLimit(t *testing.T) {
+	const key = "task/large"
+	s := &ledgerStub{at: 1700000000, state: make(map[string][]byte), history: make(map[string][]*queryresult.KeyModification)}
+	for _, digit := range []string{"a", "b"} {
+		s.method = strings.Repeat(digit, 64)
+		s.writes = map[string][]byte{key: []byte(`{"id":"` + strings.Repeat("x", maxRecordBytes-len(`{"id":""}`)) + `"}`)}
+		s.commit()
+	}
+	tx := transaction{stub: s}
+	before := ""
+	for _, digit := range []string{"b", "a"} {
+		raw, err := tx.history(key, before)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var page protocol.HistoryPage
+		if err := protocol.Decode(raw, &page); err != nil || len(page.Entries) != 1 || page.Entries[0].TxID != strings.Repeat(digit, 64) || len(page.Entries[0].Value) != maxRecordBytes {
+			t.Fatal("invalid history page", len(raw), err)
+		}
+		before = page.Before
+	}
+	if before != "" {
+		t.Fatal("cursor after oldest transaction")
+	}
 }

@@ -32,7 +32,7 @@
 - **THEN** 两次出示均匹配同一链上凭证摘要并通过验签
 
 ### Requirement: 证据包逐跳单调收缩与持有者绑定核验
-协议核 SHALL 验证包含通用访问请求 (`resource`, `action`, `taskId`, `audience`, `idempotencyKey` 与通用业务属性集合), 任务规格, `challengeId`, 叶子 SD-JWT (`KB-JWT`), 祖先凭证, 委托链与域认证的访问证据包, 校验 `KB-JWT` 对 `nonce`, `aud`, `requestHash` 与 `chainHash` 的持有者绑定, 并验证委托逐跳单调收缩 (`resources`/`actions`/`audiences` 子集, 按 `request.`, `disclosed.`, `business.` 区分取值来源的 `constraints` 的 `max`/`min`/`in`/`eq` 单调收紧, 时间窗口收缩与剩余深度递减). 验证结果 SHALL 透出已核验的 `Disclosed` 声明集合, 禁止自委托 (`issuer == subject`), 并将任务取消与委托过期区分返回明确拒绝码.
+协议核 SHALL 验证包含通用访问请求 (`resource`, `action`, `taskId`, 受众字段 `aud`, `idempotencyKey` 与通用业务属性集合), 任务规格, `challengeId`, 叶子 SD-JWT (`KB-JWT`), 祖先凭证, 委托链与域认证的访问证据包, 校验 `KB-JWT` 对 `nonce`, `aud`, `requestHash` 与 `chainHash` 的持有者绑定, 并验证委托逐跳单调收缩 (`resources`/`actions`/`audiences` 子集, 按 `request.`, `disclosed.`, `business.` 区分取值来源的 `constraints` 的 `max`/`min`/`in`/`eq` 单调收紧, 时间窗口收缩与剩余深度递减). 验证结果 SHALL 透出已核验的 `Disclosed` 声明集合, 禁止自委托 (`issuer == subject`), 并将任务取消与委托过期区分返回明确拒绝码.
 
 #### Scenario: 委托逐跳收缩通过与权限扩张拒绝
 - **WHEN** `G2` 满足相对 `G1` 的全部单调收缩条件且 `KB-JWT` 有效
@@ -55,3 +55,10 @@
 #### Scenario: 纯协议包独立编译与错误语义一致
 - **WHEN** 单独执行 `go test ./internal/protocol/...` 并检查其导出类型与包导入
 - **THEN** 零外部驱动与零采购业务字段即可通过全部测试, 跨组件共享同一套通用规范错误码
+
+### Requirement: 紧凑材料的最终大小与时间错误
+签名, 披露出示与绑定 SHALL 在各自最终编码超过 256 KiB 时返回 INVALID_SCHEMA. 完整可读取且各跳状态正常的路径 SHALL 优先报告任务取消.
+
+#### Scenario: 已取消任务同时到期
+- **WHEN** 任务已取消, 活跃委托跨过到期秒
+- **THEN** 到期前后均返回 TASK_CANCELLED. 仍保留失效祖先和读取失败的独立诊断.

@@ -52,7 +52,7 @@
           <div class="subheading"><h2 id="goal-title">目标与授权</h2><span class="badge" id="execution-mode">模型采购</span></div>
           <form id="demo-form" class="demo-form">
             <label><span id="goal-label">采购目标</span>
-              <textarea id="demo-goal" name="goal" rows="3" maxlength="300" required>在授权额度内采购 1 台显示器, 优先选择分辨率较高的商品.</textarea>
+              <textarea id="demo-goal" name="goal" rows="3" required>在授权额度内采购 1 台显示器, 优先选择分辨率较高的商品.</textarea>
             </label>
             <label>单笔授权上限 (元)
               <input name="maxYuan" id="demo-maxYuan" type="number" value="1000" min=".01" max="90071992547409.91" step=".01" required>
@@ -193,7 +193,7 @@
             <div class="subheading">
               <h3 id="decision-title">C 网关决策审计</h3>
               <ul class="legend" aria-label="耗时图例">
-                <li class="state-time">状态读取</li><li class="crypto-time">证据验证</li><li class="txn-time">最终事务</li>
+                <li class="state-time">状态读取</li><li class="crypto-time">证据验证</li><li class="txn-time">事务至审计写入前</li>
               </ul>
             </div>
             <div class="table-scroll"><table>

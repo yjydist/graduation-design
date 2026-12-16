@@ -3,6 +3,8 @@ package protocol
 import (
 	"context"
 	"errors"
+	"slices"
+	"strconv"
 	"testing"
 )
 
@@ -10,11 +12,12 @@ import (
 func TestSnapshotAndEvidence(t *testing.T) {
 	rootKey, root, rootDoc := fixtureKey(t, "root")
 	issuerKey, issuer, issuerDoc := fixtureKey(t, "authority")
+	ownerKey, owner, ownerDoc := fixtureKey(t, "owner")
 	holderKey, holder, holderDoc := fixtureKey(t, "holder")
 	active := State{Active, 1}
 	window := Window{1, 99}
 	rights := Rights{Resources: []string{"record"}, Actions: []string{"read"}, Audiences: []string{"host"}}
-	task := Task{ID: "task", Mode: ResourcePreauth, PrincipalDomain: "team", ResourceDomain: "team", ResourceOwner: issuer.DID, AuthorityScope: "records", Delegate: holder.DID, Rights: rights, Window: window, State: active}
+	task := Task{ID: "task", Mode: ResourcePreauth, PrincipalDomain: "team", ResourceDomain: "team", ResourceOwner: owner.DID, AuthorityScope: "records", Delegate: holder.DID, Rights: rights, Window: window, State: active}
 	taskDigest, err := task.Digest()
 	if err != nil {
 		t.Fatal(err)
@@ -25,13 +28,11 @@ func TestSnapshotAndEvidence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	records := map[string]any{RootKey: Root{root, Management{}, []string{ResourcePreauth}}, "task/task": task, "domain/team": Domain{ID: "team", Authorities: map[string]string{"records": issuer.DID}, Certification: "cert", State: active}, "certification/cert": Certification{cert, DigestBytes([]byte(certification)), active}}
+	records := map[string]any{RootKey: Root{root, Management{}, []string{ResourcePreauth}}, "task/task": task, "domain/team": Domain{ID: "team", Authorities: map[string]string{"records": owner.DID}, Certification: "cert", State: active}, "certification/cert": Certification{cert, DigestBytes([]byte(certification)), active}}
+	records["identity/"+issuer.DID] = Identity{ApplicationKey: issuer, Domain: "team", Role: "issuer", State: active}
 	materials := map[string]IdentityMaterial{}
-	for id, record := range map[string]ApplicationKey{"authority": issuer, "holder": holder} {
+	for id, record := range map[string]ApplicationKey{"owner": owner, "holder": holder} {
 		role := id
-		if id == "authority" {
-			role = "issuer"
-		}
 		records["identity/"+record.DID] = Identity{ApplicationKey: record, Domain: "team", Role: role, State: active}
 		pub, err := ParsePublicKey(record.PublicKey)
 		if err != nil {
@@ -49,8 +50,8 @@ func TestSnapshotAndEvidence(t *testing.T) {
 		materials[id] = material
 		records["credential/"+id] = Credential{ID: id, Issuer: issuer.DID, Subject: record.DID, IssuerVersion: 1, SubjectVersion: 1, Window: window, Digest: DigestBytes([]byte(material.IssuerJWT)), State: active}
 	}
-	grant := GrantClaims{ID: "grant", Issuer: issuer.DID, Subject: holder.DID, IssuerCredential: "authority", SubjectCredential: "holder", TaskID: "task", TaskDigest: taskDigest, Window: window, Rights: rights}
-	token, err := SignGrant(issuerKey, issuer.KeyID, grant)
+	grant := GrantClaims{ID: "grant", Issuer: owner.DID, Subject: holder.DID, IssuerCredential: "owner", SubjectCredential: "holder", TaskID: "task", TaskDigest: taskDigest, Window: window, Rights: rights}
+	token, err := SignGrant(ownerKey, owner.KeyID, grant)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -77,7 +78,7 @@ func TestSnapshotAndEvidence(t *testing.T) {
 			t.Fatalf("reading %s returned %v", unavailable, err)
 		}
 	}
-	ancestor, err := materials["authority"].Present("domain", "role")
+	ancestor, err := materials["owner"].Present("domain", "role")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +88,7 @@ func TestSnapshotAndEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	challenge := Challenge{ID: GenerateNonce(), Nonce: GenerateNonce(), Window: window, ChallengeRequest: ChallengeRequest{holder.DID, req.TaskID, req.Audience, digest}}
-	evidence := AccessEvidence{Request: req, Task: task, ChallengeID: challenge.ID, LeafID: "grant", Grants: []string{token}, Ancestors: map[string]string{"authority": ancestor}, Certifications: map[string]string{"cert": certification}}
+	evidence := AccessEvidence{Request: req, Task: task, ChallengeID: challenge.ID, LeafID: "grant", Grants: []string{token}, Ancestors: map[string]string{"owner": ancestor}, Certifications: map[string]string{"cert": certification}}
 	binding, err := evidence.BindingFor(challenge)
 	if err != nil {
 		t.Fatal(err)
@@ -96,6 +97,9 @@ func TestSnapshotAndEvidence(t *testing.T) {
 	verifier := EvidenceVerifier{RootDocument: rootDoc, Documents: NewDIDCache(4), DIDs: documentResolver(func(_ context.Context, did string) ([]byte, error) {
 		if did == holder.DID {
 			return holderDoc, nil
+		}
+		if did == owner.DID {
+			return ownerDoc, nil
 		}
 		return issuerDoc, nil
 	})}
@@ -118,9 +122,26 @@ func TestSnapshotAndEvidence(t *testing.T) {
 	}
 	task.Status = Cancelled
 	records["task/task"] = task
-	if _, err := ReadChainSnapshot(get, "grant", 10); CodeOf(err) != TaskCancelled {
-		t.Fatal(err)
+	for _, now := range []int64{98, 99, 100} {
+		if _, err := ReadChainSnapshot(get, "grant", now); CodeOf(err) != TaskCancelled {
+			t.Fatalf("at %d: %v", now, err)
+		}
 	}
+	_, err = ReadChainSnapshot(func(key string) ([]byte, error) {
+		if key == "task/task" {
+			return nil, errors.New("task read failed")
+		}
+		return get(key)
+	}, "grant", 99)
+	if CodeOf(err) != StateUnavailable {
+		t.Fatal("expiry hid ledger failure", err)
+	}
+	anchored.Status = Suspended
+	records["grant/grant"] = anchored
+	if _, err := ReadChainSnapshot(get, "grant", 99); CodeOf(err) != AncestorInactive {
+		t.Fatal("expiry or cancellation hid suspension", err)
+	}
+	anchored.Status = Active
 	anchored.Issuer = anchored.Subject
 	records["grant/grant"] = anchored
 	if _, err := ReadChainSnapshot(get, "grant", 10); CodeOf(err) != PathInvalid {
@@ -161,5 +182,66 @@ func TestRootRulesRequireBothCodeAndChannelApproval(t *testing.T) {
 	task.Mode = "unknown"
 	if root.AuthorizedIssuer(task, principal, resource) != "" {
 		t.Fatal("accepted unknown mode")
+	}
+}
+
+func TestAccessRequestWireAudience(t *testing.T) {
+	raw := []byte(`{"action":"read","attributes":{"quantity":1},"aud":"C","idempotencyKey":"k","resource":"record","taskId":"t"}`)
+	var request AccessRequest
+	if err := Decode(raw, &request); err != nil || request.Audience != "C" {
+		t.Fatal(request, err)
+	}
+	encoded, err := MarshalCanonical(request)
+	if err != nil || string(encoded) != string(raw) {
+		t.Fatal(string(encoded), err)
+	}
+	if err := Decode([]byte(`{"audience":"C"}`), &request); CodeOf(err) != InvalidSchema {
+		t.Fatal(err)
+	}
+}
+
+func TestLargeEnumerationSubset(t *testing.T) {
+	members := make([]string, 8192)
+	for i := range members {
+		members[i] = strconv.Itoa(i)
+	}
+	parent := Rights{Resources: []string{"r"}, Actions: []string{"a"}, Audiences: []string{"C"}, Constraints: map[string]Constraint{"request.id": {In: members}}}
+	child := parent
+	values := slices.Clone(members)
+	slices.Reverse(values)
+	child.Constraints = map[string]Constraint{"request.id": {In: values}}
+	if !child.Within(parent) {
+		t.Fatal("permutation rejected")
+	}
+	values[len(values)-1] = "extra"
+	if child.Within(parent) {
+		t.Fatal("expansion accepted")
+	}
+}
+
+func BenchmarkEnumerationSubset(b *testing.B) {
+	for _, size := range []int{1, 256, 1024, 4096, 8192} {
+		b.Run(strconv.Itoa(size), func(b *testing.B) {
+			values := make([]string, size)
+			for i := range values {
+				values[i] = strconv.Itoa(i)
+			}
+			parent := Rights{Resources: []string{"r"}, Actions: []string{"a"}, Audiences: []string{"C"}, Constraints: map[string]Constraint{"request.id": {In: values}}}
+			wire, err := MarshalCanonical(parent)
+			if err != nil {
+				b.Fatal(err)
+			}
+			var child Rights
+			if err := Decode(wire, &child); err != nil {
+				b.Fatal(err)
+			}
+			slices.Reverse(child.Constraints["request.id"].In)
+			b.ReportAllocs()
+			for b.Loop() {
+				if !child.Within(parent) {
+					b.Fatal("permutation rejected")
+				}
+			}
+		})
 	}
 }

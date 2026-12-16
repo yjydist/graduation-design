@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -77,7 +79,7 @@ func TestInspectTrustChainGrantTreeAndDecisions(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { wallet.Close() })
-	registry := inspectRegistry{}
+	registry := inspectRegistry{"task/bft-probe": {ID: "bft-probe"}}
 	addTask := func(task protocol.Task) {
 		t.Helper()
 		task.State = protocol.State{Status: protocol.Active, Revision: 1}
@@ -146,6 +148,13 @@ func TestInspectTrustChainGrantTreeAndDecisions(t *testing.T) {
 		t.Fatal(err)
 	}
 	rendered := out.String()
+	if strings.Contains(rendered, "bft-probe") {
+		t.Error("ledger-only probe in business task list")
+	}
+	cmd.SetOut(brokenWriter{})
+	if err := inspect(cmd, &lifecycle.App{Scene: cluster}, nil); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatal(err)
+	}
 	if strings.Contains(rendered, "B2") {
 		t.Fatal("default instance exposed the second buyer")
 	}
@@ -218,7 +227,7 @@ func TestScenarioAndGrantCommands(t *testing.T) {
 			t.Errorf("missing command %s", path)
 		}
 	}
-	for _, path := range []string{"sync-mcp", "grant replace"} {
+	for _, path := range []string{"sync-mcp", "grant replace", "risk ste task BLOCKED", "scenario rnu"} {
 		root := command(lifecycle.Manager{Root: t.TempDir()})
 		root.SetArgs(strings.Fields(path))
 		if err := root.Execute(); err == nil || !strings.Contains(err.Error(), "unknown command") {
@@ -271,5 +280,64 @@ func TestExperimentAllocatesItsBuyerRoster(t *testing.T) {
 				t.Fatalf("experiment allocation = %+v, %v", i, err)
 			}
 		})
+	}
+}
+
+type brokenWriter struct{ short bool }
+
+func (w brokenWriter) Write(p []byte) (int, error) {
+	if w.short {
+		return len(p) - 1, nil
+	}
+	return 0, io.ErrClosedPipe
+}
+
+func TestOutputFailureAndGroupHelp(t *testing.T) {
+	m := lifecycle.Manager{Root: t.TempDir()}
+	for _, group := range []string{"grant", "risk", "scenario"} {
+		for _, args := range [][]string{{group}, {group, "--help"}} {
+			cmd := command(m)
+			cmd.SetArgs(args)
+			cmd.SetOut(io.Discard)
+			if err := cmd.ExecuteContext(t.Context()); err != nil {
+				t.Fatal(args, err)
+			}
+		}
+	}
+	for _, short := range []bool{false, true} {
+		w := brokenWriter{short}
+		want := io.ErrClosedPipe
+		if short {
+			want = io.ErrShortWrite
+		}
+		err := writeUpSummary(w, m, lifecycle.Instance{Name: "verify-x"})
+		if !errors.Is(err, want) || !strings.Contains(err.Error(), "verify-x") {
+			t.Fatal(err)
+		}
+		cmd := command(m)
+		cmd.SetOut(w)
+		if err := printResult(cmd, "sample"); !errors.Is(err, want) {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestInventoryReportsBrokenOutput(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "docker"), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	for _, short := range []bool{false, true} {
+		cmd := command(lifecycle.Manager{Root: dir})
+		cmd.SetArgs([]string{"ps"})
+		cmd.SetOut(brokenWriter{short})
+		want := io.ErrClosedPipe
+		if short {
+			want = io.ErrShortWrite
+		}
+		if err := cmd.ExecuteContext(t.Context()); !errors.Is(err, want) {
+			t.Fatalf("short %v: %v", short, err)
+		}
 	}
 }

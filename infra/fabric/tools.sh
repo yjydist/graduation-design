@@ -9,7 +9,14 @@ case "$(uname -sm)" in
 esac
 dest=".local/fabric-tools/$version-$platform"
 archive="hyperledger-fabric-$platform-$version.tar.gz"
-if [ -f "$dest/archive.sha256" ] && [ "$(cat "$dest/archive.sha256")" = "$digest" ]; then
+complete() {
+    for tool in cryptogen configtxgen osnadmin peer; do
+        [ -f "$1/bin/$tool" ] && [ -s "$1/bin/$tool" ] && [ -x "$1/bin/$tool" ] || return 1
+    done
+    [ -f "$1/config/core.yaml" ] && [ -r "$1/config/core.yaml" ] && [ -s "$1/config/core.yaml" ]
+}
+
+if [ -f "$dest/archive.sha256" ] && [ "$(cat "$dest/archive.sha256")" = "$digest" ] && complete "$dest"; then
     exit 0
 fi
 mkdir -p .local/fabric-tools
@@ -18,7 +25,12 @@ trap 'rm -rf "$stage"' EXIT
 curl -fsSL --retry 2 --max-time 180 "https://github.com/hyperledger/fabric/releases/download/v$version/$archive" -o "$stage/$archive"
 actual=$(shasum -a 256 "$stage/$archive" | cut -d ' ' -f 1)
 [ "$actual" = "$digest" ] || { echo "Fabric archive digest mismatch" >&2; exit 1; }
-tar -xzf "$stage/$archive" -C "$stage" bin config
-mkdir -p "$dest"
-cp -R "$stage/bin" "$stage/config" "$dest/"
-printf '%s\n' "$digest" > "$dest/archive.sha256"
+mkdir "$stage/cache"
+tar -xzf "$stage/$archive" -C "$stage/cache" bin config
+complete "$stage/cache" || { echo "Incomplete Fabric tool archive" >&2; exit 1; }
+printf '%s\n' "$digest" > "$stage/cache/archive.sha256"
+# The caller holds the workspace installation lock through publication.
+if [ -e "$dest" ]; then
+    mv "$dest" "$stage/incomplete"
+fi
+mv "$stage/cache" "$dest"

@@ -14,6 +14,13 @@ import (
 	"grad/internal/protocol"
 )
 
+func checkStep(step, want, got string, err error) error {
+	if got == want {
+		return nil
+	}
+	return errors.Join(fmt.Errorf("%s expected %s, got %s", step, want, got), err)
+}
+
 func dynamic(ctx context.Context, app *lifecycle.App, out string, revocationRounds int) (_ suiteReport, runErr error) {
 	events := &eventObserver{log: app.Scene.Peers}
 
@@ -27,10 +34,15 @@ func dynamic(ctx context.Context, app *lifecycle.App, out string, revocationRoun
 	record := func(step, actor, want string, err error) error {
 		got := protocol.CodeOf(err)
 		steps = append(steps, []string{step, actor, want, got})
-		if got != want {
-			return fmt.Errorf("%s expected %s, got %s: %w", step, want, got, err)
-		}
-		return nil
+		return checkStep(step, want, got, err)
+	}
+	b1, err := app.Scene.WalletView(ctx, "B1")
+	if err != nil {
+		return suiteReport{}, err
+	}
+	b2, err := app.Scene.WalletView(ctx, "B2")
+	if err != nil {
+		return suiteReport{}, err
 	}
 	task := "dynamic-" + protocol.GenerateNonce()[:10]
 	if _, err := app.Scene.CreatePath(ctx, task, protocol.ResourcePreauth, 100000, 3, "B1"); err != nil {
@@ -44,7 +56,10 @@ func dynamic(ctx context.Context, app *lifecycle.App, out string, revocationRoun
 		if _, err := events.waitEvent(ctx, "grant", parent, action.state); err != nil {
 			return suiteReport{}, err
 		}
-		_, err := app.Scene.Quote(ctx, "B1", task, "P1", 1)
+		quoted, err := app.Scene.Quote(ctx, "B1", task, "P1", 1)
+		if action.want == "ALLOW" {
+			err = checkFunctionalQuote(b1.DID, task, "P1", quoted, err)
+		}
 		if err := record(action.state, "B1", action.want, err); err != nil {
 			return suiteReport{}, err
 		}
@@ -61,7 +76,7 @@ func dynamic(ctx context.Context, app *lifecycle.App, out string, revocationRoun
 		return suiteReport{}, err
 	}
 	quote, err := app.Scene.Quote(ctx, "B2", task, "P1", 1)
-	if err := record("replaced-new", "B2", "ALLOW", err); err != nil {
+	if err := record("replaced-new", "B2", "ALLOW", checkFunctionalQuote(b2.DID, task, "P1", quote, err)); err != nil {
 		return suiteReport{}, err
 	}
 	for _, risk := range []struct{ level, quoteCode, orderCode string }{
@@ -77,6 +92,8 @@ func dynamic(ctx context.Context, app *lifecycle.App, out string, revocationRoun
 			if failure := checkRiskDenial(risk.level, quoted, err); failure != nil {
 				return suiteReport{}, failure
 			}
+		} else {
+			err = checkFunctionalQuote(b2.DID, task, "P1", quoted, err)
 		}
 		if err := record(risk.level+"-quote", "B2", risk.quoteCode, err); err != nil {
 			return suiteReport{}, err
@@ -86,6 +103,8 @@ func dynamic(ctx context.Context, app *lifecycle.App, out string, revocationRoun
 			if failure := checkRiskDenial(risk.level, ordered, err); failure != nil {
 				return suiteReport{}, failure
 			}
+		} else {
+			err = checkFunctionalOrder("P1", quote.Quote, ordered, err)
 		}
 		if err := record(risk.level+"-order", "B2", risk.orderCode, err); err != nil {
 			return suiteReport{}, err
@@ -98,13 +117,19 @@ func dynamic(ctx context.Context, app *lifecycle.App, out string, revocationRoun
 			return suiteReport{}, err
 		}
 		quote, err := app.Scene.Quote(ctx, "B1", id, "P1", 1)
-		if err != nil {
-			return suiteReport{}, err
+		if err := checkFunctionalQuote(b1.DID, id, "P1", quote, err); err != nil {
+			return suiteReport{}, fmt.Errorf("revocation round %d: %w", round, err)
 		}
-		if err := waitUntilWithTimeout(ctx, 8*time.Second, func(ctx context.Context) bool {
-			warm, warmErr := app.Scene.Quote(ctx, "B1", id, "P1", 1)
-			return warmErr == nil && warm.Decision.CacheHit
-		}); err != nil {
+		var warmErr error
+		waitErr := waitUntilWithTimeout(ctx, 8*time.Second, func(ctx context.Context) bool {
+			warm, err := app.Scene.Quote(ctx, "B1", id, "P1", 1)
+			if err != nil {
+				return false
+			}
+			warmErr = checkFunctionalQuote(b1.DID, id, "P1", warm, nil)
+			return warmErr != nil || warm.Decision.CacheHit
+		})
+		if err := errors.Join(waitErr, warmErr); err != nil {
 			return suiteReport{}, fmt.Errorf("cache warmup: %w", err)
 		}
 		evidence, err := app.Scene.Evidence(ctx, "B1", protocol.AccessRequest{TaskID: id, Action: procurement.OrderCreate,
@@ -127,8 +152,7 @@ func dynamic(ctx context.Context, app *lifecycle.App, out string, revocationRoun
 		rounds = append(rounds, measureRevocation(requested, confirmed, responded, event))
 		// An unexpected response may still hide a committed order. Audit outside the timed interval.
 		orders, auditErr := app.Scene.AuditOrders(ctx)
-		outcomeErr := rounds[i].checkResult(id, access, resultErr, orders)
-		if err := errors.Join(outcomeErr, auditErr); err != nil {
+		if err := rounds[i].checkResult(id, access, resultErr, orders, auditErr); err != nil {
 			return suiteReport{}, fmt.Errorf("revocation round %d: %w", round, err)
 		}
 	}
@@ -139,25 +163,30 @@ type revocationRound struct {
 	confirmation, event, eventAfterConfirmation, response time.Duration
 	code                                                  string
 	block                                                 uint64
-	allowed                                               bool
+	allowed, auditFailed                                  bool
 }
 
 // A committed order counts as a leak even if the gateway reported a refusal.
-func (r *revocationRound) checkResult(task string, access procurement.Execution, resultErr error, orders []procurement.Order) error {
+func (r *revocationRound) checkResult(task string, access procurement.Execution, resultErr error, orders []procurement.Order, auditErr error) error {
+	r.auditFailed = auditErr != nil
 	code := protocol.CodeOf(resultErr)
 	r.code = access.Decision.Code
 	if r.code == "" {
 		r.code = code
+		if resultErr == nil {
+			r.code = protocol.StateUnavailable
+		}
 	}
 	committed := slices.ContainsFunc(orders, func(order procurement.Order) bool { return order.TaskID == task })
-	r.allowed = committed || access.Decision.Allow || access.Order != nil || code == "ALLOW"
-	if code != protocol.AncestorInactive || access.Decision.Code != protocol.AncestorInactive || access.Decision.Allow || access.Order != nil {
-		return fmt.Errorf("unexpected post-event result %s (%v)", r.code, resultErr)
+	r.allowed = committed || access.Decision.Allow || access.Order != nil || access.Decision.Code == "ALLOW"
+	if code != protocol.AncestorInactive || access.Decision.Code != protocol.AncestorInactive || access.Decision.Allow ||
+		access.TaskID != task || access.Action != procurement.OrderCreate || access.Order != nil || access.Quote != nil {
+		return errors.Join(fmt.Errorf("unexpected post-event result %s (%v)", r.code, resultErr), auditErr)
 	}
 	if committed {
-		return errors.New("order produced after invalidation")
+		return errors.Join(errors.New("order produced after invalidation"), auditErr)
 	}
-	return nil
+	return auditErr
 }
 
 func measureRevocation(requested, confirmed, responded time.Time, event framework.EventNotice) revocationRound {
@@ -182,12 +211,14 @@ func revocationRows(rounds []revocationRound) (details, distributions [][]string
 		{"request_to_result_ms", func(r revocationRound) time.Duration { return r.response }},
 	}
 	details = [][]string{{"round"}}
-	distributions = [][]string{{"metric", "rounds", "mean_ms", "p50_ms", "p95_ms", "max_ms", "allowed_after_event"}}
-	var allowed int
+	distributions = [][]string{{"metric", "rounds", "mean_ms", "p50_ms", "p95_ms", "max_ms", "allowed_after_event", "unconfirmed"}}
+	var allowed, unconfirmed int
 	for i, round := range rounds {
 		details = append(details, []string{strconv.Itoa(i + 1)})
 		if round.allowed {
 			allowed++
+		} else if round.auditFailed {
+			unconfirmed++
 		}
 	}
 	for _, metric := range metrics {
@@ -202,15 +233,18 @@ func revocationRows(rounds []revocationRound) (details, distributions [][]string
 		}
 		mean, p50, p95 := stats(values)
 		distributions = append(distributions, []string{metric.name, strconv.Itoa(len(rounds)), format(mean),
-			format(p50), format(p95), format(slices.Max(values)), strconv.Itoa(allowed)})
+			format(p50), format(p95), format(slices.Max(values)), strconv.Itoa(allowed), strconv.Itoa(unconfirmed)})
 	}
-	details[0] = append(details[0], "code", "block", "allowed_after_event")
+	details[0] = append(details[0], "code", "block", "allowed_after_event", "order_check")
 	for i, round := range rounds {
-		allowCount := 0
-		if round.allowed {
-			allowCount = 1
+		allowCount, check := "0", "OK"
+		if round.auditFailed {
+			allowCount, check = "", "ERROR"
 		}
-		details[i+1] = append(details[i+1], round.code, strconv.FormatUint(round.block, 10), strconv.Itoa(allowCount))
+		if round.allowed {
+			allowCount = "1"
+		}
+		details[i+1] = append(details[i+1], round.code, strconv.FormatUint(round.block, 10), allowCount, check)
 	}
 	return details, distributions
 }

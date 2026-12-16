@@ -31,7 +31,9 @@ CREATE TABLE IF NOT EXISTS orders (
   idem TEXT NOT NULL, request_hash TEXT NOT NULL, quote TEXT NOT NULL REFERENCES quotes(id),
   total INTEGER NOT NULL, created INTEGER NOT NULL, UNIQUE(actor, task_id, action, idem)
 );
-CREATE UNIQUE INDEX IF NOT EXISTS orders_by_quote ON orders(quote);`)
+CREATE UNIQUE INDEX IF NOT EXISTS orders_by_quote ON orders(quote);
+CREATE INDEX IF NOT EXISTS orders_by_time ON orders(created);
+CREATE INDEX IF NOT EXISTS orders_by_actor_time ON orders(actor,created);`)
 		return err
 	})
 	if err != nil {
@@ -104,7 +106,12 @@ func preparePurchase(ctx context.Context, tx *sql.Tx, req protocol.AccessRequest
 }
 
 func (d *Commerce) Orders(ctx context.Context, actor string) ([]Order, error) {
-	orders, _, err := d.readOrders(ctx, 200, `WHERE actor=? OR ?='' ORDER BY created DESC,rowid DESC LIMIT 200`, actor, actor)
+	const recent = "ORDER BY created DESC,rowid DESC LIMIT 200"
+	if actor == "" {
+		orders, _, err := d.readOrders(ctx, 200, recent)
+		return orders, err
+	}
+	orders, _, err := d.readOrders(ctx, 200, "WHERE actor=? "+recent, actor)
 	return orders, err
 }
 

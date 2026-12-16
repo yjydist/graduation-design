@@ -7,7 +7,7 @@
 
 ## 仓库结构与包依赖
 
-仓库使用根目录 `go.mod`. `cmd/grad` 装配应用与运行环境, `cmd/chaincode` 启动 Fabric CCaaS 链码.
+仓库使用根目录 `go.mod`. `cmd/grad` 处理命令行并调用 `internal/lifecycle` 装配应用与运行环境, `cmd/chaincode` 启动 Fabric CCaaS 链码.
 
 | 路径 | 职责 |
 | --- | --- |
@@ -15,13 +15,13 @@
 | `internal/chaincode/`, `internal/fabric/` | 登记合约, Fabric Gateway 与事件缓存. |
 | `internal/framework/` | 通用域节点, 隔离钱包, 准入流程与适配器接口. |
 | `internal/accesshttp/` | 通用挑战与准入 HTTP 端点, 协议错误响应. |
-| `internal/procurement/` | 商品目录, 报价与幂等下单. |
+| `internal/procurement/` | 商品目录, 报价与幂等下单. 采购 SQL 适配器使用 SQLite 事务及 rowid. |
 | `internal/demoagent/`, `internal/web/` | B1 的模型采购与演示控制台. |
 | `internal/store/`, `internal/policy/` | 本地 SQLite 与 OPA/Rego. |
 | `internal/lifecycle/`, `infra/fabric/` | 隔离实例, Fabric 通道与 CCaaS 部署. |
 | `internal/exp/`, `experiments/` | 实验运行代码与实验使用文档. |
 
-- 协议核仅依赖 Go 标准库与 go-jose. 链码仅依赖协议核与 Fabric 链码 SDK. 框架仅依赖标准库与协议核, 通过 Ledger, Store, PolicyEvaluator 与 BusinessHandler 调用外部能力.
+- 协议核仅依赖 Go 标准库与 go-jose. 链码仅依赖协议核与 Fabric 链码 SDK. 框架仅依赖标准库与协议核, 域节点只读登记, 网关通过 VerificationState, Store, PolicyEvaluator 与 BusinessHandler 调用外部能力.
 - `mise run build` 构建主程序与链码. `mise run test` 执行离线单测及架构守卫. `mise tasks` 显示公开任务.
 - 真实 Fabric 验证使用 `grad up --ephemeral`, 实验默认使用独立临时实例. 仅清理本次创建的隔离实例, 保留用户的命名实例和历史验收材料.
 

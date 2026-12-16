@@ -17,7 +17,7 @@ import (
 )
 
 func (m Manager) ready(ctx context.Context, i Instance) bool {
-	return protocolsReady(ctx, i) && (i.Ephemeral || portHealth(ctx, i, i.ConsolePort(), true))
+	return httpState(ctx, i, !i.Ephemeral, readyTimeout) == "running"
 }
 
 // Recheck health against this allocation before ConsoleURL reads its credentials.
@@ -27,7 +27,7 @@ func (m Manager) openConsole(ctx context.Context, i Instance) error {
 		return fmt.Errorf("实例 %s 尚未就绪或控制台归属不匹配", i.Name)
 	}
 	app := App{manager: m, Instance: i}
-	address, err := app.ConsoleURL()
+	address, err := app.ConsoleURL(ctx)
 	if err != nil {
 		return err
 	}
@@ -39,28 +39,67 @@ func (m Manager) openConsole(ctx context.Context, i Instance) error {
 	return nil
 }
 
-func protocolsReady(ctx context.Context, i Instance) bool {
-	for _, port := range i.Ports() {
-		if !portHealth(ctx, i, port, true) {
-			return false
-		}
+const readyTimeout = 3 * time.Second
+
+// httpState probes the instance ports concurrently, with one shared budget.
+// A slow ledger read or partially started set of domains is not a stopped app.
+func httpState(ctx context.Context, i Instance, console bool, timeout time.Duration) string {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	ports := i.Ports()
+	if console {
+		ports["console"] = i.ConsolePort()
 	}
-	return true
+	results := make(chan string, len(ports))
+	for _, port := range ports {
+		go func() { results <- probePort(ctx, i, port) }()
+	}
+	states := map[string]int{}
+	for range ports {
+		states[<-results]++
+	}
+	switch {
+	case states["timeout"] > 0:
+		return "timeout"
+	case states["stopped"] == len(ports):
+		return "stopped"
+	case states["stopped"] > 0:
+		return "partial"
+	case states["not-ready"] > 0:
+		return "not-ready"
+	default:
+		return "running"
+	}
 }
 
 func portHealth(ctx context.Context, i Instance, port int, requireReady bool) bool {
-	client := http.Client{Timeout: 500 * time.Millisecond,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	ctx, cancel := context.WithTimeout(ctx, readyTimeout)
+	defer cancel()
+	state := probePort(ctx, i, port)
+	return state == "running" || (!requireReady && state == "not-ready")
+}
+
+func probePort(ctx context.Context, i Instance, port int) string {
+	client := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1:"+strconv.Itoa(port)+"/health", nil)
 	if err != nil {
-		return false
+		return "stopped"
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return false
+		if errors.Is(err, context.DeadlineExceeded) {
+			return "timeout"
+		}
+		return "stopped"
 	}
 	resp.Body.Close()
-	return resp.Header.Get("X-Grad-Allocation") == i.AllocationID() && (!requireReady || resp.StatusCode == http.StatusOK)
+	if resp.Header.Get("X-Grad-Allocation") != i.AllocationID() {
+		return "stopped"
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "not-ready"
+	}
+	return "running"
 }
 
 func (m Manager) startService(ctx context.Context, i Instance) error {
@@ -69,10 +108,19 @@ func (m Manager) startService(ctx context.Context, i Instance) error {
 		return err
 	}
 	if existing != 0 {
-		return m.waitReady(ctx, i)
+		return m.waitReady(ctx, i, existing)
 	}
 	executable, err := os.Executable()
 	if err != nil {
+		return err
+	}
+	return m.launchService(ctx, i, exec.Command(executable, "serve", "--name", i.Name, "--allocation", i.AllocationID()))
+}
+
+// A new child is detached from the CLI, but its exit interrupts the initial
+// health check. Keep the PID until termination is confirmed.
+func (m Manager) launchService(ctx context.Context, i Instance, cmd *exec.Cmd) error {
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	logfile, err := os.OpenFile(filepath.Join(m.Dir(i.Name), "serve.log"), os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
@@ -80,36 +128,81 @@ func (m Manager) startService(ctx context.Context, i Instance) error {
 		return err
 	}
 	defer logfile.Close()
-	cmd := exec.Command(executable, "serve", "--name", i.Name, "--allocation", i.AllocationID())
 	cmd.Dir = m.Root
 	cmd.Stdout, cmd.Stderr = logfile, logfile
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	pid := cmd.Process.Pid
-	defer cmd.Process.Release()
-	if err := writeFile(filepath.Join(m.Dir(i.Name), "serve.pid"), []byte(strconv.Itoa(pid)), 0o600); err != nil {
+	startup, cancel := context.WithCancel(ctx)
+	defer cancel()
+	exited := make(chan error, 1)
+	go func() {
+		exited <- cmd.Wait()
+		cancel()
+	}()
+
+	path := filepath.Join(m.Dir(i.Name), "serve.pid")
+	pid := strconv.Itoa(cmd.Process.Pid)
+	if err := writeFile(path, []byte(pid), 0o600); err != nil {
 		cmd.Process.Signal(syscall.SIGTERM)
 		return err
 	}
-	if err := m.waitReady(ctx, i); err != nil {
-		cmd.Process.Signal(syscall.SIGTERM)
-		return err
+	clearPID := func() error {
+		data, err := os.ReadFile(path)
+		if errors.Is(err, os.ErrNotExist) || string(data) != pid && err == nil {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return os.Remove(path)
 	}
-	return nil
+	err = m.waitReady(startup, i, 0)
+	select {
+	case exit := <-exited:
+		if exit == nil {
+			exit = errors.New("exit status 0")
+		}
+		return errors.Join(fmt.Errorf("service exited before readiness, see %s: %w", logfile.Name(), exit), clearPID())
+	default:
+	}
+	if err == nil {
+		return nil
+	}
+	cmd.Process.Signal(syscall.SIGTERM)
+	select {
+	case <-exited:
+		return errors.Join(err, clearPID())
+	case <-time.After(500 * time.Millisecond):
+		return fmt.Errorf("service PID %s still pending exit: %w", pid, err)
+	}
 }
 
-func (m Manager) waitReady(ctx context.Context, i Instance) error {
+func (m Manager) waitReady(ctx context.Context, i Instance, existing int) error {
 	wait, cancel := context.WithTimeout(ctx, 150*time.Second)
 	defer cancel()
 	ticker := time.NewTicker(100 * time.Millisecond)
 	defer ticker.Stop()
+	logfile := filepath.Join(m.Dir(i.Name), "serve.log")
+	// A reused service is not our child. Check ownership periodically since
+	// we cannot wait for its exit or read its status through cmd.Wait.
+	nextCheck := time.Now().Add(time.Second)
 	for !m.ready(wait, i) {
 		select {
 		case <-wait.Done():
-			return fmt.Errorf("service did not become ready, see %s: %w", filepath.Join(m.Dir(i.Name), "serve.log"), wait.Err())
+			return fmt.Errorf("service did not become ready, see %s: %w", logfile, wait.Err())
 		case <-ticker.C:
+		}
+		if existing != 0 && time.Now().After(nextCheck) {
+			pid, err := m.servicePID(wait, i)
+			if err != nil {
+				return err
+			}
+			if pid != existing {
+				return fmt.Errorf("service PID %d exited before readiness, see %s", existing, logfile)
+			}
+			nextCheck = time.Now().Add(time.Second)
 		}
 	}
 	return nil
@@ -166,6 +259,9 @@ func (m Manager) stopService(ctx context.Context, i Instance) error {
 		return err
 	}
 	defer process.Release()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err = process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
 		return err
 	}
@@ -208,7 +304,7 @@ func (m Manager) serviceMatches(ctx context.Context, i Instance, pid int) (bool,
 	command := strings.TrimSpace(string(raw))
 	if err != nil {
 		var exit *exec.ExitError
-		if errors.As(err, &exit) && exit.ExitCode() == 1 && command == "" {
+		if errors.As(err, &exit) && exit.ExitCode() == 1 && command == "" && len(exit.Stderr) == 0 {
 			return false, nil
 		}
 		return false, err

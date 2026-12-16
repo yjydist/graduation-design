@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"io"
 	"net/http"
@@ -147,9 +148,22 @@ func HTTPDomain(domain string, c *Scene, g *Gateway, admin string) http.Handler 
 		if notices == nil {
 			notices = []framework.EventNotice{}
 		}
-		accesshttp.WriteJSON(w, http.StatusOK, notices)
+		accesshttp.WriteLimitedJSON(w, http.StatusOK, notices, readBudget(r))
 	}))
 	return mux
+}
+
+// Only these fixed-size, read-only projections can span multiple protocol
+// objects. 1 MiB covers 256 events or 200 orders even with two 256-byte
+// identifiers escaped sixfold per row, and the combined degraded overview.
+func readBudget(r *http.Request) int {
+	if r.Method == http.MethodGet {
+		switch r.URL.Path {
+		case "/events", "/orders", "/scene/observation":
+			return 1 << 20
+		}
+	}
+	return protocol.MaxJSONBytes
 }
 
 func readResult[T any](read func(*http.Request) (T, error)) http.HandlerFunc {
@@ -159,7 +173,7 @@ func readResult[T any](read func(*http.Request) (T, error)) http.HandlerFunc {
 			accesshttp.WriteError(w, err)
 			return
 		}
-		accesshttp.WriteJSON(w, http.StatusOK, value)
+		accesshttp.WriteLimitedJSON(w, http.StatusOK, value, readBudget(r))
 	}
 }
 
@@ -268,7 +282,8 @@ func (h HTTPAccess) exchange(request *http.Request, out any) error {
 		return err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, protocol.MaxJSONBytes+1))
+	limit := readBudget(request)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, int64(limit)+1))
 	if err != nil {
 		return err
 	}
@@ -276,7 +291,13 @@ func (h HTTPAccess) exchange(request *http.Request, out any) error {
 		if out == nil {
 			return nil
 		}
-		return protocol.Decode(raw, out)
+		if limit == protocol.MaxJSONBytes {
+			return protocol.Decode(raw, out)
+		}
+		if len(raw) > limit || jsonv2.Unmarshal(raw, out, jsonv2.RejectUnknownMembers(true)) != nil {
+			return protocol.Reject(protocol.InvalidSchema, "")
+		}
+		return nil
 	}
 	var rejection protocol.Error
 	if err := protocol.Decode(raw, &rejection); err == nil && rejection.Code != "" {

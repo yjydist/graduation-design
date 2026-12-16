@@ -175,7 +175,7 @@ func signingDraft[T any](ctx context.Context, c *Scene, key string, tokenOf func
 		if err != nil || expiry > c.now().Unix() {
 			return prior, err
 		}
-		if _, err := c.Ledger.Read(ctx, key); protocol.CodeOf(err) != protocol.PathInvalid {
+		if _, err := c.Ledger.Read(ctx, key); !missingAnchor(err, key) {
 			return prior, err
 		}
 	case protocol.PathInvalid:
@@ -186,22 +186,27 @@ func signingDraft[T any](ctx context.Context, c *Scene, key string, tokenOf func
 	if err != nil {
 		return prior, err
 	}
+	return storeDraft(ctx, wallet, key, raw, tokenOf(prior), fresh)
+}
+
+// storeDraft preserves the earlier signature by digest in case its submission
+// commits after the absence check. Concurrent retries reuse the winning draft.
+func storeDraft[T any](ctx context.Context, wallet framework.WalletStore, key string, raw []byte, priorToken string, fresh T) (T, error) {
 	if raw == nil {
 		return keepMaterial(ctx, wallet, key, fresh)
 	}
-	// An earlier submission can still commit after the absence check.
-	digest := protocol.DigestBytes([]byte(tokenOf(prior)))
+	digest := protocol.DigestBytes([]byte(priorToken))
 	if _, err := wallet.KeepMaterial(ctx, key+"/draft/"+digest, raw); err != nil {
-		return prior, err
+		return fresh, err
 	}
 	replacement, err := protocol.MarshalCanonical(fresh)
 	if err != nil {
-		return prior, err
+		return fresh, err
 	}
 	if err := wallet.ReplaceMaterial(ctx, key, raw, replacement); protocol.CodeOf(err) == protocol.StateConflict {
 		return loadMaterial[T](ctx, wallet, key)
 	} else if err != nil {
-		return prior, err
+		return fresh, err
 	}
 	return fresh, nil
 }
@@ -225,14 +230,18 @@ func (c *Scene) checkRestoredActor(ctx context.Context, p actorProfile, actor wa
 	if c.Local.TrustRoot {
 		return nil
 	}
+	ready, err := c.Bootstrapped(ctx)
+	if err != nil {
+		return err
+	}
 	if c.Ledger == nil {
-		if c.Bootstrapped(ctx) {
+		if ready {
 			return protocol.Reject(protocol.StateUnavailable, p.name)
 		}
 		return nil
 	}
 	current, err := getLedger[protocol.Identity](ctx, c, "identity/"+identity.DID)
-	if protocol.CodeOf(err) == protocol.PathInvalid && !c.Bootstrapped(ctx) {
+	if protocol.CodeOf(err) == protocol.PathInvalid && !ready {
 		return nil
 	}
 	if err != nil {
@@ -270,7 +279,11 @@ func (c *Scene) Prepare(ctx context.Context) (protocol.Root, []byte, error) {
 		}
 		// Losing the entire database also loses its bootstrap marker. Check the peer
 		// before provisioning business identities. T is provisioned before Fabric.
-		if c.Bootstrapped(ctx) {
+		ready, err := c.Bootstrapped(ctx)
+		if err != nil {
+			return protocol.Root{}, nil, err
+		}
+		if ready {
 			return protocol.Root{}, nil, fmt.Errorf("missing %s key, restore the domain wallet", profile.name)
 		}
 		if !c.Local.TrustRoot && c.Ledger != nil {
@@ -476,9 +489,16 @@ func (c *Scene) publicIdentity(ctx context.Context, name string) (protocol.Ident
 // Certify publishes a new T certification and distributes the public signed
 // material to the three domains after committing its digest on-chain.
 func (c *Scene) Certify(ctx context.Context, domain, id string, window protocol.Window, claims []string) error {
+	return c.certify(ctx, certRequest{Domain: domain, ID: id, Window: window, Claims: claims})
+}
+
+// A renewal cannot silently authorize a key rotated after the local scan or
+// replace a newer certification with the permissions of its predecessor.
+func (c *Scene) certify(ctx context.Context, in certRequest) error {
 	if c.Local.Domain != "T" {
-		return c.Peers.post(ctx, "T", "/scene/certification", certRequest{domain, id, window, claims}, nil)
+		return c.Peers.post(ctx, "T", "/scene/certification", in, nil)
 	}
+	domain, id, window, claims := in.Domain, in.ID, in.Window, in.Claims
 	root, err := c.wallet(ctx, "T")
 	if err != nil {
 		return err
@@ -490,6 +510,9 @@ func (c *Scene) Certify(ctx context.Context, domain, id string, window protocol.
 	current, err := getLedger[protocol.Domain](ctx, c, "domain/"+domain)
 	if err != nil {
 		return err
+	}
+	if in.IssuerVersion != 0 && (issuer.KeyVersion != in.IssuerVersion || (current.Certification != in.PreviousID && current.Certification != id)) {
+		return protocol.Reject(protocol.StateConflict, id)
 	}
 	public, err := protocol.ParsePublicKey(root.Identity.PublicKey)
 	if err != nil {
@@ -566,33 +589,46 @@ func (c *Scene) ReissueIdentity(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	// A committed certification alone cannot prove delivery of every holder credential.
+	// Each explicit attempt owns its acknowledgement. An older attempt
+	// cannot acknowledge a newer batch, even under the same issuer key.
 	progress := reissueKey(issuer.Identity)
-	if _, err := keepMaterial(ctx, c.Local.Wallet, progress, false); err != nil {
+	previous, err := keepMaterial(ctx, c.Local.Wallet, progress, reissueBatch(""))
+	if err != nil {
 		return err
 	}
-	if err := c.recertifyIssuer(ctx, profile, window); err != nil {
+	batch := protocol.GenerateNonce()
+	if err := c.replacePointer(ctx, progress, string(previous), batch); err != nil {
 		return err
 	}
-	for _, holder := range c.profiles() {
-		if holder.domain == profile.domain && holder.role != "issuer" {
-			if err := c.IssueIdentity(ctx, holder.name, window); err != nil {
-				return err
-			}
-		}
+	if err := c.recertifyIssuer(ctx, profile, issuer.Identity.KeyVersion, window); err != nil {
+		return err
 	}
-	return saveMaterial(ctx, c.Local.Wallet, progress, true)
+	if err := c.forCredentials(ctx, issuer.Identity.KeyVersion, true, func(name, base string) error {
+		return c.issueLocal(ctx, name, window, base)
+	}); err != nil {
+		return err
+	}
+	return c.replacePointer(ctx, progress, batch, "")
 }
 
 func reissueKey(issuer protocol.Identity) string {
 	return "reissued/" + issuer.KeyID
 }
 
-func (c *Scene) recertifyIssuer(ctx context.Context, profile actorProfile, window protocol.Window) error {
-	issuer, err := c.wallet(ctx, profile.name)
-	if err != nil {
-		return err
+// Only an explicit empty string acknowledges completion. In particular,
+// JSON null must not silently decode to the same value.
+type reissueBatch string
+
+func (b *reissueBatch) UnmarshalJSON(raw []byte) error {
+	var id *string
+	if err := protocol.Decode(raw, &id); err != nil || id == nil || *id != "" && protocol.ValidateNonce(*id) != nil {
+		return protocol.Reject(protocol.InvalidSchema, "")
 	}
+	*b = reissueBatch(*id)
+	return nil
+}
+
+func (c *Scene) recertifyIssuer(ctx context.Context, profile actorProfile, version uint64, window protocol.Window) error {
 	domain, err := getLedger[protocol.Domain](ctx, c, "domain/"+profile.domain)
 	if err != nil {
 		return err
@@ -604,17 +640,19 @@ func (c *Scene) recertifyIssuer(ctx context.Context, profile actorProfile, windo
 	if domain.Status != protocol.Active || cert.Status != protocol.Active {
 		return protocol.Reject(protocol.DomainInactive, profile.domain)
 	}
+	did := c.actorDID(profile)
 	for _, scope := range cert.Scopes {
-		if scope.Issuer != issuer.Identity.DID {
+		if scope.Issuer != did {
 			continue
 		}
-		if scope.KeyVersion == issuer.Identity.KeyVersion && cert.Window.Current(c.now().Unix()) {
-			return c.Certify(ctx, profile.domain, cert.ID, cert.Window, scope.Claims)
+		in := certRequest{Domain: profile.domain, IssuerVersion: version, PreviousID: cert.ID, ID: cert.ID, Window: cert.Window, Claims: scope.Claims}
+		if scope.KeyVersion != version || !cert.Window.Current(c.now().Unix()) {
+			in.ID = fmt.Sprintf("domain-%s-issuer-%d-%s", profile.domain, version, protocol.DigestBytes([]byte(cert.ID))[:16])
+			in.Window = window
 		}
-		id := fmt.Sprintf("domain-%s-issuer-%d-%s", profile.domain, issuer.Identity.KeyVersion, protocol.DigestBytes([]byte(cert.ID))[:16])
-		return c.Certify(ctx, profile.domain, id, window, scope.Claims)
+		return c.certify(ctx, in)
 	}
-	return protocol.Reject(protocol.IssuerScopeInvalid, issuer.Identity.DID)
+	return protocol.Reject(protocol.IssuerScopeInvalid, did)
 }
 
 // credentialFor selects the last published credential without changing older grant bindings.
@@ -636,15 +674,51 @@ func (c *Scene) credentialFor(ctx context.Context, name string) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	return c.currentCredential(ctx, credentialID(holder.Identity, issuer.Identity.KeyVersion))
+	base := credentialID(holder.Identity, issuer.Identity.KeyVersion)
+	id, err := c.currentCredential(ctx, base)
+	if err != nil {
+		return "", err
+	}
+	if id == "" {
+		return "", protocol.Reject(protocol.PathInvalid, "current-credential/"+base)
+	}
+	anchor, err := getLedger[protocol.Credential](ctx, c, "credential/"+id)
+	if err != nil {
+		return "", err
+	}
+	if anchor.Status != protocol.Active {
+		return "", protocol.Reject(protocol.Unauthorized, id)
+	}
+	if !anchor.Window.Current(c.now().Unix()) {
+		return "", protocol.Reject(protocol.GrantExpired, id)
+	}
+	return id, nil
 }
 
+// A missing pointer means no credential has completed delivery for this key pair.
 func (c *Scene) currentCredential(ctx context.Context, base string) (string, error) {
-	id, err := loadMaterial[string](ctx, c.Local.Wallet, "current-credential/"+base)
-	if protocol.CodeOf(err) == protocol.PathInvalid {
-		return base, nil
+	key := "current-credential/" + base
+	id, err := loadMaterial[string](ctx, c.Local.Wallet, key)
+	if missingAnchor(err, key) {
+		return "", nil
+	}
+	if err == nil && !protocol.ValidRecordID(id) {
+		return "", protocol.Reject(protocol.InvalidSchema, key)
 	}
 	return id, err
+}
+
+// replacePointer changes only the version observed before delivery.
+func (c *Scene) replacePointer(ctx context.Context, key, prior, next string) error {
+	expected, err := protocol.MarshalCanonical(prior)
+	if err != nil {
+		return err
+	}
+	replacement, err := protocol.MarshalCanonical(next)
+	if err != nil {
+		return err
+	}
+	return c.Local.Wallet.ReplaceMaterial(ctx, key, expected, replacement)
 }
 
 func (c *Scene) IssueIdentity(ctx context.Context, name string, window protocol.Window) error {
@@ -655,6 +729,10 @@ func (c *Scene) IssueIdentity(ctx context.Context, name string, window protocol.
 	if c.Local.Domain != p.domain {
 		return c.Peers.post(ctx, p.domain, "/scene/credential", credentialRequest{name, window}, nil)
 	}
+	return c.issueLocal(ctx, name, window, "")
+}
+
+func (c *Scene) issueLocal(ctx context.Context, name string, window protocol.Window, expectedBase string) error {
 	holder, err := c.wallet(ctx, name)
 	if err != nil {
 		return err
@@ -665,9 +743,16 @@ func (c *Scene) IssueIdentity(ctx context.Context, name string, window protocol.
 		return err
 	}
 	base := credentialID(identity, issuer.Identity.KeyVersion)
-	id, err := c.currentCredential(ctx, base)
+	if expectedBase != "" && base != expectedBase {
+		return protocol.Reject(protocol.StateConflict, name)
+	}
+	published, err := c.currentCredential(ctx, base)
 	if err != nil {
 		return err
+	}
+	id := published
+	if id == "" {
+		id = base
 	}
 	var previousExpiry int64
 	for {
@@ -741,10 +826,18 @@ func (c *Scene) IssueIdentity(ctx context.Context, name string, window protocol.
 	if err := c.publish(ctx, "presentation", id, presented); err != nil {
 		return err
 	}
-	if id != base {
-		return saveMaterial(ctx, c.Local.Wallet, "current-credential/"+base, id)
+	if id == published {
+		return nil
 	}
-	return nil
+	key := "current-credential/" + base
+	if published != "" {
+		return c.replacePointer(ctx, key, published, id)
+	}
+	kept, err := keepMaterial(ctx, c.Local.Wallet, key, id)
+	if err == nil && kept != id {
+		return protocol.Reject(protocol.StateConflict, key)
+	}
+	return err
 }
 
 func (c *Scene) WalletView(ctx context.Context, name string) (WalletView, error) {

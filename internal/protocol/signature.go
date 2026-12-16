@@ -34,7 +34,18 @@ func Sign(key *ecdsa.PrivateKey, kid, typ string, claims any) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return signed.CompactSerialize()
+	compact, err := signed.CompactSerialize()
+	if err != nil {
+		return "", err
+	}
+	return boundedCompact(compact)
+}
+
+func boundedCompact(compact string) (string, error) {
+	if len(compact) > MaxJSONBytes {
+		return "", Reject(InvalidSchema, "")
+	}
+	return compact, nil
 }
 
 type signatureKey struct {

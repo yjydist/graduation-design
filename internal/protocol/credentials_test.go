@@ -178,3 +178,59 @@ func TestGrantAttenuation(t *testing.T) {
 		t.Fatalf("spliced path: %v", err)
 	}
 }
+
+func TestCompactBudgets(t *testing.T) {
+	key, record, _ := fixtureKey(t, "signer")
+	if token, err := Sign(key, record.KeyID, TypeGrant, strings.Repeat("x", 200<<10)); CodeOf(err) != InvalidSchema || token != "" {
+		t.Fatalf("oversize encoded JWS: %d, %v", len(token), err)
+	}
+	binding := BindingClaims{Nonce: GenerateNonce()}
+	sample, err := BindPresentation("~", key, record.KeyID, binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []int{MaxJSONBytes, MaxJSONBytes + 1} {
+		material := IdentityMaterial{IssuerJWT: "x", Disclosures: map[string]string{"role": strings.Repeat("x", n-3)}}
+		presentation, err := material.Present("role")
+		if (err == nil) != (n == MaxJSONBytes) || err == nil && len(presentation) != n {
+			t.Fatalf("presentation length %d: %d %v", n, len(presentation), err)
+		}
+		bound, err := BindPresentation(strings.Repeat("x", n-len(sample))+"~", key, record.KeyID, binding)
+		if (err == nil) != (n == MaxJSONBytes) || err == nil && len(bound) != n {
+			t.Fatalf("bound length %d: %d %v", n, len(bound), err)
+		}
+	}
+}
+
+func TestCompactGrantRoundTrip(t *testing.T) {
+	key, record, _ := fixtureKey(t, "signer")
+	grant := GrantClaims{
+		ID: "grant", Issuer: record.DID, Subject: "holder", IssuerCredential: "owner", SubjectCredential: "holder",
+		TaskID: "task", TaskDigest: DigestBytes([]byte("task")), Window: Window{1, 99},
+		Rights: Rights{Resources: []string{"record"}, Actions: []string{"read"}, Audiences: []string{"host"},
+			Constraints: map[string]Constraint{"request.note": {In: []string{"x"}}}},
+	}
+	sample, err := SignGrant(key, record.KeyID, grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// JOSE header and ES256 signature lengths are fixed for this signer.
+	// Fill the largest payload representable by the remaining base64url budget.
+	payload := strings.Split(sample, ".")[1]
+	remaining := MaxJSONBytes - len(sample) + len(payload)
+	padding := base64URL.DecodedLen(remaining) - base64URL.DecodedLen(len(payload))
+	note := grant.Rights.Constraints["request.note"].In
+	note[0] += strings.Repeat("x", padding)
+	token, err := SignGrant(key, record.KeyID, grant)
+	if err != nil || len(token) < MaxJSONBytes-1 {
+		t.Fatal(len(token), err)
+	}
+	var decoded GrantClaims
+	if err := VerifySignature(token, TypeGrant, record, &key.PublicKey, nil, &decoded); err != nil || !sameDigest(decoded, grant) {
+		t.Fatal("valid compact grant did not round-trip", err)
+	}
+	note[0] += "x"
+	if token, err := SignGrant(key, record.KeyID, grant); CodeOf(err) != InvalidSchema || token != "" {
+		t.Fatalf("oversized grant: %d, %v", len(token), err)
+	}
+}

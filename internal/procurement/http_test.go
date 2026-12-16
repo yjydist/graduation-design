@@ -71,6 +71,7 @@ func TestHTTPEventsRequiresGatewayAdmin(t *testing.T) {
 		{"other domain", "B", admin, gateway, http.StatusNotFound},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			before := calls
 			request := httptest.NewRequest(http.MethodGet, "/events", nil)
 			if tc.token != "" {
 				request.Header.Set("Authorization", "Bearer "+tc.token)
@@ -79,6 +80,13 @@ func TestHTTPEventsRequiresGatewayAdmin(t *testing.T) {
 			HTTPDomain(tc.domain, nil, tc.gateway, admin).ServeHTTP(response, request)
 			if response.Code != tc.status {
 				t.Fatalf("HTTP %d, want %d: %s", response.Code, tc.status, response.Body)
+			}
+			wantCalls := 0
+			if tc.name == "admin" {
+				wantCalls = 1
+			}
+			if calls-before != wantCalls {
+				t.Fatalf("event log calls: got %d, want %d", calls-before, wantCalls)
 			}
 			switch tc.name {
 			case "missing", "invalid":
@@ -97,9 +105,6 @@ func TestHTTPEventsRequiresGatewayAdmin(t *testing.T) {
 				}
 			}
 		})
-	}
-	if calls != 1 {
-		t.Fatalf("event log called %d times, want 1", calls)
 	}
 }
 

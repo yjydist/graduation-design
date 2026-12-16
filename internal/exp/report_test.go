@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -95,17 +96,17 @@ func TestRevocationReports(t *testing.T) {
 	dir := t.TempDir()
 	details, distributions := revocationRows(rounds)
 	wantDetails := [][]string{
-		{"round", "request_to_confirmation_ms", "request_to_event_ms", "event_after_confirmation_ms", "request_to_result_ms", "code", "block", "allowed_after_event"},
-		{"1", "2.000", "0.000", "0.000", "5.000", protocol.AncestorInactive, "1", "0"},
-		{"2", "4.000", "3.000", "0.000", "9.000", protocol.AncestorInactive, "2", "0"},
-		{"3", "6.000", "10.000", "4.000", "12.000", "ALLOW", "3", "1"},
+		{"round", "request_to_confirmation_ms", "request_to_event_ms", "event_after_confirmation_ms", "request_to_result_ms", "code", "block", "allowed_after_event", "order_check"},
+		{"1", "2.000", "0.000", "0.000", "5.000", protocol.AncestorInactive, "1", "0", "OK"},
+		{"2", "4.000", "3.000", "0.000", "9.000", protocol.AncestorInactive, "2", "0", "OK"},
+		{"3", "6.000", "10.000", "4.000", "12.000", "ALLOW", "3", "1", "OK"},
 	}
 	wantDistributions := [][]string{
-		{"metric", "rounds", "mean_ms", "p50_ms", "p95_ms", "max_ms", "allowed_after_event"},
-		{"request_to_confirmation_ms", "3", "4.000", "4.000", "6.000", "6.000", "1"},
-		{"request_to_event_ms", "3", "4.333", "3.000", "10.000", "10.000", "1"},
-		{"event_after_confirmation_ms", "3", "1.333", "0.000", "4.000", "4.000", "1"},
-		{"request_to_result_ms", "3", "8.667", "9.000", "12.000", "12.000", "1"},
+		{"metric", "rounds", "mean_ms", "p50_ms", "p95_ms", "max_ms", "allowed_after_event", "unconfirmed"},
+		{"request_to_confirmation_ms", "3", "4.000", "4.000", "6.000", "6.000", "1", "0"},
+		{"request_to_event_ms", "3", "4.333", "3.000", "10.000", "10.000", "1", "0"},
+		{"event_after_confirmation_ms", "3", "1.333", "0.000", "4.000", "4.000", "1", "0"},
+		{"request_to_result_ms", "3", "8.667", "9.000", "12.000", "12.000", "1", "0"},
 	}
 	assertCSV(t, dir, "revocation.csv", details, wantDetails)
 	assertCSV(t, dir, "revocation_summary.csv", distributions, wantDistributions)
@@ -114,7 +115,7 @@ func TestRevocationReports(t *testing.T) {
 func TestRevocationAuditCountsOrderDespiteDeniedResponse(t *testing.T) {
 	for _, code := range []string{protocol.AncestorInactive, protocol.PolicyDenied, protocol.StateUnavailable, "ALLOW"} {
 		t.Run(code, func(t *testing.T) {
-			access := procurement.Execution{Decision: framework.Decision{Code: code, Allow: code == "ALLOW"}}
+			access := procurement.Execution{Decision: framework.Decision{TaskID: "other", Action: procurement.OrderCreate, Code: code, Allow: code == "ALLOW"}}
 			var resultErr error
 			if !access.Decision.Allow {
 				resultErr = protocol.Reject(code, "grant")
@@ -124,12 +125,12 @@ func TestRevocationAuditCountsOrderDespiteDeniedResponse(t *testing.T) {
 			}
 			orders := []procurement.Order{{TaskID: "current"}}
 			var unrelated revocationRound
-			if err := unrelated.checkResult("other", access, resultErr, orders); (err == nil) != (code == protocol.AncestorInactive) ||
+			if err := unrelated.checkResult("other", access, resultErr, orders, nil); (err == nil) != (code == protocol.AncestorInactive) ||
 				unrelated.allowed != access.Decision.Allow {
 				t.Fatalf("unrelated order affected result: %+v, %v", unrelated, err)
 			}
 			round := revocationRound{response: 5 * time.Millisecond}
-			if err := round.checkResult("current", access, resultErr, orders); err == nil {
+			if err := round.checkResult("current", access, resultErr, orders, nil); err == nil {
 				t.Fatal("accepted a committed order after revocation")
 			}
 			details, summary := revocationRows([]revocationRound{round})
@@ -173,7 +174,7 @@ type sampleOrders struct {
 }
 
 func (s sampleOrders) OrderHistory(_ context.Context, before int64, limit int) ([]procurement.Order, int64, error) {
-	end := min(int(before), len(s.rows))
+	end := int(min(before, int64(len(s.rows))))
 	if s.fail && end < len(s.rows) {
 		return nil, 0, fmt.Errorf("sample orders unavailable")
 	}
@@ -241,7 +242,8 @@ func TestDepthReportUsesOneBuyerQuotePath(t *testing.T) {
 	processed := make(map[string]int)
 	execute := func(_ context.Context, evidence protocol.AccessEvidence) (procurement.Execution, error) {
 		processed[evidence.Request.TaskID]++
-		return procurement.Execution{Decision: framework.Decision{Allow: true, Code: "ALLOW", Actor: "buyer-did"}, Quote: &procurement.Quote{ID: "quote", Actor: "buyer-did", Product: "P1", TaskID: evidence.Request.TaskID, Quantity: 1, Total: 80000}}, nil
+		hash, err := protocol.Digest(evidence.Request)
+		return procurement.Execution{Decision: framework.Decision{Allow: true, Code: "ALLOW", Actor: "buyer-did", TaskID: evidence.Request.TaskID, Action: procurement.QuoteRead, RequestHash: hash}, Quote: &procurement.Quote{ID: "quote", Actor: "buyer-did", Product: "P1", TaskID: evidence.Request.TaskID, Quantity: 1, Total: 80000, Expires: 10}}, err
 	}
 	rows, err := depthRows(t.Context(), paths, execute, paths, "depth", 3)
 	header := []string{"hops", "samples", "mean_ms", "p50_ms", "p95_ms", "evidence_bytes", "observed", "identities", "certifications"}
@@ -298,16 +300,22 @@ func assertCSV(t *testing.T, dir, name string, rows, want [][]string) {
 }
 
 func TestFunctionalRejectsIncompletePurchaseEvidence(t *testing.T) {
-	quote := &procurement.Quote{ID: "quote", Actor: "B1", TaskID: "task", Product: "P1", Quantity: 1, Total: 80001}
-	allowed := procurement.Execution{Decision: framework.Decision{Allow: true, Code: "ALLOW"}, Quote: quote}
-	if err := checkFunctionalQuote("task", "P1", allowed, nil); err == nil {
+	quote := &procurement.Quote{ID: "quote", Actor: "B1", TaskID: "task", Product: "P1", Quantity: 1, Total: 80001, Expires: 10}
+	allowed := procurement.Execution{Decision: framework.Decision{Allow: true, Code: "ALLOW", Actor: "B1", TaskID: "task", Action: procurement.QuoteRead, RequestHash: protocol.DigestBytes([]byte("quote"))}, Quote: quote}
+	if err := checkFunctionalQuote("B1", "task", "P1", allowed, nil); err == nil {
 		t.Error("accepted incorrect quote amount")
 	}
 	if err := checkFunctionalOrder("P1", quote, allowed, nil); err == nil {
 		t.Error("accepted a missing order receipt")
 	}
+	denied := procurement.Execution{Decision: framework.Decision{Code: protocol.PolicyDenied, Reason: procurement.AmountLimitExceeded,
+		Actor: "B1", TaskID: "task", Action: procurement.OrderCreate, RequestHash: protocol.DigestBytes([]byte("order"))}}
+	if err := checkFunctionalOrder("P2", quote, denied, protocol.Deny(denied.Reason, "")); err == nil {
+		t.Error("accepted amount denial with a quote for another product")
+	}
+	quote.Product, quote.Total = "P2", 120000
 	for _, reason := range []string{procurement.AmountLimitExceeded, procurement.QuoteExpired, "TASK_RISK_BLOCKED"} {
-		denied := procurement.Execution{Decision: framework.Decision{Code: protocol.PolicyDenied, Reason: reason}}
+		denied.Reason = reason
 		err := checkFunctionalOrder("P2", quote, denied, protocol.Deny(reason, ""))
 		if (err == nil) != (reason == procurement.AmountLimitExceeded) {
 			t.Errorf("denial %s: %v", reason, err)
@@ -511,5 +519,101 @@ func TestQuorumPauseRejectsApplicationErrors(t *testing.T) {
 		if got := verifyPause(err, 42, 42); got == nil {
 			t.Fatalf("accepted non-ordering result: %v", err)
 		}
+	}
+}
+
+func TestRevocationAuditFailureKeepsUncertaintyAndPositiveEvidence(t *testing.T) {
+	rounds := make([]revocationRound, 3)
+	denied := procurement.Execution{Decision: framework.Decision{TaskID: "task", Action: procurement.OrderCreate, Code: protocol.AncestorInactive}}
+	rejected := protocol.Reject(protocol.AncestorInactive, "grant")
+	if err := rounds[0].checkResult("task", denied, rejected, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := rounds[1].checkResult("task", denied, rejected, nil, context.DeadlineExceeded); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("missing check error: %v", err)
+	}
+	allow := procurement.Execution{Decision: framework.Decision{Code: "ALLOW", Allow: true}}
+	if err := rounds[2].checkResult("task", allow, nil, nil, context.DeadlineExceeded); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("missing check error: %v", err)
+	}
+	rows, summary := revocationRows(rounds)
+	for i, want := range [][]string{{"0", "OK"}, {"", "ERROR"}, {"1", "ERROR"}} {
+		if !slices.Equal(rows[i+1][7:], want) {
+			t.Fatalf("round %d: %v", i+1, rows[i+1])
+		}
+	}
+	for _, row := range summary[1:] {
+		if !slices.Equal(row[6:], []string{"1", "1"}) {
+			t.Fatalf("wrong confirmed and unknown counts: %v", row)
+		}
+	}
+}
+
+func TestRevocationRequiresCurrentOrderDecision(t *testing.T) {
+	rejected := protocol.Reject(protocol.AncestorInactive, "grant")
+	for _, fault := range []string{"other task", "other action", "extra quote"} {
+		t.Run(fault, func(t *testing.T) {
+			access := procurement.Execution{Decision: framework.Decision{TaskID: "task", Action: procurement.OrderCreate, Code: protocol.AncestorInactive}}
+			switch fault {
+			case "other task":
+				access.TaskID = "other"
+			case "other action":
+				access.Action = procurement.QuoteRead
+			case "extra quote":
+				access.Quote = &procurement.Quote{ID: "unrelated"}
+			}
+			var round revocationRound
+			if err := round.checkResult("task", access, rejected, nil, nil); err == nil {
+				t.Fatal("accepted an unrelated denial")
+			}
+		})
+	}
+	var missing revocationRound
+	if err := missing.checkResult("task", procurement.Execution{}, nil, nil, context.DeadlineExceeded); err == nil || missing.allowed || missing.code != protocol.StateUnavailable {
+		t.Fatalf("an empty result cannot confirm a leak: %+v, %v", missing, err)
+	}
+}
+
+func TestUnexpectedStepResult(t *testing.T) {
+	err := checkStep("SUSPENDED", protocol.AncestorInactive, "ALLOW", nil)
+	if err == nil || err.Error() != "SUSPENDED expected ANCESTOR_INACTIVE, got ALLOW" {
+		t.Fatalf("unexpected diagnostic: %v", err)
+	}
+	cause := protocol.Reject(protocol.AncestorInactive, "grant")
+	if err := checkStep("ACTIVE", "ALLOW", protocol.AncestorInactive, cause); !errors.Is(err, cause) {
+		t.Fatalf("lost cause: %v", err)
+	}
+}
+
+func TestAllowedReceiptsMatchCurrentPurchase(t *testing.T) {
+	wallet := &functionalWallet{}
+	quoted, _ := wallet.Quote(t.Context(), "B2", "task", "P1", 1)
+	ordered, _ := wallet.Order(t.Context(), "B2", "task", quoted.Quote.ID)
+	for _, fault := range []string{"valid", "bare allow", "wrong buyer", "wrong task", "wrong decision", "wrong request", "invalid digest"} {
+		t.Run(fault, func(t *testing.T) {
+			q, o := quoted, ordered
+			quote, order := *q.Quote, *o.Order
+			q.Quote, o.Order = &quote, &order
+			switch fault {
+			case "bare allow":
+				q.Quote, o.Order = nil, nil
+			case "wrong buyer":
+				q.Actor, quote.Actor, o.Actor, order.Actor = "did:B1", "did:B1", "did:B1", "did:B1"
+			case "wrong task":
+				quote.TaskID, order.TaskID = "other", "other"
+			case "wrong decision":
+				q.TaskID, o.TaskID = "other", "other"
+			case "wrong request":
+				q.SubmittedHash, o.SubmittedHash = o.RequestHash, q.RequestHash
+			case "invalid digest":
+				q.RequestHash, q.SubmittedHash = "x", "x"
+				o.RequestHash, o.SubmittedHash, order.RequestHash = "x", "x", "x"
+			}
+			qErr := checkFunctionalQuote("did:B2", "task", "P1", q, nil)
+			oErr := checkFunctionalOrder("P1", quoted.Quote, o, nil)
+			if (qErr == nil) != (fault == "valid") || (oErr == nil) != (fault == "valid") {
+				t.Fatalf("quote %v, order %v", qErr, oErr)
+			}
+		})
 	}
 }

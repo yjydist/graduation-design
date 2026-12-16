@@ -105,34 +105,34 @@ func functionalPurchase(ctx context.Context, wallet demoagent.BuyerWallet, did, 
 		}
 		quoted, ordered = *steps[0].Execution, *steps[1].Execution
 	}
-	if err := checkFunctionalQuote(task, product, quoted, err); err != nil {
+	if err := checkFunctionalQuote(did, task, product, quoted, err); err != nil {
 		return nil, ordered, err
 	}
 	quote := quoted.Quote
-	if quote.Actor != did || quoted.Actor != did || quoted.TaskID != task || quoted.Action != procurement.QuoteRead {
-		return nil, ordered, errors.New("quote does not match B1 or task")
-	}
 	if model.Endpoint == "" {
 		ordered, err = wallet.Order(ctx, "B1", task, quote.ID)
 	} else if !ordered.Allow {
 		err = &protocol.Error{Code: ordered.Code, Reason: ordered.Reason, Object: ordered.FailedObject}
 	}
-	if ordered.Actor != did || ordered.TaskID != task || ordered.Action != procurement.OrderCreate {
-		return nil, ordered, errors.New("order decision does not match B1 or task")
-	}
 	if err := checkFunctionalOrder(product, quote, ordered, err); err != nil {
 		return nil, ordered, err
 	}
 	// Both Exp-1 clients submit through the wallet. Exp-4 times the gateway directly.
-	if product == "P1" && (!protocol.ValidDigest(ordered.SubmittedHash) ||
-		ordered.RequestHash != ordered.SubmittedHash || ordered.Order.RequestHash != ordered.SubmittedHash) {
+	if product == "P1" && ordered.SubmittedHash == "" {
 		return nil, ordered, errors.New("P1: expected a valid matching request hash from wallet, decision and order")
 	}
 	return quote, ordered, nil
 }
 
-// The demo and both experiments require the same quote and purchase evidence.
-func checkFunctionalQuote(task, product string, execution procurement.Execution, err error) error {
+// Direct gateway calls have no wallet metadata. Whenever the wallet supplies
+// its request digest, the decision must identify that exact request.
+func matchesRequest(execution procurement.Execution) bool {
+	return protocol.ValidDigest(execution.RequestHash) &&
+		(execution.SubmittedHash == "" || execution.SubmittedHash == execution.RequestHash)
+}
+
+// A successful call needs a decision and a receipt for the same buyer and task.
+func checkFunctionalQuote(did, task, product string, execution procurement.Execution, err error) error {
 	if err != nil {
 		return fmt.Errorf("%s quote: %w", product, err)
 	}
@@ -141,14 +141,20 @@ func checkFunctionalQuote(task, product string, execution procurement.Execution,
 		price = 120000
 	}
 	quote := execution.Quote
-	if !execution.Decision.Allow || execution.Decision.Code != "ALLOW" || quote == nil ||
-		quote.ID == "" || quote.Actor == "" || quote.TaskID != task || quote.Product != product || quote.Quantity != 1 || quote.Total != price {
+	if !execution.Decision.Allow || execution.Decision.Code != "ALLOW" || !matchesRequest(execution) || quote == nil || execution.Order != nil ||
+		execution.Actor != did || execution.TaskID != task || execution.Action != procurement.QuoteRead ||
+		quote.ID == "" || quote.Expires <= execution.CreatedAt || did == "" || quote.Actor != did ||
+		quote.TaskID != task || quote.Product != product || quote.Quantity != 1 || quote.Total != price {
 		return fmt.Errorf("%s: expected an allowed %d cent quote for %s", product, price, task)
 	}
 	return nil
 }
 
 func checkFunctionalOrder(product string, quote *procurement.Quote, execution procurement.Execution, err error) error {
+	if quote == nil || quote.Product != product || execution.Actor != quote.Actor || execution.TaskID != quote.TaskID ||
+		execution.Action != procurement.OrderCreate || execution.Quote != nil || !matchesRequest(execution) {
+		return errors.Join(errors.New("order decision does not match product, buyer, task, action or request"), err)
+	}
 	if product == "P2" {
 		var denial *protocol.Error
 		if errors.As(err, &denial) {
@@ -165,6 +171,7 @@ func checkFunctionalOrder(product string, quote *procurement.Quote, execution pr
 	}
 	order := execution.Order
 	if !execution.Decision.Allow || execution.Decision.Code != "ALLOW" || order == nil ||
+		order.RequestHash != execution.RequestHash ||
 		order.ID == "" || order.QuoteID != quote.ID || order.Actor != quote.Actor || order.TaskID != quote.TaskID || order.Total != quote.Total {
 		return fmt.Errorf("%s: expected a matching order receipt for quote %s", product, quote.ID)
 	}

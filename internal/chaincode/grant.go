@@ -93,7 +93,24 @@ func (tx *transaction) checkNewGrant(input protocol.GrantInput) (protocol.Grant,
 		}
 		return tx.stub.GetState(key)
 	}
-	_, err = protocol.ReadChainSnapshot(get, candidate.ID, tx.at)
+	snapshot, err := protocol.ReadChainSnapshot(get, candidate.ID, tx.at)
+	if err != nil {
+		return grant, err
+	}
+	// Active grants, domains and identities may be suspended and resumed.
+	// Reserve future revision digits in the projected snapshot.
+	for id, domain := range snapshot.Domains {
+		domain.Revision = ^uint64(0)
+		snapshot.Domains[id] = domain
+	}
+	for id, identity := range snapshot.Identities {
+		identity.Revision = ^uint64(0)
+		snapshot.Identities[id] = identity
+	}
+	for i := range snapshot.Grants {
+		snapshot.Grants[i].Revision = ^uint64(0)
+	}
+	_, err = protocol.MarshalCanonical(snapshot)
 	return grant, err
 }
 

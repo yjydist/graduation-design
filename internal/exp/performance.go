@@ -265,11 +265,8 @@ func depthRows(ctx context.Context, paths depthPaths, execute func(context.Conte
 			start := time.Now()
 			execution, err := execute(ctx, proof)
 			duration := float64(time.Since(start)) / float64(time.Millisecond)
-			if err := checkFunctionalQuote(id, "P1", execution, err); err != nil {
+			if err := checkFunctionalQuote(buyer.DID, id, "P1", execution, err); err != nil {
 				return nil, fmt.Errorf("%d hops: %w", depth, err)
-			}
-			if execution.Quote.Actor != buyer.DID || execution.Decision.Actor != buyer.DID {
-				return nil, fmt.Errorf("%d hops: expected quote and decision for B1", depth)
 			}
 			if sample >= 0 {
 				elapsed = append(elapsed, duration)
@@ -300,12 +297,16 @@ func paired(ctx context.Context, scene *procurement.Scene, gateway procurement.G
 	}
 	cluster := *scene
 	cluster.Access = gateway
+	buyer, err := cluster.WalletView(ctx, "B1")
+	if err != nil {
+		return nil, err
+	}
 	var samples []measurement
 	denied := make(map[string]bool)
 	for sample := -performanceWarmups; sample < sampleCount; sample++ {
 		for _, product := range []string{"P1", "P2"} {
 			quote, err := cluster.Quote(ctx, "B1", task, product, 1)
-			if err := checkFunctionalQuote(task, product, quote, err); err != nil {
+			if err := checkFunctionalQuote(buyer.DID, task, product, quote, err); err != nil {
 				return nil, fmt.Errorf("%s: %w", name, err)
 			}
 			evidence, err := cluster.Evidence(ctx, "B1", protocol.AccessRequest{TaskID: task, Action: procurement.OrderCreate,

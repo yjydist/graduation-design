@@ -11,7 +11,7 @@ mise run build
 mise run test
 ```
 
-根 `go.mod` 要求 Go 1.27.5, 构建 `build/grad` 与 Linux arm64 的 `build/authregistry`. 离线测试使用模拟 Fabric 账本和 SQLite. `node --test internal/web/demo.test.mjs` 单独验证前端状态与交互. 构建和 Go 单测不要求 Node 或模型. 真链演示需要 arm64 主机与 Docker Compose, 初次启动会准备 Fabric 3.1.5 工具和镜像.
+根 `go.mod` 要求 Go 1.27.5, 构建 `build/grad` 与 Linux arm64 的 `build/authregistry`. 离线测试使用模拟 Fabric 账本和 SQLite. 已安装 Node 时可用 `mise run test && node --test internal/web/demo.test.mjs` 连续验证 Go 实现, 包依赖边界和前端交互. 构建和 Go 单测不要求 Node 或模型. 真链演示需要 arm64 主机与 Docker Compose, 初次启动会准备 Fabric 3.1.5 工具和镜像.
 
 ## 三域演示
 
@@ -30,6 +30,14 @@ export LLM_BASE_URL='https://example.invalid/v1'
 export LLM_MODEL='<模型名>'
 export LLM_API_KEY='<本地密钥>'
 mise run demo
+```
+
+使用 `.env` 时直接写入以下三行, 省略 `export`. B 域启动时读取配置, 修改后需重启. 进程中已设置的键即使为空也优先, 文件内重复键取首次赋值. 若需读取的文件超过 1 MiB, 配置整体不可用.
+
+```dotenv
+LLM_BASE_URL=https://example.invalid/v1
+LLM_MODEL=<模型名>
+LLM_API_KEY=<本地密钥>
 ```
 
 1. 首页选择"模型采购", 保留目标"在授权额度内采购 1 台显示器, 优先选择分辨率较高的商品.", 单笔授权 1000 元, 点击"授权并采购".
@@ -67,9 +75,11 @@ mise run demo
 
 `up` 和 `down` 默认使用 `demo`, 支持用 `--name` 指定其他实例. 实例数据位于 `.local/instances/<name>/`. `down` 保留账本和钱包, `destroy --name <name>` 必须显式指定实例, 将删除账本卷和钱包. 验证请使用 `./build/grad up --ephemeral`, 完成后清理临时实例.
 
-Docker 资源按工作区隔离. `grad ps` 将缺少归属的旧实例显示为 `unowned`. 操作命令会拒绝未归属的实例. 同名的不同分配分别盘点, 清理临时资源时保留当前命名实例. 实例目录缺少 `instance.json` 时, `grad ps` 显示 `missing-metadata`, 临时属性显示为 `-`. 即使没有 Docker 资源, `clean` 和 `destroy` 也会报告错误并保留目录. 请先恢复该分配的原元数据. 已部署实例缺少 `data/t.db` 或 `registry/root.json` 时应从该实例的备份恢复原文件. 旧实例元数据缺少 `buyers` 时不会自动迁移, 使用原版 CLI 管理原数据. 使用当前版本可另选实例名, 如 `./build/grad up --name demo-new`.
+`grad inspect` 从 A 域钱包分页读取业务任务并核对链上状态. `scenario fault` 输出的容错探针只在账本登记, 可按交易输出的任务 ID 调用链码 `Read(task/<id>)`. `grad risk get` 读取 C 的本地等级, 没有记录时为 `NORMAL`, 不能据此确认任务存在.
 
-链码构建忽略 Git 版本戳. 首次切换构建方式可能需要升级既有副本. 当前链码构建与实例副本不一致时, 先运行 `./build/grad down --name <name>`, 再运行 `./build/grad up --name <name> --upgrade-chaincode`. 分域前台进程需先退出. 更新复用原账本和钱包.
+Docker 资源按工作区隔离. `grad ps` 的 `HTTP` 列报告域服务状态, `RUNNING` 和 `CONTAINERS` 分别统计运行中和全部容器. 探测超时显示 `timeout`, 部分端口可用显示 `partial`, 已响应但未就绪显示 `not-ready`. 已有元数据损坏或端口越界显示 `invalid-metadata`, 保留原目录待恢复. `grad ps` 将缺少归属的旧实例显示为 `unowned`. 操作命令会拒绝未归属的实例. 同名的不同分配分别盘点, 清理临时资源时保留当前命名实例. 实例目录缺少 `instance.json` 时, `grad ps` 显示 `missing-metadata`, 临时属性显示为 `-`. 即使没有 Docker 资源, `clean` 和 `destroy` 也会报告错误并保留目录. 请先恢复该分配的原元数据. 已部署实例缺少 `data/t.db` 或 `registry/root.json` 时应从该实例的备份恢复原文件. 旧实例元数据缺少 `buyers` 时不会自动迁移, 使用原版 CLI 管理原数据. 使用当前版本可另选实例名, 如 `./build/grad up --name demo-new`.
+
+链码构建使用 `-trimpath -buildvcs=false` 去除本机构建路径和 Git 版本戳. 首次切换构建方式可能需要升级既有副本. 已部署实例的链码副本缺失, 执行权限异常或内容与当前构建不一致时, 先运行 `./build/grad down --name <name>`, 再运行 `./build/grad up --name <name> --upgrade-chaincode`. 分域前台进程需先退出. 更新复用原账本和钱包. 此操作不转换钱包格式. 曾用旧版整域重签并保存布尔型 `reissued/` 标记的实例应保留原分配并用原版本管理, 新版另选实例名.
 
 默认服务进程为四个域分别监听回环端口. 若要在同一账本上验证进程隔离, 先结束该实例的 `grad serve` 进程并保持 Fabric 运行. 例如对本次启动的 `demo`, 核对 `.local/instances/demo/serve.pid` 对应的命令后向该 PID 发送 `TERM`. 然后在四个终端各运行一行.
 

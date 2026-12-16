@@ -37,6 +37,16 @@ func ReadChainSnapshot(get func(string) ([]byte, error), leafID string, now int6
 	if err := view.load(leafID); err != nil {
 		return VerifiedChainSnapshot{}, err
 	}
+	// Keep only the authorities used by this task. A new, unrelated scope
+	// must not increase the size of an already registered chain.
+	for id, domain := range view.Domains {
+		owner := domain.Authorities[view.Task.AuthorityScope]
+		domain.Authorities = nil
+		if owner != "" && (id == view.Task.ResourceDomain || id == view.Task.PrincipalDomain && view.Task.Mode == DomainAuthority) {
+			domain.Authorities = map[string]string{view.Task.AuthorityScope: owner}
+		}
+		view.Domains[id] = domain
+	}
 	return view.VerifiedChainSnapshot, nil
 }
 
@@ -58,6 +68,9 @@ func (s *snapshotReader) load(leafID string) error {
 		return err
 	}
 	s.Root = root
+	// Resolve the path and cancellation first. An expired active grant must
+	// not hide a cancelled task, inactive ancestor or failed ledger read.
+	var expired string
 	for id := leafID; id != ""; {
 		if !ValidRecordID(id) || len(s.Grants) >= MaxDepth {
 			return Reject(PathInvalid, id)
@@ -72,8 +85,8 @@ func (s *snapshotReader) load(leafID string) error {
 		if grant.Status != Active {
 			return &Error{Code: AncestorInactive, Object: id, Reason: grant.Status}
 		}
-		if !s.window(grant.Window) {
-			return Reject(GrantExpired, id)
+		if !s.window(grant.Window) && expired == "" {
+			expired = id
 		}
 		if len(s.Grants) > 0 {
 			if err := s.Grants[0].CheckParent(grant); err != nil {
@@ -95,6 +108,9 @@ func (s *snapshotReader) load(leafID string) error {
 	s.Task = task
 	if task.Status == Cancelled {
 		return Reject(TaskCancelled, task.ID)
+	}
+	if expired != "" {
+		return Reject(GrantExpired, expired)
 	}
 	if task.Status != Active || !s.window(task.Window) {
 		return Reject(GrantExpired, task.ID)

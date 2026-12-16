@@ -137,10 +137,14 @@ func (r Registry) invoke(stub shim.ChaincodeStubInterface, caller protocol.Manag
 		return nil, err
 	}
 	if method == "GetHistoryForKey" {
-		if len(args) != 1 || !PublicKey(args[0]) {
+		if len(args) < 1 || len(args) > 2 || !PublicKey(args[0]) {
 			return nil, protocol.Reject(protocol.InvalidSchema, "")
 		}
-		return tx.history(args[0])
+		var before string
+		if len(args) == 2 {
+			before = args[1]
+		}
+		return tx.history(args[0], before)
 	}
 	if len(args) != 1 {
 		return nil, protocol.Reject(protocol.InvalidSchema, "")
@@ -224,6 +228,35 @@ func (tx *transaction) vacant(key string) error {
 	return nil
 }
 
+// Reserve room for the history envelope, timestamp and two 64-byte Fabric
+// transaction IDs (entry and cursor), also covering the wallet page envelope.
+const maxRecordBytes = protocol.MaxJSONBytes - 256
+
+// stateGrowth accounts for future status changes with no change in payload.
+// A task can be cancelled only once. Mutable authorities can cycle repeatedly.
+func stateGrowth(record any) int {
+	var state protocol.State
+	switch r := record.(type) {
+	case protocol.Task:
+		return len(protocol.Cancelled) - len(r.Status)
+	case protocol.Certification:
+		return len(protocol.Revoked) - len(r.Status)
+	case protocol.Credential:
+		return len(protocol.Revoked) - len(r.Status)
+	case protocol.IdentityLink:
+		return len(protocol.Revoked) - len(r.Status)
+	case protocol.Domain:
+		state = r.State
+	case protocol.Identity:
+		state = r.State
+	case protocol.Grant:
+		state = r.State
+	default:
+		return 0
+	}
+	return len(protocol.Suspended) - len(state.Status) + 20 - len(strconv.FormatUint(state.Revision, 10))
+}
+
 func (tx *transaction) write(kind, id, status string, value any) error {
 	key := kind
 	if kind != protocol.RootKey {
@@ -232,7 +265,13 @@ func (tx *transaction) write(kind, id, status string, value any) error {
 		}
 		key += "/" + id
 	}
-	raw, err := protocol.MarshalCanonical(value)
+	// JSON for history and wallet pages can be larger than the canonical
+	// ledger bytes, in particular when HTML characters are escaped.
+	wire, err := json.Marshal(value)
+	if err != nil || len(wire)+stateGrowth(value) > maxRecordBytes {
+		return protocol.Reject(protocol.InvalidSchema, id)
+	}
+	raw, err := protocol.CanonicalJSON(wire)
 	if err != nil {
 		return err
 	}
@@ -271,21 +310,46 @@ func (tx *transaction) initialize() error {
 	return tx.emit()
 }
 
-func (tx *transaction) history(key string) ([]byte, error) {
+// Fabric yields newest first. Resume strictly before the last page's
+// oldest transaction so concurrent new commits cannot shift the cursor.
+func (tx *transaction) history(key, before string) ([]byte, error) {
 	iterator, err := tx.stub.GetHistoryForKey(key)
 	if err != nil {
 		return nil, protocol.Reject(protocol.StateUnavailable, key)
 	}
 	defer iterator.Close()
-	history := make([]protocol.HistoryEntry, 0)
+	page := protocol.HistoryPage{Entries: []protocol.HistoryEntry{}}
+	// Envelope with a 64-byte transaction ID and the comma before each entry.
+	remaining := protocol.MaxJSONBytes - 96
 	for iterator.HasNext() {
 		change, err := iterator.Next()
 		if err != nil || change.GetTimestamp().CheckValid() != nil {
 			return nil, protocol.Reject(protocol.StateUnavailable, key)
 		}
-		history = append(history, protocol.HistoryEntry{TxID: change.TxId, Unix: change.Timestamp.Seconds, Value: change.Value, Deleted: change.IsDelete})
+		if before != "" {
+			if change.TxId == before {
+				before = ""
+			}
+			continue
+		}
+		entry := protocol.HistoryEntry{TxID: change.TxId, Unix: change.Timestamp.Seconds, Value: change.Value, Deleted: change.IsDelete}
+		encoded, err := json.Marshal(entry)
+		if err != nil {
+			return nil, protocol.Reject(protocol.StateUnavailable, key)
+		}
+		remaining -= len(encoded) + 1
+		if remaining < 0 {
+			if len(page.Entries) == 0 {
+				return nil, protocol.Reject(protocol.InvalidSchema, key)
+			}
+			page.Before = page.Entries[len(page.Entries)-1].TxID
+			break
+		}
+		page.Entries = append(page.Entries, entry)
 	}
-	// Fabric iterates newest first, including transactions with identical timestamps.
-	slices.Reverse(history)
-	return json.Marshal(history)
+	if before != "" {
+		return nil, protocol.Reject(protocol.InvalidSchema, key)
+	}
+	slices.Reverse(page.Entries)
+	return protocol.MarshalCanonical(page)
 }

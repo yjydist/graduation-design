@@ -44,7 +44,7 @@ func Register[T interface{ HasDecision() bool }](mux *http.ServeMux, endpoint in
 			WriteError(w, err)
 			return
 		}
-		WriteJSON(w, Status(err), execution)
+		WriteLimitedJSON(w, Status(err), execution, protocol.MaxJSONBytes)
 	})
 }
 
@@ -59,9 +59,25 @@ func ReadJSON(w http.ResponseWriter, r *http.Request, target any) error {
 
 // WriteJSON sends a protocol response with the supplied HTTP status.
 func WriteJSON(w http.ResponseWriter, status int, value any) {
+	WriteLimitedJSON(w, status, value, 0)
+}
+
+// WriteLimitedJSON checks the encoded body before publishing a successful
+// response. A zero limit leaves sizing to the caller.
+func WriteLimitedJSON(w http.ResponseWriter, status int, value any, limit int) {
+	raw, err := json.Marshal(value)
+	if err != nil || limit > 0 && len(raw) > limit {
+		// No headers have been sent yet. A caller may need to reconcile
+		// an already committed operation against its audit record.
+		status = http.StatusServiceUnavailable
+		raw = []byte(`{"code":"STATE_UNAVAILABLE","reason":"RESPONSE_ENCODING_FAILED"}`)
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(value)
+	if len(raw) != limit {
+		raw = append(raw, '\n')
+	}
+	w.Write(raw)
 }
 
 // WriteError exposes only the public protocol error fields.

@@ -55,3 +55,30 @@ func TestConfigRejectsInvalidEndpoint(t *testing.T) {
 		t.Fatal("invalid model accepted")
 	}
 }
+
+func TestLocalConfigRejectsPartialFile(t *testing.T) {
+	root := t.TempDir()
+	setModel(t)
+	if err := os.Unsetenv("LLM_MODEL"); err != nil {
+		t.Fatal(err)
+	}
+	const assignment = "\nLLM_MODEL=from-file"
+	data := "#" + strings.Repeat("x", (1<<20)-1-len(assignment)) + assignment
+	path := filepath.Join(root, ".env")
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if c := readConfig(root); !c.Available || c.Model != "from-file" {
+		t.Fatal("valid configuration at size limit was rejected")
+	}
+	if err := os.WriteFile(path, []byte(data+"-extended"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if c := readConfig(root); c.Available || c.Model != "" || c.Issue != "CONFIG_UNREADABLE" {
+		t.Fatal("accepted partial model name")
+	}
+	setModel(t)
+	if c := readConfig(root); !c.Available || c.Model != "local-model" {
+		t.Fatal("unexpected fallback to local file")
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"maps"
 	"net/url"
 	"slices"
+	"strings"
 	"time"
 
 	"grad/internal/framework"
@@ -182,11 +183,30 @@ func (c *Scene) createGrant(ctx context.Context, task protocol.Task, id, from, t
 
 func (c *Scene) signedGrant(ctx context.Context, task protocol.Task, id, from, to string, depth int, rights protocol.Rights, parent protocol.GrantInput) (protocol.GrantInput, error) {
 	local := c.Local.Wallet
-	prior, err := loadMaterial[protocol.GrantInput](ctx, local, "issued/"+id)
+	draftKey := "issued/" + id
+	var prior protocol.GrantInput
+	raw, err := local.Material(ctx, draftKey)
 	if err == nil {
-		return c.matchGrant(prior, task, from, to, depth, rights, parent)
-	}
-	if protocol.CodeOf(err) != protocol.PathInvalid {
+		if err := protocol.Decode(raw, &prior); err != nil {
+			return prior, err
+		}
+		if _, err := c.matchGrant(prior, task, from, to, depth, rights, parent); err != nil {
+			return prior, err
+		}
+		anchor, err := getLedger[protocol.Grant](ctx, c, "grant/"+id)
+		if err == nil {
+			if protocol.DigestBytes([]byte(prior.Token)) != anchor.Digest {
+				prior, err = loadMaterial[protocol.GrantInput](ctx, local, draftKey+"/draft/"+anchor.Digest)
+				if err != nil {
+					return prior, err
+				}
+			}
+			return c.matchGrant(prior, task, from, to, depth, rights, parent)
+		}
+		if !missingAnchor(err, "grant/"+id) {
+			return prior, err
+		}
+	} else if !missingAnchor(err, draftKey) {
 		return prior, err
 	}
 	issuer, err := c.wallet(ctx, from)
@@ -213,7 +233,20 @@ func (c *Scene) signedGrant(ctx context.Context, task protocol.Task, id, from, t
 		IssuerCredential:  issuerCredential,
 		SubjectCredential: subjectCredential,
 		TaskID:            task.ID, TaskDigest: digest, Depth: depth, Rights: rights, Window: task.Window}
+	if raw != nil {
+		renew, err := c.canRenewGrant(ctx, prior.Claims, claims)
+		if err != nil || !renew {
+			return prior, err
+		}
+	}
 	if parent.Token != "" {
+		if parent.Claims.SubjectCredential != issuerCredential {
+			// A committed prefix cannot be rebound to a renewed credential.
+			if _, err := c.Ledger.Snapshot(ctx, parent.Claims.ID, c.now().Unix()); err != nil {
+				return prior, err
+			}
+			return prior, protocol.Reject(protocol.StateConflict, parent.Claims.ID)
+		}
 		claims.ParentID, claims.ParentDigest = parent.Claims.ID, protocol.DigestBytes([]byte(parent.Token))
 		claims.Window = parent.Claims.Window
 	}
@@ -226,11 +259,32 @@ func (c *Scene) signedGrant(ctx context.Context, task protocol.Task, id, from, t
 		return prior, err
 	}
 	input := protocol.GrantInput{Claims: claims, Token: signed}
-	kept, err := keepMaterial(ctx, local, "issued/"+id, input)
+	kept, err := storeDraft(ctx, local, draftKey, raw, prior.Token, input)
 	if err != nil {
 		return kept, err
 	}
 	return c.matchGrant(kept, task, from, to, depth, rights, parent)
+}
+
+// canRenewGrant allows an uncommitted draft to follow expiry renewal only.
+// Key rotation or revocation still invalidates the original signed operation.
+func (c *Scene) canRenewGrant(ctx context.Context, prior, next protocol.GrantClaims) (bool, error) {
+	changed := false
+	for _, pair := range [][2]string{{prior.IssuerCredential, next.IssuerCredential}, {prior.SubjectCredential, next.SubjectCredential}} {
+		if pair[0] == pair[1] {
+			continue
+		}
+		old, err := getLedger[protocol.Credential](ctx, c, "credential/"+pair[0])
+		if err != nil || old.Status != protocol.Active || old.Expires > c.now().Unix() {
+			return false, err
+		}
+		fresh, err := getLedger[protocol.Credential](ctx, c, "credential/"+pair[1])
+		if err != nil || old.SubjectVersion != fresh.SubjectVersion || old.IssuerVersion != fresh.IssuerVersion || old.Subject != fresh.Subject || old.Issuer != fresh.Issuer {
+			return false, err
+		}
+		changed = true
+	}
+	return changed, nil
 }
 
 // matchGrant lets a retry reuse the exact signed operation, including after an acknowledgement is lost.
@@ -415,6 +469,14 @@ func (c *Scene) Replace(ctx context.Context, actor, taskID, oldActor, target str
 			return "", err
 		}
 	}
+	// A suspension or an interrupted delivery can mask a terminal task.
+	// The signed grant's expiry is final even when a peer reports only suspension.
+	if task.Status == protocol.Cancelled {
+		return id, &protocol.Error{Code: protocol.StateConflict, Object: id, Reason: protocol.TaskCancelled}
+	}
+	if next.Claims.Expires <= c.now().Unix() {
+		return id, &protocol.Error{Code: protocol.StateConflict, Object: id, Reason: protocol.GrantExpired}
+	}
 	err = c.deliverGrant(ctx, next)
 	if err == nil {
 		err = c.assign(ctx, assignment)
@@ -427,18 +489,63 @@ func (c *Scene) Replace(ctx context.Context, actor, taskID, oldActor, target str
 		var refusal *protocol.Error
 		if errors.As(err, &refusal) {
 			switch refusal.Code {
-			case protocol.TaskCancelled, protocol.GrantExpired, protocol.KeyVersionStale:
+			case protocol.TaskCancelled, protocol.KeyVersionStale:
 				code = protocol.StateConflict
+			case protocol.GrantExpired:
+				// A future window can open. A pinned credential past its
+				// expiry, or a grant that elapsed during delivery, cannot.
+				if next.Claims.Expires <= c.now().Unix() || c.expiredBinding(ctx, err) {
+					code = protocol.StateConflict
+				}
 			case protocol.AncestorInactive, protocol.Unauthorized, protocol.DomainInactive:
 				// A suspension can end. Revocation of a pinned record is permanent.
 				if refusal.Reason == protocol.Revoked {
 					code = protocol.StateConflict
+				} else if reason := c.endedBinding(ctx, next.Claims); reason != "" {
+					return id, &protocol.Error{Code: protocol.StateConflict, Object: id, Reason: reason}
 				}
 			}
 		}
 		return id, &protocol.Error{Code: code, Object: id, Reason: protocol.CodeOf(err)}
 	}
 	return id, nil
+}
+
+// A suspended path can mask an expired credential. Check only the original
+// bindings, never the wallet's current renewal. An inconclusive read cannot
+// turn a temporary refusal into a permanent one.
+func (c *Scene) endedBinding(ctx context.Context, grant protocol.GrantClaims) string {
+	now := c.now().Unix()
+	for hop := 0; hop < protocol.MaxDepth; hop++ {
+		// Each parent subject is the child issuer, with the same credential.
+		for _, id := range []string{grant.SubjectCredential, grant.IssuerCredential} {
+			if hop > 0 && id == grant.SubjectCredential {
+				continue
+			}
+			credential, err := getLedger[protocol.Credential](ctx, c, "credential/"+id)
+			if err != nil {
+				return ""
+			}
+			if credential.Status == protocol.Revoked {
+				return protocol.Unauthorized
+			}
+			if now >= credential.Expires {
+				return protocol.GrantExpired
+			}
+		}
+		if grant.ParentID == "" {
+			break
+		}
+		parent, err := getLedger[protocol.Grant](ctx, c, "grant/"+grant.ParentID)
+		if err != nil {
+			return ""
+		}
+		if parent.Status == protocol.Revoked {
+			return protocol.AncestorInactive
+		}
+		grant = parent.GrantClaims
+	}
+	return ""
 }
 
 func (c *Scene) delegateWallet(ctx context.Context, actor string) (walletActor, error) {
@@ -453,32 +560,29 @@ func (c *Scene) delegateWallet(ctx context.Context, actor string) (walletActor, 
 }
 
 func (c *Scene) actorGrant(ctx context.Context, taskID, did string) (protocol.GrantInput, error) {
-	keys, err := c.Local.Wallet.GrantKeys(ctx, taskID, "", 0)
-	if err != nil {
-		return protocol.GrantInput{}, err
-	}
-	for _, key := range keys {
-		material, err := loadMaterial[protocol.GrantInput](ctx, c.Local.Wallet, key)
-		if protocol.CodeOf(err) == protocol.PathInvalid {
-			continue
-		}
+	const pageSize = 16
+	for after := ""; ; {
+		keys, err := c.Local.Wallet.GrantKeys(ctx, taskID, did, after, pageSize)
 		if err != nil {
 			return protocol.GrantInput{}, err
 		}
-		if material.Claims.TaskID != taskID || material.Claims.Subject != did {
-			continue
+		for _, key := range keys {
+			record, err := getLedger[protocol.Grant](ctx, c, key)
+			if protocol.CodeOf(err) == protocol.PathInvalid {
+				continue
+			}
+			if err != nil {
+				return protocol.GrantInput{}, err
+			}
+			if record.Status != protocol.Active || record.TaskID != taskID || record.Subject != did {
+				continue
+			}
+			return loadMaterial[protocol.GrantInput](ctx, c.Local.Wallet, key)
 		}
-		record, err := getLedger[protocol.Grant](ctx, c, key)
-		if protocol.CodeOf(err) == protocol.PathInvalid {
-			continue
+		if len(keys) < pageSize {
+			break
 		}
-		if err != nil {
-			return protocol.GrantInput{}, err
-		}
-		if record.Status != protocol.Active {
-			continue
-		}
-		return material, nil
+		after = strings.TrimPrefix(keys[len(keys)-1], "grant/")
 	}
 	return protocol.GrantInput{}, protocol.Reject(protocol.PathInvalid, taskID)
 }

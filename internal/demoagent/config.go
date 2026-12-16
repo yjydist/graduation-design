@@ -2,7 +2,6 @@
 package demoagent
 
 import (
-	"bufio"
 	"errors"
 	"io"
 	"net/url"
@@ -82,9 +81,16 @@ func readLocal(path string, values map[string]string) error {
 		return err
 	}
 	defer f.Close()
-	lines := bufio.NewScanner(io.LimitReader(f, 1<<20))
-	for lines.Scan() {
-		name, value, ok := strings.Cut(lines.Text(), "=")
+	const maxSize = 1 << 20
+	data, err := io.ReadAll(io.LimitReader(f, maxSize+1))
+	if err != nil {
+		return err
+	}
+	if len(data) > maxSize {
+		return errors.New("model configuration exceeds 1 MiB")
+	}
+	for line := range strings.SplitSeq(string(data), "\n") {
+		name, value, ok := strings.Cut(line, "=")
 		name = strings.TrimSpace(name)
 		if !ok || (name != "LLM_BASE_URL" && name != "LLM_MODEL" && name != "LLM_API_KEY") {
 			continue
@@ -98,5 +104,5 @@ func readLocal(path string, values map[string]string) error {
 		}
 		values[name] = value
 	}
-	return lines.Err()
+	return nil
 }

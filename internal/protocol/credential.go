@@ -158,7 +158,13 @@ func SignIdentity(key *ecdsa.PrivateKey, kid string, claims IdentityClaims, attr
 	slices.Sort(digests)
 	var err error
 	material.IssuerJWT, err = Sign(key, kid, TypeIdentity, identityJWT{fixedVCHeader(identityType), claims, "sha-256", digests})
-	return material, err
+	if err == nil {
+		_, err = MarshalCanonical(material)
+	}
+	if err != nil {
+		return IdentityMaterial{}, err
+	}
+	return material, nil
 }
 
 // Present returns an SD-JWT ending in its separator, ready for an optional KB-JWT.
@@ -171,7 +177,7 @@ func (m IdentityMaterial) Present(names ...string) (string, error) {
 	encoded.WriteByte('~')
 	for _, name := range names {
 		disclosure := m.Disclosures[name]
-		if disclosure == "" {
+		if disclosure == "" || encoded.Len()+len(disclosure)+1 > MaxJSONBytes {
 			return "", Reject(InvalidSchema, "")
 		}
 		encoded.WriteString(disclosure)
@@ -265,7 +271,7 @@ func BindPresentation(sdjwt string, key *ecdsa.PrivateKey, kid string, binding B
 	if err != nil {
 		return "", err
 	}
-	return sdjwt + signed, nil
+	return boundedCompact(sdjwt + signed)
 }
 
 func (p IdentityPresentation) VerifyBinding(holder ApplicationKey, pub *ecdsa.PublicKey, expected BindingClaims, challengeWindow Window, now int64) error {

@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 )
@@ -250,9 +251,16 @@ type RegistryChange struct {
 	Status string `json:"status"`
 }
 
+// HistoryPage contains one chronological segment. Prepend the result of
+// querying Before to visit earlier transactions, even at identical timestamps.
+type HistoryPage struct {
+	Entries []HistoryEntry `json:"entries"`
+	Before  string         `json:"before,omitempty"`
+}
+
 type HistoryEntry struct {
-	TxID    string `json:"txId"`
-	Unix    int64  `json:"unix"`
-	Value   []byte `json:"value,omitempty"`
-	Deleted bool   `json:"deleted"`
+	TxID    string          `json:"txId"`
+	Unix    int64           `json:"unix"`
+	Value   json.RawMessage `json:"value,omitempty"`
+	Deleted bool            `json:"deleted"`
 }

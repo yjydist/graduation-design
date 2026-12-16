@@ -35,19 +35,40 @@ func (d accessStore) CommitAccess(ctx context.Context, submitted protocol.Challe
 			receipt, err = applyOnce(ctx, tx, key, &decision, func() (json.RawMessage, error) {
 				return execute(d.bind(tx), &decision)
 			})
-			return err
+			if err != nil {
+				return err
+			}
+			// Freeze the exact success fields while both the write and any new
+			// idempotency row are still covered by the business savepoint.
+			decision.Allow, decision.Code = true, "ALLOW"
+			decision.BoundAuditFields()
+			decision.TransactionMillis = time.Since(start).Seconds() * 1000
+			if len(receipt) > protocol.MaxJSONBytes {
+				return invalidReceipt(decision.ID)
+			}
+			if _, err := protocol.MarshalCanonical(framework.Outcome{Decision: decision, Receipt: receipt}); err != nil {
+				return invalidReceipt(decision.ID)
+			}
+			return nil
 		})
-		var rejection *protocol.Error
-		if refusal != nil && !errors.As(refusal, &rejection) {
-			return refusal
-		}
-		decision.Allow = refusal == nil
-		decision.Code = protocol.CodeOf(refusal)
-		if rejection != nil {
+		if refusal != nil {
+			var rejection *protocol.Error
+			if !errors.As(refusal, &rejection) {
+				return refusal
+			}
+			receipt = nil
+			decision.Allow, decision.Code = false, rejection.Code
 			decision.FailedObject, decision.Reason = rejection.Object, rejection.Reason
+			decision.BoundAuditFields()
+			decision.TransactionMillis = time.Since(start).Seconds() * 1000
+			// Unencodable or oversized extension facts must not undo a denial
+			// and its challenge consumption. Preserve them whenever they fit.
+			if len(decision.Business) != 0 {
+				if _, err := protocol.MarshalCanonical(framework.Outcome{Decision: decision}); err != nil {
+					decision.Business = nil
+				}
+			}
 		}
-		decision.BoundAuditFields()
-		decision.TransactionMillis = time.Since(start).Seconds() * 1000
 		return putDecision(ctx, tx, decision)
 	})
 	if err != nil {
@@ -57,6 +78,10 @@ func (d accessStore) CommitAccess(ctx context.Context, submitted protocol.Challe
 		Decision: decision, Receipt: receipt,
 		CommittedTransactionMillis: time.Since(start).Seconds() * 1000,
 	}, refusal
+}
+
+func invalidReceipt(id string) error {
+	return &protocol.Error{Code: protocol.StateUnavailable, Object: id, Reason: "INVALID_RECEIPT"}
 }
 
 func commitAccess(ctx context.Context, tx *sql.Tx, submitted protocol.Challenge, expires int64, decision *framework.Decision, execute func() error) error {
@@ -113,8 +138,9 @@ func applyOnce(ctx context.Context, tx *sql.Tx, key string, audit *framework.Dec
 		if hash != audit.RequestHash {
 			return nil, protocol.Reject(protocol.IdempotencyConflict, audit.TaskID)
 		}
-		if err := json.Unmarshal(facts, &audit.Business); err != nil {
-			return nil, err
+		if err := protocol.Decode(facts, &audit.Business); err != nil {
+			audit.Business = nil
+			return nil, invalidReceipt(audit.ID)
 		}
 		return receipt, nil
 	}
@@ -126,8 +152,8 @@ func applyOnce(ctx context.Context, tx *sql.Tx, key string, audit *framework.Dec
 		return nil, err
 	}
 	facts, err = json.Marshal(audit.Business)
-	if err != nil {
-		return nil, err
+	if err != nil || len(facts) > protocol.MaxJSONBytes || len(receipt) > protocol.MaxJSONBytes {
+		return nil, invalidReceipt(audit.ID)
 	}
 	_, err = tx.ExecContext(ctx, "INSERT INTO access_receipts(actor,task,action,idem,request_hash,receipt,facts) VALUES(?,?,?,?,?,?,?)", audit.Actor, audit.TaskID, audit.Action, key, audit.RequestHash, receipt, facts)
 	return receipt, err

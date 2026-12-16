@@ -16,7 +16,24 @@ import (
 
 var modes = []string{protocol.ResourcePreauth, protocol.DomainAuthority}
 
+// A write failure does not undo a completed purchase or a probe transaction.
+func reportResult(out io.Writer, format string, args ...any) error {
+	line := fmt.Sprintf(format, args...)
+	n, err := io.WriteString(out, line)
+	if err == nil && n < len(line) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		return fmt.Errorf("演练已产生操作, 输出失败, 请核对审计或链上记录: %w", err)
+	}
+	return nil
+}
+
 func Demonstrate(ctx context.Context, app *lifecycle.App, out io.Writer) error {
+	buyer, err := app.Scene.WalletView(ctx, "B1")
+	if err != nil {
+		return err
+	}
 	for _, mode := range modes {
 		task := "scenario-" + protocol.GenerateNonce()[:10]
 		if _, err := app.Scene.CreatePath(ctx, task, mode, 100000, 3, "B1"); err != nil {
@@ -24,14 +41,16 @@ func Demonstrate(ctx context.Context, app *lifecycle.App, out io.Writer) error {
 		}
 		for _, product := range []string{"P1", "P2"} {
 			quote, err := app.Scene.Quote(ctx, "B1", task, product, 1)
-			if err := checkFunctionalQuote(task, product, quote, err); err != nil {
+			if err := checkFunctionalQuote(buyer.DID, task, product, quote, err); err != nil {
 				return fmt.Errorf("%s: %w", mode, err)
 			}
 			order, err := app.Scene.Order(ctx, "B1", task, quote.Quote.ID)
 			if err := checkFunctionalOrder(product, quote.Quote, order, err); err != nil {
 				return fmt.Errorf("%s: %w", mode, err)
 			}
-			fmt.Fprintf(out, "%s %s %d 分 %s\n", mode, product, quote.Quote.Total, order.Code)
+			if err := reportResult(out, "%s %s %d 分 %s\n", mode, product, quote.Quote.Total, order.Code); err != nil {
+				return err
+			}
 		}
 		if err := app.Scene.GrantStatus(ctx, task+"-G1", protocol.Revoked); err != nil {
 			return err
@@ -46,7 +65,9 @@ func Demonstrate(ctx context.Context, app *lifecycle.App, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(out, "%s %s ANCESTOR_INACTIVE %s\n", mode, task+"-G1", time.Since(start).Round(time.Millisecond))
+		if err := reportResult(out, "%s %s ANCESTOR_INACTIVE %s\n", mode, task+"-G1", time.Since(start).Round(time.Millisecond)); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -122,7 +143,9 @@ func faultTolerance(ctx context.Context, probe *fabric.Client, compose func(cont
 	if err := commit(singleTask, 25*time.Second); err != nil {
 		return fmt.Errorf("commit with 1 orderer stopped: %w", err)
 	}
-	fmt.Fprintf(out, "orderer-d stopped: commit ALLOW %s\n", singleTask)
+	if err := reportResult(out, "orderer-d stopped: commit ALLOW %s (链上探针, 用 Read(task/<id>) 核对, 不进入钱包)\n", singleTask); err != nil {
+		return err
+	}
 
 	stopped = append(stopped, "orderer-c")
 	if err := compose(ctx, "stop", "orderer-c"); err != nil {
@@ -143,7 +166,9 @@ func faultTolerance(ctx context.Context, probe *fabric.Client, compose func(cont
 	if err := verifyPause(stallErr, startHeight, endHeight); err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "orderer-c+d stopped: quorum paused at height %d (%s)\n", endHeight, stalledTask)
+	if err := reportResult(out, "orderer-c+d stopped: quorum paused at height %d (%s)\n", endHeight, stalledTask); err != nil {
+		return err
+	}
 
 	if err := compose(ctx, stopped...); err != nil {
 		return err
@@ -160,7 +185,9 @@ func faultTolerance(ctx context.Context, probe *fabric.Client, compose func(cont
 	if recoveredHeight <= endHeight {
 		return fmt.Errorf("peer height did not advance after recovery: %d -> %d", endHeight, recoveredHeight)
 	}
-	fmt.Fprintf(out, "orderers restored: commit ALLOW %s at height %d\n", recoveredTask, recoveredHeight)
+	if err := reportResult(out, "orderers restored: commit ALLOW %s at height %d\n", recoveredTask, recoveredHeight); err != nil {
+		return err
+	}
 	return nil
 }
 

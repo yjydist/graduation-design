@@ -78,7 +78,7 @@ func TestBuyerRuntimeFollowsItsDomainAndAllocation(t *testing.T) {
 	t.Setenv("LLM_API_KEY", "private-test-key")
 	reserve := func(name string, ephemeral bool) Instance {
 		t.Helper()
-		i, err := m.reserve(name, ephemeral)
+		i, err := m.reserve(t.Context(), name, ephemeral)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -196,7 +196,7 @@ func TestBuyerRuntimeFollowsItsDomainAndAllocation(t *testing.T) {
 
 func TestEphemeralServiceLeavesConsolePortUnbound(t *testing.T) {
 	manager := Manager{Root: t.TempDir()}
-	instance, err := manager.reserve("verify-ephemeral", true)
+	instance, err := manager.reserve(t.Context(), "verify-ephemeral", true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +223,7 @@ func TestEphemeralServiceLeavesConsolePortUnbound(t *testing.T) {
 }
 
 func TestConsoleQuoteUsesIsolatedGateway(t *testing.T) {
-	instance, err := (Manager{Root: t.TempDir()}).reserve("verify-access", false)
+	instance, err := (Manager{Root: t.TempDir()}).reserve(t.Context(), "verify-access", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,7 +268,7 @@ func TestConsoleQuoteUsesIsolatedGateway(t *testing.T) {
 
 func TestPersistentConsoleBridgesActivityAndClosesBeforeShutdown(t *testing.T) {
 	manager := Manager{Root: t.TempDir()}
-	instance, err := manager.reserve("verify-console", false)
+	instance, err := manager.reserve(t.Context(), "verify-console", false)
 	if err != nil {
 		t.Fatal(err)
 	}

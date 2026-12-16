@@ -68,6 +68,7 @@ type Runner struct {
 	config  config
 	timeout time.Duration
 	mu      sync.Mutex
+	workers sync.WaitGroup
 	closed  bool
 	next    string
 	current *session
@@ -110,19 +111,14 @@ func (r *Runner) Start(ctx context.Context, in Request) (State, error) {
 	if r.closed || !r.config.Available {
 		return State{}, unavailable()
 	}
-	if s := r.current; s != nil {
-		if s.request == in {
-			return r.snapshot(), nil
-		}
-		if s.run.RunID == in.RunID {
-			return State{}, conflict()
-		}
-		if s.run.Status == "running" {
-			return State{}, &protocol.Error{Code: protocol.StateConflict, Reason: "RUN_BUSY"}
-		}
+	if r.current != nil && r.current.request == in {
+		return r.snapshot(), nil
 	}
 	if in.RunID != r.next {
 		return State{}, conflict()
+	}
+	if r.current != nil && r.current.run.Status == "running" {
+		return State{}, &protocol.Error{Code: protocol.StateConflict, Reason: "RUN_BUSY"}
 	}
 	admission, stop := context.WithTimeout(ctx, 5*time.Second)
 	defer stop()
@@ -141,7 +137,7 @@ func (r *Runner) Start(ctx context.Context, in Request) (State, error) {
 	s := &session{request: in, run: Run{RunID: in.RunID, TaskID: in.TaskID, Actor: "B1", Status: "running", Steps: []Step{}},
 		cancel: cancel, done: make(chan struct{})}
 	r.current, r.next = s, protocol.GenerateNonce()
-	go r.execute(runCtx, s, NewRound(r.opt.Wallet, in.TaskID, did), limit)
+	r.workers.Go(func() { r.execute(runCtx, s, NewRound(r.opt.Wallet, in.TaskID, did), limit) })
 	return r.snapshot(), nil
 }
 
@@ -152,15 +148,21 @@ func (r *Runner) activity(in Request, action, code string) {
 }
 
 func (r *Runner) execute(ctx context.Context, s *session, round *Round, limit int64) {
-	defer close(s.done)
 	defer s.cancel()
 	in := s.request
 	r.activity(in, "start", "")
 	model := Model{Endpoint: r.config.base + "/chat/completions", Name: r.config.Model, APIKey: r.config.key}
+	var orderCode string
 	err := model.Procure(ctx, round, Goal{Text: in.Goal, MaxCents: limit}, func(step Step) {
 		r.mu.Lock()
 		s.run.Steps = append(s.run.Steps, step)
 		r.mu.Unlock()
+		// The order always ends the round. Forward both final activities
+		// only after cancellation can return the immutable receipt.
+		if step.Tool == "create_order" {
+			orderCode = step.Code
+			return
+		}
 		r.activity(in, "step", step.Code)
 	})
 	r.mu.Lock()
@@ -178,7 +180,11 @@ func (r *Runner) execute(ctx context.Context, s *session, round *Round, limit in
 		status, stage = "failed", "model"
 	}
 	s.run.Status, s.run.Stage = status, stage
+	close(s.done)
 	r.mu.Unlock()
+	if orderCode != "" {
+		r.activity(in, "step", orderCode)
+	}
 	r.activity(in, status, stage)
 }
 
@@ -203,7 +209,7 @@ func (r *Runner) Cancel(ctx context.Context, id string) (State, error) {
 	}
 }
 
-// Close drains any submitted order before B releases its wallet.
+// Close drains orders and outstanding activity reports from all accepted runs.
 func (r *Runner) Close() {
 	r.mu.Lock()
 	r.closed = true
@@ -212,7 +218,5 @@ func (r *Runner) Close() {
 		s.cancel()
 	}
 	r.mu.Unlock()
-	if s != nil {
-		<-s.done
-	}
+	r.workers.Wait()
 }

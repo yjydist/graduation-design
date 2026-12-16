@@ -12,13 +12,20 @@ class Control extends EventTarget {
   append(...nodes) { this.children.push(...nodes); }
   replaceChildren(...nodes) { this.children = nodes; }
   setAttribute() {}
-  focus() {}
+  focus() { if (this.ownerDocument) this.ownerDocument.activeElement = this; }
   add() {}
   querySelector(selector) {
     if (!this.parts.has(selector)) this.parts.set(selector, new Control());
     return this.parts.get(selector);
   }
-  querySelectorAll() { return []; }
+  contains(node) { return this === node || this.children.some(child => child.contains?.(node)); }
+  querySelectorAll(selector) {
+    return this.children.flatMap(child => {
+      if (!(child instanceof Control)) return [];
+      const match = selector === "[data-focus]" ? child.dataset.focus : selector.split(", ").includes(child.tag);
+      return [...(match ? [child] : []), ...child.querySelectorAll(selector)];
+    });
+  }
 }
 
 function decisionFor(taskId, fields) {
@@ -64,7 +71,9 @@ function demoSession(editExecution = () => {}, writable = true) {
       setItem: (key, value) => session.set(key, value),
       removeItem: key => session.delete(key),
     },
-    document: { getElementById, createElement: () => new Control(), createElementNS: () => new Control() },
+    document: { getElementById, body: new Control(),
+      createElement(tag) { return Object.assign(new Control(), {tag, ownerDocument:this}); },
+      createElementNS: () => new Control() },
     Option: class { constructor(text, value) { this.text = text; this.value = value; } }, Node: Control,
     location: { hash: "" }, URLSearchParams, Event, EventSource: class extends EventTarget { close() { this.closed = true; } },
     setInterval(callback) { timers.push(callback); }, setTimeout() {},
@@ -92,6 +101,7 @@ function demoSession(editExecution = () => {}, writable = true) {
       return { ok: true, json: async () => reply };
     },
   };
+  context.document.getElementById = id => Object.assign(getElementById(id), {ownerDocument:context.document});
   const source = readFileSync(new URL("./static/app.js", import.meta.url), "utf8");
   const run = code => runInNewContext(code, context);
   run(source + '\nsnapshot = statePage(); renderCatalog(snapshot.catalog);');
@@ -424,7 +434,8 @@ test("incomplete success receipts never update demo state or authorize the next 
   await run('runDemo("run")');
   assert.equal(run("demo.taskId"), "previous");
   assert.equal(run("demo.leafId"), "old");
-  assert.equal(run("viewed.creating"), true);
+  assert.equal(run("!viewed.creating && viewed.registrationFailed"), true);
+  assert.equal(run('$("flow-status").textContent'), "委托未确认");
   run('response = {quote:{quoteId:"q1", productId:"P1"}}');
   await assert.rejects(run('executeDemo("quote")'));
   assert.ok(!run("demo.quote"));
@@ -1873,4 +1884,336 @@ test("one product catalog drives the form and the visible specification and pric
   assert.match(run('$("catalog-items").children[1].children[1].children[1].textContent'), /P2.*3840x2160/);
   assert.equal(run('$("catalog-items").children[0].children[2].textContent'), "800 元");
   assert.throws(() => run('checkRows("catalog",[{...catalog[0],resolution:""}])'), /状态分区无效/);
+});
+
+test("the browser accepts the Go handler's state, historical rows, receipts and run replies", async () => {
+  const {run} = demoSession();
+  const examples = readFileSync(new URL("./testdata/console.json", import.meta.url), "utf8");
+  await run(`
+    const wire = ${examples};
+    refreshing = false;
+    let next = wire.state;
+    fetch = () => ({ok:true,json:async()=>next});
+    refresh();
+  `);
+  assert.equal(run('snapshot.tasks[0].id'), "T1");
+  assert.equal(run('$("state-warning").hidden'), true);
+  assert.equal(run('validExecution("quote",{taskId:"T1",productId:"P1"},wire.quote)'), true);
+  assert.equal(run('validExecution("order",{taskId:"T1",quoteId:"Q1"},wire.order,wire.quote.quote)'), true);
+  await run('next = wire.history; turnHistory("decisions", true)');
+  assert.equal(run('historyPages.decisions.page.decisions[0].decisionId'), "older");
+  await run('next = wire.degraded; refresh()');
+  assert.equal(run('snapshot.tasks.length'), 0);
+  assert.match(run('$("state-warning").textContent'), /STATE_UNAVAILABLE/);
+  run(`
+    applyAgent(wire.agent);
+    demo = {taskId:"test",actor:"B1",scenario:"model",steps:[]};
+    trackRun(agent.nextRunId);
+    applyAgent(wire.start,demo.run);
+  `);
+  assert.equal(run("running()"), true);
+  run('applyAgent(wire.cancel,demo.run)');
+  assert.equal(run("demo.run.status"), "cancelled");
+});
+
+test("a superseded occupancy poll is repeated once even after local cancellation", async () => {
+  const {run,tick} = demoSession();
+  await startLocalRun(run);
+  await run(`
+    const reply = body => ({ok:true,json:async()=>body});
+    let reads=0, finishCancel, finishRead;
+    const replacement = {available:true,nextRunId:"r3",run:{...active,runId:"r2",taskId:"other"}};
+    fetch = path => {
+      if (path.endsWith("/cancel")) return new Promise(done=>finishCancel=done);
+      if (++reads === 1) return new Promise(done=>finishRead=done);
+      if (reads === 2) throw new Error("offline");
+      return reply(replacement);
+    };
+    const cancel = controlAgent(true);
+    const poll = refreshAgent();
+    finishCancel(reply(response({...active,status:"cancelled"})));
+    cancel;
+  `);
+  await run('refreshAgent(); refreshAgent(); finishRead(reply(replacement)); poll');
+  await setImmediate();
+  assert.equal(run('reads'), 2);
+  assert.equal(run('!!agentError && $("demo-run").disabled'), true);
+  tick(1);
+  await setImmediate();
+  assert.deepEqual([...run('[demo.run.status,agent.run.runId,agent.nextRunId]')], ["cancelled","r2","r3"]);
+  assert.equal(run('$("demo-run").disabled && $("agent-start").disabled'), true);
+  run('window.dispatchEvent(new Event("pagehide"))');
+  tick(2);
+  assert.equal(run('reads'), 3);
+});
+
+test("audit evidence tracks independently paged order receipts and dates include the local day", async () => {
+  const {run} = demoSession();
+  run(`
+    const d = decisionFor("task",{actor:"B1",action:"order.create",requestHash:"hash",createdAt:1797249600});
+    const order = {taskId:"task",actor:"B1",requestHash:"hash",quoteId:"Q",orderId:"matched",totalCents:80000,createdAt:d.createdAt+86400};
+    snapshot.decisions = [d]; snapshot.ordersBefore = "2";
+    renderAudit();
+    $("decisions").firstChild.children.at(-1).firstChild.dispatchEvent(new Event("click"));
+    const visibleReceipt = () => $("audit-body").firstChild.children.some(node => node.textContent === "matched");
+    let result = {...order,taskId:"unrelated"};
+    fetch = () => ({ok:true,json:async()=>({orders:[result],before:"1"})});
+  `);
+  await run('turnHistory("orders",true)');
+  assert.equal(run('visibleReceipt()'), false);
+  await run('result=order; turnHistory("orders",true)');
+  assert.equal(run('visibleReceipt()'), true);
+  const [decision,order] = run('["decisions","orders"].map(id=>$(id).firstChild.firstChild.firstChild)');
+  assert.notEqual(decision.textContent, order.textContent);
+  assert.match(order.textContent, /2026/);
+  assert.equal(order.dateTime, "2026-12-15T12:00:00.000Z");
+  await run('result=null; turnHistory("orders",false)');
+  assert.equal(run('visibleReceipt()'), true);
+  await run('result={...order,requestHash:"other"}; turnHistory("orders",false)');
+  assert.equal(run('visibleReceipt()'), false);
+});
+
+test("identical updates preserve controls and changed rows restore focus or move to the affected region", () => {
+  const {run} = demoSession();
+  run(`
+    snapshot.domains=[{id:"B",status:"ACTIVE"}];
+    snapshot.tasks=[{id:"t",mode:"RESOURCE_PREAUTH",risk:"NORMAL"}];
+    snapshot.decisions=[decisionFor("t")];
+    taskDetails.set("t",{id:"t",grants:[grantFor("g","t")]});
+    const draw=()=>{renderTrust(snapshot.domains,snapshot.actors);renderTasks(snapshot.tasks);renderAudit();};
+    draw();
+    const nodes=()=>["trust-tree","grant-tree","risk-list","decisions"].flatMap(id=>$(id).querySelectorAll("[data-focus]"));
+    const prior=nodes();
+    draw();
+  `);
+  assert.equal(run("prior.length >= 5 && prior.every((node,i)=>nodes()[i]===node)"), true);
+  run('prior.at(-1).focus(); snapshot.decisions.unshift(decisionFor("other",{decisionId:"other"})); draw()');
+  assert.equal(run('document.activeElement.dataset.focus'), "d");
+  run('snapshot.decisions.pop(); draw()');
+  assert.equal(run('document.activeElement === $("decisions")'), true);
+});
+
+test("precision beyond cents and oversized Unicode goals never start purchases", async () => {
+  const {run,calls} = demoSession();
+  for (const value of ["799.99999999999999", ".00999999999999999999", "1e-3", "9e999999", "90071992547409.911"]) {
+    assert.equal(run(`yuanToCents("${value}")`), null);
+  }
+  for (const value of ["800.0000", ".8e3", "80e1", "80000e-2"]) assert.equal(run(`yuanToCents("${value}")`), 80000);
+  await run('applyAgent({available:true,nextRunId:"r1"}); demoForm.elements.maxYuan.value="799.99999999999999"; runDemo("run")');
+  assert.equal(calls.length,0);
+  await run('demoForm.elements.maxYuan.value="1000"; demoForm.elements.goal.value="💻".repeat(300)+"台"; runDemo("run")');
+  assert.match(run('$("toast").textContent'),/300/);
+  assert.equal(calls.length,0);
+  for (const length of [299,300]) {
+    run(`demoForm.elements.goal.value="💻".repeat(${length-1})+"台"`);
+    assert.equal(Array.from(run("purchaseGoal()")).length,length);
+  }
+  await run('runDemo("run")');
+  assert.equal(calls[1].goal,"💻".repeat(299)+"台");
+});
+
+test("the latest successful risk is shared by overview, selected evidence and interventions", async () => {
+  const {run} = demoSession();
+  await run(`
+    refreshing = false;
+    demo={taskId:"t",actor:"B1",steps:[]};
+    viewed={taskId:"t"};
+    let overview="NORMAL", detail="NORMAL", onPage=true;
+    const selectedRisk=()=>$("interventions").firstChild.children[1].value;
+    const trustRisk=()=>$("risk-list").firstChild.children[1].value;
+    const evidence=()=>$("evidence-body").firstChild.children.map(item=>item.textContent).join(" ");
+    fetch = path=>({ok:true,json:async()=>{
+      if (path.startsWith("/api/state")) return statePage({
+        tasks:onPage?[{id:"t",mode:"RESOURCE_PREAUTH",risk:overview}]:[],
+        issues:overview?[]:[{id:"t",section:"risk",code:"STATE_UNAVAILABLE"}],
+      });
+      if (!detail) throw new Error("task unavailable");
+      return {id:"t",exp:200,risk:detail};
+    }});
+    refresh();
+  `);
+  assert.equal(run("selectedRisk()"),"NORMAL");
+  await run('overview="BLOCKED"; detail=""; refresh()');
+  assert.equal(run('trustRisk()===selectedRisk() && selectedRisk()==="BLOCKED"'),true);
+  assert.match(run('evidence()'),/当前任务风控 BLOCKED/);
+  await run('overview=""; detail="ELEVATED"; refresh()');
+  assert.equal(run('trustRisk()===selectedRisk() && selectedRisk()==="ELEVATED"'),true);
+  await run('detail=""; refresh()');
+  assert.equal(run('trustRisk()==="" && selectedRisk()===""'),true);
+  assert.match(run('evidence()'),/上次观测风控 ELEVATED/);
+  await run('onPage=false; refresh()');
+  assert.match(run('evidence()'),/上次观测风控 ELEVATED/);
+  await run('detail="NORMAL"; refresh()');
+  assert.match(run('evidence()'),/当前任务风控 NORMAL/);
+});
+
+test("delayed task and overview reads cannot undo a confirmed risk change", async () => {
+  const {run} = demoSession();
+  run(`
+    refreshing=false;
+    const original={id:"t",mode:"RESOURCE_PREAUTH",risk:"NORMAL"};
+    snapshot=statePage({tasks:[{...original}]});
+    demo={taskId:"t",actor:"B1",steps:[]};
+    viewed={taskId:"t"};
+    taskDetails.set("t",{...original,exp:200});
+    renderTaskViews();
+    let finishDetail,finishOverview;
+    const ok=body=>({ok:true,json:async()=>body});
+    fetch=(path,options)=>options.method==="POST" ? ok({code:"ALLOW"}) : new Promise(done=>{
+      if(path.startsWith("/api/state")) finishOverview=done;
+      else finishDetail=done;
+    });
+    const detail=loadTask("t"), overview=refresh();
+    const select=$("risk-list").firstChild.children[1];
+    select.value="BLOCKED";
+    select.dispatchEvent(new Event("change"));
+    const confirmed=()=>[taskDetails.get("t"),snapshot.tasks[0]].every(t=>t.risk==="BLOCKED" && !t.riskStale);
+  `);
+  await setImmediate();
+  assert.equal(run("confirmed()"),true);
+  await run('finishDetail(ok({...original,exp:200})); detail');
+  assert.equal(run("confirmed()"),true);
+  await run('fetch=()=>{throw new Error("offline")}; finishOverview(ok(statePage({tasks:[original]}))); overview');
+  assert.equal(run("confirmed()"),true);
+});
+
+test("audit shows execution, legacy uncertainty and measured transaction cutoff consistently", () => {
+  const {run} = demoSession();
+  for (const [fields,status] of [
+    [{stateRead:false,cacheHit:false},"未执行"], [{cacheHit:false},"未记录"],
+    [{stateRead:true,cacheHit:false},"缓存未命中"], [{cacheHit:true},"缓存命中"],
+  ]) {
+    run(`
+      snapshot.decisions=[decisionFor("t",{stateMillis:0,cryptoMillis:0,allow:false,code:"UNAUTHORIZED",...${JSON.stringify(fields)}})];
+      renderAudit();
+      renderEvidence({taskId:"t",decision:snapshot.decisions[0]},true);
+    `);
+    assert.equal(run('$("decisions").firstChild.children[4].firstChild.firstChild.textContent'),status);
+    const detail = run('$("audit-body").firstChild.children.map(n=>n.textContent).join(" ")');
+    assert.ok(detail.includes(status));
+    assert.ok(detail.includes("事务至审计写入前"));
+  }
+});
+
+test("cancelled or expired tasks cannot start another run, including after paging away", async () => {
+  for (const cancelled of [true,false]) {
+    const {run,tick,calls} = demoSession();
+    await startLocalRun(run);
+    await run(`
+      applyAgent(response({...active,status:"completed"}));
+      refreshing=false;
+      let rows=[{id:"current",mode:"RESOURCE_PREAUTH",status:"${cancelled?"CANCELLED":"ACTIVE"}"}];
+      fetch = path=>({ok:true,json:async()=>path.startsWith("/api/state")?statePage({tasks:rows}):{id:"current",exp:101}});
+      refresh();
+    `);
+    assert.equal(run('$("agent-start").disabled'),cancelled);
+    tick(1);
+    assert.equal(run('$("agent-start").disabled'),true);
+    assert.match(run('$("demo-hint").textContent'),/请新建任务/);
+    await run('rows=[]; refresh()');
+    await run('fetch=originalFetch; controlAgent(false)');
+    assert.equal(calls.length,0);
+  }
+});
+
+test("reconnection drops delayed high activity IDs while only a new allocation retires history", async () => {
+  const {run} = demoSession();
+  run(`
+    refreshing=false;
+    let finish, reloads=0;
+    location.reload=()=>reloads++;
+    const responseFor=(id,events=[])=>({ok:true,headers:{get:()=>id},json:async()=>statePage({activity:events})});
+    const eventFor=id=>({id,source:"C",action:"activity",time:"2026-01-01T01:00:00Z"});
+    allocation="old";
+    historyPages.orders.page={orders:[]}; historyPages.decisions.page={decisions:[]};
+    const original=historyPages.orders.page;
+    fetch=()=>new Promise(done=>finish=done);
+    const delayed=refresh();
+    stream.dispatchEvent(new Event("open"));
+    stream.dispatchEvent(Object.assign(new Event("activity"),{data:JSON.stringify(eventFor(1))}));
+  `);
+  await run('finish(responseFor("old",Array.from({length:64},(_,i)=>eventFor(i+301)))); delayed');
+  assert.deepEqual([...run('[...activities.keys()]')],[1]);
+  await run('fetch=()=>responseFor("old",[eventFor(2)]);refresh()');
+  assert.equal(run("historyPages.orders.page===original && !stopped"),true);
+  await run('fetch=()=>responseFor("new"); refresh()');
+  assert.equal(run('reloads===1 && stopped && stream.closed && document.body.hidden && !sessionStorage.getItem("grad-operator")'),true);
+});
+
+test("reconnection retries the requested task page without applying the previous stream's snapshot", async () => {
+  const {run} = demoSession();
+  run(`
+    refreshing=false;
+    snapshot.tasksBefore="20";
+    const paths=[];
+    let finish;
+    const pageOf=id=>({ok:true,json:async()=>statePage({tasks:[{id,mode:"RESOURCE_PREAUTH"}]})});
+    fetch=path=>{
+      paths.push(path);
+      return paths.length===1 ? new Promise(done=>finish=done) : pageOf("new");
+    };
+    $("tasks-older").dispatchEvent(new Event("click"));
+    stream.dispatchEvent(new Event("open"));
+    finish(pageOf("old"));
+  `);
+  await setImmediate();
+  assert.deepEqual([...run("paths")],["/api/state?before=20","/api/state?before=20"]);
+  assert.equal(run('snapshot.tasks[0].id==="new" && taskCursors.at(-1)==="20"'),true);
+});
+
+test("failed registration stops the pending state and retry requires reselecting the earlier task", async () => {
+  const {run,calls} = demoSession();
+  await startLocalRun(run);
+  await run(`
+    applyAgent(response({...active,status:"completed"}));
+    fetch=()=>({ok:false,status:503,json:async()=>({code:"STATE_UNAVAILABLE"})});
+    runDemo("run");
+  `);
+  assert.equal(run('$("flow-status").textContent'),"委托未确认");
+  assert.equal(run('$("agent-start").disabled && $("agent-start").hidden'),true);
+  await run('fetch=originalFetch; controlAgent(false)');
+  assert.equal(calls.length,0);
+  await run('$("timeline").firstChild.firstChild.dispatchEvent(new Event("click")); controlAgent(false)');
+  assert.equal(calls.at(-1).taskId,"current");
+});
+
+test("a late model step after a lost start reply cannot select the old task following registration failure", async () => {
+  const {run} = demoSession();
+  await run(`
+    demo={taskId:"old",actor:"B1",scenario:"model",mode:"RESOURCE_PREAUTH",limit:100000,steps:[]};
+    applyAgent({available:true,nextRunId:"r1"});
+    fetch=()=>{throw new Error("offline")};
+    controlAgent(false);
+  `);
+  await run('runDemo("run")');
+  assert.equal(run("viewed.registrationFailed"),true);
+  run(`
+    applyAgent({available:true,nextRunId:"r2",run:{
+      runId:"r1",taskId:"old",actor:"B1",status:"completed",steps:[{tool:"list_catalog",code:"ALLOW"}]
+    }});
+  `);
+  assert.equal(run("demo.steps.at(-1).tool"),"list_catalog");
+  assert.equal(run('viewed.registrationFailed && $("agent-start").hidden'),true);
+});
+
+test("trust writes lock existing and refreshed controls before confirmation", async () => {
+  const {run} = demoSession();
+  run(`
+    let finish, writes=0, confirmations=0;
+    window.confirm=()=>{ confirmations++; return true; };
+    fetch=()=>{writes++; return new Promise(done=>finish=done);};
+    snapshot.tasks=[{id:"t",mode:"RESOURCE_PREAUTH",risk:"NORMAL"}];
+    taskDetails.set("t",{id:"t",grants:[grantFor("g","t")]});
+    renderTasks(snapshot.tasks);
+    const buttons=$("grant-tree").querySelectorAll("button, select");
+    buttons[0].dispatchEvent(new Event("click"));
+    buttons[1].dispatchEvent(new Event("click"));
+  `);
+  assert.equal(run('buttons[1].disabled && !confirmations && writes===1'),true);
+  assert.match(run('$("toast").textContent'),/未提交/);
+  run('snapshot.tasks[0].risk="BLOCKED"; renderTasks(snapshot.tasks)');
+  assert.equal(run('$("risk-list").firstChild.children[1].disabled'),true);
+  run('finish({ok:false,status:503,json:async()=>({code:"STATE_UNAVAILABLE"})})');
+  await setImmediate();
+  assert.equal(run('buttons[1].disabled || $("risk-list").firstChild.children[1].disabled'),false);
 });

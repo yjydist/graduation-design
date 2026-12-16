@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -145,8 +146,9 @@ func TestAtomicStartAndCancel(t *testing.T) {
 	}
 	next := bad
 	next.RunID = r.next
-	if _, err := r.Start(ctx, next); protocol.CodeOf(err) != protocol.StateConflict {
-		t.Fatal("queued second run")
+	var clash *protocol.Error
+	if _, err := r.Start(ctx, next); !errors.As(err, &clash) || clash.Code != protocol.StateConflict || clash.Reason != "RUN_BUSY" {
+		t.Fatalf("second run: %v", err)
 	}
 	if _, err := r.Cancel(ctx, next.RunID); protocol.CodeOf(err) != protocol.StateConflict {
 		t.Fatal("cancelled unrelated run")
@@ -165,6 +167,9 @@ func TestAtomicStartAndCancel(t *testing.T) {
 	}
 	if _, err := r.Start(ctx, next); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := r.Start(ctx, in); !errors.As(err, &clash) || clash.Code != protocol.StateConflict || clash.Reason != "RUN_CONFLICT" {
+		t.Fatalf("stale run: %v", err)
 	}
 	r.Close()
 	if r.current.run.Status != "cancelled" {
@@ -285,6 +290,7 @@ func TestModelTerminationAndRedaction(t *testing.T) {
 				t.Fatal(err)
 			}
 			run := finish(t, r)
+			r.Close()
 			raw, _ := json.Marshal(r.snapshot())
 			if run.Status != tc.status || run.Stage != tc.stage || len(run.Steps) != tc.steps || strings.Contains(string(raw)+log.String(), "private") {
 				t.Errorf("unexpected outcome %+v or private output", run)
@@ -461,4 +467,49 @@ func TestControlRejectsActorAndWrongAllocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	finish(t, r)
+}
+
+type blockedOrderActivity struct {
+	slog.Handler
+	blocked, release chan struct{}
+}
+
+func (h blockedOrderActivity) Handle(context.Context, slog.Record) error {
+	select {
+	case <-h.blocked:
+	default:
+		close(h.blocked)
+		<-h.release
+	}
+	return nil
+}
+
+func TestCancelReturnsWhileOrderActivityIsPending(t *testing.T) {
+	r, in := testRunner(t, func(_ context.Context, w http.ResponseWriter, c conversation) {
+		if len(c.Messages) == 2 {
+			tool(w, "quote", "request_quote", `{"productId":"P1"}`)
+		} else {
+			tool(w, "order", "create_order", `{"quoteId":"quote-P1"}`)
+		}
+	})
+	h := blockedOrderActivity{Handler: slog.Default().Handler(), blocked: make(chan struct{}), release: make(chan struct{})}
+	defer close(h.release)
+	r.opt.Wallet.(*testBuyer).onOrder = func() {
+		r.opt.Logger = slog.New(h)
+		r.current.cancel()
+	}
+	ctx, stop := context.WithTimeout(t.Context(), 3*time.Second)
+	defer stop()
+	if _, err := r.Start(ctx, in); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-h.blocked:
+	case <-ctx.Done():
+		t.Fatal("order was never logged")
+	}
+	result, err := r.Cancel(ctx, in.RunID)
+	if err != nil || result.Run.Status != "cancelled" || len(result.Run.Steps) != 2 || result.Run.Steps[1].Execution.Order == nil {
+		t.Fatalf("missing order receipt before activity completion: %+v %v", result, err)
+	}
 }

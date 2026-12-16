@@ -40,26 +40,26 @@ orderer_admin() {
 join() {
     for org in a b c d; do
         i=0
-        until orderer_admin "$org" list --channelID "$channel" > "$FABRIC_INSTANCE/orderer-$org.json" 2>&1 &&
+        until orderer_admin "$org" list --channelID "$channel" > "$FABRIC_INSTANCE/orderer-$org.json" 2> "$FABRIC_INSTANCE/orderer-$org.info.log" &&
                 grep -q '"consensusRelation": "consenter"' "$FABRIC_INSTANCE/orderer-$org.json"; do
-            orderer_admin "$org" join --channelID "$channel" --config-block "$FABRIC_INSTANCE/genesis.pb" > "$FABRIC_INSTANCE/orderer-$org.join.log" 2>&1 || true
-            i=$((i+1))
             if [ "$i" -ge 20 ]; then
-                cat "$FABRIC_INSTANCE/orderer-$org.join.log" >&2
+                cat "$FABRIC_INSTANCE/orderer-$org.join.log" "$FABRIC_INSTANCE/orderer-$org.json" "$FABRIC_INSTANCE/orderer-$org.info.log" >&2
                 return 1
             fi
+            orderer_admin "$org" join --channelID "$channel" --config-block "$FABRIC_INSTANCE/genesis.pb" > "$FABRIC_INSTANCE/orderer-$org.join.log" 2>&1 || true
+            i=$((i+1))
             sleep 1
         done
     done
     for org in a b c; do
         i=0
-        until peer_cli "$org" Admin channel getinfo -c "$channel" > "$FABRIC_INSTANCE/peer-$org.join.log" 2>&1; do
-            peer_cli "$org" Admin channel join -b "$FABRIC_INSTANCE/genesis.pb" >> "$FABRIC_INSTANCE/peer-$org.join.log" 2>&1 || true
-            i=$((i+1))
+        until peer_cli "$org" Admin channel getinfo -c "$channel" > "$FABRIC_INSTANCE/peer-$org.info.log" 2>&1; do
             if [ "$i" -ge 20 ]; then
-                cat "$FABRIC_INSTANCE/peer-$org.join.log" >&2
+                cat "$FABRIC_INSTANCE/peer-$org.join.log" "$FABRIC_INSTANCE/peer-$org.info.log" >&2
                 return 1
             fi
+            peer_cli "$org" Admin channel join -b "$FABRIC_INSTANCE/genesis.pb" > "$FABRIC_INSTANCE/peer-$org.join.log" 2>&1 || true
+            i=$((i+1))
             sleep 1
         done
     done
@@ -67,7 +67,6 @@ join() {
 
 case "$action" in
     init)
-        sh infra/fabric/tools.sh
         if [ ! -f "$FABRIC_INSTANCE/genesis.pb" ]; then
             sh infra/fabric/channel.sh crypto > "$FABRIC_INSTANCE/cryptogen.yaml"
             sh infra/fabric/channel.sh config > "$FABRIC_INSTANCE/configtx.yaml"

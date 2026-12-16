@@ -79,7 +79,7 @@ func (g Gateway) Execute(ctx context.Context, evidence protocol.AccessEvidence) 
 	request := evidence.Request
 	now := g.now().Unix()
 	decision := Decision{ID: protocol.GenerateNonce(), TaskID: request.TaskID,
-		Action: request.Action, CreatedAt: now}
+		Action: request.Action, CreatedAt: now, StateRead: new(false)}
 	challenge, err := g.Store.Challenge(ctx, evidence.ChallengeID)
 	if err != nil {
 		return g.deny(ctx, decision, err)
@@ -87,6 +87,7 @@ func (g Gateway) Execute(ctx context.Context, evidence protocol.AccessEvidence) 
 	if !request.Valid() || request.Audience != g.Audience || !challenge.Window.Current(now) {
 		return g.deny(ctx, decision, protocol.Reject(protocol.Unauthorized, evidence.ChallengeID))
 	}
+	*decision.StateRead = true
 	stateStart := time.Now()
 	verification, err := g.State.Verify(ctx, evidence.LeafID, now)
 	decision.CacheHit, decision.StateMillis = verification.CacheHit, elapsedMS(stateStart)
@@ -119,7 +120,11 @@ func (g Gateway) Execute(ctx context.Context, evidence protocol.AccessEvidence) 
 		if err := CheckConstraints(verified.Grant, request.Attributes, verified.Disclosed, operation.Facts); err != nil {
 			return nil, err
 		}
-		return operation.Apply()
+		receipt, err := operation.Apply()
+		if err != nil {
+			return nil, err
+		}
+		return receipt, nil
 	})
 }
 

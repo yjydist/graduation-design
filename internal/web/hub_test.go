@@ -36,11 +36,18 @@ func TestHubRetainsRecentActivityAndDisconnectsSlowSubscribers(t *testing.T) {
 
 func TestHubConcurrentPublishSubscribeAndClose(t *testing.T) {
 	hub := NewHub()
-	var running sync.WaitGroup
+	var ready, running sync.WaitGroup
 	start := make(chan struct{})
 	for range 12 {
+		_, stream, cancel := hub.subscribe()
+		ready.Add(1)
 		running.Go(func() {
+			if event, open := <-stream; !open || event.ID != 1 {
+				t.Error("missed initial publication")
+			}
+			ready.Done()
 			<-start
+			cancel()
 			for range 200 {
 				_, stream, cancel := hub.subscribe()
 				hub.Publish(Activity{Source: "FABRIC-EV"})
@@ -52,9 +59,17 @@ func TestHubConcurrentPublishSubscribeAndClose(t *testing.T) {
 			}
 		})
 	}
+	hub.Publish(Activity{Source: "FABRIC-EV"})
+	ready.Wait()
 	close(start)
 	hub.Close()
+	last := hub.snapshot()
 	running.Wait()
+	hub.Publish(Activity{Source: "CONSOLE"})
+	after := hub.snapshot()
+	if len(last) == 0 || len(after) != len(last) || after[len(after)-1].ID != last[len(last)-1].ID {
+		t.Fatal("snapshot changed after close")
+	}
 	hub.Close()
 	_, stream, cancel := hub.subscribe()
 	defer cancel()

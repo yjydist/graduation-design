@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -20,6 +21,53 @@ import (
 	"grad/internal/protocol"
 	"grad/internal/store"
 )
+
+type queryPlanDB struct {
+	*store.DB
+	query string
+	args  []any
+}
+
+func (db *queryPlanDB) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	db.query, db.args = query, args
+	return db.DB.QueryContext(ctx, query, args...)
+}
+
+func TestRecentOrdersUseCreationIndexes(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	probe := &queryPlanDB{DB: db}
+	commerce, err := procurement.NewCommerce(ctx, probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for actor, index := range map[string]string{"": "orders_by_time", "B1": "orders_by_actor_time"} {
+		if _, err := commerce.Orders(ctx, actor); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+probe.query, probe.args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plan string
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			plan += detail
+		}
+		rows.Close()
+		if rows.Err() != nil || !strings.Contains(plan, index) || strings.Contains(plan, "TEMP B-TREE") {
+			t.Fatalf("recent orders for %q: %s %v", actor, plan, rows.Err())
+		}
+	}
+}
 
 func TestConsoleHistoryKeepsOlderRowsReachableDuringNewWrites(t *testing.T) {
 	ctx := t.Context()
@@ -56,6 +104,12 @@ func TestConsoleHistoryKeepsOlderRowsReachableDuringNewWrites(t *testing.T) {
 		}
 	}
 	add(1, 205)
+	for _, actor := range []string{"", "B1"} {
+		rows, err := commerce.Orders(ctx, actor)
+		if err != nil || len(rows) != 200 || rows[0].ID != "row-205" || rows[199].ID != "row-6" {
+			t.Fatalf("recent orders for %q: %d rows, %v", actor, len(rows), err)
+		}
+	}
 	for _, section := range []string{"decisions", "orders"} {
 		before, want := "", 205
 		if section == "orders" {
@@ -175,6 +229,8 @@ func checkOrderRetries(t *testing.T, scene *procurement.Scene, gateway procureme
 	expect(proof(), protocol.IdempotencyConflict)
 	req.Attributes["quoteId"], req.IdempotencyKey = quote.Quote.ID, "two"
 	expect(proof(), protocol.StateConflict)
+	prior := *now
+	defer func() { *now = prior }()
 	*now = time.Unix(quote.Quote.Expires, 0)
 	if out := expect(proof(), protocol.PolicyDenied); out.Decision.Reason != procurement.QuoteExpired {
 		t.Fatal(out)
@@ -309,7 +365,7 @@ func checkGatewayContract(t *testing.T, scene *procurement.Scene, g framework.Ga
 					return nil, err
 				}
 				if refuseWrite {
-					return nil, protocol.Deny("DELIVERY_REFUSED", req.TaskID)
+					return json.RawMessage(`"uncommitted"`), protocol.Deny("DELIVERY_REFUSED", req.TaskID)
 				}
 				return json.RawMessage(`"delivered"`), nil
 			}}, nil
@@ -399,3 +455,37 @@ func checkGatewayContract(t *testing.T, scene *procurement.Scene, g framework.Ga
 type policyFunc func(context.Context, map[string]any) error
 
 func (p policyFunc) Authorize(ctx context.Context, input map[string]any) error { return p(ctx, input) }
+
+func TestPurchaseIdempotencyColumns(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := procurement.NewCommerce(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	for table, columns := range map[string]string{"orders": "actor,task_id,action,idem", "access_receipts": "actor,task,action,idem"} {
+		rows, err := db.QueryContext(ctx, `SELECT group_concat(c.name, ',' ORDER BY c.seqno)
+			FROM pragma_index_list(?) AS i, pragma_index_info(i.name) AS c
+			WHERE i."unique" = 1 GROUP BY i.name`, table)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for rows.Next() {
+			var got string
+			if err := rows.Scan(&got); err != nil {
+				t.Fatal(err)
+			}
+			if got == columns {
+				found = true
+			}
+		}
+		rows.Close()
+		if rows.Err() != nil || !found {
+			t.Fatalf("%s missing unique key %s: %v", table, columns, rows.Err())
+		}
+	}
+}

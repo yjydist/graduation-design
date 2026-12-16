@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"strconv"
+	"sync"
 	"time"
 
 	"grad/internal/framework"
@@ -67,6 +68,25 @@ func (o *Observation) recordIssue(section, id string, err error) {
 	}
 }
 
+// runReads limits independent ledger reads per observation or credential scan.
+// A failed read does not cancel other sections of the same observation.
+func runReads(reads []func()) {
+	pending := make(chan func(), len(reads))
+	for _, read := range reads {
+		pending <- read
+	}
+	close(pending)
+	var workers sync.WaitGroup
+	for range min(4, len(reads)) {
+		workers.Go(func() {
+			for read := range pending {
+				read()
+			}
+		})
+	}
+	workers.Wait()
+}
+
 // Observe reads the demo topology and C's audit without signing or mutating state.
 // All ledger reads share one time budget so an outage leaves time for local reads.
 func (c *Scene) Observe(ctx context.Context, before string) (Observation, error) {
@@ -82,52 +102,78 @@ func (c *Scene) Observe(ctx context.Context, before string) (Observation, error)
 	ledgerCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
+	page, pageErr := c.Local.Wallet.TaskPage(ctx, cursor, taskPageSize)
 	profiles := c.profiles()
+	domains := []string{"A", "B", "C"}
 	view := Observation{
-		Domains: make([]DomainSummary, 0, 4), Actors: make([]ActorSummary, 0, len(profiles)),
-		Tasks: []TaskOverview{}, Decisions: []framework.Decision{}, Orders: []Order{}, Issues: []ObservationIssue{},
+		Domains: make([]DomainSummary, 1+len(domains)), Actors: make([]ActorSummary, len(profiles)),
+		Tasks: make([]TaskOverview, len(page.Tasks)), Decisions: []framework.Decision{}, Orders: []Order{}, Issues: []ObservationIssue{},
 	}
-	root, rootErr := getLedger[protocol.Root](ledgerCtx, c, protocol.RootKey)
-	rootStatus := ""
-	if rootErr == nil {
-		rootStatus = protocol.Active
-	}
-	view.recordIssue("domain", "T", rootErr)
-	view.Domains = append(view.Domains, DomainSummary{ID: "T", DID: c.did("T"), Status: rootStatus})
-	for _, domain := range []string{"A", "B", "C"} {
-		record, err := getLedger[protocol.Domain](ledgerCtx, c, "domain/"+domain)
-		view.recordIssue("domain", domain, err)
-		view.Domains = append(view.Domains, DomainSummary{domain, c.did(domain), record.Status, record.Certification})
-	}
-	for _, profile := range profiles {
-		did := c.actorDID(profile)
-		actor := ActorSummary{Name: profile.name, Domain: profile.domain, Role: profile.role, DID: did}
-		if profile.name == "T" {
-			view.recordIssue("actor", profile.name, rootErr)
-			actor.Status, actor.KeyVersion = rootStatus, root.KeyVersion
-		} else {
-			identity, err := getLedger[protocol.Identity](ledgerCtx, c, "identity/"+did)
-			view.recordIssue("actor", profile.name, err)
-			actor.Status, actor.KeyVersion = identity.Status, identity.KeyVersion
-		}
-		view.Actors = append(view.Actors, actor)
-	}
-
-	page, err := c.Local.Wallet.TaskPage(ctx, cursor, taskPageSize)
-	view.recordIssue("tasks", "", err)
 	if page.Before > 0 {
 		view.TasksBefore = strconv.FormatInt(page.Before, 10)
 	}
-	for _, entry := range page.Tasks {
-		task := entry.Task
-		current, err := getLedger[protocol.Task](ledgerCtx, c, "task/"+task.ID)
-		view.recordIssue("task", task.ID, err)
-		if err == nil {
-			task = current
+
+	// Each read owns one output slot. Append issues only after all workers
+	// finish, so both the view and diagnostics retain their natural order.
+	var reads []func()
+	var root protocol.Root
+	var rootErr error
+	reads = append(reads, func() {
+		root, rootErr = getLedger[protocol.Root](ledgerCtx, c, protocol.RootKey)
+	})
+	domainErr := make([]error, len(domains))
+	for i, domain := range domains {
+		reads = append(reads, func() {
+			record, err := getLedger[protocol.Domain](ledgerCtx, c, "domain/"+domain)
+			domainErr[i] = err
+			view.Domains[i+1] = DomainSummary{domain, c.did(domain), record.Status, record.Certification}
+		})
+	}
+	actorErr := make([]error, len(profiles))
+	for i, p := range profiles {
+		did := c.actorDID(p)
+		view.Actors[i] = ActorSummary{Name: p.name, Domain: p.domain, Role: p.role, DID: did}
+		if p.name != "T" {
+			reads = append(reads, func() {
+				identity, err := getLedger[protocol.Identity](ledgerCtx, c, "identity/"+did)
+				actorErr[i] = err
+				view.Actors[i].Status, view.Actors[i].KeyVersion = identity.Status, identity.KeyVersion
+			})
 		}
+	}
+	taskErr := make([]error, len(page.Tasks))
+	for i, entry := range page.Tasks {
+		reads = append(reads, func() {
+			task, err := getLedger[protocol.Task](ledgerCtx, c, "task/"+entry.ID)
+			if err != nil {
+				task = entry.Task
+			}
+			taskErr[i] = err
+			view.Tasks[i] = TaskOverview{ID: task.ID, Mode: task.Mode, State: task.State, MaxCents: task.Rights.Constraints["business.amount"].Max}
+		})
+	}
+	runReads(reads)
+	view.Domains[0] = DomainSummary{ID: "T", DID: c.did("T")}
+	if rootErr == nil {
+		view.Domains[0].Status = protocol.Active
+	}
+	view.recordIssue("domain", "T", rootErr)
+	for i, domain := range domains {
+		view.recordIssue("domain", domain, domainErr[i])
+	}
+	for i, p := range profiles {
+		if p.name == "T" {
+			actorErr[i] = rootErr
+			view.Actors[i].Status, view.Actors[i].KeyVersion = view.Domains[0].Status, root.KeyVersion
+		}
+		view.recordIssue("actor", p.name, actorErr[i])
+	}
+	view.recordIssue("tasks", "", pageErr)
+	for i, task := range view.Tasks {
+		view.recordIssue("task", task.ID, taskErr[i])
 		risk, err := c.GatewayStore.Risk(ctx, task.ID)
+		view.Tasks[i].Risk = risk
 		view.recordIssue("risk", task.ID, err)
-		view.Tasks = append(view.Tasks, TaskOverview{ID: task.ID, Mode: task.Mode, State: task.State, Risk: risk, MaxCents: task.Rights.Constraints["business.amount"].Max})
 	}
 	if decisions, err := c.AuditHistory(ctx, "decisions", ""); err == nil {
 		view.Decisions, view.DecisionsBefore = decisions.Decisions, decisions.Before

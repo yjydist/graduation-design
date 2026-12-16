@@ -5,6 +5,7 @@ const modeLabel = { RESOURCE_PREAUTH: "资源方预授权", DOMAIN_AUTHORITY: "�
 const timeFormat = new Intl.DateTimeFormat("zh-CN", {
   hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
 });
+const dateFormat = new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" });
 const numberFormat = new Intl.NumberFormat("zh-CN");
 const svgNS = "http://www.w3.org/2000/svg";
 const openActors = new Set();
@@ -33,6 +34,10 @@ let agent;
 let agentError = "";
 let agentSequence = 0;
 let agentReading = false;
+let agentQueued = false;
+let allocation;
+// Reconnecting or confirming a write invalidates earlier state reads.
+let stateGeneration = 0;
 let stopped = false;
 let busy = false;
 const activities = new Map();
@@ -68,6 +73,23 @@ function element(tag, label, className) {
   return node;
 }
 
+// Leave controls in place across identical refreshes. After a replacement, recover
+// focus by object and action, or keep it at the changed section if that row vanished.
+function updateRegion(root, data, ...children) {
+  const key = JSON.stringify(data);
+  if (root.renderKey === key) return;
+  const active = document.activeElement;
+  const focus = active?.dataset.focus;
+  const restore = focus && root.contains(active);
+  root.replaceChildren(...children);
+  root.renderKey = key;
+  if (restore) {
+    const target = [...root.querySelectorAll("[data-focus]")].find(node => node.dataset.focus === focus && !node.disabled);
+    if (!target) root.tabIndex = -1;
+    (target || root).focus({preventScroll: true});
+  }
+}
+
 function svgElement(tag, attributes) {
   const node = document.createElementNS(svgNS, tag);
   for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
@@ -90,13 +112,26 @@ function notice(message, error = false) {
 }
 
 async function request(path, body) {
+  if (stopped) throw new Error("当前会话已结束");
   const response = await fetch(path, body === undefined ? {} : {
     method: "POST",
     headers: { "Content-Type": "application/json", Authorization: "Bearer " + (sessionStorage.getItem("grad-operator") || "") },
     body: JSON.stringify(body),
   });
+  // A recycled port can now serve a different instance, even under the same name.
+  // Neither local evidence nor the operator session belongs to the new allocation.
+  const id = response.headers?.get("X-Grad-Allocation");
+  if (!stopped && id && allocation && allocation !== id) {
+    stopUpdates();
+    sessionStorage.removeItem("grad-operator");
+    document.body.hidden = true;
+    location.reload();
+  }
+  if (stopped) throw new Error("当前会话已结束");
+  if (id) allocation = id;
   if (response.ok) {
     const reply = await response.json();
+    if (stopped) throw new Error("当前会话已结束");
     if (!isObject(reply)) throw new Error("响应格式无效");
     return reply;
   }
@@ -130,13 +165,19 @@ async function submitChange(path, body) {
   return reply;
 }
 
+function cannotSubmit() {
+  if (busy) notice("正在处理上一项操作, 本次操作未提交.", true);
+  return busy || !canWrite || stopped;
+}
+
 async function mutate(path, body, control) {
-  if (busy) return false;
+  if (cannotSubmit()) return false;
   setBusy(true);
   control.disabled = true;
   try {
     const reply = await submitChange(path, body);
-    notice(reply.grantId ? `已提交 ${reply.grantId}` : "已提交");
+    const target = reply.grantId || decodeURIComponent(path.split("/")[3]);
+    notice(`已提交 ${target} / ${body.status || body.risk || control.textContent}`);
     return true;
   } catch (error) {
     notice(error.message, true);
@@ -151,8 +192,10 @@ async function mutate(path, body, control) {
 function action(label, path, body, confirmation = "") {
   const button = element("button", label, confirmation ? "button danger" : "button");
   button.type = "button";
-  button.disabled = !canWrite;
+  button.dataset.focus = path + "/" + (body.status === "REVOKED" ? "revoke" : "change");
+  button.disabled = !canWrite || busy;
   button.addEventListener("click", () => {
+    if (cannotSubmit()) return;
     if (!confirmation || window.confirm(confirmation)) mutate(path, body, button);
   });
   return button;
@@ -175,6 +218,7 @@ function actorDetails(actor) {
   const details = element("details", undefined, "actor");
   details.open = openActors.has(actor.name);
   const summary = element("summary", actor.name);
+  summary.dataset.focus = actor.name;
   summary.append(element("span", actor.keyVersion ? ` v${actor.keyVersion}` : " v?", "actor-key"));
   const info = element("div", undefined, "actor-info");
   info.append(element("code", actor.did));
@@ -186,6 +230,7 @@ function actorDetails(actor) {
   }
   details.append(summary, info);
   details.addEventListener("toggle", () => {
+    if (!details.isConnected) return;
     if (details.open) openActors.add(actor.name);
     else openActors.delete(actor.name);
   });
@@ -227,7 +272,7 @@ function renderTrust(domains, actors) {
     group.append(heading, subjects);
     groups.append(group);
   }
-  $("trust-tree").replaceChildren(root, groups);
+  updateRegion($("trust-tree"), [domains, actors], root, groups);
 }
 
 function grantRows(grants) {
@@ -258,7 +303,8 @@ function taskExpired(task, now = Date.now()) {
 
 // Cancellation is terminal. A retained grant tree can predate the current task page.
 function taskCancelled(id, summary = snapshot?.tasks.find(task => task.id === id)) {
-  return summary?.status === "CANCELLED" || taskDetails.get(id)?.status === "CANCELLED";
+  return summary?.status === "CANCELLED" || taskDetails.get(id)?.status === "CANCELLED" ||
+    (id === demo?.taskId && !!demo?.cancelled);
 }
 
 function limitUnavailable(id) {
@@ -274,7 +320,7 @@ function renderGrantTree() {
   const validity = deadline && (expired ? "任务已于 " + deadline + " 过期, 请新建任务" : "任务到期时间 " + deadline);
   $("task-validity").textContent = [taskCancelled(id) && "任务已取消", validity].filter(Boolean).join(" / ");
   if (!rows.length) {
-    $("grant-tree").replaceChildren(element("p", "暂无可用委托", "empty"));
+    updateRegion($("grant-tree"), null, element("p", "暂无可用委托", "empty"));
     return;
   }
   const names = new Map(snapshot.actors.map(({ did, name }) => [did, name]));
@@ -314,7 +360,38 @@ function renderGrantTree() {
     card.append(content);
     svg.append(card);
   });
-  $("grant-tree").replaceChildren(svg);
+  updateRegion($("grant-tree"), [id, task.grants, [...names]], svg);
+}
+
+function riskSelector(task, compact = false) {
+  const selector = element("select", undefined, compact ? "" : "risk-select");
+  const path = `/api/tasks/${encodeURIComponent(task.id)}/risk`;
+  selector.dataset.focus = path;
+  selector.disabled = !canWrite || busy;
+  selector.setAttribute("aria-label", `${task.id} 风控级别`);
+  const value = task.riskStale ? "" : task.risk || "";
+  if (!value) {
+    const unknown = new Option(task.risk ? `${task.risk} (上次观测)` : "未确认", "");
+    unknown.disabled = true;
+    selector.add(unknown);
+  }
+  for (const [code, label] of [["NORMAL", "正常"], ["ELEVATED", "提高"], ["BLOCKED", "阻断"]]) {
+    selector.add(new Option(compact ? code : label, code));
+  }
+  selector.value = value;
+  selector.addEventListener("change", async () => {
+    const risk = selector.value;
+    if (!await mutate(path, {risk}, selector)) {
+      selector.value = value;
+      return;
+    }
+    ++stateGeneration;
+    for (const row of [taskDetails.get(task.id), snapshot.tasks.find(item => item.id === task.id)]) {
+      if (row) Object.assign(row, {risk, riskStale: false});
+    }
+    renderTaskViews();
+  });
+  return selector;
 }
 
 function renderTasks(tasks) {
@@ -324,7 +401,8 @@ function renderTasks(tasks) {
     if (taskCancelled(task.id, task)) return "任务已取消";
     return task.status === "ACTIVE" ? "任务已登记" : "任务状态未确认";
   }
-  picker.replaceChildren(...tasks.map(task => new Option(status(task) + " / " + task.id, task.id)));
+  const options = tasks.map(task => [status(task) + " / " + task.id, task.id]);
+  updateRegion(picker, options, ...options.map(([label, value]) => new Option(label, value)));
   if (tasks.some((task) => task.id === chosen)) picker.value = chosen;
   picker.disabled = !tasks.length;
   const rows = tasks.map((task) => {
@@ -332,27 +410,10 @@ function renderTasks(tasks) {
     const name = element("div");
     const mode = modeLabel[task.mode] || task.mode;
     name.append(element("strong", task.id, "mono"), element("div", status(task) + " / " + mode, "actor-key"));
-    const selector = element("select", undefined, "risk-select");
-    selector.disabled = !canWrite;
-    selector.setAttribute("aria-label", `${task.id} 风控级别`);
-    if (!task.risk) {
-      const unknown = new Option("未确认", "");
-      unknown.disabled = true;
-      selector.add(unknown);
-    }
-    for (const [value, label] of [["NORMAL", "正常"], ["ELEVATED", "提高"], ["BLOCKED", "阻断"]]) {
-      selector.add(new Option(label, value));
-    }
-    selector.value = task.risk || "";
-    selector.addEventListener("change", async () => {
-      if (!await mutate(`/api/tasks/${encodeURIComponent(task.id)}/risk`, { risk: selector.value }, selector)) {
-        selector.value = task.risk || "";
-      }
-    });
-    row.append(name, selector);
+    row.append(name, riskSelector(task));
     return row;
   });
-  $("risk-list").replaceChildren(...(rows.length ? rows : [element("li", "暂无任务", "empty")]));
+  updateRegion($("risk-list"), [tasks, options], ...(rows.length ? rows : [element("li", "暂无任务", "empty")]));
   renderGrantTree();
 }
 
@@ -363,7 +424,8 @@ function recordActivity(event) {
 
 function time(value, milliseconds = false) {
   const date = new Date(milliseconds ? value : value * 1000);
-  const node = element("time", timeFormat.format(date));
+  const stamp = timeFormat.format(date);
+  const node = element("time", milliseconds ? stamp : dateFormat.format(date) + "\n" + stamp);
   node.dateTime = date.toISOString();
   return node;
 }
@@ -413,7 +475,7 @@ function timing(decision, scale) {
   const stages = [
     { value: decision.stateMillis, css: "state-time", label: "状态读取" },
     { value: decision.cryptoMillis, css: "crypto-time", label: "证据验证" },
-    { value: decision.transactionMillis, css: "txn-time", label: "最终事务" },
+    { value: decision.transactionMillis, css: "txn-time", label: "事务至审计写入前" },
   ];
   const format = (value) => (value || 0).toFixed(2);
   const label = stages.map((stage) => `${stage.label} ${format(stage.value)} ms`).join(" / ");
@@ -441,6 +503,19 @@ function orderIdentifier(value) {
 
 const historyPages = { decisions: { previous: [] }, orders: { previous: [] } };
 
+// Older records have no explicit stage marker. Positive evidence can still
+// prove a read, but a zero duration alone says nothing about execution.
+function stateRead(d) {
+  return d.stateRead ?? (d.requestHash || d.cacheHit || d.blockNumber || d.stateMillis > 0 || d.cryptoMillis > 0 ? true : undefined);
+}
+
+function cacheStatus(d) {
+  const read = stateRead(d);
+  if (read === false) return "未执行";
+  if (!read || typeof d.cacheHit !== "boolean") return "未记录";
+  return d.cacheHit ? "缓存命中" : "缓存未命中";
+}
+
 function renderAudit() {
   const decisions = historyPages.decisions.page?.decisions ?? snapshot.decisions;
   const orders = historyPages.orders.page?.orders ?? snapshot.orders;
@@ -457,6 +532,7 @@ function renderAudit() {
   const rows = [];
   for (const decision of decisions) {
     const button = element("button", "查看证据", "button");
+    button.dataset.focus = decision.decisionId;
     button.addEventListener("click", () => {
       auditSelection = { taskId: decision.taskId, decision };
       renderEvidence(auditSelection, true);
@@ -466,12 +542,12 @@ function renderAudit() {
       scheduleRefresh();
     });
     const block = element("span", decision.blockNumber ?? "-");
-    block.append(element("small", decision.cacheHit ? "缓存命中" : "缓存未命中"));
+    block.append(element("small", cacheStatus(decision)));
     rows.push(tableRow(time(decision.createdAt), subject(decision), decision.action,
       badge(decision.code, !decision.allow), block, timing(decision, scale), button));
   }
-  $("decisions").replaceChildren(...(rows.length ? rows : [emptyRow("暂无网关决策", 7)]));
-  $("orders").replaceChildren(...(orders.length ? orders.map((order) => tableRow(
+  updateRegion($("decisions"), [decisions, [...names]], ...(rows.length ? rows : [emptyRow("暂无网关决策", 7)]));
+  updateRegion($("orders"), [orders, [...names]], ...(orders.length ? orders.map((order) => tableRow(
     time(order.createdAt), orderIdentifier(order.orderId), subject(order),
     orderIdentifier(order.quoteId), numberFormat.format(order.totalCents),
   )) : [emptyRow("暂无成交订单", 5)]));
@@ -498,6 +574,7 @@ async function turnHistory(section, older) {
     history.page = page;
     history.cursor = before;
     if (demo?.orderStep) renderTrace();
+    if (auditSelection) renderEvidence(auditSelection, true);
   } catch (error) {
     notice(error.message, true);
   } finally {
@@ -529,11 +606,23 @@ function yuan(cents) {
   return cents == null ? "未记录" : `${numberFormat.format(cents + "e-2")} 元`;
 }
 
-// Shift the decimal point before conversion so adjacent cents stay distinct.
+// Move the decimal point in the text before converting any significant digits.
 function yuanToCents(value) {
-  const [amount, exponent = "0"] = value.split(/e/i);
-  const cents = Number(`${amount}e${Number(exponent) + 2}`);
+  const match = /^(\d+|\d*\.\d+)(?:e([+-]?\d+))?$/i.exec(value);
+  if (!match) return null;
+  const [whole, fraction = ""] = match[1].split(".");
+  const digits = (whole + fraction).replace(/^0+/, "");
+  const length = digits.length - fraction.length + Number(match[2] || 0) + 2;
+  if (!digits || length < 1 || length > 16 || /[1-9]/.test(digits.slice(length))) return null;
+  const cents = Number(digits.slice(0, length).padEnd(length, "0"));
   return positiveInteger(cents) ? cents : null;
+}
+
+function purchaseGoal() {
+  const goal = demoForm.elements.goal.value.trim();
+  if (!goal) throw new Error("请填写采购目标");
+  if (Array.from(goal).length > 300) throw new Error("采购目标最多 300 个字符, 请缩短后重试.");
+  return goal;
 }
 
 function quoteExpired(quote) {
@@ -600,13 +689,19 @@ function cancelTarget() {
 // Only a delegation registered on this page has the original mode and limit.
 function currentModelAssignment() {
   const fields = demoForm.elements;
-  return scenario === "model" && demo?.scenario === "model" &&
+  return scenario === "model" && demo?.scenario === "model" && !viewed.registrationFailed &&
     demo.mode === fields.mode.value && demo.limit === yuanToCents(fields.maxYuan.value);
+}
+
+function assignmentEnded() {
+  if (taskCancelled(demo?.taskId)) return "任务已取消";
+  if (taskExpired(taskDetails.get(demo?.taskId))) return "任务已过期";
+  return "";
 }
 
 function canStartAgent() {
   if (!canWrite || !snapshot || !agent?.available || agentError || running() ||
-      !currentModelAssignment() || demo.order || demo.uncertain) return false;
+      !currentModelAssignment() || assignmentEnded() || demo.order || demo.uncertain) return false;
   const run = demo.run;
   if (!run) return true; // Registered, but no start request was sent.
   if (!run.status || run.status === "running") return false;
@@ -650,6 +745,8 @@ function renderDemoControls() {
   if (scenario === "model" && demo?.scenario === "model" && !demo.run) {
     hint = "委托已登记, 采购尚未启动. " + hint;
   }
+  if (currentModelAssignment() && assignmentEnded()) hint = assignmentEnded() + ", 请新建任务.";
+  if (viewed.registrationFailed && demo) hint = "新委托未确认. 时间线仅保留上一任务 " + demo.taskId + ", 可选择原步骤查看.";
   $("demo-hint").textContent = hint;
   renderCountdown();
 }
@@ -692,14 +789,21 @@ function recordStep(entry, select = true) {
 
 async function createDemo() {
   const fields = demoForm.elements;
+  const goal = purchaseGoal();
   const id = "demo-" + crypto.randomUUID();
   const path = {id, mode: fields.mode.value, maxCents: yuanToCents(fields.maxYuan.value)};
   if (!path.maxCents) throw new Error("金额上限应为 1 至 9007199254740991 分的整数");
   viewed = { taskId: id, creating: true };
   renderTrace();
-  const reply = await submitChange("/api/tasks", path);
+  let reply;
+  try {
+    reply = await submitChange("/api/tasks", path);
+  } catch (error) {
+    viewed = {taskId: id, registrationFailed: true, error: error.message};
+    throw error;
+  }
   demo = { taskId: id, actor: "B1", leafId: reply.grantId, mode: path.mode, scenario,
-    limit: path.maxCents, goal: fields.goal.value.trim(), steps: [] };
+    limit: path.maxCents, goal, steps: [] };
   recordStep({ label: "创建委托", detail: "B1 / " + yuan(path.maxCents) });
   scheduleRefresh();
 }
@@ -774,6 +878,9 @@ async function executeDemo(step) {
 function setBusy(value) {
   busy = value;
   if (busy) $("toast").hidden = true;
+  for (const id of ["trust-tree", "grant-tree", "risk-list", "interventions"]) {
+    for (const control of $(id).querySelectorAll("button, select")) control.disabled = busy || !canWrite;
+  }
   renderDemoControls();
   renderInterventions();
 }
@@ -843,7 +950,6 @@ async function runDemo(step) {
   if (busy || running() || !canWrite || !snapshot || !demoForm.reportValidity()) return;
   const preset = presets[scenario];
   if (preset ? !selectedProduct() : !agent?.available || agentError || step !== "run") return;
-  if (!demoForm.elements.goal.value.trim()) return notice("请填写采购目标", true);
   if (step === "run") stopPreset();
   setBusy(true);
   try {
@@ -853,7 +959,6 @@ async function runDemo(step) {
       await startAgent();
     }
   } catch (error) {
-    if (viewed.creating) viewed.error = error.message;
     // The verdict already explains a confirmed refusal. A second, floating
     // error would obscure the timeline and outlive the next demonstration.
     if (!error.cause?.decision || error.cause.decision !== viewed.decision) notice(error.message, true);
@@ -874,6 +979,7 @@ setInterval(() => {
   const now = Date.now();
   const changed = task => taskExpired(task, lastTick) !== taskExpired(task, now);
   if (changed(taskDetails.get($("tree-task").value))) renderGrantTree();
+  if (changed(taskDetails.get(demo?.taskId))) renderDemoControls();
   lastTick = now;
 }, 1000);
 
@@ -895,7 +1001,7 @@ function nameOf(did) {
 
 function renderInterventions() {
   const controls = $("interventions");
-  const task = taskDetails.get(demo?.taskId);
+  const task = taskDetails.get(demo?.taskId) || snapshot?.tasks.find(row => row.id === demo?.taskId);
   const groups = [];
   function group(label, ...children) {
     const toolbar = element("div", undefined, "toolbar");
@@ -912,14 +1018,7 @@ function renderInterventions() {
         action("撤销", route, { status: "REVOKED" }, `撤销父委托 ${parent.id}?`));
       else group("父委托", badge(parent.status));
     }
-    const risk = element("select");
-    risk.setAttribute("aria-label", "当前演练任务风控");
-    for (const value of ["NORMAL", "ELEVATED", "BLOCKED"]) risk.add(new Option(value, value));
-    risk.value = task.risk;
-    risk.addEventListener("change", async () => {
-      if (!await mutate(`/api/tasks/${encodeURIComponent(task.id)}/risk`, { risk: risk.value }, risk)) risk.value = task.risk;
-    });
-    group("任务风控", risk);
+    group("任务风控", riskSelector(task, true));
   }
   const domain = snapshot?.domains.find((item) => item.id === "B");
   if (domain) {
@@ -927,9 +1026,8 @@ function renderInterventions() {
     if (toggle) group("B 域", toggle);
     group("B1", ...identityActions("B1"));
   }
-  controls.replaceChildren(...groups);
+  updateRegion(controls, [task, demo?.leafId, domain], ...groups);
   $("intervention").hidden = !demo;
-  if (!canWrite || busy) for (const control of controls.querySelectorAll("button, select")) control.disabled = true;
 }
 
 const runLabels = { running: "运行中", completed: "已结束", failed: "运行失败", timeout: "已超时", cancelled: "已取消" };
@@ -982,7 +1080,7 @@ function agentDetail({productId, code, execution}) {
 
 function agentStep(step, run) {
   // Keep an earlier run selected while recording new evidence for the active run.
-  const select = !run.attempted && (!viewed.run || viewed.run === run);
+  const select = !run.attempted && viewed.taskId === run.taskId && (!viewed.run || viewed.run === run);
   const { tool, code, quoteId, requestHash, execution } = step;
   const title = {list_catalog: "查询目录", request_quote: "询价", create_order: "下单"}[tool] || "工具调用";
   const attempted = isOrderAttempt(step);
@@ -1078,7 +1176,11 @@ function applyAgent(next, replyTo) {
 }
 
 async function refreshAgent() {
-  if (agentReading || stopped) return;
+  if (stopped) return;
+  if (agentReading) {
+    agentQueued = true;
+    return;
+  }
   agentReading = true;
   const version = ++agentSequence;
   try {
@@ -1097,13 +1199,16 @@ async function refreshAgent() {
     renderDemoControls();
   } finally {
     agentReading = false;
+    if (agentQueued || version !== agentSequence) {
+      agentQueued = false;
+      refreshAgent();
+    }
   }
 }
 
 async function startAgent() {
   if (!canStartAgent()) return;
-  const goal = demoForm.elements.goal.value.trim();
-  if (!goal) throw new Error("请填写采购目标");
+  const goal = purchaseGoal();
   const body = {runId: agent.nextRunId, taskId: demo.taskId, goal};
   ++agentSequence;
   trackRun(body.runId);
@@ -1206,7 +1311,8 @@ function renderVerdict(step) {
     $("result-detail").textContent = body;
     $("result-code").textContent = code;
   }
-  if (step.creating) return display("active", step.error ? "委托未确认" : "正在登记委托", step.error || step.taskId);
+  if (step.registrationFailed) return display("pending", "委托未确认", step.error, step.taskId);
+  if (step.creating) return display("active", "正在登记委托", step.taskId);
   if (step.pending) return display("active", step.pending, "等待 C 返回决策与回执.");
   if (d && !d.allow) {
     const reasons = {
@@ -1265,6 +1371,7 @@ function renderTimeline() {
     button.append(element("span", String(i + 1).padStart(2, "0")), text);
     button.addEventListener("click", () => {
       viewed = step;
+      renderDemoControls();
       renderTrace();
       $("demo-evidence").open = true;
     });
@@ -1280,6 +1387,7 @@ function renderTimeline() {
 function pathStatus(step, path) {
   if (taskCancelled(step.taskId)) return "任务已取消";
   if (path.length) return path.every(g => g.status === "ACTIVE") ? "已登记" : "路径失效";
+  if (step.registrationFailed) return "委托未确认";
   if (step.creating) return "登记中";
   return step.taskId ? "等待路径" : "等待委托";
 }
@@ -1352,20 +1460,21 @@ function renderEvidence(step, audit = false) {
       chain.append(element("li", `${nameOf(grant.iss)} -> ${nameOf(grant.sub)} / 剩余 ${grant.remainingDepth} 跳 / 上限 ${yuan(rights.constraints?.["business.amount"]?.max)} / ${rights.resources.join(", ")} / ${rights.actions.join(", ")} / 受众 ${rights.audiences.join(", ")}`));
     }
     field("委托范围", path.length ? chain : "等待可关联的委托记录");
-    field("当前任务风控", task?.risk);
+    const risk = task || snapshot.tasks.find(item => item.id === step.taskId);
+    field(risk?.riskStale ? "上次观测风控" : "当前任务风控", risk?.risk);
   }
   if (d) {
     field("决策 ID", d.decisionId);
     field("已验证主体", nameOf(d.actor) || "未完成身份验证");
     const stage = d.requestHash ? "证据验证通过" : d.cryptoMillis > 0 ? "证据验证阶段拦截" :
-      d.stateMillis > 0 ? "链上状态核验阶段拦截" : "挑战检查阶段拦截";
+      stateRead(d) ? "链上状态核验阶段拦截" : stateRead(d) === false ? "挑战检查阶段拦截" : "未记录";
     field("验证阶段", stage);
     field("已验证的 SD-JWT 披露字段", d.verifiedDisclosures?.join(", ") ||
       (d.verifiedDisclosures ? "无" : d.requestHash ? "未记录" : "未完成披露验证"));
     field("KB-JWT / requestHash", d.requestHash);
     field("KB-JWT / chainHash", d.chainHash);
-    field("VerifyChainState", d.stateMillis > 0 ? `区块 ${d.blockNumber ?? "未记录"} / 缓存${d.cacheHit ? "命中" : "未命中"}` : "未执行");
-    field("状态 / 密码学 / 事务 (ms)", timing(d, Math.max(1, d.stateMillis + d.cryptoMillis + d.transactionMillis)));
+    field("VerifyChainState", stateRead(d) ? `区块 ${d.blockNumber ?? "未记录"} / ${cacheStatus(d)}` : cacheStatus(d));
+    field("状态 / 密码学 / 事务至审计写入前 (ms)", timing(d, Math.max(1, d.stateMillis + d.cryptoMillis + d.transactionMillis)));
     field("裁决时风控", d.risk);
     field("网关裁决", [d.code, d.reason, d.failedObject].filter(Boolean).join(" / "));
     if (d.business?.total != null) field("商品 / 金额", `${d.business.product} / ${yuan(d.business.total)}`);
@@ -1396,6 +1505,7 @@ function validActivity(event) {
 // Live receipts and audit rows share the same evidence renderer.
 function validDecision(d) {
   return hasID(d?.decisionId) && hasID(d.code) && typeof d.allow === "boolean" &&
+    (d.stateRead === undefined || typeof d.stateRead === "boolean") &&
     validTime(d.createdAt) && [d.stateMillis, d.cryptoMillis, d.transactionMillis].every(ms => Number.isFinite(ms) && ms >= 0) &&
     (d.verifiedDisclosures == null || (Array.isArray(d.verifiedDisclosures) && d.verifiedDisclosures.every(hasID))) &&
     (d.business?.total == null || Number.isSafeInteger(d.business.total));
@@ -1491,6 +1601,7 @@ function scheduleRefresh() {
 // A slower background read cannot overwrite a newer path fetched for an intervention.
 const taskReads = new Map();
 async function loadTask(id) {
+  const generation = stateGeneration;
   const read = Symbol();
   taskReads.set(id, read);
   const task = await request(`/api/tasks?taskId=${encodeURIComponent(id)}`);
@@ -1498,11 +1609,23 @@ async function loadTask(id) {
       (task.grants !== undefined && (!Array.isArray(task.grants) || !task.grants.every((grant) => validGrant(grant, id))))) {
     throw new Error("任务详情不完整");
   }
-  if (taskReads.get(id) === read && !stopped) taskDetails.set(id, task);
+  if (taskReads.get(id) === read && generation === stateGeneration && !stopped) {
+    const summary = snapshot.tasks.find(row => row.id === id);
+    if (!task.risk) {
+      task.risk = summary?.risk ?? taskDetails.get(id)?.risk;
+      task.riskStale = summary?.riskStale ?? true;
+    } else {
+      task.riskStale = false;
+      if (summary) Object.assign(summary, {risk: task.risk, riskStale: false});
+    }
+    if (taskCancelled(id)) task.status = "CANCELLED";
+    taskDetails.set(id, task);
+  }
   return task;
 }
 
 async function refreshTaskDetails() {
+  const generation = stateGeneration;
   const selected = page === "trust" ? $("tree-task").value : "";
   const ids = new Set([selected, viewed.creating ? "" : viewed.taskId, demo?.taskId, auditSelection?.taskId].filter(Boolean));
   for (const id of taskDetails.keys()) if (!ids.has(id)) taskDetails.delete(id);
@@ -1513,17 +1636,24 @@ async function refreshTaskDetails() {
       await loadTask(id);
       return "";
     } catch (error) {
+      if (stopped || generation !== stateGeneration) return "";
+      const retained = taskDetails.get(id);
+      if (retained && !snapshot.tasks.some(row => row.id === id)) retained.riskStale = true;
       return `${id} ${error.message}`;
     }
   }));
-  // The detail read may be the first to observe a cancellation after the page was drawn.
-  const pageChanged = snapshot.tasks.some(task => task.status !== "CANCELLED" && taskCancelled(task.id, task));
-  if (pageChanged) renderTasks(snapshot.tasks);
-  else renderGrantTree();
+  renderTaskViews();
+  return failures.filter(Boolean);
+}
+
+// Overview, task details and confirmed risk changes feed the same controls.
+function renderTaskViews() {
+  if (demo && taskCancelled(demo.taskId)) demo.cancelled = true;
+  renderTasks(snapshot.tasks);
+  renderDemoControls();
   renderTrace();
   if (auditSelection) renderEvidence(auditSelection, true);
   renderInterventions();
-  return failures.filter(Boolean);
 }
 
 function validNextCursor(value, before) {
@@ -1534,6 +1664,21 @@ function validNextCursor(value, before) {
   return next <= 9223372036854775807n && (!before || next < BigInt(before));
 }
 
+// Each round starts with the overview. A later successful detail read supersedes
+// that risk on both surfaces, even when the task is outside the current page.
+function mergeOverviewRisks() {
+  for (const summary of snapshot.tasks) {
+    const task = taskDetails.get(summary.id);
+    summary.riskStale = !summary.risk || snapshot.issues.some(issue =>
+      issue.section === "tasks" || (issue.section === "risk" && issue.id === summary.id));
+    if (!summary.risk && task) summary.risk = task.risk;
+    if (task) {
+      task.risk = summary.risk;
+      task.riskStale = summary.riskStale;
+    }
+  }
+}
+
 async function refresh(cursors = taskCursors) {
   if (stopped) return;
   if (refreshing) {
@@ -1541,13 +1686,15 @@ async function refresh(cursors = taskCursors) {
     return;
   }
   refreshing = true;
-  $("tasks-newer").disabled = true;
-  $("tasks-older").disabled = true;
+  for (const direction of ["newer", "older"]) {
+    $("tasks-" + direction).setAttribute("aria-disabled", "true");
+  }
   const warning = $("state-warning");
+  const generation = stateGeneration;
   try {
     const before = cursors.at(-1);
     const next = await request(`/api/state?before=${encodeURIComponent(before)}`);
-    if (stopped) return;
+    if (stopped || generation !== stateGeneration) return;
     if (!hasID(next?.instance?.name) || !validMap(next.instance.ports, Number.isSafeInteger)) {
       throw new Error("实例信息不完整");
     }
@@ -1557,34 +1704,46 @@ async function refresh(cursors = taskCursors) {
       checkRows(section, next[section]);
     }
     snapshot = keepAvailable(next, snapshot, next.issues);
+    mergeOverviewRisks();
     // A degraded response can update other sections while retaining the old task page.
     if (!next.issues.some(issue => issue.section === "tasks")) taskCursors = cursors;
     renderInstance(snapshot.instance);
     renderTrust(snapshot.domains, snapshot.actors);
-    renderTasks(snapshot.tasks);
     for (const event of snapshot.activity) recordActivity(event);
     renderActivity();
     renderFabric(snapshot.events);
     renderAudit();
     renderCatalog(snapshot.catalog);
-    renderTrace();
-    renderInterventions();
+    renderTaskViews();
     const issues = next.issues.map(issue => issue.section === "maxCents" ?
       `${issue.id} 金额上限不可用` : `${issue.id || issue.section} ${issue.code}`);
     issues.push(...await refreshTaskDetails());
+    if (stopped || generation !== stateGeneration) return;
     warning.textContent = issues.length ? `部分状态暂不可用, 已保留可用信息. ${[...new Set(issues)].join(", ")}` : "";
     warning.hidden = !issues.length;
   } catch (error) {
+    if (stopped || generation !== stateGeneration) return;
+    if (snapshot) {
+      for (const row of [...snapshot.tasks, ...taskDetails.values()]) row.riskStale = true;
+      renderTaskViews();
+    }
     warning.textContent = `状态读取失败. ${error.message}`;
     warning.hidden = false;
   } finally {
     refreshing = false;
     $("tasks-newer").disabled = taskCursors.length === 1;
     $("tasks-older").disabled = !snapshot?.tasksBefore;
+    for (const direction of ["newer", "older"]) {
+      const button = $("tasks-" + direction);
+      button.setAttribute("aria-disabled", String(button.disabled));
+    }
     if (refreshQueued) {
       refreshQueued = false;
       scheduleRefresh();
     }
+    // A background refresh uses the displayed page. Retry an interrupted
+    // navigation with the requested cursor until that page is committed.
+    if (generation !== stateGeneration && cursors !== taskCursors) refresh(cursors);
   }
 }
 
@@ -1604,7 +1763,9 @@ $("tasks-newer").addEventListener("click", () => {
 const stream = new EventSource("/api/stream");
 const connection = $("connection");
 stream.addEventListener("open", () => {
+  ++stateGeneration;
   activities.clear();
+  renderActivity();
   connection.textContent = "活动流已连接";
   connection.dataset.connected = "true";
   scheduleRefresh();
@@ -1625,14 +1786,15 @@ stream.addEventListener("error", () => {
   connection.dataset.connected = "false";
 });
 const agentPoll = setInterval(() => {
-  if (!stopped && running()) refreshAgent();
+  if (!stopped && (running() || agentError)) refreshAgent();
 }, 1000);
-window.addEventListener("pagehide", () => {
+function stopUpdates() {
   stopped = true;
   clearTimeout(refreshTimer);
   clearInterval(agentPoll);
   stream.close();
-});
+}
+window.addEventListener("pagehide", stopUpdates);
 window.addEventListener("pageshow", event => {
   if (event.persisted) location.reload();
 });

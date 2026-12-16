@@ -116,11 +116,12 @@ func TestIndependentGateway(t *testing.T) {
 	}
 	rootKey, root := generate("root")
 	issuerKey, issuer := generate("authority")
+	ownerKey, owner := generate("owner")
 	editorKey, editor := generate("editor")
 	active := protocol.State{Status: protocol.Active, Revision: 1}
 	window := protocol.Window{NotBefore: 1, Expires: 100}
 	r.records[protocol.RootKey] = protocol.Root{ApplicationKey: root, Modes: []string{protocol.ResourcePreauth}}
-	r.records["domain/team"] = protocol.Domain{ID: "team", Certification: "cert", Authorities: map[string]string{"files": issuer.DID}, State: active}
+	r.records["domain/team"] = protocol.Domain{ID: "team", Certification: "cert", Authorities: map[string]string{"files": owner.DID}, State: active}
 	cert := protocol.CertificationClaims{ID: "cert", Issuer: root.DID, Domain: "team", Window: window, Scopes: []protocol.IssuerScope{{Issuer: issuer.DID, KeyVersion: 1, Claims: []string{"role", "domain"}}}}
 	signed, err := protocol.SignCertification(rootKey, root.KeyID, cert)
 	check(err)
@@ -137,14 +138,15 @@ func TestIndependentGateway(t *testing.T) {
 		check(err)
 		return raw
 	}
-	ancestor, leaf := present("issuer", issuer, issuerKey), present("editor", editor, editorKey)
+	r.records["identity/"+issuer.DID] = protocol.Identity{ApplicationKey: issuer, Domain: "team", Role: "issuer", State: active}
+	ancestor, leaf := present("owner", owner, ownerKey), present("editor", editor, editorKey)
 	rights := protocol.Rights{Resources: []string{"report"}, Actions: []string{"archive"}, Audiences: []string{"vault"}}
-	task := protocol.Task{ID: "task", Mode: protocol.ResourcePreauth, PrincipalDomain: "team", ResourceDomain: "team", ResourceOwner: issuer.DID, AuthorityScope: "files", Delegate: editor.DID, Rights: rights, Window: window, State: active}
+	task := protocol.Task{ID: "task", Mode: protocol.ResourcePreauth, PrincipalDomain: "team", ResourceDomain: "team", ResourceOwner: owner.DID, AuthorityScope: "files", Delegate: editor.DID, Rights: rights, Window: window, State: active}
 	r.records["task/task"] = task
 	digest, err := task.Digest()
 	check(err)
-	grant := protocol.GrantClaims{ID: "grant", Issuer: issuer.DID, Subject: editor.DID, IssuerCredential: "issuer", SubjectCredential: "editor", TaskID: task.ID, TaskDigest: digest, Window: window, Rights: rights}
-	token, err := protocol.SignGrant(issuerKey, issuer.KeyID, grant)
+	grant := protocol.GrantClaims{ID: "grant", Issuer: owner.DID, Subject: editor.DID, IssuerCredential: "owner", SubjectCredential: "editor", TaskID: task.ID, TaskDigest: digest, Window: window, Rights: rights}
+	token, err := protocol.SignGrant(ownerKey, owner.KeyID, grant)
 	check(err)
 	r.records["grant/grant"] = protocol.Grant{GrantClaims: grant, Digest: protocol.DigestBytes([]byte(token)), State: active}
 
@@ -164,7 +166,7 @@ func TestIndependentGateway(t *testing.T) {
 		gw.Policy = archivePolicy(i == 0)
 		c, err := gw.Challenge(ctx, protocol.ChallengeRequest{Actor: editor.DID, TaskID: task.ID, Audience: gw.Audience, RequestHash: hash})
 		check(err)
-		proof := protocol.AccessEvidence{Request: req, Task: task, ChallengeID: c.ID, LeafID: received.Claims.ID, Grants: []string{received.Token}, Ancestors: map[string]string{"issuer": ancestor}, Certifications: map[string]string{"cert": signed}}
+		proof := protocol.AccessEvidence{Request: req, Task: task, ChallengeID: c.ID, LeafID: received.Claims.ID, Grants: []string{received.Token}, Ancestors: map[string]string{"owner": ancestor}, Certifications: map[string]string{"cert": signed}}
 		binding, err := proof.BindingFor(c)
 		check(err)
 		binding.IssuedAt = 10
@@ -174,5 +176,15 @@ func TestIndependentGateway(t *testing.T) {
 		if protocol.CodeOf(err) != want || out.Allow != (i == 0) || (len(out.Receipt) > 0) != (i == 0) || store.writes != 1 || len(store.audit) != i+1 || store.audit[i].Code != want || store.audit[i].Actor != editor.DID || store.audit[i].GrantID != grant.ID {
 			t.Fatalf("want %s, writes=%d audit=%+v result=%+v err=%v", want, store.writes, store.audit, out, err)
 		}
+	}
+
+	task.Status = protocol.Cancelled
+	r.records["task/task"] = task
+	gw.Clock = func() time.Time { return time.Unix(window.Expires, 0) }
+	c, err := gw.Challenge(ctx, protocol.ChallengeRequest{Actor: editor.DID, TaskID: task.ID, Audience: gw.Audience, RequestHash: hash})
+	check(err)
+	out, err := gw.Execute(ctx, protocol.AccessEvidence{Request: req, ChallengeID: c.ID, LeafID: grant.ID})
+	if protocol.CodeOf(err) != protocol.TaskCancelled || out.Code != protocol.TaskCancelled || store.writes != 1 {
+		t.Fatalf("cancelled at expiry: %+v %v", out, err)
 	}
 }

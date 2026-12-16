@@ -5,10 +5,11 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 
 	"grad/internal/protocol"
@@ -66,12 +67,21 @@ func (m Manager) stageChaincodeBinary(i Instance, upgrade bool) error {
 	bin := filepath.Join(dir, "authregistry")
 	deployed, err := os.ReadFile(bin)
 	switch {
-	case err == nil && bytes.Equal(built, deployed):
-		return nil
-	case err == nil && !upgrade:
-		return fmt.Errorf("chaincode differs for %s, stop it with grad down --name %s and run grad up --name %s --upgrade-chaincode", i.Name, i.Name, i.Name)
 	case err != nil && !os.IsNotExist(err):
 		return err
+	case err == nil && bytes.Equal(built, deployed):
+		info, err := os.Stat(bin)
+		if err != nil {
+			return err
+		}
+		if info.Mode().Perm()&0o111 == 0o111 {
+			return nil
+		}
+	}
+	// After initial provisioning there is no trustworthy way to infer
+	// the deployed version from a missing file.
+	if !upgrade && (err == nil || !i.RootPending) {
+		return fmt.Errorf("chaincode %s differs, is missing or lacks executable mode, stop it with grad down --name %s and run grad up --name %s --upgrade-chaincode", bin, i.Name, i.Name)
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -79,10 +89,47 @@ func (m Manager) stageChaincodeBinary(i Instance, upgrade bool) error {
 	return writeFile(bin, built, 0o755)
 }
 
+// peer forwards Fabric 3.1.5's JSON representation of a Go protobuf.
+// An empty list is encoded as {}. Reject unexpected keys or malformed
+// entries so an inconclusive read never authorizes a deployment.
+type peerEntry struct {
+	Name      string `json:"name"`
+	Sequence  int64  `json:"sequence"`
+	Version   string `json:"version"`
+	PackageID string `json:"package_id"`
+	Source    struct {
+		Type struct {
+			LocalPackage struct {
+				PackageID string `json:"package_id"`
+			}
+		}
+	} `json:"source"`
+}
+
+func peerList(raw []byte, key string) ([]peerEntry, error) {
+	var lists map[string][]peerEntry
+	if err := json.Unmarshal(raw, &lists); err != nil {
+		return nil, fmt.Errorf("read %s: %w", key, err)
+	}
+	rows := lists[key]
+	if lists == nil || len(lists) != 0 && (len(lists) != 1 || rows == nil) {
+		return nil, fmt.Errorf("unexpected %s response", key)
+	}
+	for _, row := range rows {
+		if key == "installed_chaincodes" && row.PackageID == "" || key != "installed_chaincodes" && row.Name == "" {
+			return nil, fmt.Errorf("invalid entry in %s", key)
+		}
+	}
+	return rows, nil
+}
+
 func (m Manager) prepareChaincode(ctx context.Context, i Instance, app *App, recreate bool) error {
 	dir := filepath.Join(m.Dir(i.Name), "registry")
 	packageID, pkg, err := chaincodePackage()
 	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	archivePath := filepath.Join(dir, "chaincode.tar.gz")
@@ -115,51 +162,74 @@ func (m Manager) prepareChaincode(ctx context.Context, i Instance, app *App, rec
 	peer := func(org string, args ...string) ([]byte, error) {
 		return m.fabric(ctx, i, append([]string{"peer", org, "Admin", "lifecycle", "chaincode"}, args...)...)
 	}
-	for _, org := range []string{"a", "b", "c"} {
-		check := func() (bool, error) {
-			raw, err := peer(org, "queryinstalled", "--output", "json")
-			if err != nil {
-				return false, err
-			}
-			return bytes.Contains(raw, []byte(packageID)), nil
-		}
-		installed, err := check()
+	installed := func(org string) (bool, error) {
+		raw, err := peer(org, "queryinstalled", "--output", "json")
 		if err != nil {
+			return false, err
+		}
+		rows, err := peerList(raw, "installed_chaincodes")
+		return slices.ContainsFunc(rows, func(row peerEntry) bool { return row.PackageID == packageID }), err
+	}
+	defined := func(org, query, key string) (bool, error) {
+		raw, err := peer(org, query, "-C", protocol.Channel, "--output", "json")
+		if err != nil {
+			return false, fmt.Errorf("peer %s %s: %w", org, query, err)
+		}
+		rows, err := peerList(raw, key)
+		if err != nil {
+			return false, err
+		}
+		found := false
+		for _, row := range rows {
+			if row.Name != protocol.Registry {
+				continue
+			}
+			if found || row.Sequence != 1 || row.Version != "1.0" {
+				return false, fmt.Errorf("peer %s %s: unexpected definition for %s", org, query, row.Name)
+			}
+			if query == "queryapproved" && row.Source.Type.LocalPackage.PackageID != packageID {
+				return false, fmt.Errorf("peer %s approved a different chaincode package", org)
+			}
+			found = true
+		}
+		return found, nil
+	}
+
+	// Plan from successful list reads before making the first change.
+	committed, err := defined("c", "querycommitted", "chaincode_definitions")
+	if err != nil {
+		return err
+	}
+	var install, approve []string
+	for _, org := range []string{"a", "b", "c"} {
+		if ok, err := installed(org); err != nil {
+			return err
+		} else if !ok {
+			install = append(install, org)
+		}
+		if ok, err := defined(org, "queryapproved", "approved_chaincode_definitions"); err != nil {
+			return err
+		} else if !ok {
+			approve = append(approve, org)
+		}
+	}
+	for _, org := range install {
+		if _, err := peer(org, "install", archivePath); err != nil {
 			return err
 		}
-		if !installed {
-			if _, err := peer(org, "install", archivePath); err != nil {
-				return err
-			}
-			installed, err = check()
-			if err != nil {
-				return err
-			}
-			if !installed {
-				return fmt.Errorf("peer %s did not install package %s", org, packageID)
-			}
+		if ok, err := installed(org); err != nil {
+			return err
+		} else if !ok {
+			return fmt.Errorf("peer %s did not install package %s", org, packageID)
 		}
-		approved, err := peer(org, "queryapproved", "-C", protocol.Channel, "-n", protocol.Registry, "--sequence", "1", "--output", "json")
-		if err == nil {
-			if !bytes.Contains(approved, []byte(packageID)) {
-				return fmt.Errorf("peer %s approved a different chaincode package", org)
-			}
-			continue
-		}
+	}
+	for _, org := range approve {
 		args := append([]string{"approveformyorg", "--package-id", packageID, "--waitForEventTimeout", "20s"}, definition...)
 		if _, err := peer(org, append(args, orderer...)...); err != nil {
 			return err
 		}
 	}
-	committed, err := peer("c", "querycommitted", "-C", protocol.Channel, "-n", protocol.Registry, "--output", "json")
-	if err == nil {
-		var current struct {
-			Sequence uint64 `json:"sequence"`
-			Version  string `json:"version"`
-		}
-		if json.Unmarshal(committed, &current) != nil || current.Sequence != 1 || current.Version != "1.0" {
-			return fmt.Errorf("unexpected committed chaincode definition")
-		}
+	if committed {
 		return nil
 	}
 	args := append([]string{"commit", "--waitForEventTimeout", "25s"}, definition...)

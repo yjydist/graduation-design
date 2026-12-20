@@ -10,17 +10,20 @@ const numberFormat = new Intl.NumberFormat("zh-CN");
 const svgNS = "http://www.w3.org/2000/svg";
 const openActors = new Set();
 const demoForm = $("demo-form");
-const operatorToken = new URLSearchParams(location.hash.slice(1)).get("operator");
-if (operatorToken) {
+const fragmentToken = new URLSearchParams(location.hash.slice(1)).get("operator");
+if (fragmentToken) {
   history.replaceState(null, "", location.pathname + location.search);
-  sessionStorage.setItem("grad-operator", operatorToken);
+  sessionStorage.setItem("grad-operator", fragmentToken);
 }
+// Keep this page's authority fixed, even if the same port hosts another demo
+// before the next response can identify its allocation.
+const operatorToken = sessionStorage.getItem("grad-operator");
 const receipts = new Map();
 let demo;
 let viewed = {};
 let auditSelection;
 let page = "demo";
-const canWrite = !!sessionStorage.getItem("grad-operator");
+const canWrite = !!operatorToken;
 const presets = {
   normal: { product: "P1", goal: "采购 1 台标准显示器, 用有效报价提交订单.", steps: ["create", "quote", "order"] },
   over: { product: "P2", goal: "采购 1 台专业显示器, 观察超出单笔上限时的裁决.", steps: ["create", "quote", "order"] },
@@ -133,7 +136,7 @@ async function request(path, body) {
   if (stopped) throw new Error("当前会话已结束");
   const response = await fetch(path, body === undefined ? {} : {
     method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: "Bearer " + (sessionStorage.getItem("grad-operator") || "") },
+    headers: { "Content-Type": "application/json", Authorization: "Bearer " + (operatorToken || "") },
     body: JSON.stringify(body),
   });
   // A recycled port can now serve a different instance, even under the same name.
@@ -141,7 +144,7 @@ async function request(path, body) {
   const id = response.headers?.get("X-Grad-Allocation");
   if (!stopped && id && allocation && allocation !== id) {
     stopUpdates();
-    sessionStorage.removeItem("grad-operator");
+    if (sessionStorage.getItem("grad-operator") === operatorToken) sessionStorage.removeItem("grad-operator");
     document.body.hidden = true;
     location.reload();
   }

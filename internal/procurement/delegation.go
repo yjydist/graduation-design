@@ -209,15 +209,15 @@ func (c *Scene) signedGrant(ctx context.Context, task protocol.Task, id, from, t
 	} else if !missingAnchor(err, draftKey) {
 		return prior, err
 	}
-	issuer, err := c.wallet(ctx, from)
+	signer, ok := c.actorProfileOf(from)
+	if !ok || signer.domain != c.Local.Domain {
+		return prior, protocol.Reject(protocol.Unauthorized, from)
+	}
+	issuer, issuerCredential, err := c.localCredential(ctx, signer)
 	if err != nil {
 		return prior, err
 	}
 	subject, err := c.publicIdentity(ctx, to)
-	if err != nil {
-		return prior, err
-	}
-	issuerCredential, err := c.credentialFor(ctx, from)
 	if err != nil {
 		return prior, err
 	}
@@ -494,7 +494,7 @@ func (c *Scene) Replace(ctx context.Context, actor, taskID, oldActor, target str
 			case protocol.GrantExpired:
 				// A future window can open. A pinned credential past its
 				// expiry, or a grant that elapsed during delivery, cannot.
-				if next.Claims.Expires <= c.now().Unix() || c.expiredBinding(ctx, err) {
+				if next.Claims.Expires <= c.now().Unix() || c.expiredBinding(ctx, refusal.Object) {
 					code = protocol.StateConflict
 				}
 			case protocol.AncestorInactive, protocol.Unauthorized, protocol.DomainInactive:
@@ -509,6 +509,11 @@ func (c *Scene) Replace(ctx context.Context, actor, taskID, oldActor, target str
 		return id, &protocol.Error{Code: code, Object: id, Reason: protocol.CodeOf(err)}
 	}
 	return id, nil
+}
+
+func (c *Scene) expiredBinding(ctx context.Context, id string) bool {
+	credential, err := getLedger[protocol.Credential](ctx, c, "credential/"+id)
+	return err == nil && credential.ID == id && credential.Expires <= c.now().Unix()
 }
 
 // A suspended path can mask an expired credential. Check only the original

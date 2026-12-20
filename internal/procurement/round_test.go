@@ -53,6 +53,7 @@ func TestBuyerAuditThroughGateway(t *testing.T) {
 	ctx := t.Context()
 	now := time.Unix(10000, 0)
 	net := bootstrapWithRoster(t, &now, procurement.TwoBuyers)
+	net.addResourceTask(t)
 	issuer, buyer, gateway := net.nodes["A"], net.nodes["B"], net.nodes["C"]
 	gateway.AuditReadToken = protocol.GenerateNonce()
 	buyer.AuditReadToken = gateway.AuditReadToken
@@ -62,7 +63,7 @@ func TestBuyerAuditThroughGateway(t *testing.T) {
 	buyer.Access = access
 
 	// Two buyers on one task distinguish holder filtering from task filtering.
-	const task = procurement.ResourceTask
+	const task = resourceTask
 	if _, err := issuer.Delegate(ctx, "A1", task, "B2", 100000, "audit"); err != nil {
 		t.Fatal(err)
 	}
@@ -126,10 +127,11 @@ func TestRoundMatchesGatewayEvidence(t *testing.T) {
 	ctx := t.Context()
 	now := time.Unix(10000, 0)
 	net := bootstrapNetwork(t, &now)
+	net.addResourceTask(t)
 	buyer, gateway := net.nodes["B"], net.nodes["C"]
 	access := &countedAccess{Access: procurement.HTTPAccess{Base: buyer.Peers.Base["C"], Client: buyer.Peers.Client, ChallengeToken: procurement.ChallengeTokens(buyer.Peers.Token)}}
 	buyer.Access = access
-	const task = procurement.ResourceTask
+	const task = resourceTask
 	did, limit, err := buyer.BuyerAssignment(ctx, "B1", task)
 	if err != nil || limit != 100000 {
 		t.Fatalf("assignment %d: %v", limit, err)
@@ -155,7 +157,7 @@ func TestRoundMatchesGatewayEvidence(t *testing.T) {
 	call := begin(t)
 	call("list_catalog", args{}, "ALLOW")
 	for _, invalid := range []args{
-		{"taskId": procurement.AuthorityTask, "productId": "P1", "quantity": 1},
+		{"taskId": authorityTask, "productId": "P1", "quantity": 1},
 		{"productId": "P1", "quantity": 2},
 		{"productId": "P3"},
 		{"taskId": task, "productId": "P1"},
@@ -172,7 +174,7 @@ func TestRoundMatchesGatewayEvidence(t *testing.T) {
 	if p2.Execution == nil || p2.Execution.Quote.Total != 120000 || p2.RequestHash != p2.Execution.RequestHash {
 		t.Fatal(p2)
 	}
-	call("create_order", args{"taskId": procurement.AuthorityTask, "quoteId": p2.QuoteID}, "TOOL_REJECTED")
+	call("create_order", args{"taskId": authorityTask, "quoteId": p2.QuoteID}, "TOOL_REJECTED")
 	other := begin(t)
 	other("create_order", order(p2.QuoteID), "TOOL_REJECTED")
 	if access.orders.Load() != 0 {

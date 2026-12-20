@@ -8,10 +8,14 @@ import (
 	"errors"
 	"math/big"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"grad/internal/protocol"
 )
@@ -40,6 +44,18 @@ func TestOnlyFreshAllocationCanCreateRoot(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(m.Dir(i.Name), "data", "t.db")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("created a replacement wallet: %v", err)
 	}
+}
+
+func markDeployed(t *testing.T, m Manager, i Instance) Instance {
+	t.Helper()
+	i.RootPending = false
+	if err := m.networkEnv(i, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(filepath.Join(m.Dir(i.Name), "instance.json"), i); err != nil {
+		t.Fatal(err)
+	}
+	return i
 }
 
 func provisionTestRoot(t *testing.T, m Manager, i Instance) (Instance, *App) {
@@ -76,9 +92,123 @@ func provisionTestRoot(t *testing.T, m Manager, i Instance) (Instance, *App) {
 	check(os.MkdirAll(filepath.Join(dir, "registry"), 0o700))
 	path := filepath.Join(dir, "registry/root.json")
 	check(writeJSON(path, app.Root))
-	i.RootPending = false
-	check(writeJSON(filepath.Join(dir, "instance.json"), i))
-	return i, app
+	return markDeployed(t, m, i), app
+}
+
+func interruptedDemo(t *testing.T, m Manager) (Instance, protocol.Root) {
+	t.Helper()
+	ctx := t.Context()
+	pending, err := m.reserve(ctx, "demo", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i, app := provisionTestRoot(t, m, pending)
+	if err := app.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dir := m.Dir(i.Name)
+	putScript(t, filepath.Join(m.Root, "build/authregistry"), "test")
+	putScript(t, filepath.Join(m.Root, "infra/fabric/tools.sh"), "exit 0")
+	putScript(t, filepath.Join(m.Root, "infra/fabric/network.sh"), `[ "$1" = init ]`)
+	if err := writeJSON(filepath.Join(dir, "instance.json"), pending); err != nil {
+		t.Fatal(err)
+	}
+	return pending, app.Root
+}
+
+func TestInterruptedRootPublication(t *testing.T) {
+	m := Manager{Root: t.TempDir()}
+	pending, root := interruptedDemo(t, m)
+	ctx := t.Context()
+	emptyDocker(t)
+	// A crash between publishing the root and clearing the flag is recoverable.
+	// Only Up may complete publication, and must reuse the original key.
+	if err := m.ServeForeground(ctx, pending, "B"); err == nil || !strings.Contains(err.Error(), "reserved") {
+		t.Fatal("served an incomplete deployment", err)
+	}
+	if _, _, err := m.Up(ctx, pending.Name, false); err == nil {
+		t.Fatal("mock network should stop after init")
+	}
+	i, err := m.Load(pending.Name)
+	if err != nil || i.RootPending || i.AllocationID() != pending.AllocationID() {
+		t.Fatalf("did not finish publication: %+v %v", i, err)
+	}
+	if got, err := m.pinnedRoot(i); err != nil || got.PublicKey != root.PublicKey {
+		t.Fatal("did not preserve original root", err)
+	}
+}
+
+func TestStaleReservationCannotReplaceDemoRoot(t *testing.T) {
+	m := Manager{Root: t.TempDir()}
+	i, _ := interruptedDemo(t, m)
+	dir := m.Dir(i.Name)
+	state := emptyDocker(t)
+	volume := "ledger demo false volume " + i.Workspace + " " + i.AllocationID() + "\n"
+	if err := os.WriteFile(filepath.Join(state, "volumes"), []byte(volume), 0600); err != nil {
+		t.Fatal(err)
+	}
+	files := []string{"registry/root.json", "data/t.db"}
+	for _, path := range files {
+		if err := os.Rename(filepath.Join(dir, path), filepath.Join(m.Root, filepath.Base(path))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := m.Up(t.Context(), i.Name, false); err == nil || !strings.Contains(err.Error(), "ledger") || !strings.Contains(err.Error(), "mise run clean") {
+		t.Errorf("stale reservation: %v", err)
+	}
+	for _, path := range files {
+		if _, err := os.Stat(filepath.Join(dir, path)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("created replacement %s: %v", path, err)
+		}
+	}
+}
+
+func TestReservationRejectsDeploymentEvidence(t *testing.T) {
+	for _, kind := range []string{
+		"container", "network", "volume", "registry/package.id", "tokens.env", "network.env",
+		"orderer-a.json", "orderer-b.info.log", "orderer-d.join.log", "peer-c.info.log", "peer-a.join.log",
+		"data/a.db", "data/a.db-journal", "data/b.db-shm", "data/c.db-wal",
+	} {
+		t.Run(kind, func(t *testing.T) {
+			m := Manager{Root: t.TempDir()}
+			ctx := t.Context()
+			i, err := m.reserve(ctx, "retained", true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state := emptyDocker(t)
+			path := filepath.Join(m.Dir(i.Name), kind)
+			want := "preserve"
+			conflict := "conflicts with " + kind
+			switch kind {
+			case "container", "network", "volume":
+				path = filepath.Join(state, kind+"s")
+				want = "original retained true " + kind + " " + i.Workspace + " " + i.AllocationID() + "\n"
+				conflict = "Docker " + kind + "=original"
+			case "network.env":
+				want = i.networkConfig(packageLabel + ":" + strings.Repeat("a", 64))
+				conflict = "network.env does not match"
+			}
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(want), 0600); err != nil {
+				t.Fatal(err)
+			}
+			_, _, upErr := m.Up(ctx, i.Name, true)
+			for op, err := range map[string]error{"up": upErr, "down": m.Down(ctx, i.Name), "destroy": m.Destroy(ctx, i.Name), "cleanup": m.DestroyCreated(ctx, i)} {
+				if err == nil || !strings.Contains(err.Error(), conflict) {
+					t.Errorf("%s failed to detect %s: %v", op, kind, err)
+				}
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != want {
+				t.Errorf("changed %s: %q %v", kind, data, err)
+			}
+			if got, err := m.Load(i.Name); err != nil || got != i {
+				t.Errorf("reservation changed: %+v %v", got, err)
+			}
+		})
+	}
 }
 
 func TestRootVerificationBeforeServiceReuse(t *testing.T) {
@@ -221,10 +351,11 @@ touch "$FABRIC_CFG_PATH/genesis.tmp"
 func TestStopReservedAndDamagedAllocations(t *testing.T) {
 	m := Manager{Root: t.TempDir()}
 	ctx := t.Context()
-	i, _, err := m.Up(ctx, "reserved", false, false)
+	i, _, err := m.Up(ctx, "reserved", true)
 	if err == nil || !i.RootPending {
 		t.Fatalf("expected initial build failure, got %v", err)
 	}
+	state := emptyDocker(t)
 	if err := m.Down(ctx, i.Name); err != nil {
 		t.Fatalf("unused reservation: %v", err)
 	}
@@ -236,7 +367,6 @@ func TestStopReservedAndDamagedAllocations(t *testing.T) {
 	if err := m.Down(ctx, i.Name); !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "network.env") {
 		t.Fatalf("missing deployment: %v", err)
 	}
-	state := emptyDocker(t)
 	container := "id reserved true running " + i.Workspace + " " + i.AllocationID() + "\n"
 	if err := os.WriteFile(filepath.Join(state, "containers"), []byte(container), 0o600); err != nil {
 		t.Fatal(err)
@@ -265,12 +395,12 @@ func TestStopReservedAndDamagedAllocations(t *testing.T) {
 		if err != nil || len(rows) != 1 || rows[0].State != InvalidMetadata || rows[0].RunningContainers != 1 {
 			t.Fatalf("damaged allocation: %+v %v", rows, err)
 		}
-		if err := m.Clean(ctx, true); err == nil || !strings.Contains(err.Error(), "metadata") {
+		if err := m.Destroy(ctx, i.Name); err == nil || !strings.Contains(err.Error(), "metadata") {
 			t.Fatalf("undetected damage: %v", err)
 		}
-		if _, err := m.reserve(ctx, "next", true); err == nil {
-			t.Fatal("reserved ports despite unknown ownership")
-		}
+	}
+	if _, err := m.reserve(ctx, "next", true); err != nil {
+		t.Fatal(err)
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
@@ -283,6 +413,304 @@ func TestStopReservedAndDamagedAllocations(t *testing.T) {
 	}
 }
 
+func TestStartupRejectsLinkedWalletDirectory(t *testing.T) {
+	ctx := t.Context()
+	m := Manager{Root: t.TempDir()}
+	i, err := m.reserve(ctx, "demo", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	putScript(t, filepath.Join(m.Root, "build/authregistry"), "test")
+	if err := m.stageChaincodeBinary(i); err != nil {
+		t.Fatal(err)
+	}
+	i = markDeployed(t, m, i)
+	outside := t.TempDir()
+	data := filepath.Join(m.Dir(i.Name), "data")
+	if err := os.Symlink(outside, data); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, upErr := m.Up(ctx, i.Name, false)
+	for op, err := range map[string]error{
+		"up": upErr, "foreground": m.ServeForeground(ctx, i, "A"), "managed": m.Serve(ctx, i, ""),
+	} {
+		if err == nil || !strings.Contains(err.Error(), data) {
+			t.Errorf("%s did not report the linked wallet directory: %v", op, err)
+		}
+	}
+	if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
+		t.Fatalf("external directory changed: %v %v", entries, err)
+	}
+}
+
+func TestTemporaryOperationsRejectConflictingOwnership(t *testing.T) {
+	for _, tc := range []struct {
+		name, want                       string
+		pending, noEnv, persistentVolume bool
+	}{
+		{name: "persistent configuration", want: "network.env"},
+		{name: "interrupted deployment", want: "network.env", pending: true},
+		{name: "missing configuration", want: "network.env", noEnv: true},
+		{name: "persistent volume", want: "original", persistentVolume: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			m := Manager{Root: t.TempDir()}
+			i, err := m.reserve(ctx, "retained", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			state := emptyDocker(t)
+			owner := i.Workspace + " " + i.AllocationID() + "\n"
+			// A matching temporary container cannot override a conflicting volume.
+			container := "peer retained true running " + owner
+			if err := os.WriteFile(filepath.Join(state, "containers"), []byte(container), 0600); err != nil {
+				t.Fatal(err)
+			}
+			i.RootPending = tc.pending
+			if tc.persistentVolume {
+				i.Ephemeral = true
+				if err := os.WriteFile(filepath.Join(state, "volumes"), []byte("original retained false volume "+owner), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			original := i.networkConfig("")
+			if !tc.noEnv {
+				if err := m.networkEnv(i, ""); err != nil {
+					t.Fatal(err)
+				}
+			}
+			i.Ephemeral = true // A single damaged flag does not change the allocation ID.
+			if err := writeJSON(filepath.Join(m.Dir(i.Name), "instance.json"), i); err != nil {
+				t.Fatal(err)
+			}
+			pidFile := filepath.Join(m.Dir(i.Name), "serve.pid")
+			if err := os.WriteFile(pidFile, []byte("preserve"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			putScript(t, filepath.Join(m.Root, "build/authregistry"), "test")
+			bin := filepath.Join(m.Dir(i.Name), "registry/authregistry")
+			putScript(t, bin, "test")
+			if err := os.Chmod(bin, 0755); err != nil {
+				t.Fatal(err)
+			}
+			_, _, upErr := m.Up(ctx, i.Name, true)
+			for op, err := range map[string]error{
+				"up": upErr, "foreground": m.ServeForeground(ctx, i, "B"), "down": m.Down(ctx, i.Name),
+				"destroy": m.Destroy(ctx, i.Name), "cleanup": m.DestroyCreated(ctx, i),
+			} {
+				if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Errorf("%s did not report %s: %v", op, tc.want, err)
+				}
+			}
+			for _, name := range []string{"data/b.db", "foreground.lock"} {
+				if _, err := os.Stat(filepath.Join(m.Dir(i.Name), name)); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("created %s: %v", name, err)
+				}
+			}
+			if data, err := os.ReadFile(pidFile); err != nil || string(data) != "preserve" {
+				t.Errorf("entered service shutdown: %q %v", data, err)
+			}
+			data, err := os.ReadFile(filepath.Join(m.Dir(i.Name), "network.env"))
+			if tc.noEnv {
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("unexpected deployment file: %v", err)
+				}
+			} else if err != nil || string(data) != original {
+				t.Errorf("deployment evidence changed: %v", err)
+			}
+			if data, err := os.ReadFile(filepath.Join(state, "containers")); err != nil || string(data) != container {
+				t.Errorf("Docker state changed: %q %v", data, err)
+			}
+		})
+	}
+}
+
+func TestDestroyReservationIgnoresOtherPersistentAllocation(t *testing.T) {
+	m := Manager{Root: t.TempDir()}
+	i, err := m.reserve(t.Context(), "reused", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := emptyDocker(t)
+	old := "old reused false volume " + i.Workspace + " " + strings.Repeat("b", 64) + "\n"
+	path := filepath.Join(state, "volumes")
+	if err := os.WriteFile(path, []byte(old), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.DestroyCreated(t.Context(), i); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(m.Dir(i.Name)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("reservation remained", err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != old {
+		t.Fatal("older allocation changed", err)
+	}
+}
+
+func TestDownWithoutDirectoryRequiresNoResidualResources(t *testing.T) {
+	m := Manager{Root: t.TempDir()}
+	state := emptyDocker(t)
+	path := filepath.Join(state, "volumes")
+	raw := "orphan demo false volume " + m.home().ID() + " " + strings.Repeat("a", 64) + "\n"
+	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Down(t.Context(), "demo"); err == nil || !strings.Contains(err.Error(), "orphan") {
+		t.Errorf("missing deployment was not reported: %v", err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != raw {
+		t.Fatal("down changed the orphaned volume", err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Down(t.Context(), "demo"); err == nil || !strings.Contains(err.Error(), "volume") {
+		t.Errorf("ignored failed volume query: %v", err)
+	}
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := m.Down(t.Context(), "demo"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestUpCannotHideRunningDemoAfterDirectoryLoss(t *testing.T) {
+	m := Manager{Root: t.TempDir()}
+	ctx := t.Context()
+	i, err := m.reserve(ctx, "demo", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i = markDeployed(t, m, i)
+	emptyDocker(t)
+	pid := managedChild(t, m, i)
+	if err := os.Rename(m.Dir(i.Name), filepath.Join(m.Root, "saved")); err != nil {
+		t.Fatal(err)
+	}
+	checkPID := func(operation string, err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), "PID "+strconv.Itoa(pid)) {
+			t.Errorf("%s did not report running demo PID %d: %v", operation, pid, err)
+		}
+	}
+	checkPID("down before up", m.Down(ctx, i.Name))
+	_, created, err := m.Up(ctx, "", false)
+	checkPID("up", err)
+	if _, statErr := os.Lstat(m.Dir(i.Name)); created || !errors.Is(statErr, os.ErrNotExist) {
+		t.Errorf("up reserved a replacement: created=%t, directory error=%v", created, statErr)
+	}
+	checkPID("down after up", m.Down(ctx, i.Name))
+	if got, err := m.home().ServicePID(ctx, i.Name, i.AllocationID()); err != nil || got != pid {
+		t.Fatalf("original service changed: PID %d, %v", got, err)
+	}
+}
+
+func TestUpCannotHideForegroundDemoAfterDirectoryLoss(t *testing.T) {
+	m := Manager{Root: t.TempDir()}
+	ctx := t.Context()
+	i, err := m.reserve(ctx, "demo", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i = markDeployed(t, m, i)
+	containers := filepath.Join(emptyDocker(t), "containers")
+	original := "old-running demo false running " + i.Workspace + " " + i.AllocationID() + "\n"
+	if err := os.WriteFile(containers, []byte(original), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// A foreground domain keeps its shared lock outside the missing directory.
+	foreground, err := m.home().ForegroundLock(i.Name, syscall.LOCK_SH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer foreground.Close()
+	if err := os.Rename(m.Dir(i.Name), filepath.Join(m.Root, "saved")); err != nil {
+		t.Fatal(err)
+	}
+	_, created, err := m.Up(ctx, "", false)
+	if err == nil || !strings.Contains(err.Error(), "foreground") {
+		t.Errorf("up did not report the foreground domain: %v", err)
+	}
+	if _, err := os.Lstat(m.Dir(i.Name)); created || !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("up reserved a replacement: created=%t, directory error=%v", created, err)
+	}
+	if err := foreground.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Down(ctx, i.Name); err == nil || !strings.Contains(err.Error(), "old-running") {
+		t.Errorf("down missed original container after foreground exit: %v", err)
+	}
+	if data, err := os.ReadFile(containers); err != nil || string(data) != original {
+		t.Fatalf("original container changed: %q, %v", data, err)
+	}
+}
+
+func TestDemoReservationIgnoresLegacyAndForeignServices(t *testing.T) {
+	m := Manager{Root: t.TempDir()}
+	other := Manager{Root: t.TempDir()}
+	foreign := Instance{Name: "demo", Workspace: other.home().ID(), CreatedAt: time.Now().UTC()}
+	managedChild(t, other, foreign)
+	legacy := Instance{Name: "demo", Workspace: m.home().ID(), CreatedAt: time.Now().UTC()}
+	dir := filepath.Join(m.Dir(""), "demo")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(filepath.Join(dir, "instance.json"), legacy); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "network.env"), []byte(legacy.networkConfig("")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	serveChild(t, m, exec.Command(filepath.Join(m.Root, "build/grad"), "serve", "--name", "demo", "--allocation", legacy.AllocationID()))
+	// Only the missing test binary should block startup, after the reservation.
+	i, created, err := m.Up(t.Context(), "demo", false)
+	if !created || i.Name != "demo" || !i.RootPending || err == nil || !strings.Contains(err.Error(), "build/authregistry") {
+		t.Fatalf("unrelated services blocked reservation: created=%t, %+v, %v", created, i, err)
+	}
+}
+
+func TestDownChecksManagedServiceBeforeAndAfterDirectoryRestore(t *testing.T) {
+	for _, name := range []string{"detached", "serve"} {
+		t.Run(name, func(t *testing.T) {
+			m := Manager{Root: filepath.Join(t.TempDir(), "local serve checkout")}
+			i, err := m.reserve(t.Context(), name, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			i = markDeployed(t, m, i)
+			emptyDocker(t)
+			putScript(t, filepath.Join(m.Root, "infra/fabric/network.sh"), `test "$*" = "compose --profile registry stop" && test -f receipt`)
+			pid := managedChild(t, m, i)
+			saved := filepath.Join(m.Root, "saved")
+			if err := os.Rename(m.Dir(i.Name), saved); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Down(t.Context(), i.Name); err == nil || !strings.Contains(err.Error(), "PID "+strconv.Itoa(pid)) {
+				t.Errorf("down missed running service: %v", err)
+			}
+			if got, err := m.home().ServicePID(t.Context(), i.Name, i.AllocationID()); err != nil || got != pid {
+				t.Errorf("down affected process %d: %d %v", pid, got, err)
+			}
+			if err := os.Rename(saved, m.Dir(i.Name)); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Down(t.Context(), i.Name); err != nil {
+				t.Fatalf("could not stop restored instance: %v", err)
+			}
+			if _, err := os.Stat(filepath.Join(m.Root, "receipt")); err != nil {
+				t.Fatal("service did not finish shutdown", err)
+			}
+		})
+	}
+}
+
 func TestCleanupReportsVanishedAllocationAndRetiresLocks(t *testing.T) {
 	m := Manager{Root: t.TempDir()}
 	ctx := t.Context()
@@ -290,6 +718,7 @@ func TestCleanupReportsVanishedAllocationAndRetiresLocks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	i = markDeployed(t, m, i)
 	if err := m.issueTokens(ctx, i); err != nil {
 		t.Fatal(err)
 	}
@@ -305,10 +734,8 @@ func TestCleanupReportsVanishedAllocationAndRetiresLocks(t *testing.T) {
 	if err := os.Rename(m.Dir(i.Name), filepath.Join(m.Root, "saved")); err != nil {
 		t.Fatal(err)
 	}
-	for _, err := range []error{m.DestroyCreated(ctx, i), m.destroy(ctx, i.Name, &rows[0], false)} {
-		if err == nil || !strings.Contains(err.Error(), i.AllocationID()) || !strings.Contains(err.Error(), "volume=wallet") {
-			t.Fatalf("unreported residual: %v", err)
-		}
+	if err := m.DestroyCreated(ctx, i); err == nil || !strings.Contains(err.Error(), i.AllocationID()) || !strings.Contains(err.Error(), "volume=wallet") {
+		t.Fatalf("unreported residual: %v", err)
 	}
 	replacement, err := m.reserve(ctx, i.Name, false)
 	if err != nil {
@@ -323,7 +750,10 @@ func TestCleanupReportsVanishedAllocationAndRetiresLocks(t *testing.T) {
 	if err := os.Rename(m.Dir(i.Name), filepath.Join(m.Root, "replacement")); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.Clean(ctx, false); err != nil {
+	if err := os.Rename(filepath.Join(m.Root, "saved"), m.Dir(i.Name)); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Destroy(ctx, i.Name); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := m.Open(ctx, i); err == nil {
@@ -335,6 +765,106 @@ func TestCleanupReportsVanishedAllocationAndRetiresLocks(t *testing.T) {
 	for _, prefix := range []string{"tokens-", "instance-"} {
 		if _, err := os.Stat(filepath.Join(m.Root, ".local", "locks", prefix+i.Name)); !os.IsNotExist(err) {
 			t.Fatalf("retired lock %s: %v", prefix, err)
+		}
+	}
+}
+
+func TestDemoIncompatibilityPreservesAllocation(t *testing.T) {
+	m := Manager{Root: t.TempDir()}
+	i, err := m.reserve(t.Context(), "demo", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{filepath.Join(m.Root, "build"), filepath.Join(m.Dir("demo"), "registry")} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "authregistry"), []byte("initial"), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	i, app := provisionTestRoot(t, m, i)
+	check := func(reason string) {
+		t.Helper()
+		got, created, err := m.Up(t.Context(), "", false)
+		if created || got != i || err == nil || !strings.Contains(err.Error(), reason) || !strings.Contains(err.Error(), "mise run clean") || !strings.Contains(err.Error(), "审计历史") {
+			t.Fatal(got, err)
+		}
+		if saved, err := m.Load("demo"); err != nil || saved != i {
+			t.Fatal(saved, err)
+		}
+		if raw, err := os.ReadFile(filepath.Join(m.Dir("demo"), "registry", "authregistry")); err != nil || string(raw) != "initial" {
+			t.Fatal(err)
+		}
+	}
+	original := i
+	key, err := app.wallet.Material(t.Context(), "actor/T")
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta := filepath.Join(m.Dir(i.Name), "instance.json")
+	i.CreatedAt = i.CreatedAt.Add(time.Minute)
+	if err := writeJSON(meta, i); err != nil {
+		t.Fatal(err)
+	}
+	check("network.env")
+	if raw, err := os.ReadFile(filepath.Join(m.Dir(i.Name), "network.env")); err != nil || string(raw) != original.networkConfig("") {
+		t.Fatal("replaced original deployment", err)
+	}
+	if got, err := app.wallet.Material(t.Context(), "actor/T"); err != nil || string(got) != string(key) {
+		t.Fatal("changed T material", err)
+	}
+	i = original
+	if err := writeJSON(meta, i); err != nil {
+		t.Fatal(err)
+	}
+	network := filepath.Join(m.Dir(i.Name), "network.env")
+	if err := os.Remove(network); err != nil {
+		t.Fatal(err)
+	}
+	check("network.env")
+	if _, err := os.Stat(network); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("recreated missing deployment", err)
+	}
+	if err := m.networkEnv(i, ""); err != nil {
+		t.Fatal(err)
+	}
+	built := filepath.Join(m.Root, "build", "authregistry")
+	if err := os.WriteFile(built, []byte("changed"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	check("chaincode")
+	if err := os.WriteFile(built, []byte("initial"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	anchor := filepath.Join(m.Dir("demo"), "registry", "root.json")
+	if err := os.Remove(anchor); err != nil {
+		t.Fatal(err)
+	}
+	check("restore T root")
+	if _, err := os.Stat(anchor); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+}
+
+func TestComposeCannotSelectAnotherAllocation(t *testing.T) {
+	m := Manager{Root: t.TempDir()}
+	i, err := m.reserve(t.Context(), "demo", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i.RootPending = false
+	if err := writeJSON(filepath.Join(m.Dir(i.Name), "instance.json"), i); err != nil {
+		t.Fatal(err)
+	}
+	foreign := i
+	foreign.Name = "verify-other"
+	if err := os.WriteFile(filepath.Join(m.Dir(i.Name), "network.env"), []byte(foreign.networkConfig("")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range []error{m.Down(t.Context(), i.Name), m.WithFaultProbe(t.Context(), i, nil)} {
+		if err == nil || !strings.Contains(err.Error(), "network.env does not match") {
+			t.Fatal(err)
 		}
 	}
 }

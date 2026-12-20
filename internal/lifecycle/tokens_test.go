@@ -1,16 +1,22 @@
 package lifecycle
 
 import (
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"grad/internal/web"
 )
 
 func TestOperatorCannotReadReplacementTokens(t *testing.T) {
 	m := Manager{Root: t.TempDir()}
 	create := func() *App {
 		t.Helper()
-		i, err := m.reserve(t.Context(), "reused", false)
+		i, err := m.reserve(t.Context(), "demo", false)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -25,15 +31,52 @@ func TestOperatorCannotReadReplacementTokens(t *testing.T) {
 		return app
 	}
 	old := create()
+	oldURL, err := old.ConsoleURL(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Rename(old.dir(), filepath.Join(m.Root, "retired")); err != nil {
 		t.Fatal(err)
 	}
 	current := create()
-	if _, err := current.ConsoleURL(t.Context()); err != nil {
+	currentURL, err := current.ConsoleURL(t.Context())
+	if err != nil {
 		t.Fatal(err)
 	}
 	if url, err := old.ConsoleURL(t.Context()); err == nil || url != "" {
 		t.Fatal("stale client opened a replacement console session")
+	}
+
+	// A write can arrive before the browser observes a changed allocation.
+	base, stale, _ := strings.Cut(oldURL, "#operator=")
+	nextBase, fresh, _ := strings.Cut(currentURL, "#operator=")
+	if base != nextBase || stale == "" || fresh == "" || stale == fresh {
+		t.Fatal("expected a fresh session on the same port")
+	}
+	current.domain = "C"
+	keys, err := current.readTokens(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	hub := web.NewHub()
+	defer hub.Close()
+	listeners, err := current.listenHTTP(keys, slog.New(slog.DiscardHandler), hub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, listener := range listeners {
+		defer listener.Close()
+	}
+	// Empty task input reaches schema validation only in the current session.
+	for token, want := range map[string]int{stale: http.StatusForbidden, fresh: http.StatusBadRequest} {
+		req := httptest.NewRequest("POST", base+"api/tasks", strings.NewReader("{}"))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		reply := httptest.NewRecorder()
+		listeners[len(listeners)-1].server.Handler.ServeHTTP(reply, req)
+		if reply.Code != want || reply.Header().Get("X-Grad-Allocation") != current.Instance.AllocationID() {
+			t.Fatalf("replacement console returned %d, want %d", reply.Code, want)
+		}
 	}
 }
 
@@ -42,7 +85,7 @@ func TestDomainTokenFiles(t *testing.T) {
 	for domain, want := range map[string][]string{"A": {"ADMIN"}, "B": {"ADMIN", "AUDIT_B"}, "C": {"ADMIN", "AUDIT_B"}, "T": {"ADMIN"}} {
 		t.Run(domain, func(t *testing.T) {
 			m := Manager{Root: t.TempDir()}
-			i, err := m.reserve(t.Context(), "tokens", false)
+			i, err := m.reserve(t.Context(), "demo", false)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -76,7 +119,7 @@ func TestDomainTokenFiles(t *testing.T) {
 
 func TestFreshAllocationHasOnlyScopedControlCredentials(t *testing.T) {
 	m := Manager{Root: t.TempDir()}
-	i, err := m.reserve(t.Context(), "tokens", false)
+	i, err := m.reserve(t.Context(), "demo", false)
 	if err != nil {
 		t.Fatal(err)
 	}

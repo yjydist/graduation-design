@@ -58,7 +58,7 @@ func chaincodePackage() (string, []byte, error) {
 }
 
 // stageChaincodeBinary guards against running a newer host binary with an older contract.
-func (m Manager) stageChaincodeBinary(i Instance, upgrade bool) error {
+func (m Manager) stageChaincodeBinary(i Instance) error {
 	dir := filepath.Join(m.Dir(i.Name), "registry")
 	built, err := os.ReadFile(filepath.Join(m.Root, "build", "authregistry"))
 	if err != nil {
@@ -80,8 +80,8 @@ func (m Manager) stageChaincodeBinary(i Instance, upgrade bool) error {
 	}
 	// After initial provisioning there is no trustworthy way to infer
 	// the deployed version from a missing file.
-	if !upgrade && (err == nil || !i.RootPending) {
-		return fmt.Errorf("chaincode %s differs, is missing or lacks executable mode, stop it with grad down --name %s and run grad up --name %s --upgrade-chaincode", bin, i.Name, i.Name)
+	if err == nil || !i.RootPending {
+		return fmt.Errorf("chaincode %s differs, is missing or lacks executable mode, cannot reuse allocation %s", bin, i.Name)
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -123,7 +123,7 @@ func peerList(raw []byte, key string) ([]peerEntry, error) {
 	return rows, nil
 }
 
-func (m Manager) prepareChaincode(ctx context.Context, i Instance, app *App, recreate bool) error {
+func (m Manager) prepareChaincode(ctx context.Context, i Instance, app *App) error {
 	dir := filepath.Join(m.Dir(i.Name), "registry")
 	packageID, pkg, err := chaincodePackage()
 	if err != nil {
@@ -147,9 +147,6 @@ func (m Manager) prepareChaincode(ctx context.Context, i Instance, app *App, rec
 		return err
 	}
 	start := []string{"compose", "--profile", "registry", "up", "-d", "--wait", "--wait-timeout", "30"}
-	if recreate {
-		start = append(start, "--force-recreate")
-	}
 	if _, err := m.fabric(ctx, i, append(start, "chaincode")...); err != nil {
 		return err
 	}

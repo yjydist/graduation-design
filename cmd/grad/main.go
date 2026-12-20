@@ -18,6 +18,7 @@ import (
 	"grad/internal/exp"
 	"grad/internal/lifecycle"
 	"grad/internal/protocol"
+	"grad/internal/workspace"
 
 	"github.com/spf13/cobra"
 )
@@ -25,13 +26,9 @@ import (
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	cwd, err := os.Getwd()
+	root, err := workspace.FindRoot(".")
 	if err == nil {
-		var root string
-		root, err = lifecycle.FindRoot(cwd)
-		if err == nil {
-			err = command(lifecycle.Manager{Root: root, Progress: os.Stderr}).ExecuteContext(ctx)
-		}
+		err = command(lifecycle.Manager{Root: root, Progress: os.Stderr}).ExecuteContext(ctx)
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -53,19 +50,18 @@ func openBrowser(ctx context.Context, address string) error {
 
 func command(manager lifecycle.Manager) *cobra.Command {
 	root := &cobra.Command{Use: "grad", Short: "跨域采购与 Fabric 实验", SilenceUsage: true, SilenceErrors: true}
-	up := &cobra.Command{Use: "up", Short: "启动隔离实例", Args: cobra.NoArgs}
+	up := &cobra.Command{Use: "up", Short: "启动默认演示或临时验证", Args: cobra.NoArgs}
 	var upName string
-	var ephemeral, upgradeChaincode, open bool
-	up.Flags().StringVar(&upName, "name", "", "实例名, 缺省为 demo")
+	var ephemeral, open bool
+	up.Flags().StringVar(&upName, "name", "", "持久演示仅支持 demo, --ephemeral 可指定临时名")
 	up.Flags().BoolVar(&ephemeral, "ephemeral", false, "生成临时验证实例")
 	up.Flags().BoolVar(&open, "open", false, "就绪后用默认浏览器打开持久实例的操作会话")
-	up.Flags().BoolVar(&upgradeChaincode, "upgrade-chaincode", false, "为已停止的实例更新链码并保留账本")
 	up.RunE = func(cmd *cobra.Command, _ []string) error {
 		startup := manager
 		if open {
 			startup.OpenBrowser = openBrowser
 		}
-		i, created, err := startup.Up(cmd.Context(), upName, ephemeral, upgradeChaincode)
+		i, created, err := startup.Up(cmd.Context(), upName, ephemeral)
 		if err != nil {
 			if created && i.Ephemeral {
 				cleanup, cancel := context.WithTimeout(context.WithoutCancel(cmd.Context()), 45*time.Second)
@@ -77,13 +73,13 @@ func command(manager lifecycle.Manager) *cobra.Command {
 		return writeUpSummary(cmd.OutOrStdout(), manager, i)
 	}
 	var serveDomain string
-	var allocation string
+	var allocation, owner string
 	serve := withName("serve", "前台运行实例 HTTP 服务", func(ctx context.Context, name string) error {
 		i, err := manager.Load(name)
 		if err != nil {
 			return err
 		}
-		if allocation != "" && i.AllocationID() != allocation {
+		if (allocation != "" || owner != "") && (owner != i.Workspace || i.AllocationID() != allocation || serveDomain != "") {
 			return fmt.Errorf("instance %s allocation changed", name)
 		}
 		if allocation == "" {
@@ -93,17 +89,19 @@ func command(manager lifecycle.Manager) *cobra.Command {
 	})
 	serve.Flags().StringVar(&serveDomain, "domain", "", "仅运行指定域节点 T/A/B/C")
 	serve.Flags().StringVar(&allocation, "allocation", "", "托管进程所属的实例分配")
+	serve.Flags().StringVar(&owner, "workspace", "", "托管进程所属的工作区")
+	_ = serve.Flags().MarkHidden("workspace")
 	_ = serve.Flags().MarkHidden("allocation")
 	// Destructive operations must never inherit the default demo target.
 	var target string
-	destroy := &cobra.Command{Use: "destroy", Short: "删除指定实例及其托管资源", Args: cobra.NoArgs,
+	destroy := &cobra.Command{Use: "destroy", Short: "删除指定临时实例及其托管资源", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if target == "" {
 				return errors.New("destroy 需要显式指定 --name <instance>")
 			}
 			return manager.Destroy(cmd.Context(), target)
 		}}
-	destroy.Flags().StringVar(&target, "name", "", "要删除的实例名 (必填)")
+	destroy.Flags().StringVar(&target, "name", "", "要删除的临时实例名 (必填)")
 	root.AddCommand(up, serve, withName("down", "停止实例并保留数据", manager.Down), destroy)
 	ps := &cobra.Command{Use: "ps", Short: "盘点托管实例", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
 		rows, err := manager.List(cmd.Context())
@@ -121,13 +119,7 @@ func command(manager lifecycle.Manager) *cobra.Command {
 		}
 		return out.Flush()
 	}}
-	clean := &cobra.Command{Use: "clean", Short: "清理托管实例", Args: cobra.NoArgs}
-	var all, tempOnly bool
-	clean.Flags().BoolVar(&all, "all", false, "清理包括命名演示在内的全部托管实例")
-	clean.Flags().BoolVar(&tempOnly, "ephemeral", false, "仅清理临时实例, 默认行为")
-	clean.MarkFlagsMutuallyExclusive("all", "ephemeral")
-	clean.RunE = func(cmd *cobra.Command, _ []string) error { return manager.Clean(cmd.Context(), all) }
-	root.AddCommand(ps, clean)
+	root.AddCommand(ps)
 	root.AddCommand(appCommand(manager, "inspect", "检视信任链与 A 域钱包业务任务的委托树, 不含链上容错探针", cobra.NoArgs, inspect))
 	root.AddCommand(appCommand(manager, "console", "输出控制台操作会话地址", cobra.NoArgs,
 		func(cmd *cobra.Command, app *lifecycle.App, _ []string) error {
@@ -284,7 +276,7 @@ func inspect(cmd *cobra.Command, app *lifecycle.App, _ []string) error {
 }
 
 func runScenario(cmd *cobra.Command, app *lifecycle.App, _ []string) error {
-	return exp.Demonstrate(cmd.Context(), app, cmd.OutOrStdout())
+	return exp.Demonstrate(cmd.Context(), app.Scene, cmd.OutOrStdout())
 }
 
 func writeUpSummary(w io.Writer, manager lifecycle.Manager, i lifecycle.Instance) error {

@@ -57,9 +57,10 @@ func TestReplacementConflictWithUnknownCommit(t *testing.T) {
 	ctx := t.Context()
 	now := time.Unix(10000, 0)
 	net := bootstrapWithRoster(t, &now, procurement.TwoBuyers)
+	net.addResourceTask(t)
 	a, c := net.nodes["A"], net.nodes["C"]
 	replace := func() (string, error) {
-		return c.Replace(ctx, "A1", procurement.ResourceTask, "B1", "B2", 100000, "move")
+		return c.Replace(ctx, "A1", resourceTask, "B1", "B2", 100000, "move")
 	}
 	race := &replacementRace{Ledger: net.ledger}
 	a.Ledger = race
@@ -72,7 +73,7 @@ func TestReplacementConflictWithUnknownCommit(t *testing.T) {
 	if id, err := replace(); err != nil || id == "" || id != race.committed {
 		t.Fatalf("retry: %q %v", id, err)
 	}
-	if quote, err := c.Quote(ctx, "B2", procurement.ResourceTask, "P1", 1); err != nil || quote.GrantID != race.committed {
+	if quote, err := c.Quote(ctx, "B2", resourceTask, "P1", 1); err != nil || quote.GrantID != race.committed {
 		t.Fatalf("delivery: %q %v", quote.GrantID, err)
 	}
 }
@@ -115,76 +116,25 @@ func TestMaterialDeliveryWaitsForCommittedAnchors(t *testing.T) {
 	}
 }
 
-func TestBootstrapResumesWithExpiredCredentialOnLiveTask(t *testing.T) {
-	for _, base := range []string{procurement.ResourceTask, procurement.AuthorityTask} {
-		for _, hop := range []string{"G0", "G1", "G2", "complete"} {
-			t.Run(base+"/"+hop, func(t *testing.T) {
-				ctx := t.Context()
-				now := time.Unix(10000, 0)
-				net := bootstrapNetwork(t, &now)
-				root := net.nodes["T"]
-				if err := root.Local.Wallet.PutMaterial(ctx, "bootstrap/complete", []byte("false")); err != nil {
-					t.Fatal(err)
-				}
-				nextID := func(id string) string {
-					t.Helper()
-					var task protocol.Task
-					if err := protocol.Decode(net.ledger.state["task/"+id], &task); err != nil {
-						t.Fatal(err)
-					}
-					return fmt.Sprintf("%s-renew-%d", base, task.Expires)
-				}
-				// The new task outlives its credentials by five hours.
-				now = now.Add(23 * time.Hour)
-				net.ledger.now = now
-				prior := nextID(base)
-				last := prior + "-" + hop
-				route := "/materials/grants/" + last
-				if hop == "complete" {
-					last, route = prior+"-G2", "/bootstrap/complete"
-				}
-				restore := interruptRoute(t, root.Peers.Client, route)
-				if err := root.BootstrapNodes(ctx); protocol.CodeOf(err) != protocol.StateUnavailable {
-					t.Fatalf("expected interruption: %v", err)
-				}
-				restore()
-				now = now.Add(2 * time.Hour)
-				net.ledger.now = now
-				if err := root.BootstrapNodes(ctx); err != nil {
-					t.Fatal(err)
-				}
-				if ready, err := root.Bootstrapped(ctx); !ready || err != nil {
-					t.Fatalf("bootstrap after renewal: %v", err)
-				}
-				if _, err := net.ledger.Snapshot(ctx, last, now.Unix()); protocol.CodeOf(err) != protocol.GrantExpired {
-					t.Fatalf("prior path %s: %v", last, err)
-				}
-				if _, err := net.nodes["C"].Quote(ctx, "B1", nextID(prior), "P1", 1); err != nil {
-					t.Fatal(err)
-				}
-			})
-		}
-	}
-}
-
-func TestBootstrapRejectsBrokenParentOnLiveTask(t *testing.T) {
+func TestBootstrapLeavesPartialGrantPathUntouched(t *testing.T) {
 	ctx := t.Context()
 	now := time.Unix(10000, 0)
 	net := bootstrapNetwork(t, &now)
-	root := net.nodes["T"]
+	root, c := net.nodes["T"], net.nodes["C"]
+	restore := interruptRoute(t, root.Peers.Client, "/materials/grants/partial-G0")
+	_, err := c.CreatePath(ctx, "partial", protocol.ResourcePreauth, 100000, 3, "B1")
+	restore()
+	if protocol.CodeOf(err) != protocol.StateUnavailable || net.ledger.state["grant/partial-G0"] == nil {
+		t.Fatalf("expected interrupted grant delivery: %v", err)
+	}
 	if err := root.Local.Wallet.PutMaterial(ctx, "bootstrap/complete", []byte("false")); err != nil {
 		t.Fatal(err)
 	}
-	// G2 is present. A missing G1 is a broken chain, not an unsigned suffix.
-	parent := "grant/" + procurement.ResourceTask + "-G1"
-	delete(net.ledger.state, parent)
-	var missing *protocol.Error
-	err := root.BootstrapNodes(ctx)
-	if !errors.As(err, &missing) || missing.Code != protocol.PathInvalid || missing.Object != parent {
-		t.Fatalf("invalid parent was not reported: %v", err)
+	if err := root.BootstrapNodes(ctx); err != nil {
+		t.Fatal(err)
 	}
-	if ready, err := root.Bootstrapped(ctx); err != nil || net.ledger.state[parent] != nil || ready {
-		t.Fatal("bootstrap replaced an unverified parent or marked the broken chain ready")
+	if !root.Ready(ctx) || net.ledger.state["grant/partial-G1"] != nil {
+		t.Fatal("identity bootstrap depended on a partial path or signed its next hop")
 	}
 }
 
@@ -268,16 +218,17 @@ func TestReassignmentAfterRecipientRevocation(t *testing.T) {
 	ctx := t.Context()
 	now := time.Unix(10000, 0)
 	net := bootstrapWithRoster(t, &now, procurement.TwoBuyers)
+	net.addResourceTask(t)
 	c := net.nodes["C"]
 	net.ledger.eventErr = errors.New("event unavailable")
 	replace := func() (string, error) {
-		return c.Replace(ctx, "A1", procurement.ResourceTask, "B1", "B2", 100000, "move")
+		return c.Replace(ctx, "A1", resourceTask, "B1", "B2", 100000, "move")
 	}
 	if _, err := replace(); protocol.CodeOf(err) != protocol.StateUnavailable {
 		t.Fatalf("failed commit: %v", err)
 	}
 	net.ledger.eventErr = nil
-	if _, err := c.Quote(ctx, "B1", procurement.ResourceTask, "P1", 1); err != nil {
+	if _, err := c.Quote(ctx, "B1", resourceTask, "P1", 1); err != nil {
 		t.Fatalf("failed replacement revoked original: %v", err)
 	}
 	restore := interruptRoute(t, c.Peers.Client, "/materials/path")
@@ -337,7 +288,7 @@ func TestBoundedTaskViews(t *testing.T) {
 	}
 	operator := &procurement.Scene{Peers: c.Peers}
 	overview, err := operator.Observe(ctx, "")
-	if err != nil || len(overview.Tasks) != 16 {
+	if err != nil || len(overview.Tasks) != 14 {
 		t.Fatalf("overview returned %d tasks: %v", len(overview.Tasks), err)
 	}
 	if !slices.ContainsFunc(overview.Tasks, func(task procurement.TaskOverview) bool {
@@ -403,7 +354,7 @@ func TestBoundedTaskViews(t *testing.T) {
 		}
 		after = page.Next
 	}
-	if len(seen) != 16 {
+	if len(seen) != 14 {
 		t.Fatalf("found %d tasks", len(seen))
 	}
 	if _, err := n.CurrentTasks(ctx, "-1"); protocol.CodeOf(err) != protocol.InvalidSchema {
@@ -411,12 +362,14 @@ func TestBoundedTaskViews(t *testing.T) {
 	}
 }
 
-func TestRejectRestoredStaleKey(t *testing.T) {
+func TestReadinessRequiresCurrentBuyerKey(t *testing.T) {
 	ctx := t.Context()
 	now := time.Unix(10000, 0)
 	net := bootstrapNetwork(t, &now)
 	b := net.nodes["B"]
-	backup, err := b.Local.Wallet.Material(ctx, "actor/B1")
+	const key = "actor/B1"
+	wallet := b.Local.Wallet
+	backup, err := wallet.Material(ctx, key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -426,11 +379,156 @@ func TestRejectRestoredStaleKey(t *testing.T) {
 	if err := b.ReissueIdentity(ctx, "B1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.Local.Wallet.PutMaterial(ctx, "actor/B1", backup); err != nil {
+	current, err := wallet.Material(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wallet.PutMaterial(ctx, key, backup); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := b.Prepare(ctx); protocol.CodeOf(err) != protocol.StateConflict {
 		t.Fatalf("accepted stale key: %v", err)
+	}
+	checkHealth(t, b, http.StatusServiceUnavailable)
+
+	// The public identity still agrees with the ledger, but the signing key does not.
+	var oldRow, currentRow map[string]json.RawMessage
+	if err := json.Unmarshal(backup, &oldRow); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(current, &currentRow); err != nil {
+		t.Fatal(err)
+	}
+	currentRow["privateKey"] = oldRow["privateKey"]
+	wrongKey, err := json.Marshal(currentRow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wallet.PutMaterial(ctx, key, wrongKey); err != nil {
+		t.Fatal(err)
+	}
+	checkHealth(t, b, http.StatusServiceUnavailable)
+	if err := wallet.PutMaterial(ctx, key, current); err != nil {
+		t.Fatal(err)
+	}
+	checkHealth(t, b, http.StatusOK)
+	net.addResourceTask(t)
+}
+
+func TestRestoredWalletCannotPinStaleGrant(t *testing.T) {
+	for _, actor := range []string{"B1", "IB"} {
+		t.Run(actor, func(t *testing.T) {
+			ctx := t.Context()
+			now := time.Unix(10000, 0)
+			net := bootstrapNetwork(t, &now)
+			b, c := net.nodes["B"], net.nodes["C"]
+			key := "actor/" + actor
+			wallet := b.Local.Wallet
+			prior, err := wallet.Material(ctx, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := b.Rotate(ctx, actor); err != nil {
+				t.Fatal(err)
+			}
+			if err := b.ReissueIdentity(ctx, actor); err != nil {
+				t.Fatal(err)
+			}
+			current, err := wallet.Material(ctx, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := wallet.PutMaterial(ctx, key, prior); err != nil {
+				t.Fatal(err)
+			}
+			view, err := b.WalletView(ctx, actor)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkHealth(t, b, http.StatusServiceUnavailable)
+			checkStaleBuyerCredential(t, b, view.DID)
+			create := func(id string) error {
+				_, err := c.CreatePath(ctx, id, protocol.ResourcePreauth, 100000, 3, "B1")
+				return err
+			}
+			if err := create("restore"); protocol.CodeOf(err) != protocol.KeyVersionStale {
+				t.Errorf("stale identity accepted for a new grant: %v", err)
+			}
+			// IB also issued B0's credential, so this case must stop at G1.
+			signer, grant := b, "restore-G2"
+			if actor == "IB" {
+				signer, grant = net.nodes["A"], "restore-G1"
+			}
+			if _, err := signer.Local.Wallet.Material(ctx, "issued/"+grant); protocol.CodeOf(err) != protocol.PathInvalid || net.ledger.state["grant/"+grant] != nil {
+				t.Errorf("retained a stale grant or draft for %s: %v", grant, err)
+			}
+			if err := wallet.PutMaterial(ctx, key, current); err != nil {
+				t.Fatal(err)
+			}
+			checkHealth(t, b, http.StatusOK)
+			for _, id := range []string{"restore", "next"} {
+				if err := create(id); err != nil {
+					t.Errorf("create %s after restoring current identity: %v", id, err)
+				} else if _, err := c.Quote(ctx, "B1", id, "P1", 1); err != nil {
+					t.Errorf("quote %s after recovery: %v", id, err)
+				}
+			}
+		})
+	}
+}
+
+// The first read still sees the backup. The restored key is visible to every
+// later read, including a second read within the same grant attempt.
+type restoringSignerWallet struct {
+	framework.WalletStore
+	current json.RawMessage
+}
+
+func (w *restoringSignerWallet) Material(ctx context.Context, key string) (json.RawMessage, error) {
+	raw, err := w.WalletStore.Material(ctx, key)
+	if err == nil && key == "actor/C0" && w.current != nil {
+		err = w.PutMaterial(ctx, key, w.current)
+		w.current = nil
+	}
+	return raw, err
+}
+
+func TestGrantSignerRestoredDuringCredentialSelection(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(10000, 0)
+	net := bootstrapNetwork(t, &now)
+	c := net.nodes["C"]
+	const key = "actor/C0"
+	wallet := c.Local.Wallet
+	backup, err := wallet.Material(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Rotate(ctx, "C0"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ReissueIdentity(ctx, "C0"); err != nil {
+		t.Fatal(err)
+	}
+	current, err := wallet.Material(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wallet.PutMaterial(ctx, key, backup); err != nil {
+		t.Fatal(err)
+	}
+	c.Local.Wallet = &restoringSignerWallet{wallet, current}
+	if _, err := c.CreatePath(ctx, resourceTask, protocol.ResourcePreauth, 100000, 3, "B1"); protocol.CodeOf(err) != protocol.KeyVersionStale {
+		t.Errorf("stale signer: %v", err)
+	}
+	const grant = resourceTask + "-G0"
+	if _, err := wallet.Material(ctx, "issued/"+grant); protocol.CodeOf(err) != protocol.PathInvalid || net.ledger.state["grant/"+grant] != nil {
+		t.Errorf("retained a grant or draft across signer versions: %v", err)
+	}
+	checkHealth(t, c, http.StatusOK)
+	net.addResourceTask(t)
+	if _, err := c.Quote(ctx, "B1", resourceTask, "P1", 1); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -455,9 +553,10 @@ func TestInterruptedReplacementAfterKeyRotation(t *testing.T) {
 			ctx := t.Context()
 			now := time.Unix(10000, 0)
 			net := bootstrapWithRoster(t, &now, procurement.TwoBuyers)
+			net.addResourceTask(t)
 			a, operator := net.nodes["A"], net.nodes["C"]
 			replace := func(operation string) (string, error) {
-				return operator.Replace(ctx, "A1", procurement.ResourceTask, "B1", "B2", 100000, operation)
+				return operator.Replace(ctx, "A1", resourceTask, "B1", "B2", 100000, operation)
 			}
 			var pending any
 			a.Ledger = interruptedIssuance{Ledger: net.ledger, method: "ReplaceGrant", pending: &pending}
@@ -496,9 +595,10 @@ func TestRejectedReplacementWithoutRotation(t *testing.T) {
 	ctx := t.Context()
 	now := time.Unix(10000, 0)
 	net := bootstrapWithRoster(t, &now, procurement.TwoBuyers)
+	net.addResourceTask(t)
 	a := net.nodes["A"]
 	replace := func() error {
-		_, err := a.Replace(ctx, "A1", procurement.ResourceTask, "B1", "B2", 100000, "move")
+		_, err := a.Replace(ctx, "A1", resourceTask, "B1", "B2", 100000, "move")
 		return err
 	}
 	var pending any
@@ -544,19 +644,20 @@ func TestDelegateReadsOnlyMatchingParent(t *testing.T) {
 	ctx := t.Context()
 	now := time.Unix(10000, 0)
 	net := bootstrapWithRoster(t, &now, procurement.TwoBuyers)
+	net.addResourceTask(t)
 	a := net.nodes["A"]
 	count := &grantReadCounter{WalletStore: a.Local.Wallet}
 	a.Local.Wallet = count
 	for i := range 9 {
 		count.reads = 0
-		if _, err := a.Delegate(ctx, "A1", procurement.ResourceTask, "B2", 100000, fmt.Sprint(i)); err != nil || count.reads != 1 {
+		if _, err := a.Delegate(ctx, "A1", resourceTask, "B2", 100000, fmt.Sprint(i)); err != nil || count.reads != 1 {
 			t.Fatalf("issuance %d read %d parent materials: %v", i, count.reads, err)
 		}
 	}
-	if err := a.GrantStatus(ctx, procurement.ResourceTask+"-G0", protocol.Suspended); err != nil {
+	if err := a.GrantStatus(ctx, resourceTask+"-G0", protocol.Suspended); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.Delegate(ctx, "A1", procurement.ResourceTask, "B2", 100000, "paused"); protocol.CodeOf(err) != protocol.PathInvalid {
+	if _, err := a.Delegate(ctx, "A1", resourceTask, "B2", 100000, "paused"); protocol.CodeOf(err) != protocol.PathInvalid {
 		t.Fatalf("suspended parent: %v", err)
 	}
 }

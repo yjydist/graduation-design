@@ -264,8 +264,9 @@ func TestOrderReceiptHashOnCommitAndReplay(t *testing.T) {
 	ctx := t.Context()
 	now := time.Unix(10000, 0)
 	net := bootstrapNetwork(t, &now)
+	net.addResourceTask(t)
 	buyer, c := net.nodes["B"], net.nodes["C"]
-	const task = procurement.ResourceTask
+	const task = resourceTask
 	did, _, err := buyer.BuyerAssignment(ctx, "B1", task)
 	if err != nil {
 		t.Fatal(err)

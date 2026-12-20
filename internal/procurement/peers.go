@@ -4,9 +4,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	"grad/internal/accesshttp"
@@ -420,62 +420,45 @@ func (c *Scene) controlRoutes(mux *http.ServeMux, domain string, protect func(ht
 	}
 }
 
-const bootstrapDepth = 3
-
-// Check the deliveries owned by this domain before persisting its readiness acknowledgement.
-func (c *Scene) completeBootstrap(ctx context.Context, fixtures []string) error {
-	if len(fixtures) != 2 || fixtures[0] == fixtures[1] {
-		return protocol.Reject(protocol.InvalidSchema, "bootstrap")
-	}
+// completeBootstrap acknowledges the roster's identity deliveries. T keeps
+// only the certifications and waits for all three wallet acknowledgements.
+func (c *Scene) completeBootstrap(ctx context.Context, _ struct{}) error {
 	wallet := c.Local.Wallet
 	for _, domain := range []string{"A", "B", "C"} {
-		record, err := getLedger[protocol.Domain](ctx, c, "domain/"+domain)
+		cert, err := c.registeredCertification(ctx, domain)
 		if err != nil {
 			return err
 		}
-		if _, err := loadMaterial[string](ctx, wallet, "certification/"+record.Certification); err != nil {
-			return err
+		if cert.ID == "" {
+			return protocol.Reject(protocol.DomainInactive, domain)
 		}
-	}
-	for _, id := range fixtures {
-		if !protocol.ValidRecordID(id) {
-			return protocol.Reject(protocol.InvalidSchema, id)
+		if _, err := c.certificationToken(ctx, cert); err != nil {
+			return err
 		}
 		if c.Local.TrustRoot {
-			// T coordinates delivery and does not retain the purchasers' wallets.
-			if _, err := c.Ledger.Snapshot(ctx, pathGrantID(id, bootstrapDepth-1), c.now().Unix()); err != nil {
-				return err
-			}
 			continue
 		}
-		task, err := wallet.Task(ctx, id)
+		issuer, err := getLedger[protocol.Identity](ctx, c, "identity/"+c.did(domain))
 		if err != nil {
 			return err
 		}
-		if task.ID != id {
-			return protocol.Reject(protocol.PathInvalid, id)
-		}
-		for hop := range bootstrapDepth {
-			grant, err := loadMaterial[protocol.GrantInput](ctx, wallet, "grant/"+pathGrantID(id, hop))
+		for _, p := range c.profiles() {
+			if p.domain != domain || p.role == "issuer" {
+				continue
+			}
+			id, err := c.credentialFor(ctx, p.name)
 			if err != nil {
 				return err
 			}
-			for _, credential := range []string{grant.Claims.IssuerCredential, grant.Claims.SubjectCredential} {
-				if _, err := loadMaterial[string](ctx, wallet, "presentation/"+credential); err != nil {
-					return err
-				}
-			}
-		}
-		if c.Local.Domain == "B" {
-			path, err := c.assigned(ctx, "B1", id)
+			holder, err := getLedger[protocol.Identity](ctx, c, "identity/"+c.actorDID(p))
 			if err != nil {
 				return err
 			}
-			leaf, err := loadMaterial[protocol.GrantInput](ctx, wallet, "grant/"+path.Leaf)
+			anchor, err := c.credentialAnchor(ctx, id, holder, issuer)
 			if err != nil {
 				return err
 			}
-			if _, err := loadMaterial[protocol.IdentityMaterial](ctx, wallet, "credential/"+leaf.Claims.SubjectCredential); err != nil {
+			if err := c.checkDelivery(ctx, p, anchor, issuer); err != nil {
 				return err
 			}
 		}
@@ -483,8 +466,46 @@ func (c *Scene) completeBootstrap(ctx context.Context, fixtures []string) error 
 	return saveMaterial(ctx, wallet, "bootstrap/complete", true)
 }
 
+// All domains receive the minimal presentation. Only the holder's domain
+// can check it against the original credential and private disclosures.
+func (c *Scene) checkDelivery(ctx context.Context, p actorProfile, anchor protocol.Credential, issuer protocol.Identity) error {
+	wallet := c.Local.Wallet
+	token, err := loadMaterial[string](ctx, wallet, "presentation/"+anchor.ID)
+	if err != nil {
+		return err
+	}
+	if protocol.DigestBytes([]byte(protocol.IssuerJWT(token))) != anchor.Digest {
+		return protocol.Reject(protocol.PathInvalid, anchor.ID)
+	}
+	if p.domain != c.Local.Domain {
+		// The ledger digest covers the issuer JWT, not its disclosures.
+		public, err := protocol.ParsePublicKey(issuer.PublicKey)
+		if err != nil {
+			return err
+		}
+		scope := protocol.IssuerScope{Issuer: issuer.DID, KeyVersion: issuer.KeyVersion, Claims: []string{"domain", "role"}}
+		presented, err := protocol.VerifyIdentity(token, issuer.ApplicationKey, public, scope, nil)
+		if err != nil {
+			return err
+		}
+		if presented.Claims.ID != anchor.ID || presented.BindingJWT != "" {
+			return protocol.Reject(protocol.PathInvalid, anchor.ID)
+		}
+		return nil
+	}
+	material, err := loadMaterial[protocol.IdentityMaterial](ctx, wallet, "credential/"+anchor.ID)
+	if err != nil {
+		return err
+	}
+	expected, err := material.Present("domain", "role")
+	if err != nil || expected != token {
+		return protocol.Reject(protocol.PathInvalid, anchor.ID)
+	}
+	return nil
+}
+
 // Bootstrapped permits initialization only on a missing or explicitly false
-// marker. Read and decoding failures must be retried without creating tasks.
+// marker. Read and decoding failures must be retried without writing a marker.
 func (c *Scene) Bootstrapped(ctx context.Context) (bool, error) {
 	const key = "bootstrap/complete"
 	ready, err := loadMaterial[*bool](ctx, c.Local.Wallet, key)
@@ -520,19 +541,126 @@ func (c *Scene) readiness(ctx context.Context) (string, error) {
 		return "", nil
 	}
 	cert, err := c.activeCertification(ctx)
-	if err != nil || cert.ID == "" || cert.reissue != "" {
-		return cert.reissue, err
+	if err != nil || cert.ID == "" {
+		return "", err
+	}
+	if cert.reissue != "" {
+		// The management endpoint must remain available before reissue, even
+		// though the new issuer key cannot yet authorize a purchase.
+		return cert.reissue, c.scanCredentials(ctx, protocol.Identity{}, checkCredentials, protocol.Window{})
 	}
 	now := c.now().Unix()
 	if !cert.Window.Current(now) {
 		return "", protocol.Reject(protocol.GrantExpired, cert.ID)
 	}
-	if _, err := loadMaterial[string](ctx, c.Local.Wallet, "certification/"+cert.ID); err != nil {
+	if _, err := c.certificationToken(ctx, cert.Certification); err != nil {
 		return "", err
 	}
-	return "", c.forCredentials(ctx, cert.version, false, func(name, _ string) error {
-		return protocol.Reject(protocol.GrantExpired, name)
-	})
+	// Check each wallet against its own Peer. Health checks must not call
+	// another domain's HTTP service or publish new identity material.
+	domains := []string{"A", "B", "C"}
+	failures := make([]error, len(domains))
+	var reads []func()
+	for i, domain := range domains {
+		reads = append(reads, func() {
+			if domain == c.Local.Domain {
+				failures[i] = c.scanCredentials(ctx, cert.identity, checkCredentials, protocol.Window{})
+				return
+			}
+			failures[i] = c.checkRemoteMaterials(ctx, domain)
+		})
+	}
+	runReads(reads)
+	return "", errors.Join(failures...)
+}
+
+// Each prepared scene keeps at most one locator per roster member. A probe
+// must still read the anchor from its own peer and check the wallet delivery.
+type renewalHints struct {
+	mu      sync.Mutex
+	byActor map[string]renewalHint
+}
+
+type renewalHint struct {
+	holder, issuer protocol.ApplicationKey
+	id             string
+}
+
+func (c *Scene) remoteCredential(ctx context.Context, name string, holder, issuer protocol.Identity) (string, protocol.Credential, error) {
+	hints := c.renewals
+	if hints == nil {
+		return c.credentialSlot(ctx, holder, issuer, "")
+	}
+	hints.mu.Lock()
+	prior := hints.byActor[name]
+	hints.mu.Unlock()
+	next := renewalHint{holder: holder.ApplicationKey, issuer: issuer.ApplicationKey}
+	if prior.holder == next.holder && prior.issuer == next.issuer {
+		next.id = prior.id
+	}
+	start := next.id
+	id, anchor, err := c.followCredentials(ctx, holder, issuer, start, &next.id)
+	if start != "" && missingAnchor(err, "credential/"+start) {
+		// A hint, unlike the issuer's publication pointer, is dispensable.
+		next.id = ""
+		id, anchor, err = c.followCredentials(ctx, holder, issuer, "", &next.id)
+	}
+	if next != prior {
+		hints.mu.Lock()
+		if hints.byActor[name] == prior {
+			hints.byActor[name] = next
+		}
+		hints.mu.Unlock()
+	}
+	return id, anchor, err
+}
+
+// A completed bootstrap attests to the original delivery only. Check the
+// current remote issuer and holder keys, leaving inactive and rotated keys
+// available for explicit management by the owning domain.
+func (c *Scene) checkRemoteMaterials(ctx context.Context, domain string) error {
+	cert, err := c.registeredCertification(ctx, domain)
+	if err != nil || cert.ID == "" {
+		return err
+	}
+	issuer, err := getLedger[protocol.Identity](ctx, c, "identity/"+c.did(domain))
+	if err != nil || issuer.Status != protocol.Active {
+		return err
+	}
+	if _, current := cert.Scope(issuer.DID, issuer.KeyVersion); !current {
+		return nil
+	}
+	if _, err := c.certificationToken(ctx, cert); err != nil {
+		return err
+	}
+	for _, p := range c.profiles() {
+		if p.domain != domain || p.role == "issuer" {
+			continue
+		}
+		holder, err := getLedger[protocol.Identity](ctx, c, "identity/"+c.actorDID(p))
+		if err != nil {
+			return err
+		}
+		if holder.Status != protocol.Active {
+			continue
+		}
+		id, anchor, err := c.remoteCredential(ctx, p.name, holder, issuer)
+		if err != nil {
+			return err
+		}
+		if anchor.ID == "" {
+			if id == credentialID(holder, issuer.KeyVersion) && (holder.KeyVersion > 1 || issuer.KeyVersion > 1) {
+				continue // The new key pair is awaiting explicit reissue.
+			}
+			return protocol.Reject(protocol.PathInvalid, "credential/"+id)
+		}
+		if anchor.Status == protocol.Active {
+			if err := c.checkDelivery(ctx, p, anchor, issuer); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // RefreshCredentials lets the trust root renew elapsed material without reversing management changes.
@@ -563,15 +691,9 @@ func (c *Scene) deliverCertification(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	token, err := loadMaterial[string](ctx, c.Local.Wallet, key)
+	token, err := c.certificationToken(ctx, anchor)
 	if err != nil {
 		return err
-	}
-	if protocol.DigestBytes([]byte(token)) != anchor.Digest {
-		token, err = loadMaterial[string](ctx, c.Local.Wallet, key+"/draft/"+anchor.Digest)
-		if err != nil {
-			return err
-		}
 	}
 	if err := c.publish(ctx, "certification", id, token); err != nil {
 		return err
@@ -579,34 +701,59 @@ func (c *Scene) deliverCertification(ctx context.Context, id string) error {
 	return saveMaterial(ctx, c.Local.Wallet, "delivered-certification/"+id, true)
 }
 
-type issuerCertification struct {
-	protocol.Certification
-	issuer  actorProfile
-	version uint64
-	reissue string
+func (c *Scene) certificationToken(ctx context.Context, anchor protocol.Certification) (string, error) {
+	key := "certification/" + anchor.ID
+	token, err := loadMaterial[string](ctx, c.Local.Wallet, key)
+	if err == nil && c.Local.TrustRoot && protocol.DigestBytes([]byte(token)) != anchor.Digest {
+		// A late commitment can select an older draft at the issuer.
+		token, err = loadMaterial[string](ctx, c.Local.Wallet, key+"/draft/"+anchor.Digest)
+	}
+	if err == nil && protocol.DigestBytes([]byte(token)) != anchor.Digest {
+		return "", protocol.Reject(protocol.PathInvalid, anchor.ID)
+	}
+	return token, err
 }
 
-func (c *Scene) activeCertification(ctx context.Context) (issuerCertification, error) {
-	domain, err := getLedger[protocol.Domain](ctx, c, "domain/"+c.Local.Domain)
+type issuerCertification struct {
+	protocol.Certification
+	issuer   actorProfile
+	identity protocol.Identity
+	reissue  string
+}
+
+func (c *Scene) registeredCertification(ctx context.Context, name string) (protocol.Certification, error) {
+	domain, err := getLedger[protocol.Domain](ctx, c, "domain/"+name)
 	if err != nil || domain.Status != protocol.Active {
-		return issuerCertification{}, err
+		return protocol.Certification{}, err
 	}
 	cert, err := getLedger[protocol.Certification](ctx, c, "certification/"+domain.Certification)
 	if err != nil || cert.Status != protocol.Active {
+		return protocol.Certification{}, err
+	}
+	if cert.Domain != name || cert.ID != domain.Certification {
+		return protocol.Certification{}, protocol.Reject(protocol.PathInvalid, domain.Certification)
+	}
+	return cert, nil
+}
+
+func (c *Scene) activeCertification(ctx context.Context) (issuerCertification, error) {
+	cert, err := c.registeredCertification(ctx, c.Local.Domain)
+	if err != nil || cert.ID == "" {
 		return issuerCertification{}, err
 	}
 	issuer, _ := c.actorProfileOf("I" + c.Local.Domain)
-	wallet, err := c.wallet(ctx, issuer.name)
+	actor, err := c.registeredLocalActor(ctx, issuer)
 	if err != nil {
 		return issuerCertification{}, err
 	}
+	identity := actor.Identity
 	active := issuerCertification{Certification: cert, issuer: issuer}
-	if _, current := cert.Scope(wallet.Identity.DID, wallet.Identity.KeyVersion); !current {
+	if _, current := cert.Scope(identity.DID, identity.KeyVersion); !current {
 		active.reissue = issuer.name
 		return active, nil
 	}
-	active.version = wallet.Identity.KeyVersion
-	key := reissueKey(wallet.Identity)
+	active.identity = identity
+	key := reissueKey(identity)
 	pending, err := loadMaterial[reissueBatch](ctx, c.Local.Wallet, key)
 	if err != nil && !missingAnchor(err, key) {
 		return issuerCertification{}, err
@@ -618,88 +765,108 @@ func (c *Scene) activeCertification(ctx context.Context) (issuerCertification, e
 }
 
 func (c *Scene) renewLocalCredentials(ctx context.Context) error {
+	window := c.credentialWindow()
+	issuer, err := c.renewLocalCertification(ctx, window)
+	if err != nil || issuer.KeyVersion == 0 {
+		return err
+	}
+	return c.scanCredentials(ctx, issuer, renewCredentials, window)
+}
+
+// Bootstrap and periodic maintenance both need a current issuer certification.
+// Only maintenance scans for expired or unpublished holder credentials.
+func (c *Scene) renewLocalCertification(ctx context.Context, window protocol.Window) (protocol.Identity, error) {
 	cert, err := c.activeCertification(ctx)
 	// A pending batch does not block independent renewal under a
 	// certified issuer key. Never certify a rotated key implicitly.
-	if err != nil || cert.version == 0 {
-		return err
+	if err != nil || cert.identity.KeyVersion == 0 {
+		return protocol.Identity{}, err
 	}
-	window := c.credentialWindow()
 	_, deliveryErr := loadMaterial[string](ctx, c.Local.Wallet, "certification/"+cert.ID)
 	if deliveryErr != nil && protocol.CodeOf(deliveryErr) != protocol.PathInvalid {
-		return deliveryErr
+		return protocol.Identity{}, deliveryErr
 	}
 	if cert.Expires <= c.now().Unix() || deliveryErr != nil {
-		if err := c.recertifyIssuer(ctx, cert.issuer, cert.version, window); err != nil {
-			return err
+		if err := c.recertifyIssuer(ctx, cert.issuer, cert.identity.KeyVersion, window); err != nil {
+			return protocol.Identity{}, err
 		}
 	}
-	return c.forCredentials(ctx, cert.version, false, func(name, base string) error { return c.issueLocal(ctx, name, window, base) })
+	return cert.identity, nil
 }
 
-// forCredentials selects active holders for explicit reissue or maintenance.
+type credentialAction uint8
+
+const (
+	checkCredentials credentialAction = iota
+	renewCredentials
+	reissueCredentials
+)
+
+// scanCredentials checks active holders in parallel, keeping any writes serial.
 // An interrupted publication can resume from a committed anchor, but only an
 // explicit request may register the initial credential after a key change.
-func (c *Scene) forCredentials(ctx context.Context, version uint64, reissue bool, visit func(name, base string) error) error {
+func (c *Scene) scanCredentials(ctx context.Context, issuer protocol.Identity, action credentialAction, window protocol.Window) error {
 	profiles := c.profiles()
 	needed := make([]string, len(profiles))
 	failures := make([]error, len(profiles))
 	var reads []func()
 	for i, p := range profiles {
 		if p.domain == c.Local.Domain && p.role != "issuer" {
-			reads = append(reads, func() { needed[i], failures[i] = c.credentialToIssue(ctx, p, version, reissue) })
+			reads = append(reads, func() { needed[i], failures[i] = c.credentialToIssue(ctx, p, issuer, action) })
 		}
 	}
 	runReads(reads)
-	// Visits may publish a credential. Keep writes serial and in roster order.
 	for i, p := range profiles {
 		if failures[i] == nil && needed[i] != "" {
-			failures[i] = visit(p.name, needed[i])
+			if action == checkCredentials {
+				failures[i] = protocol.Reject(protocol.GrantExpired, p.name)
+			} else {
+				failures[i] = c.issueLocal(ctx, p.name, window, needed[i])
+			}
 		}
 	}
 	return errors.Join(failures...)
 }
 
 // Keep the exact holder and issuer versions selected for the later serial write.
-func (c *Scene) credentialToIssue(ctx context.Context, p actorProfile, version uint64, reissue bool) (string, error) {
-	key := "identity/" + c.actorDID(p)
-	holder, err := getLedger[protocol.Identity](ctx, c, key)
-	if !reissue && missingAnchor(err, key) {
-		// The first bootstrap renews domain certification before registering holders.
-		if ready, readErr := c.Bootstrapped(ctx); !ready || readErr != nil {
-			return "", readErr
-		}
-	}
+func (c *Scene) credentialToIssue(ctx context.Context, p actorProfile, issuer protocol.Identity, action credentialAction) (string, error) {
+	holder, err := getLedger[protocol.Identity](ctx, c, "identity/"+c.actorDID(p))
 	if err != nil || holder.Status != protocol.Active {
 		return "", err
 	}
-	base := credentialID(holder, version)
+	if action == checkCredentials {
+		if _, err := c.actorForIdentity(ctx, p, holder); err != nil || issuer.KeyVersion == 0 {
+			return "", err
+		}
+	}
+	base := credentialID(holder, issuer.KeyVersion)
 	published, err := c.currentCredential(ctx, base)
 	if err != nil {
 		return "", err
 	}
-	id := published
-	if id == "" {
-		id = base
-	}
-	anchor, err := getLedger[protocol.Credential](ctx, c, "credential/"+id)
-	if published == "" && missingAnchor(err, "credential/"+id) {
-		if reissue {
-			return base, nil
-		}
-		return "", nil
-	}
-	if err != nil || anchor.Status != protocol.Active {
+	// A registration may have committed before delivery failed. Follow the
+	// renewal chain before deciding whether the last credential was revoked.
+	id, anchor, err := c.credentialSlot(ctx, holder, issuer, published)
+	if err != nil {
 		return "", err
 	}
-	// A publication pointer is also the durable receipt for this holder.
-	if published == "" || anchor.Expires <= c.now().Unix() {
+	if anchor.ID == "" {
+		if id == base && action != reissueCredentials {
+			return "", nil
+		}
 		return base, nil
 	}
-	return "", nil
+	if anchor.Status != protocol.Active {
+		return "", nil
+	}
+	// A publication pointer is also the durable receipt for this holder.
+	if published != id {
+		return base, nil
+	}
+	return "", c.checkDelivery(ctx, p, anchor, issuer)
 }
 
-// BootstrapNodes completes all participants only after both fixture paths exist.
+// BootstrapNodes establishes trust and identities without authorizing purchases.
 func (c *Scene) BootstrapNodes(ctx context.Context) error {
 	for _, domain := range []string{"A", "B", "C"} {
 		var peer string
@@ -713,74 +880,12 @@ func (c *Scene) BootstrapNodes(ctx context.Context) error {
 	if err := c.bootstrapTrust(ctx); err != nil {
 		return err
 	}
-	fixtures := make([]string, 0, 2)
-	for _, fixture := range []struct{ id, mode string }{{ResourceTask, protocol.ResourcePreauth}, {AuthorityTask, protocol.DomainAuthority}} {
-		id, err := c.bootstrapTask(ctx, fixture.id, fixture.mode)
-		if err != nil {
-			return err
-		}
-		fixtures = append(fixtures, id)
-	}
 	for _, domain := range []string{"A", "B", "C"} {
-		if err := c.Peers.post(ctx, domain, "/bootstrap/complete", fixtures, nil); err != nil {
+		if err := c.Peers.post(ctx, domain, "/bootstrap/complete", struct{}{}, nil); err != nil {
 			return err
 		}
 	}
-	return c.completeBootstrap(ctx, fixtures)
-}
-
-// A confirmed prefix retains its original credential bindings. When one
-// expires, derive the next fixture ID from the immutable task expiry.
-func (c *Scene) bootstrapTask(ctx context.Context, base, mode string) (string, error) {
-	id := base
-	var previousExpiry int64
-	for {
-		task, readErr := getLedger[protocol.Task](ctx, c, "task/"+id)
-		if readErr != nil && !missingAnchor(readErr, "task/"+id) {
-			return "", readErr
-		}
-		if readErr != nil || task.Expires > c.now().Unix() {
-			var err error
-			if readErr == nil {
-				err = c.checkBootstrapPrefix(ctx, id)
-			}
-			if err == nil {
-				_, err = c.CreatePath(ctx, id, mode, 100000, bootstrapDepth, "B1")
-			}
-			if readErr != nil || !c.expiredBinding(ctx, err) {
-				return id, err
-			}
-		}
-		if task.Expires <= previousExpiry {
-			return "", protocol.Reject(protocol.StateConflict, id)
-		}
-		previousExpiry = task.Expires
-		id = fmt.Sprintf("%s-renew-%d", base, task.Expires)
-	}
-}
-
-// Validate the longest committed prefix before signing a child. After renewal
-// the child's new issuer credential would mask an expired parent as PATH_INVALID.
-func (c *Scene) checkBootstrapPrefix(ctx context.Context, task string) error {
-	for hop := bootstrapDepth - 1; hop >= 0; hop-- {
-		id := pathGrantID(task, hop)
-		_, err := c.Ledger.Snapshot(ctx, id, c.now().Unix())
-		if !missingAnchor(err, "grant/"+id) {
-			return err
-		}
-	}
-	return nil
-}
-
-// GRANT_EXPIRED also covers windows that have not opened yet. All fixture
-// grants share the task window, but their pinned credentials expire separately.
-func (c *Scene) expiredBinding(ctx context.Context, cause error) bool {
-	var expired *protocol.Error
-	if !errors.As(cause, &expired) || expired.Code != protocol.GrantExpired {
-		return false
-	}
-	credential, err := getLedger[protocol.Credential](ctx, c, "credential/"+expired.Object)
-	return err == nil && credential.ID == expired.Object && credential.Expires <= c.now().Unix()
+	return c.completeBootstrap(ctx, struct{}{})
 }
 
 // Events distinguishes an empty gateway log from a failed read.

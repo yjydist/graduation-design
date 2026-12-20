@@ -66,11 +66,7 @@ func Run(ctx context.Context, manager lifecycle.Manager, options Options) (runEr
 		}
 		names = []string{options.Suite}
 	}
-	out := options.Out
-	if !filepath.IsAbs(out) {
-		out = filepath.Join(manager.Root, out)
-	}
-	out, err := newRunDirectory(out)
+	out, err := newRunDirectory(manager, options.Out)
 	if err != nil {
 		return err
 	}
@@ -79,7 +75,7 @@ func Run(ctx context.Context, manager lifecycle.Manager, options Options) (runEr
 	}
 	start := time.Now().UTC()
 	manager.SecondBuyer = slices.Contains(names, "Exp-2") || slices.Contains(names, "Exp-3")
-	instance, created, err := manager.Up(ctx, "", true, false)
+	instance, created, err := manager.Up(ctx, "", true)
 	if created && !options.Keep {
 		defer func() {
 			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
@@ -125,14 +121,6 @@ func Run(ctx context.Context, manager lifecycle.Manager, options Options) (runEr
 		}
 	}
 	return nil
-}
-
-// A failed or concurrent run can only write its own files.
-func newRunDirectory(root string) (string, error) {
-	if err := os.MkdirAll(root, 0o755); err != nil {
-		return "", err
-	}
-	return os.MkdirTemp(root, "run-")
 }
 
 func writeSummary(out string, record summary) error {

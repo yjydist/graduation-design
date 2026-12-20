@@ -26,13 +26,12 @@ type orderHistory interface {
 }
 
 type functionalScene interface {
-	demoagent.BuyerWallet
+	purchaseScene
 	orderHistory
 }
 
 func functionalCases(ctx context.Context, scene functionalScene, did, out string, opts Options) (suiteReport, error) {
 	rows := [][]string{{"mode", "product", "amount_cents", "quote_tool", "order_tool", "expected", "observed", "client"}}
-	tasks := []string{procurement.ResourceTask, procurement.AuthorityTask}
 	if (opts.Endpoint == "") != (opts.Model == "") {
 		return suiteReport{}, errors.New("both model and endpoint are required")
 	}
@@ -42,8 +41,11 @@ func functionalCases(ctx context.Context, scene functionalScene, did, out string
 		client = "openai-compatible"
 		model = demoagent.Model{Endpoint: opts.Endpoint, Name: opts.Model, APIKey: os.Getenv("OPENAI_API_KEY")}
 	}
-	for i, mode := range modes {
-		task := tasks[i]
+	for _, mode := range modes {
+		task := "functional-" + protocol.GenerateNonce()[:10]
+		if _, err := scene.CreatePath(ctx, task, mode, 100000, 3, "B1"); err != nil {
+			return suiteReport{}, fmt.Errorf("prepare %s path: %w", mode, err)
+		}
 		for _, product := range []string{"P1", "P2"} {
 			quote, order, err := functionalPurchase(ctx, scene, did, task, product, model)
 			if err != nil {

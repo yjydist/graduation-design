@@ -38,6 +38,7 @@ type Scene struct {
 	Ledger         Ledger
 	Access         Access
 	Clock          func() time.Time
+	renewals       *renewalHints
 }
 
 // DomainCapabilities describes the roles in the procurement scenario.
@@ -95,8 +96,6 @@ func (r Roster) Actors(domain string) []string {
 const (
 	Catalog       = "urn:grad:resource:procurement:catalog"
 	PurchaseScope = "procurement"
-	ResourceTask  = "procurement-resource"
-	AuthorityTask = "procurement-authority"
 )
 
 type walletActor struct {
@@ -213,9 +212,7 @@ func storeDraft[T any](ctx context.Context, wallet framework.WalletStore, key st
 
 func (w walletActor) privateKey() (*ecdsa.PrivateKey, error) { return protocol.ParsePrivateKey(w.Key) }
 
-// Restored keys must agree with both the saved document and the registered identity.
-// First startup can precede registration. T is pinned by the instance before Fabric starts.
-func (c *Scene) checkRestoredActor(ctx context.Context, p actorProfile, actor walletActor) error {
+func (c *Scene) checkActorKey(p actorProfile, actor walletActor) error {
 	key, err := actor.privateKey()
 	if err != nil {
 		return fmt.Errorf("restore %s wallet key: %w", p.name, err)
@@ -227,9 +224,44 @@ func (c *Scene) checkRestoredActor(ctx context.Context, p actorProfile, actor wa
 		identity.DID != c.actorDID(p) || identity.Manager != c.Managers[p.name] || identity.Role != p.role || identity.Domain != p.domain {
 		return protocol.Reject(protocol.StateConflict, p.name)
 	}
-	if c.Local.TrustRoot {
-		return nil
+	return nil
+}
+
+// The peer selects the current version even when a restored wallet still
+// contains an unexpired credential and publication pointer for an older key.
+func (c *Scene) registeredLocalActor(ctx context.Context, p actorProfile) (walletActor, error) {
+	current, err := getLedger[protocol.Identity](ctx, c, "identity/"+c.actorDID(p))
+	if err != nil {
+		return walletActor{}, err
 	}
+	return c.actorForIdentity(ctx, p, current)
+}
+
+// Never activate a pending key or provision missing material during a read.
+func (c *Scene) actorForIdentity(ctx context.Context, p actorProfile, current protocol.Identity) (walletActor, error) {
+	keys, err := c.localKeys(ctx, p.name)
+	if err != nil {
+		return walletActor{}, err
+	}
+	actor, err := keys.registered(current)
+	if err != nil {
+		if current.KeyVersion != keys.Identity.KeyVersion {
+			return walletActor{}, protocol.Reject(protocol.KeyVersionStale, current.DID)
+		}
+		return walletActor{}, err
+	}
+	if err := c.checkActorKey(p, *actor); err != nil {
+		return walletActor{}, err
+	}
+	return *actor, nil
+}
+
+// First startup can precede registration. T is pinned by the instance before Fabric starts.
+func (c *Scene) checkRestoredActor(ctx context.Context, p actorProfile, actor walletActor) error {
+	if err := c.checkActorKey(p, actor); err != nil || c.Local.TrustRoot {
+		return err
+	}
+	identity := actor.Identity
 	ready, err := c.Bootstrapped(ctx)
 	if err != nil {
 		return err
@@ -312,6 +344,7 @@ func (c *Scene) Prepare(ctx context.Context) (protocol.Root, []byte, error) {
 		}
 	}
 	if c.Local.Domain != "T" {
+		c.renewals = &renewalHints{byActor: make(map[string]renewalHint)}
 		return protocol.Root{}, nil, nil
 	}
 	t, err := c.wallet(ctx, "T")
@@ -384,7 +417,7 @@ func (c *Scene) ensure(ctx context.Context, key, actor, method string, input any
 	return c.submit(ctx, actor, method, input)
 }
 
-// bootstrapTrust establishes and renews trust before issuing the demo paths.
+// bootstrapTrust registers domains, credentials and the bilateral identity link.
 func (c *Scene) bootstrapTrust(ctx context.Context) error {
 	if err := c.ensure(ctx, protocol.RootKey, "T", "Initialize", nil); err != nil {
 		return err
@@ -412,9 +445,6 @@ func (c *Scene) bootstrapTrust(ctx context.Context) error {
 		} else if err := c.finishCertificationDelivery(ctx, domain); err != nil {
 			return err
 		}
-		if err := c.Peers.post(ctx, domain, "/scene/renew", struct{}{}, nil); err != nil {
-			return err
-		}
 		if err := c.Peers.post(ctx, domain, "/bootstrap/identities", window, nil); err != nil {
 			return err
 		}
@@ -429,6 +459,11 @@ func (c *Scene) bootstrapTrust(ctx context.Context) error {
 }
 
 func (c *Scene) bootstrapIdentities(ctx context.Context, domain string, window protocol.Window) error {
+	// Bootstrap delivers every holder's presentation below. A previous attempt
+	// may have published the credential before this wallet lost its public copy.
+	if _, err := c.renewLocalCertification(ctx, window); err != nil {
+		return err
+	}
 	issuer := "I" + domain
 	for _, profile := range c.profiles() {
 		if profile.domain != domain {
@@ -566,6 +601,67 @@ func credentialID(identity protocol.Identity, issuerVersion uint64) string {
 	return id
 }
 
+// A published ID or renewal link locates a record. Even an active record
+// can still refer to a previous holder or issuer key after rotation.
+func (c *Scene) credentialAnchor(ctx context.Context, id string, holder, issuer protocol.Identity) (protocol.Credential, error) {
+	anchor, err := getLedger[protocol.Credential](ctx, c, "credential/"+id)
+	if err != nil {
+		return protocol.Credential{}, err
+	}
+	if anchor.ID != id || anchor.Subject != holder.DID || anchor.Issuer != issuer.DID {
+		return protocol.Credential{}, protocol.Reject(protocol.PathInvalid, id)
+	}
+	if anchor.SubjectVersion != holder.KeyVersion || anchor.IssuerVersion != issuer.KeyVersion {
+		return protocol.Credential{}, protocol.Reject(protocol.KeyVersionStale, id)
+	}
+	return anchor, nil
+}
+
+// Only the issuing wallet has a publication pointer. A dangling pointer
+// must fail even if the base credential is still readable.
+func (c *Scene) credentialSlot(ctx context.Context, holder, issuer protocol.Identity, published string) (string, protocol.Credential, error) {
+	return c.followCredentials(ctx, holder, issuer, published, nil)
+}
+
+// Follow expired anchors even if later revoked. A nonempty start must exist.
+// Keep the last verified renewal ID for probes interrupted by a read failure.
+func (c *Scene) followCredentials(ctx context.Context, holder, issuer protocol.Identity, start string, last *string) (string, protocol.Credential, error) {
+	base := credentialID(holder, issuer.KeyVersion)
+	id := start
+	if id == "" {
+		id = base
+	}
+	var previous protocol.Credential
+	now := c.now().Unix()
+	for {
+		anchor, err := c.credentialAnchor(ctx, id, holder, issuer)
+		if missingAnchor(err, "credential/"+id) {
+			if id == start {
+				return "", protocol.Credential{}, err
+			}
+			// An inactive last record is terminal, never a slot to issue into.
+			if previous.ID != "" && previous.Status != protocol.Active {
+				return previous.ID, previous, nil
+			}
+			return id, protocol.Credential{}, nil
+		}
+		if err != nil {
+			return "", protocol.Credential{}, err
+		}
+		if anchor.Expires <= previous.Expires {
+			return "", protocol.Credential{}, protocol.Reject(protocol.StateConflict, id)
+		}
+		if last != nil && id != base {
+			*last = id
+		}
+		if anchor.Expires > now {
+			return id, anchor, nil
+		}
+		previous = anchor
+		id = fmt.Sprintf("%s-renew-%d", base, anchor.Expires)
+	}
+}
+
 func (c *Scene) credentialWindow() protocol.Window {
 	now := c.now()
 	return protocol.Window{NotBefore: now.Unix() - 5, Expires: now.Add(24 * time.Hour).Unix()}
@@ -603,9 +699,7 @@ func (c *Scene) ReissueIdentity(ctx context.Context, name string) error {
 	if err := c.recertifyIssuer(ctx, profile, issuer.Identity.KeyVersion, window); err != nil {
 		return err
 	}
-	if err := c.forCredentials(ctx, issuer.Identity.KeyVersion, true, func(name, base string) error {
-		return c.issueLocal(ctx, name, window, base)
-	}); err != nil {
+	if err := c.scanCredentials(ctx, issuer.Identity, reissueCredentials, window); err != nil {
 		return err
 	}
 	return c.replacePointer(ctx, progress, batch, "")
@@ -666,33 +760,41 @@ func (c *Scene) credentialFor(ctx context.Context, name string) (string, error) 
 		err := c.Peers.get(ctx, profile.domain, "/scene/credential/"+name, &id)
 		return id, err
 	}
-	holder, err := c.wallet(ctx, name)
+	_, id, err := c.localCredential(ctx, profile)
+	return id, err
+}
+
+// Return the same wallet key that selected the credential. A wallet restore
+// between independent reads could otherwise bind a new credential to an old signature.
+func (c *Scene) localCredential(ctx context.Context, profile actorProfile) (walletActor, string, error) {
+	holder, err := c.registeredLocalActor(ctx, profile)
 	if err != nil {
-		return "", err
+		return walletActor{}, "", err
 	}
-	issuer, err := c.wallet(ctx, "I"+profile.domain)
+	registrar, _ := c.actorProfileOf("I" + profile.domain)
+	issuer, err := c.registeredLocalActor(ctx, registrar)
 	if err != nil {
-		return "", err
+		return walletActor{}, "", err
 	}
 	base := credentialID(holder.Identity, issuer.Identity.KeyVersion)
 	id, err := c.currentCredential(ctx, base)
 	if err != nil {
-		return "", err
+		return walletActor{}, "", err
 	}
 	if id == "" {
-		return "", protocol.Reject(protocol.PathInvalid, "current-credential/"+base)
+		return walletActor{}, "", protocol.Reject(protocol.PathInvalid, "current-credential/"+base)
 	}
-	anchor, err := getLedger[protocol.Credential](ctx, c, "credential/"+id)
+	anchor, err := c.credentialAnchor(ctx, id, holder.Identity, issuer.Identity)
 	if err != nil {
-		return "", err
+		return walletActor{}, "", err
 	}
 	if anchor.Status != protocol.Active {
-		return "", protocol.Reject(protocol.Unauthorized, id)
+		return walletActor{}, "", protocol.Reject(protocol.Unauthorized, id)
 	}
 	if !anchor.Window.Current(c.now().Unix()) {
-		return "", protocol.Reject(protocol.GrantExpired, id)
+		return walletActor{}, "", protocol.Reject(protocol.GrantExpired, id)
 	}
-	return id, nil
+	return holder, id, nil
 }
 
 // A missing pointer means no credential has completed delivery for this key pair.
@@ -750,30 +852,12 @@ func (c *Scene) issueLocal(ctx context.Context, name string, window protocol.Win
 	if err != nil {
 		return err
 	}
-	id := published
-	if id == "" {
-		id = base
+	id, anchor, err := c.credentialSlot(ctx, identity, issuer.Identity, published)
+	if err != nil {
+		return err
 	}
-	var previousExpiry int64
-	for {
-		anchor, err := getLedger[protocol.Credential](ctx, c, "credential/"+id)
-		if protocol.CodeOf(err) == protocol.PathInvalid {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		if anchor.Status != protocol.Active {
-			return protocol.Reject(protocol.Unauthorized, id)
-		}
-		if anchor.Expires > c.now().Unix() {
-			break
-		}
-		if anchor.Expires <= previousExpiry {
-			return protocol.Reject(protocol.StateConflict, id)
-		}
-		previousExpiry = anchor.Expires
-		id = fmt.Sprintf("%s-renew-%d", base, anchor.Expires)
+	if anchor.ID != "" && anchor.Status != protocol.Active {
+		return protocol.Reject(protocol.Unauthorized, id)
 	}
 	public, err := protocol.ParsePublicKey(issuer.Identity.PublicKey)
 	if err != nil {
@@ -788,6 +872,10 @@ func (c *Scene) issueLocal(ctx context.Context, name string, window protocol.Win
 		verified, err := protocol.VerifyIdentity(presented, issuer.Identity.ApplicationKey, public, scope, nil)
 		return verified.Claims.Expires, err
 	}, func() (protocol.IdentityMaterial, error) {
+		// A fresh signature cannot reproduce a committed credential's digest.
+		if anchor.ID != "" {
+			return protocol.IdentityMaterial{}, protocol.Reject(protocol.PathInvalid, "credential/"+id)
+		}
 		pub, err := protocol.ParsePublicKey(identity.PublicKey)
 		if err != nil {
 			return protocol.IdentityMaterial{}, err

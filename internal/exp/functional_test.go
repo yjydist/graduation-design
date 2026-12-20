@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -21,8 +22,19 @@ import (
 type functionalWallet struct {
 	fault       string
 	editReceipt func(*procurement.Execution)
+	paths       []string
 	calls       []string
 	audits      int
+}
+
+func (w *functionalWallet) CreatePath(_ context.Context, task, mode string, limit int64, depth int, target string) (string, error) {
+	want := []string{protocol.ResourcePreauth, protocol.DomainAuthority}
+	if w.fault == "path" || len(w.paths) >= len(want) || mode != want[len(w.paths)] || limit != 100000 ||
+		depth != 3 || target != "B1" || !protocol.ValidRecordID(task) || slices.Contains(w.paths, task) {
+		return "", fmt.Errorf("unexpected path: %s %s %d %d %s", task, mode, limit, depth, target)
+	}
+	w.paths = append(w.paths, task)
+	return task + "-G2", nil
 }
 
 func (w *functionalWallet) decision(actor, task, product, action string) procurement.Execution {
@@ -40,6 +52,9 @@ func (w *functionalWallet) decision(actor, task, product, action string) procure
 }
 
 func (w *functionalWallet) Quote(_ context.Context, actor, task, product string, qty int64) (procurement.Execution, error) {
+	if !slices.Contains(w.paths, task) {
+		return procurement.Execution{}, fmt.Errorf("wallet has no path for %s", task)
+	}
 	out := w.decision(actor, task, product, procurement.QuoteRead)
 	out.Quote = &procurement.Quote{ID: "q-" + product, Actor: out.Actor, TaskID: task, Product: product, Quantity: qty, Total: out.Business["total"].(int64), Expires: 30}
 	if w.fault == "buyer" {
@@ -73,7 +88,7 @@ func (w *functionalWallet) AuditHistory(_ context.Context, section, before strin
 	switch before {
 	case "":
 		return procurement.AuditPage{Orders: []procurement.Order{
-			{TaskID: procurement.ResourceTask, QuoteID: "q-P1"},
+			{TaskID: w.paths[0], QuoteID: "q-P1"},
 			{TaskID: "other", QuoteID: "q-P2"},
 		}, Before: "older"}, nil
 	case "older":
@@ -85,9 +100,11 @@ func (w *functionalWallet) AuditHistory(_ context.Context, section, before strin
 				return procurement.AuditPage{Before: "older"}, nil
 			}
 		case "committed despite refusal":
-			return procurement.AuditPage{Orders: []procurement.Order{{TaskID: procurement.AuthorityTask, QuoteID: "q-P2"}}}, nil
+			if len(w.paths) == 2 {
+				return procurement.AuditPage{Orders: []procurement.Order{{TaskID: w.paths[1], QuoteID: "q-P2"}}}, nil
+			}
 		}
-		return procurement.AuditPage{Orders: []procurement.Order{{TaskID: procurement.AuthorityTask, QuoteID: "q-P1"}}}, nil
+		return procurement.AuditPage{Orders: []procurement.Order{{TaskID: w.paths[len(w.paths)-1], QuoteID: "q-P1"}}}, nil
 	default:
 		return procurement.AuditPage{}, fmt.Errorf("unexpected audit cursor %s", before)
 	}
@@ -165,7 +182,7 @@ func TestFunctionalBothClients(t *testing.T) {
 			w := &functionalWallet{}
 			out := t.TempDir()
 			report, err := functionalCases(t.Context(), w, "did:B1", out, opts)
-			if err != nil || report.Rows != 4 || len(w.calls) != 8 || w.audits != 4 {
+			if err != nil || len(w.paths) != 2 || report.Rows != 4 || len(w.calls) != 8 || w.audits != 4 {
 				t.Fatalf("report %+v, audit pages %d: %v", report, w.audits, err)
 			}
 			raw, err := os.ReadFile(filepath.Join(out, "functional.csv"))
@@ -179,7 +196,7 @@ func TestFunctionalBothClients(t *testing.T) {
 			for i, row := range rows[1:] {
 				product := []string{"P1", "P2"}[i%2]
 				price := []string{"80000", "120000"}[i%2]
-				task := []string{procurement.ResourceTask, procurement.AuthorityTask}[i/2]
+				task := w.paths[i/2]
 				code := expected(product)
 				expectedRow := []string{modes[i/2], product, price, "request_quote", "create_order", code, code, client}
 				if strings.Join(row, ",") != strings.Join(expectedRow, ",") ||
@@ -188,7 +205,7 @@ func TestFunctionalBothClients(t *testing.T) {
 					t.Errorf("sample row %v for %v", row, w.calls)
 				}
 			}
-			for _, fault := range []string{"buyer", "reason"} {
+			for _, fault := range []string{"path", "buyer", "reason"} {
 				if _, err := functionalCases(t.Context(), &functionalWallet{fault: fault}, "did:B1", t.TempDir(), opts); err == nil {
 					t.Errorf("accepted %s", fault)
 				}

@@ -1,6 +1,12 @@
 # 论文实验
 
-`grad exp` 为每次运行启动隔离的临时 Fabric 实例并在结束时销毁. `--keep-instance` 用于保留现场, 确认核验完成后仅对本次分配执行 `grad destroy --name <instance>`. 批量清理也会删除保留的临时现场. 输出根目录以仓库根为基准. 每次运行在其下创建独立的 `run-*` 子目录, 命令会打印产物路径.
+`grad exp` 为每次运行启动隔离的临时 Fabric 实例并在结束时销毁. `--keep-instance` 用于保留现场, 核验完成后仅对本次分配执行 `grad destroy --name <临时实例>`. `mise run clean` 只重置默认演示, 保留实验实例和独立报告.
+
+`--out` 默认为 `.local/experiments`, 相对路径以仓库根为基准. 每次运行在输出根目录下创建独立的 `run-*` 子目录并打印产物路径. 创建批次和实例前会检查实际输出位置. 如果 `link` 指向 `archive/data`, 则 `link/../reports` 指向 `archive/reports`.
+
+请使用独立输出目录. 命令拒绝 `.local/demo/<工作区标识>/`, 旧目录 `.local/instances/demo/`, 回收暂存区 `.local/instances/.demo-reset-<工作区标识>/` 和 `.local/locks/` 下的 `instance-demo`, `foreground-demo`, `tokens-demo`, `allocation`, `fabric-tools`. 这些位置的子路径和锁名的大小写别名也不可用. 最后两项是实例分配和 Fabric 工具安装共用的锁, 即使还没有启动过实例也要保留其文件路径.
+
+Linux 需要能读取 `/proc/self/mountinfo` 来排除绑定挂载的演示子目录. 演示父目录损坏, 缺少搜索权限或链接循环时, 仍可使用独立的默认输出目录.
 
 ```sh
 mise run exp -- --suite all --out .local/exp-verify
@@ -15,7 +21,7 @@ mise run exp -- --suite all --revocation-rounds 1 --samples 2 --out .local/exp-s
 
 | 实验 | 机制 | 主要输出 |
 | --- | --- | --- |
-| Exp-1 | B1 的确定性场景调用或受控模型调用. 两种根授权下均核对 800 元订单回执及钱包, 决策和回执的请求摘要. 1200 元下单须因 `AMOUNT_LIMIT_EXCEEDED` 被拒, 并从 C 的订单历史确认该任务和报价没有成交. | `functional.csv`. |
+| Exp-1 | 为两种根授权分别创建 B1 的三跳路径, 单笔限额 1000 元. 确定性或受控模型客户端均核对 800 元订单回执及钱包, 决策和回执的请求摘要. 1200 元下单须因 `AMOUNT_LIMIT_EXCEEDED` 被拒, 并从 C 的订单历史确认该任务和报价没有成交. | `functional.csv`. |
 | Exp-2 | SG1-SG6 回归, 覆盖双模式根授权, 自定义 SD-JWT 披露约束, 同一任务下 B1 无签发权且 A1 可以签发, 风险, 报价过期和超额拒单的业务原因, 放行和拒绝审计. | `security.csv`. |
 | Exp-3 | 暂停/恢复, B1 到 B2 改派, 风险切换. 从客户端发起撤销请求起测量提交确认, 原生事件到达和下一次访问拒绝. | `dynamic.csv`, `revocation.csv`, `revocation_summary.csv`. |
 | Exp-4 | C0, B0, B1, B2 使用磁盘 WAL SQLite 对照相同采购输入. 预热和采样均核对报价金额, 成交回执和超额拒绝原因, 报价过期等其他拒绝导致实验失败. 计时外从各配置的订单库核对 P2 无成交. `comparison.csv` 分开统计 `ALLOW` 和 `POLICY_DENIED`, 事务计时包含 SQLite 提交. 1/2/4/8 跳固定使用无缓存的合约快照, 在预热和采样时均核对 B1 的单件 P1 报价及任务, 同时报出实际核验的身份数和域认证数. | `comparison.csv`, `depth.csv`, `performance_samples.csv`. |

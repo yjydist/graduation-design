@@ -32,7 +32,18 @@ func (c *Scene) replaceKeys(ctx context.Context, name string, before, after wall
 	return c.Local.Wallet.ReplaceMaterial(ctx, "actor/"+name, expected, replacement)
 }
 
-// A pending key becomes usable only after the ledger anchors that exact key and document.
+// registered selects the key and document anchored by the peer. Read-only
+// checks must be able to see a committed rotation without activating it.
+func (keys *walletKeys) registered(current protocol.Identity) (*walletActor, error) {
+	if current.ApplicationKey == keys.Identity.ApplicationKey {
+		return &keys.walletActor, nil
+	}
+	if keys.Pending != nil && current.ApplicationKey == keys.Pending.Identity.ApplicationKey {
+		return keys.Pending, nil
+	}
+	return nil, protocol.Reject(protocol.StateConflict, current.DID)
+}
+
 func (c *Scene) wallet(ctx context.Context, name string) (walletActor, error) {
 	keys, err := c.localKeys(ctx, name)
 	if err != nil || keys.Pending == nil {
@@ -46,13 +57,14 @@ func (c *Scene) wallet(ctx context.Context, name string) (walletActor, error) {
 		}
 		return walletActor{}, err
 	}
-	if current.ApplicationKey == keys.Identity.ApplicationKey {
-		return keys.walletActor, nil
+	actor, err := keys.registered(current)
+	if err != nil {
+		return walletActor{}, err
 	}
-	if current.ApplicationKey != keys.Pending.Identity.ApplicationKey {
-		return walletActor{}, protocol.Reject(protocol.StateConflict, current.DID)
+	if actor == keys.Pending {
+		err = c.replaceKeys(ctx, name, keys, walletKeys{walletActor: *actor})
 	}
-	return *keys.Pending, c.replaceKeys(ctx, name, keys, walletKeys{walletActor: *keys.Pending})
+	return *actor, err
 }
 
 // Rotate persists the candidate before submission so retries and restarted nodes can recover it.

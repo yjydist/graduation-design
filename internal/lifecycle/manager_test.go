@@ -9,19 +9,16 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"grad/internal/procurement"
 	"grad/internal/protocol"
-
-	"golang.org/x/sys/unix"
+	"grad/internal/workspace"
 )
 
 func TestAllocationAndIdempotentMetadata(t *testing.T) {
@@ -58,7 +55,8 @@ func TestAllocationAndIdempotentMetadata(t *testing.T) {
 			t.Fatalf("LocalDIDs accepted a console port: %v", err)
 		}
 	}
-	if err := manager.networkEnv(second, "shared:abc"); err != nil {
+	packageID := packageLabel + ":" + strings.Repeat("a", 64)
+	if err := manager.networkEnv(second, packageID); err != nil {
 		t.Fatal(err)
 	}
 	raw, err := os.ReadFile(filepath.Join(manager.Dir(second.Name), "network.env"))
@@ -68,7 +66,7 @@ func TestAllocationAndIdempotentMetadata(t *testing.T) {
 	for _, value := range []string{
 		"COMPOSE_PROJECT_NAME=grad-" + second.Workspace + "-" + second.AllocationID()[:12] + "-verify-demo\n",
 		"GRAD_WORKSPACE=" + second.Workspace + "\n", "GRAD_ALLOCATION=" + second.AllocationID() + "\n",
-		"GRAD_INSTANCE=verify-demo\n", "GRAD_EPHEMERAL=true\n", "GRAD_PACKAGE_ID=shared:abc\n",
+		"GRAD_INSTANCE=verify-demo\n", "GRAD_EPHEMERAL=true\n", "GRAD_PACKAGE_ID=" + packageID + "\n",
 	} {
 		if !strings.Contains(string(raw), value) {
 			t.Errorf("missing %q from network configuration", value)
@@ -85,7 +83,7 @@ func TestMissingMetadataNeverClaimsExistingDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, temporary := range []bool{true, false} {
-		if _, created, err := manager.Up(t.Context(), "interrupted", temporary, false); created || !errors.Is(err, os.ErrExist) {
+		if _, created, err := manager.Up(t.Context(), "interrupted", temporary); created || err == nil || temporary && !errors.Is(err, os.ErrExist) {
 			t.Fatalf("created=%t, err=%v", created, err)
 		}
 		if _, err := manager.Load("interrupted"); !errors.Is(err, os.ErrNotExist) {
@@ -105,7 +103,7 @@ func TestFailedRestartKeepsExistingAllocation(t *testing.T) {
 	}
 	emptyDocker(t)
 	// This temporary root has no Fabric scripts, so Up fails after loading the instance.
-	reopened, created, err := manager.Up(t.Context(), original.Name, false, false)
+	reopened, created, err := manager.Up(t.Context(), original.Name, true)
 	if err == nil || created || !reopened.CreatedAt.Equal(original.CreatedAt) {
 		t.Fatalf("restart ownership: created=%t err=%v", created, err)
 	}
@@ -119,20 +117,17 @@ func TestFailedRestartKeepsExistingAllocation(t *testing.T) {
 	}
 }
 
-func TestCleanupRechecksAllocationUnderLock(t *testing.T) {
-	manager := Manager{Root: t.TempDir()}
-	current, err := manager.reserve(t.Context(), "retained", false)
+func TestDestroyPreservesHistoricalPersistentInstance(t *testing.T) {
+	m := Manager{Root: t.TempDir()}
+	i, err := m.reserve(t.Context(), "retained", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	emptyDocker(t)
-	for _, seen := range []Status{{}, {allocation: protocol.DigestBytes([]byte("old"))}, {allocation: current.AllocationID()}} {
-		if err := manager.destroy(t.Context(), current.Name, &seen, true); err != nil {
-			t.Fatal(err)
-		}
-		if kept, err := manager.Load(current.Name); err != nil || kept.Ephemeral || !kept.CreatedAt.Equal(current.CreatedAt) {
-			t.Fatalf("persistent allocation changed: %+v, %v", kept, err)
-		}
+	if err := m.Destroy(t.Context(), i.Name); err == nil {
+		t.Fatal("accepted historical persistent instance")
+	}
+	if got, err := m.Load(i.Name); err != nil || got != i {
+		t.Fatal(got, err)
 	}
 }
 
@@ -156,7 +151,7 @@ func TestUnownedInstanceMetadataIsPreserved(t *testing.T) {
 	if err := manager.issueTokens(t.Context(), instance); err == nil {
 		t.Fatal("published unowned tokens")
 	}
-	if _, _, err := manager.Up(t.Context(), instance.Name, false, false); err == nil {
+	if _, _, err := manager.Up(t.Context(), instance.Name, false); err == nil {
 		t.Fatal("started an instance without workspace ownership")
 	}
 	if err := manager.Down(t.Context(), instance.Name); err == nil {
@@ -207,7 +202,7 @@ func TestStopWaitsForOrderAndHTTPDrain(t *testing.T) {
 		}()
 		synctest.Wait()
 		stop()
-		err := waitServiceExit(t.Context(), func(context.Context) (bool, error) {
+		err := workspace.WaitServiceExit(t.Context(), func(context.Context) (bool, error) {
 			select {
 			case err := <-done:
 				return false, err
@@ -265,22 +260,22 @@ func TestStopPreservesPIDWhenInspectionFails(t *testing.T) {
 
 func TestLifecycleRejectsActiveForegroundDomains(t *testing.T) {
 	manager := Manager{Root: t.TempDir()}
-	instance, err := manager.reserve(t.Context(), "foreground", false)
+	instance, err := manager.reserve(t.Context(), "foreground", true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	foreground, err := manager.foregroundLock(instance, unix.LOCK_SH)
+	foreground, err := manager.home().ForegroundLock(instance.Name, syscall.LOCK_SH)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { foreground.Close() })
-	other, err := manager.foregroundLock(instance, unix.LOCK_SH)
+	other, err := manager.home().ForegroundLock(instance.Name, syscall.LOCK_SH)
 	if err != nil {
 		t.Fatal(err)
 	}
 	other.Close()
-	_, _, upgradeErr := manager.Up(t.Context(), instance.Name, false, true)
-	for _, err := range []error{upgradeErr, manager.Down(t.Context(), instance.Name), manager.Destroy(t.Context(), instance.Name)} {
+	_, _, upErr := manager.Up(t.Context(), instance.Name, true)
+	for _, err := range []error{upErr, manager.Down(t.Context(), instance.Name), manager.Destroy(t.Context(), instance.Name)} {
 		if err == nil || !strings.Contains(err.Error(), "stop foreground domain processes") {
 			t.Fatalf("lifecycle action passed foreground guard: %v", err)
 		}
@@ -291,12 +286,12 @@ func TestLifecycleRejectsActiveForegroundDomains(t *testing.T) {
 	if err := foreground.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := manager.requireNoForeground(instance); err != nil {
+	if err := manager.home().RequireNoForeground(instance.Name); err != nil {
 		t.Fatalf("foreground guard remained after process exit: %v", err)
 	}
 }
 
-func TestChaincodeChangeRequiresExplicitUpdate(t *testing.T) {
+func TestChaincodeChangeRequiresReset(t *testing.T) {
 	manager := Manager{Root: t.TempDir()}
 	instance, err := manager.reserve(t.Context(), "retained", false)
 	if err != nil {
@@ -306,22 +301,19 @@ func TestChaincodeChangeRequiresExplicitUpdate(t *testing.T) {
 	if err := os.Mkdir(build, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	for _, step := range []struct {
-		binary  string
-		upgrade bool
-		want    string
-	}{{"old", false, "old"}, {"new", false, "old"}, {"new", true, "new"}} {
-		if err := os.WriteFile(filepath.Join(build, "authregistry"), []byte(step.binary), 0o700); err != nil {
+	for _, value := range []string{"old", "new"} {
+		if err := os.WriteFile(filepath.Join(build, "authregistry"), []byte(value), 0700); err != nil {
 			t.Fatal(err)
 		}
-		err := manager.stageChaincodeBinary(instance, step.upgrade)
-		if (err != nil) != (step.binary != step.want) {
-			t.Fatalf("unexpected staging result for %+v: %v", step, err)
+		if err := manager.stageChaincodeBinary(instance); (err != nil) != (value == "new") {
+			t.Fatal(err)
 		}
-		saved, err := os.ReadFile(filepath.Join(manager.Dir(instance.Name), "registry", "authregistry"))
-		if err != nil || string(saved) != step.want {
-			t.Fatalf("deployed binary = %q, %v", saved, err)
+		if data, err := os.ReadFile(filepath.Join(manager.Dir(instance.Name), "registry", "authregistry")); err != nil || string(data) != "old" {
+			t.Fatalf("changed deployed bytes: %s %v", data, err)
 		}
+	}
+	if err := os.WriteFile(filepath.Join(build, "authregistry"), []byte("old"), 0700); err != nil {
+		t.Fatal(err)
 	}
 	instance.RootPending = false
 	path := filepath.Join(manager.Dir(instance.Name), "registry", "authregistry")
@@ -332,15 +324,10 @@ func TestChaincodeChangeRequiresExplicitUpdate(t *testing.T) {
 		if err := damage(); err != nil {
 			t.Fatal(err)
 		}
-		if err := manager.stageChaincodeBinary(instance, false); err == nil || !strings.Contains(err.Error(), "--upgrade-chaincode") {
+		if err := manager.stageChaincodeBinary(instance); err == nil {
 			t.Fatalf("silently replaced damaged binary: %v", err)
 		}
-		if err := manager.stageChaincodeBinary(instance, true); err != nil {
-			t.Fatal(err)
-		}
-		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o755 {
-			t.Fatalf("unusable binary after upgrade: %v %v", info, err)
-		}
+
 	}
 }
 
@@ -387,20 +374,15 @@ func TestReadinessChecksConsoleOnlyForPersistentInstances(t *testing.T) {
 		t.Fatal("temporary instance requires a console")
 	}
 	t.Run("recover existing service without overwriting its PID", func(t *testing.T) {
-		bin := t.TempDir()
-		ps := "#!/bin/sh\necho grad serve --name " + temporary.Name + " --allocation " + temporary.AllocationID() + "\n"
-		if err := os.WriteFile(filepath.Join(bin, "ps"), []byte(ps), 0700); err != nil {
-			t.Fatal(err)
-		}
-		t.Setenv("PATH", bin)
+		pid := managedChild(t, manager, temporary)
 		path := filepath.Join(manager.Dir(instance.Name), "serve.pid")
-		if err := os.WriteFile(path, []byte("12345"), 0600); err != nil {
+		if err := os.WriteFile(path, []byte(strconv.Itoa(pid)), 0600); err != nil {
 			t.Fatal(err)
 		}
 		if err := manager.startService(t.Context(), temporary); err != nil {
 			t.Fatal(err)
 		}
-		if saved, err := os.ReadFile(path); err != nil || string(saved) != "12345" {
+		if saved, err := os.ReadFile(path); err != nil || string(saved) != strconv.Itoa(pid) {
 			t.Fatalf("PID changed: %q %v", saved, err)
 		}
 	})
@@ -416,7 +398,7 @@ func TestOpenRequiresReadyPersistentAllocation(t *testing.T) {
 	var log bytes.Buffer
 	m := Manager{Root: t.TempDir(), Progress: &log}
 	ctx := t.Context()
-	i, err := m.reserve(t.Context(), "demo-review", false)
+	i, err := m.reserve(t.Context(), "demo", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -441,7 +423,7 @@ func TestOpenRequiresReadyPersistentAllocation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := m.stageChaincodeBinary(i, true); err != nil {
+	if err := os.WriteFile(filepath.Join(m.Dir(i.Name), "registry", "authregistry"), []byte("test"), 0755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin)
@@ -470,7 +452,7 @@ func TestOpenRequiresReadyPersistentAllocation(t *testing.T) {
 		if attempt != 0 {
 			m.OpenBrowser = open
 		}
-		current, created, err := m.Up(ctx, i.Name, false, false)
+		current, created, err := m.Up(ctx, i.Name, false)
 		if err != nil || created || current != i || calls != attempt {
 			t.Fatalf("up %d: created=%v calls=%d err=%v", attempt, created, calls, err)
 		}
@@ -480,6 +462,15 @@ func TestOpenRequiresReadyPersistentAllocation(t *testing.T) {
 	}
 	stale := i
 	stale.CreatedAt = i.CreatedAt.Add(time.Second)
+	if err := m.networkEnv(stale, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, created, err := m.Up(ctx, i.Name, false); created || err == nil || !strings.Contains(err.Error(), "network.env") || calls != 2 {
+		t.Fatal("reused a ready service despite conflicting deployment evidence", err)
+	}
+	if err := m.networkEnv(i, ""); err != nil {
+		t.Fatal(err)
+	}
 	if err := writeJSON(filepath.Join(m.Dir(i.Name), "instance.json"), stale); err != nil {
 		t.Fatal(err)
 	}
@@ -490,7 +481,7 @@ func TestOpenRequiresReadyPersistentAllocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, created, err := m.Up(ctx, temp.Name, false, false); err == nil || !strings.Contains(err.Error(), "--open") || created || calls != 2 {
+	if _, created, err := m.Up(ctx, temp.Name, false); err == nil || !strings.Contains(err.Error(), "--open") || created || calls != 2 {
 		t.Fatalf("existing temporary allocation: created=%v err=%v", created, err)
 	}
 }
@@ -516,67 +507,7 @@ func TestExternalPortAndChaincodePackage(t *testing.T) {
 	}
 }
 
-func TestInstanceLockRejectsRetiredInode(t *testing.T) {
-	manager := Manager{Root: t.TempDir()}
-	old, err := manager.lockInstance(t.Context(), "rebuild")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer old.Close()
-	waiter, err := os.OpenFile(old.Name(), os.O_RDWR, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer waiter.Close()
-	if err := os.Remove(old.Name()); err != nil {
-		t.Fatal(err)
-	}
-	if err := old.Close(); err != nil {
-		t.Fatal(err)
-	}
-	current, err := manager.lockInstance(t.Context(), "rebuild")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer current.Close()
-	if matched, err := lockCurrentFile(t.Context(), waiter); err != nil || matched {
-		t.Fatalf("retired inode check = %v, %v", matched, err)
-	}
-}
-
-func TestInstanceLockSerializesConcurrentRebuild(t *testing.T) {
-	manager := Manager{Root: t.TempDir()}
-	var active atomic.Int32
-	var workers sync.WaitGroup
-	start := make(chan struct{})
-	for range 20 {
-		workers.Go(func() {
-			<-start
-			lock, err := manager.lockInstance(t.Context(), "rebuild")
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			defer lock.Close()
-			if active.Add(1) != 1 {
-				t.Error("concurrent critical sections for the same instance")
-			}
-			runtime.Gosched()
-			active.Add(-1)
-			// Mirror Destroy's final step to exercise waiters across inode changes.
-			if err := os.Remove(lock.Name()); err != nil {
-				t.Error(err)
-			}
-		})
-	}
-	close(start)
-	workers.Wait()
-	if _, err := os.Stat(filepath.Join(manager.Root, ".local", "locks", "instance-rebuild")); !os.IsNotExist(err) {
-		t.Fatalf("instance lock remained after concurrent cleanup: %v", err)
-	}
-}
-
-func TestListAndCleanEphemeralResources(t *testing.T) {
+func TestListAndDestroyOnlySelectedTemporaryResources(t *testing.T) {
 	root := t.TempDir()
 	manager := Manager{Root: root}
 	demo, err := manager.reserve(t.Context(), "demo", false)
@@ -587,6 +518,7 @@ func TestListAndCleanEphemeralResources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	live = markDeployed(t, manager, live)
 
 	// Simulate Docker resources across persistent, ephemeral and orphaned instances.
 	stateDir := t.TempDir()
@@ -599,7 +531,7 @@ func TestListAndCleanEphemeralResources(t *testing.T) {
 	demoOwner := demo.Workspace + " " + demo.AllocationID()
 	liveOwner := live.Workspace + " " + live.AllocationID()
 	orphanID := strings.Repeat("f", 64)
-	orphanOwner := manager.workspace() + " " + orphanID
+	orphanOwner := manager.home().ID() + " " + orphanID
 	seed("containers", "c-demo demo false running "+demoOwner+"\nc-live verify-live true exited "+liveOwner+"\nc-stale demo true exited "+orphanOwner+"\nc-orphan verify-orphan true exited "+orphanOwner+"\nc-foreign demo true running foreign foreign-allocation\n")
 	seed("networks", "n-demo demo false network "+demoOwner+"\nn-live verify-live true network "+liveOwner+"\n")
 	seed("volumes", "v-demo demo false volume "+demoOwner+"\nv-live verify-live true volume "+liveOwner+"\nv-orphan verify-orphan true volume "+orphanOwner+"\nv-foreign verify-orphan true volume foreign foreign-allocation\n")
@@ -624,44 +556,23 @@ func TestListAndCleanEphemeralResources(t *testing.T) {
 		t.Fatalf("list before clean = %+v, want %+v", rows, wantBefore)
 	}
 
-	if err := manager.Clean(ctx, false); err != nil {
+	if err := manager.Destroy(ctx, live.Name); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(manager.Dir("demo")); err != nil {
-		t.Fatalf("persistent demo directory removed: %v", err)
-	}
-	if _, err := os.Stat(manager.Dir("verify-live")); !os.IsNotExist(err) {
-		t.Fatalf("ephemeral directory remained: %v", err)
-	}
-	for _, name := range []string{"verify-live", "verify-orphan"} {
-		if _, err := os.Stat(filepath.Join(root, ".local", "locks", "instance-"+name)); !os.IsNotExist(err) {
-			t.Fatalf("%s lock remained after cleanup: %v", name, err)
+	for _, path := range []string{manager.Dir(live.Name), filepath.Join(root, ".local", "locks", "instance-"+live.Name)} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatal("temporary residue", path, err)
 		}
 	}
 	rows, err = manager.List(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantAfterEphemeral := []Status{{Name: "demo", Ephemeral: false, State: "stopped", Containers: 1, RunningContainers: 1, allocation: demo.AllocationID()}}
-	if !reflect.DeepEqual(rows, wantAfterEphemeral) {
-		t.Fatalf("list after ephemeral clean = %+v, want %+v", rows, wantAfterEphemeral)
-	}
-
-	if err := manager.Clean(ctx, true); err != nil {
-		t.Fatal(err)
-	}
-	rows, err = manager.List(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(rows) != 0 {
-		t.Fatalf("list after full clean = %+v", rows)
+	if err != nil || !reflect.DeepEqual(rows, []Status{wantBefore[0], wantBefore[1], wantBefore[3]}) {
+		t.Fatalf("wrong allocation removed: %+v %v", rows, err)
 	}
 	if data, err := os.ReadFile(filepath.Join(stateDir, "calls.log")); err != nil || strings.Contains(string(data), "warning") {
 		t.Fatalf("diagnostic leaked into command: %q %v", data, err)
 	}
-	if _, err := os.Stat(manager.Dir("demo")); !os.IsNotExist(err) {
-		t.Fatalf("demo directory remained after full clean: %v", err)
+	if _, err := os.Stat(manager.Dir("demo")); err != nil {
+		t.Fatal(err)
 	}
 	for _, file := range []string{"containers", "volumes"} {
 		raw, err := os.ReadFile(filepath.Join(stateDir, file))
@@ -720,7 +631,7 @@ list_file() {
     if [ "$mode" = "id" ]; then
       printf '%s\n' "$id"
     else
-      printf '%s %s %s %s\n' "$inst" "$eph" "$st" "$allocation"
+      printf '%s %s %s %s %s\n' "$id" "$st" "$inst" "$eph" "$allocation"
     fi
   done < "$file"
 }
@@ -826,7 +737,7 @@ func TestDestroyRequiresAnIdentifiableAllocation(t *testing.T) {
 	if err := os.Remove(filepath.Join(m.Dir(i.Name), "instance.json")); err != nil {
 		t.Fatal(err)
 	}
-	guard, err := m.foregroundLock(i, unix.LOCK_SH)
+	guard, err := m.home().ForegroundLock(i.Name, syscall.LOCK_SH)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -837,33 +748,17 @@ func TestDestroyRequiresAnIdentifiableAllocation(t *testing.T) {
 	}
 	check(both)
 	guard.Close()
-	if err := m.Clean(ctx, false); err == nil {
-		t.Fatal("clean treated a damaged directory as an orphan")
-	}
-	check(both)
 	// An interrupted first deployment may have no Docker resources at all.
 	seed("volumes", "")
 	rows, err := m.List(ctx)
 	if err != nil || len(rows) != 1 || rows[0].Name != i.Name || rows[0].State != "missing-metadata" {
 		t.Fatalf("damaged directory inventory = %+v, err=%v", rows, err)
 	}
-	for _, all := range []bool{false, true} {
-		if err := m.Clean(ctx, all); !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "metadata") {
-			t.Fatalf("clean(all=%t) missed a damaged directory: %v", all, err)
-		}
-		if _, err := os.Stat(m.Dir(i.Name)); err != nil {
-			t.Fatalf("clean removed the damaged directory: %v", err)
-		}
-	}
-	// A repair between discovery and locking must not turn into a deletion.
-	if err := writeJSON(filepath.Join(m.Dir(i.Name), "instance.json"), i); err != nil {
+	if err := m.Destroy(ctx, i.Name); !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "metadata") {
 		t.Fatal(err)
 	}
-	if err := m.destroy(ctx, i.Name, &rows[0], false); err != nil {
+	if _, err := os.Stat(m.Dir(i.Name)); err != nil {
 		t.Fatal(err)
-	}
-	if restored, err := m.Load(i.Name); err != nil || restored.AllocationID() != i.AllocationID() {
-		t.Fatalf("lost restored allocation: %+v, %v", restored, err)
 	}
 	seed("volumes", both)
 	if err := os.Rename(m.Dir(i.Name), filepath.Join(m.Root, "saved")); err != nil {
@@ -874,10 +769,11 @@ func TestDestroyRequiresAnIdentifiableAllocation(t *testing.T) {
 	}
 	check(both)
 	seed("volumes", first)
-	if err := m.Destroy(ctx, i.Name); err != nil {
-		t.Fatal(err)
+	if err := m.Destroy(ctx, i.Name); err == nil {
+		t.Fatal("removed detached data without metadata")
 	}
-	check("")
+	check(first)
+	seed("volumes", "")
 	if err := m.Destroy(ctx, i.Name); err != nil {
 		t.Fatalf("repeated destroy: %v", err)
 	}
@@ -930,7 +826,7 @@ func TestRosterIsBoundToTheAllocation(t *testing.T) {
 
 func TestOldServiceAndWalletAreNotAdopted(t *testing.T) {
 	m := Manager{Root: t.TempDir()}
-	i, err := m.reserve(t.Context(), "old", false)
+	i, err := m.reserve(t.Context(), "demo", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -948,7 +844,7 @@ func TestOldServiceAndWalletAreNotAdopted(t *testing.T) {
 		listen(port, i.AllocationID())
 	}
 	listen(i.ConsolePort(), i.AllocationID())
-	if _, created, err := m.Up(t.Context(), i.Name, false, false); created || err == nil || !strings.Contains(err.Error(), "另选新实例名") {
+	if _, created, err := m.Up(t.Context(), i.Name, false); created || err == nil || !strings.Contains(err.Error(), "mise run clean") {
 		t.Fatalf("reused legacy allocation: %v", err)
 	}
 	if data, err := os.ReadFile(path); err != nil || string(data) != "legacy" {
@@ -964,7 +860,7 @@ func TestCancelledOperationsDoNotClaimOrPublish(t *testing.T) {
 	}
 	for _, key := range []string{"instance-other", "allocation", "tokens-existing"} {
 		t.Run(key, func(t *testing.T) {
-			lock, err := m.lock(t.Context(), key)
+			lock, err := m.home().Lock(t.Context(), key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -977,7 +873,7 @@ func TestCancelledOperationsDoNotClaimOrPublish(t *testing.T) {
 			if key == "tokens-existing" {
 				err = m.issueTokens(ctx, i)
 			} else {
-				_, _, err = m.Up(ctx, "other", false, false)
+				_, _, err = m.Up(ctx, "other", true)
 			}
 			if !errors.Is(err, context.DeadlineExceeded) {
 				t.Fatalf("lock cancellation: %v", err)
@@ -1011,5 +907,95 @@ func TestFreeRangeIncludesLastPort(t *testing.T) {
 		if _, err := freeRange(t.Context(), start, size, map[int]bool{65535: true}); err == nil {
 			t.Fatal("accepted an occupied or out-of-bounds range")
 		}
+	}
+}
+
+func TestDemoInventoryWithoutLocalFiles(t *testing.T) {
+	m := Manager{Root: t.TempDir()}
+	state := emptyDocker(t)
+	t.Setenv("DOCKER_DIAGNOSTIC", "warning foreign")
+	owner := m.home().ID() + " " + strings.Repeat("2", 64)
+	other := m.home().ID() + " " + strings.Repeat("3", 64)
+	for file, raw := range map[string]string{
+		"containers": "c demo false running " + owner + "\nforeign demo false running another " + strings.Repeat("a", 64) + "\n",
+		"networks":   "n demo false network " + owner + "\nold named false network " + other + "\n",
+		"volumes":    "disk demo false volume " + other + "\nkeep demo true volume " + owner + "\n",
+	} {
+		if err := os.WriteFile(filepath.Join(state, file), []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := m.home().Reset(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for file, want := range map[string]string{"containers": "foreign ", "networks": "old ", "volumes": "keep "} {
+		raw, err := os.ReadFile(filepath.Join(state, file))
+		if err != nil || !strings.HasPrefix(string(raw), want) || strings.Count(string(raw), "\n") != 1 {
+			t.Fatal(file, string(raw), err)
+		}
+	}
+}
+
+func TestInvalidInstancesDirOnlyAllowsDemoReservation(t *testing.T) {
+	emptyDocker(t)
+	for _, kind := range []string{"file", "symlink"} {
+		t.Run(kind, func(t *testing.T) {
+			m := Manager{Root: t.TempDir()}
+			dir := m.Dir("")
+			if err := os.MkdirAll(filepath.Dir(dir), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if kind == "symlink" {
+				if err := os.Symlink(t.TempDir(), dir); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(dir, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			if rows, err := m.List(t.Context()); err == nil || !strings.Contains(err.Error(), dir) {
+				t.Fatalf("List = %v, %v, want error identifying %s", rows, err, dir)
+			}
+			if _, err := m.reserve(t.Context(), "trial", true); err == nil || !strings.Contains(err.Error(), dir) {
+				t.Fatalf("temporary reservation error = %v, want error identifying %s", err, dir)
+			}
+			if _, err := m.reserve(t.Context(), "demo", false); err != nil {
+				t.Fatalf("demo reservation failed: %v", err)
+			}
+		})
+	}
+}
+
+func TestDemoSkipsDamagedMetadataAndReservedPorts(t *testing.T) {
+	m := Manager{Root: t.TempDir()}
+	temp, err := m.reserve(t.Context(), "retained", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	temp.FabricBase = 17008
+	temp.HTTPBase = 18100
+	if err := writeJSON(filepath.Join(m.Dir(temp.Name), "instance.json"), temp); err != nil {
+		t.Fatal(err)
+	}
+	broken := filepath.Join(m.Dir("broken"), "instance.json")
+	if err := os.MkdirAll(filepath.Dir(broken), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(broken, []byte("{"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp4", "127.0.0.1:17000")
+	if err == nil {
+		defer listener.Close()
+	}
+	demo, err := m.reserve(t.Context(), "demo", false)
+	if err != nil || demo.FabricBase < 17016 || demo.HTTPBase < 18105 {
+		t.Fatal(demo, err)
+	}
+	if raw, err := os.ReadFile(broken); err != nil || string(raw) != "{" {
+		t.Fatal(err)
+	}
+	if got, err := m.Load(temp.Name); err != nil || got != temp {
+		t.Fatal(got, err)
 	}
 }

@@ -65,7 +65,8 @@ case "$6" in
     *) exit 1 ;;
 esac
 `)
-			err = m.prepareChaincode(t.Context(), i, &App{Instance: i, manager: m}, false)
+			i.RootPending = false
+			err = m.prepareChaincode(t.Context(), i, &App{Instance: i, manager: m})
 			if (err == nil) != (probe == "empty" || probe == "present") {
 				t.Fatalf("probe %s: %v", probe, err)
 			}

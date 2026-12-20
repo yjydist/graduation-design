@@ -8,6 +8,7 @@ import (
 	"io"
 	"time"
 
+	"grad/internal/demoagent"
 	"grad/internal/fabric"
 	"grad/internal/lifecycle"
 	"grad/internal/procurement"
@@ -29,22 +30,39 @@ func reportResult(out io.Writer, format string, args ...any) error {
 	return nil
 }
 
-func Demonstrate(ctx context.Context, app *lifecycle.App, out io.Writer) error {
-	buyer, err := app.Scene.WalletView(ctx, "B1")
+type purchaseScene interface {
+	demoagent.BuyerWallet
+	CreatePath(context.Context, string, string, int64, int, string) (string, error)
+}
+
+type actorDirectory interface {
+	WalletView(context.Context, string) (procurement.WalletView, error)
+}
+
+type scenarioScene interface {
+	purchaseScene
+	actorDirectory
+	GrantStatus(context.Context, string, string) error
+}
+
+// Demonstrate creates a fresh delegation for each root mode before testing
+// purchases and revocation. It never reuses a task from an earlier run.
+func Demonstrate(ctx context.Context, scene scenarioScene, out io.Writer) error {
+	buyer, err := scene.WalletView(ctx, "B1")
 	if err != nil {
 		return err
 	}
 	for _, mode := range modes {
 		task := "scenario-" + protocol.GenerateNonce()[:10]
-		if _, err := app.Scene.CreatePath(ctx, task, mode, 100000, 3, "B1"); err != nil {
+		if _, err := scene.CreatePath(ctx, task, mode, 100000, 3, "B1"); err != nil {
 			return err
 		}
 		for _, product := range []string{"P1", "P2"} {
-			quote, err := app.Scene.Quote(ctx, "B1", task, product, 1)
+			quote, err := scene.Quote(ctx, "B1", task, product, 1)
 			if err := checkFunctionalQuote(buyer.DID, task, product, quote, err); err != nil {
 				return fmt.Errorf("%s: %w", mode, err)
 			}
-			order, err := app.Scene.Order(ctx, "B1", task, quote.Quote.ID)
+			order, err := scene.Order(ctx, "B1", task, quote.Quote.ID)
 			if err := checkFunctionalOrder(product, quote.Quote, order, err); err != nil {
 				return fmt.Errorf("%s: %w", mode, err)
 			}
@@ -52,13 +70,13 @@ func Demonstrate(ctx context.Context, app *lifecycle.App, out io.Writer) error {
 				return err
 			}
 		}
-		if err := app.Scene.GrantStatus(ctx, task+"-G1", protocol.Revoked); err != nil {
+		if err := scene.GrantStatus(ctx, task+"-G1", protocol.Revoked); err != nil {
 			return err
 		}
 		start := time.Now()
 		wait, cancel := context.WithTimeout(ctx, 8*time.Second)
 		err := waitUntil(wait, func() bool {
-			_, err := app.Scene.Quote(wait, "B1", task, "P1", 1)
+			_, err := scene.Quote(wait, "B1", task, "P1", 1)
 			return protocol.CodeOf(err) == protocol.AncestorInactive
 		})
 		cancel()
@@ -96,20 +114,68 @@ func waitUntil(ctx context.Context, condition func() bool) error {
 // dual-orderer quorum stall, and automatic recovery upon restart.
 func FaultTolerance(ctx context.Context, manager lifecycle.Manager, app *lifecycle.App, out io.Writer) error {
 	return manager.WithFaultProbe(ctx, app.Instance, func(probe *fabric.Client, compose func(context.Context, ...string) error) error {
-		return faultTolerance(ctx, probe, compose, out)
+		return faultTolerance(ctx, probe, app.Scene, compose, out)
 	})
 }
 
-func faultTolerance(ctx context.Context, probe *fabric.Client, compose func(context.Context, ...string) error, out io.Writer) (runErr error) {
-	fixture, err := protocol.ReadRecord[protocol.Task](func(key string) ([]byte, error) {
-		return probe.Read(ctx, key)
-	}, "task/"+procurement.ResourceTask)
+// The drill receives only the public actor directory and a ledger client.
+// Its registrations bypass business task reservation and wallet delivery.
+type faultLedger interface {
+	Read(context.Context, string) ([]byte, error)
+	Submit(context.Context, string, any) ([]byte, error)
+	Height(context.Context) (uint64, error)
+}
+
+// Check the registration before taking any orderer offline. Resource
+// preauthorization uses C's authority and A's delegate independently of A0.
+func faultTask(ctx context.Context, probe faultLedger, actors actorDirectory) (protocol.Task, error) {
+	read := func(key string) ([]byte, error) { return probe.Read(ctx, key) }
+	activeDomain := func(id string) (protocol.Domain, error) {
+		record, err := protocol.ReadRecord[protocol.Domain](read, "domain/"+id)
+		if err != nil {
+			return protocol.Domain{}, err
+		}
+		if record.ID != id || record.Status != protocol.Active {
+			return protocol.Domain{}, fmt.Errorf("missing active domain %s", id)
+		}
+		return record, nil
+	}
+	if _, err := activeDomain("A"); err != nil {
+		return protocol.Task{}, err
+	}
+	delegate, err := actors.WalletView(ctx, "A1")
+	if err != nil {
+		return protocol.Task{}, err
+	}
+	identity, err := protocol.ReadRecord[protocol.Identity](read, "identity/"+delegate.DID)
+	if err != nil {
+		return protocol.Task{}, fmt.Errorf("read A1 registration: %w", err)
+	}
+	if delegate.DID == "" || identity.DID != delegate.DID || identity.Domain != "A" || identity.Status != protocol.Active {
+		return protocol.Task{}, fmt.Errorf("missing active A1 registration in domain A for %s", delegate.DID)
+	}
+	resource, err := activeDomain("C")
+	if err != nil {
+		return protocol.Task{}, err
+	}
+	owner := resource.Authorities[procurement.PurchaseScope]
+	if owner == "" {
+		return protocol.Task{}, errors.New("missing procurement authority for domain C")
+	}
+	now := time.Now()
+	return protocol.Task{
+		Mode: protocol.ResourcePreauth, PrincipalDomain: "A", Delegate: delegate.DID,
+		ResourceDomain: "C", ResourceOwner: owner, AuthorityScope: procurement.PurchaseScope,
+		Window: protocol.Window{NotBefore: now.Unix() - 1, Expires: now.Add(time.Hour).Unix()},
+		Rights: protocol.Rights{Resources: []string{procurement.Catalog}, Actions: []string{procurement.QuoteRead}, Audiences: []string{"C"}},
+	}, nil
+}
+
+func faultTolerance(ctx context.Context, probe faultLedger, actors actorDirectory, compose func(context.Context, ...string) error, out io.Writer) (runErr error) {
+	fixture, err := faultTask(ctx, probe, actors)
 	if err != nil {
 		return err
 	}
-	now := time.Now()
-	fixture.Window = protocol.Window{NotBefore: now.Unix() - 1, Expires: now.Add(time.Hour).Unix()}
-	fixture.State = protocol.State{}
 	submit := func(ctx context.Context, id string) error {
 		task := fixture
 		task.ID = id

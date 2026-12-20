@@ -2,7 +2,6 @@
 package lifecycle
 
 import (
-	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -12,22 +11,16 @@ import (
 	"io"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"grad/internal/procurement"
 	"grad/internal/protocol"
-
-	"golang.org/x/sys/unix"
+	"grad/internal/workspace"
 )
-
-var instanceName = regexp.MustCompile(`^[a-z][a-z0-9-]{0,31}$`)
 
 type Instance struct {
 	Roster      procurement.Roster `json:"buyers"`
@@ -47,7 +40,7 @@ func (i Instance) checkRoster() error {
 	if i.Roster == procurement.SingleBuyer || i.Ephemeral && i.Roster == procurement.TwoBuyers {
 		return nil
 	}
-	return fmt.Errorf("实例 %s 的采购主体配置不兼容, 请用原程序管理或另选新实例名", i.Name)
+	return fmt.Errorf("实例 %s 的采购主体配置不兼容, 请用原程序管理原数据", i.Name)
 }
 
 const (
@@ -65,7 +58,7 @@ func (i Instance) ConsolePort() int { return i.HTTPBase + instanceHTTPPorts - 1 
 
 // AllocationID identifies this workspace's particular allocation of an instance name.
 func (i Instance) AllocationID() string {
-	return protocol.DigestBytes([]byte(i.Workspace + "/" + i.Name + "/" + i.CreatedAt.UTC().Format(time.RFC3339Nano)))
+	return workspace.AllocationID(i.Workspace, i.Name, i.CreatedAt)
 }
 
 type Manager struct {
@@ -78,42 +71,33 @@ type Manager struct {
 	SecondBuyer bool
 }
 
-func FindRoot(start string) (string, error) {
-	path, err := filepath.Abs(start)
-	if err != nil {
-		return "", err
-	}
-	for {
-		if _, err := os.Stat(filepath.Join(path, "infra", "fabric", "compose.yaml")); err == nil {
-			return filepath.EvalSymlinks(path)
-		}
-		parent := filepath.Dir(path)
-		if parent == path {
-			return "", errors.New("cannot find the project root")
-		}
-		path = parent
-	}
-}
+func (m Manager) home() workspace.Root   { return workspace.Root(m.Root) }
+func (m Manager) Dir(name string) string { return m.home().Dir(name) }
 
-func (m Manager) Dir(name string) string { return filepath.Join(m.Root, ".local", "instances", name) }
+// ReservedOutputPaths lists paths that must remain free of experiment output.
+func (m Manager) ReservedOutputPaths() []string { return m.home().ReservedOutputPaths() }
 
-func (m Manager) workspace() string {
-	return protocol.DigestBytes([]byte(m.Root))[:20]
+// OutputMountConflict checks whether a bind mount aliases a reserved tree.
+func (m Manager) OutputMountConflict(path string) (string, error) {
+	return m.home().OutputMountConflict(path)
 }
 
 func (m Manager) checkOwner(i Instance) error {
-	if i.Workspace != m.workspace() || i.CreatedAt.IsZero() {
-		return fmt.Errorf("instance %s has no matching workspace ownership, use its original workspace and CLI or choose a new name", i.Name)
+	if i.Workspace != m.home().ID() || i.CreatedAt.IsZero() {
+		return fmt.Errorf("instance %s has no matching workspace ownership, use its original workspace and CLI", i.Name)
 	}
 	return nil
 }
 
 func (m Manager) Load(name string) (Instance, error) {
 	var i Instance
-	if !instanceName.MatchString(name) {
+	if !workspace.ValidName(name) {
 		return i, fmt.Errorf("invalid instance name %q", name)
 	}
-	raw, err := os.ReadFile(filepath.Join(m.Dir(name), "instance.json"))
+	if err := m.home().CheckDir(m.Dir(name)); err != nil {
+		return i, err
+	}
+	raw, err := workspace.ReadFile(filepath.Join(m.Dir(name), "instance.json"))
 	if err != nil {
 		return i, err
 	}
@@ -133,32 +117,26 @@ func (m Manager) Load(name string) (Instance, error) {
 
 // reserve claims a new directory. Missing metadata never proves ownership of existing files.
 func (m Manager) reserve(ctx context.Context, name string, temporary bool) (Instance, error) {
-	if !instanceName.MatchString(name) {
+	if !workspace.ValidName(name) {
 		return Instance{}, fmt.Errorf("invalid instance name %q", name)
 	}
-	lock, err := m.lock(ctx, "allocation")
+	lock, err := m.home().Lock(ctx, workspace.AllocationLockKey)
 	if err != nil {
 		return Instance{}, err
 	}
 	defer lock.Close()
 	used := make(map[int]bool)
-	dirs, err := os.ReadDir(m.Dir(""))
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	names, err := m.localNames(name)
+	if err != nil {
 		return Instance{}, err
 	}
-	for _, entry := range dirs {
-		if !entry.IsDir() || !instanceName.MatchString(entry.Name()) {
-			continue
-		}
-		if entry.Name() == name {
+	for _, other := range names {
+		if other == name {
 			return Instance{}, fmt.Errorf("cannot claim existing instance directory %s: %w", name, os.ErrExist)
 		}
-		i, err := m.Load(entry.Name())
+		i, err := m.Load(other)
 		if err != nil {
-			if _, statErr := os.Lstat(m.Dir(entry.Name())); errors.Is(statErr, os.ErrNotExist) {
-				continue
-			}
-			return Instance{}, fmt.Errorf("restore instance %s metadata before allocating ports: %w", entry.Name(), err)
+			continue
 		}
 		for p := i.FabricBase; p < i.FabricBase+instanceFabricPorts; p++ {
 			used[p] = true
@@ -186,12 +164,15 @@ func (m Manager) reserve(ctx context.Context, name string, temporary bool) (Inst
 	if temporary && m.SecondBuyer {
 		roster = procurement.TwoBuyers
 	}
-	i := Instance{Name: name, Workspace: m.workspace(), Ephemeral: temporary, Roster: roster, FabricBase: fabricBase, HTTPBase: httpBase,
+	i := Instance{Name: name, Workspace: m.home().ID(), Ephemeral: temporary, Roster: roster, FabricBase: fabricBase, HTTPBase: httpBase,
 		Channel: protocol.Channel, CreatedAt: time.Now().UTC(), RootPending: true}
 	if err := ctx.Err(); err != nil {
 		return Instance{}, err
 	}
-	if err := os.MkdirAll(m.Dir(""), 0o700); err != nil {
+	if err := m.home().CheckDir(m.Dir(name)); err != nil {
+		return Instance{}, err
+	}
+	if err := os.MkdirAll(filepath.Dir(m.Dir(name)), 0o700); err != nil {
 		return Instance{}, err
 	}
 	dir := m.Dir(name)
@@ -259,7 +240,7 @@ func writeAndClose(file *os.File, raw []byte) error {
 	return errors.Join(err, file.Close())
 }
 
-func (m Manager) networkEnv(i Instance, packageID string) error {
+func (i Instance) networkConfig(packageID string) string {
 	allocation := i.AllocationID()
 	lines := []string{
 		"COMPOSE_PROJECT_NAME=grad-" + i.Workspace + "-" + allocation[:12] + "-" + i.Name,
@@ -272,69 +253,90 @@ func (m Manager) networkEnv(i Instance, packageID string) error {
 	for offset, name := range []string{"PEER_A", "PEER_B", "PEER_C", "ORDERER_A", "ADMIN_A", "ADMIN_B", "ADMIN_C", "ADMIN_D"} {
 		lines = append(lines, "FABRIC_"+name+"="+strconv.Itoa(i.FabricBase+offset))
 	}
-	return writeFile(filepath.Join(m.Dir(i.Name), "network.env"), []byte(strings.Join(lines, "\n")+"\n"), 0o600)
+	return strings.Join(lines, "\n") + "\n"
 }
 
-// run returns only stdout. Diagnostics must never become input to another
-// command. Short-lived wrappers and their children share one cancellation.
-func (m Manager) run(ctx context.Context, program string, args []string, env ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, program, args...)
-	cmd.Dir = m.Root
-	cmd.Env = append(os.Environ(), env...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	// Cmd.Cancel stops watching as soon as the wrapper exits. Keep watching
-	// its group while Wait drains any pipes inherited by children.
-	cmd.Cancel = nil
-	cmd.WaitDelay = 300 * time.Millisecond
-	var output, diagnostics bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &output, &diagnostics
-	if err := cmd.Start(); err != nil {
-		return nil, err
+func (m Manager) networkEnv(i Instance, packageID string) error {
+	if packageID != "" && !validPackageID(packageID) {
+		return fmt.Errorf("invalid chaincode package ID for %s", i.Name)
 	}
-	group := cmd.Process.Pid
-	terminate := func(cause error) error {
-		signalErr := unix.Kill(-group, unix.SIGKILL)
-		if errors.Is(signalErr, unix.ESRCH) {
-			return cause
-		}
-		return fmt.Errorf("%w, recheck instance state with grad ps", errors.Join(cause, signalErr))
-	}
-	cancelled := make(chan error, 1)
-	stop := context.AfterFunc(ctx, func() { cancelled <- terminate(ctx.Err()) })
-	err := cmd.Wait()
-	if !stop() {
-		err = <-cancelled
-	} else if err != nil {
-		// WaitDelay closes pipes but does not stop their writers. A nonzero
-		// wrapper exit takes precedence over ErrWaitDelay in Cmd.Wait.
-		err = terminate(err)
-	}
+	return writeFile(filepath.Join(m.Dir(i.Name), "network.env"), []byte(i.networkConfig(packageID)), 0600)
+}
+
+func validPackageID(id string) bool {
+	label, digest, ok := strings.Cut(id, ":")
+	return ok && label == packageLabel && protocol.ValidDigest(digest)
+}
+
+// Check the entire Compose input before allowing it to select a project.
+func (m Manager) checkNetwork(i Instance) error {
+	path := filepath.Join(m.Dir(i.Name), "network.env")
+	data, err := workspace.ReadFile(path)
 	if err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) {
-			exit.Stderr = diagnostics.Bytes()
-		}
-		return output.Bytes(), fmt.Errorf("%s: %w: %s", program, err, strings.TrimSpace(diagnostics.String()+"\n"+output.String()))
+		return err
 	}
-	return output.Bytes(), nil
+	_, rest, found := strings.Cut(string(data), "\nGRAD_PACKAGE_ID=")
+	id, _, _ := strings.Cut(rest, "\n")
+	if !found || id != "" && (i.RootPending || !validPackageID(id)) || string(data) != i.networkConfig(id) {
+		return fmt.Errorf("network.env does not match allocation %s/%s", i.Name, i.AllocationID())
+	}
+	return nil
+}
+
+// Check the original deployment before reusing, stopping or removing it.
+// A reservation can lack network.env, but it cannot have reached deployment.
+func (m Manager) checkDeployment(ctx context.Context, i Instance) error {
+	if err := m.checkNetwork(i); err != nil && !(i.RootPending && errors.Is(err, os.ErrNotExist)) {
+		return fmt.Errorf("restore deployment configuration for %s: %w", i.Name, err)
+	}
+	if i.RootPending {
+		// T's wallet and root.json can precede publication. Fabric joins and
+		// business wallets, including SQLite sidecars, only follow it.
+		paths := []string{
+			"registry/chaincode.tar.gz", "registry/package.id", "serve.pid", "serve.log",
+			"tokens.env", "tokens-T.env", "tokens-A.env", "tokens-B.env", "tokens-C.env",
+		}
+		for _, node := range []string{"orderer-a", "orderer-b", "orderer-c", "orderer-d"} {
+			paths = append(paths, node+".json", node+".info.log", node+".join.log")
+		}
+		for _, org := range []string{"a", "b", "c"} {
+			peer, db := "peer-"+org, "data/"+org+".db"
+			paths = append(paths, peer+".info.log", peer+".join.log", db, db+"-wal", db+"-shm", db+"-journal")
+		}
+		for _, path := range paths {
+			if _, err := os.Lstat(filepath.Join(m.Dir(i.Name), path)); err == nil {
+				return fmt.Errorf("reservation %s conflicts with %s, restore the original metadata", i.Name, path)
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+		return m.checkNoResources(ctx, i.Name, i.AllocationID())
+	}
+	if i.Ephemeral {
+		return m.home().CheckTemporary(ctx, i.Name, i.AllocationID())
+	}
+	return nil
 }
 
 func (m Manager) fabric(ctx context.Context, i Instance, args ...string) ([]byte, error) {
 	if err := m.checkOwner(i); err != nil {
 		return nil, err
 	}
-	return m.run(ctx, "sh", append([]string{"infra/fabric/network.sh"}, args...), "FABRIC_INSTANCE="+m.Dir(i.Name))
+	if err := m.checkNetwork(i); err != nil {
+		return nil, err
+	}
+	return m.home().Run(ctx, "sh", append([]string{"infra/fabric/network.sh"}, args...), "FABRIC_INSTANCE="+m.Dir(i.Name))
 }
 
 // Only installation mutates the shared tool cache. Identity generation and
 // network startup can proceed independently once the cache is complete.
 func (m Manager) prepareFabricTools(ctx context.Context) error {
-	lock, err := m.lock(ctx, "fabric-tools")
+	lock, err := m.home().Lock(ctx, workspace.FabricToolsLockKey)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
-	_, err = m.run(ctx, "sh", []string{"infra/fabric/tools.sh"})
+	_, err = m.home().Run(ctx, "sh", []string{"infra/fabric/tools.sh"})
 	return err
 }
 
@@ -344,8 +346,18 @@ func (m Manager) say(message string) {
 	}
 }
 
+// Check under the instance lock before opening wallets or staging deployment files.
+func (m Manager) checkRuntimeDir(name string) error {
+	return filepath.WalkDir(m.Dir(name), func(path string, entry os.DirEntry, err error) error {
+		if err == nil && entry.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing link in instance directory: %s", path)
+		}
+		return err
+	})
+}
+
 // Up provisions the named instance and reports whether this call allocated its metadata.
-func (m Manager) Up(ctx context.Context, name string, temporary, upgradeChaincode bool) (Instance, bool, error) {
+func (m Manager) Up(ctx context.Context, name string, temporary bool) (result Instance, created bool, runErr error) {
 	if m.OpenBrowser != nil && temporary {
 		return Instance{}, false, errors.New("--open 不能与 --ephemeral 同时使用")
 	}
@@ -357,27 +369,48 @@ func (m Manager) Up(ctx context.Context, name string, temporary, upgradeChaincod
 			name = "verify-" + hex.EncodeToString([]byte(nonce[:6]))
 		}
 	}
-	lock, err := m.lockInstance(ctx, name)
+	if (name == "demo") == temporary {
+		return Instance{}, false, errors.New("持久演示仅支持 --name demo, 临时验证请用 --ephemeral 且不能占用 demo, --open 只适用于演示")
+	}
+	if !temporary {
+		defer func() {
+			if runErr != nil {
+				runErr = fmt.Errorf("%w. 如需重置, mise run clean 将永久删除演示钱包, 账本, 订单和审计历史", runErr)
+			}
+		}()
+	}
+	lock, err := m.home().LockInstance(ctx, name)
 	if err != nil {
 		return Instance{}, false, err
 	}
-	defer m.unlock(name, lock)
+	defer m.home().Unlock(name, lock)
 	i, err := m.Load(name)
-	created := errors.Is(err, os.ErrNotExist)
-	if created {
-		i, err = m.reserve(ctx, name, temporary)
-	}
-	if err != nil {
+	created = errors.Is(err, os.ErrNotExist)
+	if err != nil && !created {
 		return i, false, err
 	}
-	if generated && !created {
+	// Load checks the path to a temporary instance's foreground lock. The
+	// demo lock survives directory loss and must block a new reservation.
+	if err := m.home().RequireNoForeground(name); err != nil {
+		return i, false, err
+	}
+	if created {
+		// A replacement reservation would hide the live demo from Down,
+		// which narrows its process check to the recorded allocation.
+		if !temporary {
+			if err := m.home().RequireNoManagedDemo(ctx); err != nil {
+				return Instance{}, false, err
+			}
+		}
+		i, err = m.reserve(ctx, name, temporary)
+		if err != nil {
+			return i, false, err
+		}
+	} else if generated {
 		return Instance{}, false, fmt.Errorf("temporary instance %s already exists", name)
 	}
-	if temporary && !i.Ephemeral {
-		return i, created, fmt.Errorf("%s is a persistent instance", name)
-	}
-	if m.OpenBrowser != nil && i.Ephemeral {
-		return i, created, fmt.Errorf("--open 不能打开临时实例 %s", i.Name)
+	if temporary != i.Ephemeral {
+		return i, created, fmt.Errorf("instance %s has incompatible persistence", name)
 	}
 	if err := m.checkOwner(i); err != nil {
 		return i, created, err
@@ -385,31 +418,18 @@ func (m Manager) Up(ctx context.Context, name string, temporary, upgradeChaincod
 	if err := i.checkRoster(); err != nil {
 		return i, created, err
 	}
-	if err := m.requireNoForeground(i); err != nil {
+	if err := m.checkRuntimeDir(name); err != nil {
 		return i, created, err
 	}
-	if upgradeChaincode {
-		// A separately launched domain may be listening even when the whole instance is not ready.
-		for port := i.HTTPBase; port <= i.ConsolePort(); port++ {
-			listener, err := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(port))
-			if err != nil {
-				return i, created, fmt.Errorf("stop instance %s before upgrading chaincode: %w", name, err)
-			}
-			listener.Close()
-		}
-		args := append([]string{"ps", "-q"}, m.allocationFilters(i.Name, i.AllocationID())...)
-		running, err := m.run(ctx, "docker", args)
-		if err != nil {
+	if !created {
+		if err := m.checkDeployment(ctx, i); err != nil {
 			return i, created, err
-		}
-		if len(bytes.TrimSpace(running)) != 0 {
-			return i, created, fmt.Errorf("stop Fabric for instance %s with grad down before upgrading chaincode", name)
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return i, created, err
 	}
-	if err := m.stageChaincodeBinary(i, upgradeChaincode); err != nil {
+	if err := m.stageChaincodeBinary(i); err != nil {
 		return i, created, err
 	}
 	finish := func(err error) (Instance, bool, error) {
@@ -418,10 +438,12 @@ func (m Manager) Up(ctx context.Context, name string, temporary, upgradeChaincod
 		}
 		return i, created, err
 	}
-	if !upgradeChaincode && !i.RootPending && httpState(ctx, i, false, readyTimeout) == "running" {
+	if !i.RootPending {
 		if err := m.verifyRunningRoot(ctx, i); err != nil {
 			return i, created, err
 		}
+	}
+	if !i.RootPending && httpState(ctx, i, false, readyTimeout) == "running" {
 		running, err := m.fabricRunning(ctx, i)
 		if err != nil {
 			return i, created, err
@@ -433,15 +455,13 @@ func (m Manager) Up(ctx context.Context, name string, temporary, upgradeChaincod
 			return finish(m.restartForConsole(ctx, i))
 		}
 	}
-	packageID := ""
-	if raw, readErr := os.ReadFile(filepath.Join(m.Dir(name), "registry", "package.id")); readErr == nil {
-		packageID = strings.TrimSpace(string(raw))
-	}
 	if err = ctx.Err(); err != nil {
 		return i, created, err
 	}
-	if err = m.networkEnv(i, packageID); err != nil {
-		return i, created, err
+	if i.RootPending {
+		if err = m.networkEnv(i, ""); err != nil {
+			return i, created, err
+		}
 	}
 	m.say("[" + name + "] 准备 Fabric 身份与通道")
 	if err = m.prepareFabricTools(ctx); err != nil {
@@ -469,7 +489,7 @@ func (m Manager) Up(ctx context.Context, name string, temporary, upgradeChaincod
 			return i, created, err
 		}
 	}
-	if err = m.prepareChaincode(ctx, i, app, upgradeChaincode); err != nil {
+	if err = m.prepareChaincode(ctx, i, app); err != nil {
 		return i, created, err
 	}
 	m.say("[" + name + "] 引导根信任与 A/B/C 钱包")
@@ -483,7 +503,7 @@ func (m Manager) Up(ctx context.Context, name string, temporary, upgradeChaincod
 // Only the current allocation's complete set of running services allows reuse.
 func (m Manager) fabricRunning(ctx context.Context, i Instance) (bool, error) {
 	args := []string{"ps", "--filter", "status=running", "--format", `{{.Label "com.docker.compose.service"}}`}
-	raw, err := m.run(ctx, "docker", append(args, m.allocationFilters(i.Name, i.AllocationID())...))
+	raw, err := m.home().Run(ctx, "docker", append(args, m.home().AllocationFilters(i.Name, i.AllocationID(), i.Ephemeral)...))
 	if err != nil {
 		return false, err
 	}

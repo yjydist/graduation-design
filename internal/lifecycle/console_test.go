@@ -76,7 +76,7 @@ func TestBuyerRuntimeFollowsItsDomainAndAllocation(t *testing.T) {
 	t.Setenv("LLM_BASE_URL", model.URL+"/v1")
 	t.Setenv("LLM_MODEL", "test")
 	t.Setenv("LLM_API_KEY", "private-test-key")
-	reserve := func(name string, ephemeral bool) Instance {
+	reserve := func(m Manager, name string, ephemeral bool) Instance {
 		t.Helper()
 		i, err := m.reserve(t.Context(), name, ephemeral)
 		if err != nil {
@@ -87,7 +87,7 @@ func TestBuyerRuntimeFollowsItsDomainAndAllocation(t *testing.T) {
 	admin := protocol.GenerateNonce()
 	// Each domain gets its own scene even when sharing a host process. The
 	// console must reach B through its loopback port, including after B exits.
-	start := func(i Instance, domain string) (http.Handler, func()) {
+	start := func(m Manager, i Instance, domain string) (http.Handler, func()) {
 		t.Helper()
 		scene := &procurement.Scene{Ports: i.Ports()}
 		scene.Local.Domain, scene.Local.Capabilities = domain, procurement.DomainCapabilities(domain)
@@ -128,18 +128,20 @@ func TestBuyerRuntimeFollowsItsDomainAndAllocation(t *testing.T) {
 		return out.Body.String()
 	}
 	const control, public = "/internal/demo/agent", "/api/demo/agent"
-	temp := reserve("temporary", true)
-	temporary, _ := start(temp, "B")
+	temp := reserve(m, "temporary", true)
+	temporary, _ := start(m, temp, "B")
 	get(temporary, control, temp.AllocationID(), admin, 404)
-	first, other := reserve("first", false), reserve("other", false)
-	b, stop := start(first, "B")
-	a, _ := start(first, "A")
+	first := reserve(m, "demo", false)
+	b, stop := start(m, first, "B")
+	a, _ := start(m, first, "A")
 	for _, h := range []http.Handler{a, b, temporary} {
 		get(h, "/mcp", first.AllocationID(), admin, 404)
 		get(h, "/internal/demo/mcp/alloc/run", first.AllocationID(), admin, 404)
 	}
-	console, _ := start(first, "C")
-	peer, _ := start(other, "B")
+	console, _ := start(m, first, "C")
+	second := Manager{Root: t.TempDir()}
+	other := reserve(second, "demo", false)
+	peer, _ := start(second, other, "B")
 	get(b, control, first.AllocationID(), "", 403)
 	get(b, control, other.AllocationID(), admin, 403)
 	state := get(b, control, first.AllocationID(), admin, 200)
@@ -223,7 +225,7 @@ func TestEphemeralServiceLeavesConsolePortUnbound(t *testing.T) {
 }
 
 func TestConsoleQuoteUsesIsolatedGateway(t *testing.T) {
-	instance, err := (Manager{Root: t.TempDir()}).reserve(t.Context(), "verify-access", false)
+	instance, err := (Manager{Root: t.TempDir()}).reserve(t.Context(), "demo", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,7 +270,7 @@ func TestConsoleQuoteUsesIsolatedGateway(t *testing.T) {
 
 func TestPersistentConsoleBridgesActivityAndClosesBeforeShutdown(t *testing.T) {
 	manager := Manager{Root: t.TempDir()}
-	instance, err := manager.reserve(t.Context(), "verify-console", false)
+	instance, err := manager.reserve(t.Context(), "demo", false)
 	if err != nil {
 		t.Fatal(err)
 	}

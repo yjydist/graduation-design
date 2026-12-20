@@ -87,13 +87,13 @@ func TestInspectTrustChainGrantTreeAndDecisions(t *testing.T) {
 			t.Fatal(err)
 		}
 		// Cancellation changes only the ledger task. Wallet copies and grant records stay active.
-		if task.ID == procurement.ResourceTask {
+		if task.ID == "procurement-resource" {
 			task.State = protocol.State{Status: protocol.Cancelled, Revision: 2}
 		}
 		registry["task/"+task.ID] = task
 	}
-	addTask(protocol.Task{ID: procurement.ResourceTask, Mode: protocol.ResourcePreauth})
-	addTask(protocol.Task{ID: procurement.AuthorityTask, Mode: protocol.DomainAuthority})
+	addTask(protocol.Task{ID: "procurement-resource", Mode: protocol.ResourcePreauth})
+	addTask(protocol.Task{ID: "procurement-authority", Mode: protocol.DomainAuthority})
 	// The task catalog exceeds one protocol response, even in this short listing.
 	for i := range 42 {
 		addTask(protocol.Task{
@@ -108,10 +108,10 @@ func TestInspectTrustChainGrantTreeAndDecisions(t *testing.T) {
 	mux.Handle("/scene/tasks", procurement.HTTPDomain("A", a, nil, peers.Token))
 	mux.HandleFunc("/scene/grants", func(w http.ResponseWriter, r *http.Request) {
 		var page framework.GrantPage
-		if r.URL.Query().Get("task") == procurement.ResourceTask {
+		if r.URL.Query().Get("task") == "procurement-resource" {
 			parent := ""
 			for i := range 3 {
-				id := fmt.Sprintf("%s-G%d", procurement.ResourceTask, i)
+				id := fmt.Sprintf("%s-G%d", "procurement-resource", i)
 				page.Grants = append(page.Grants, protocol.Grant{
 					GrantClaims: protocol.GrantClaims{ID: id, ParentID: parent},
 					State:       protocol.State{Status: protocol.Active, Revision: 1},
@@ -339,5 +339,32 @@ func TestInventoryReportsBrokenOutput(t *testing.T) {
 		if err := cmd.ExecuteContext(t.Context()); !errors.Is(err, want) {
 			t.Fatalf("short %v: %v", short, err)
 		}
+	}
+}
+
+func TestRetiredLifecycleCommandsPreserveData(t *testing.T) {
+	m := lifecycle.Manager{Root: t.TempDir()}
+	for _, name := range []string{"demo", "demo2"} {
+		if err := os.MkdirAll(m.Dir(name), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(m.Dir(name), "instance.json"), []byte("preserve"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range []string{"clean", "clean --ephemeral", "clean --all", "up --name demo2", "up --open --name demo2", "up --ephemeral --name demo", "destroy --name demo", "up --upgrade-chaincode"} {
+		root := command(m)
+		root.SetArgs(strings.Fields(args))
+		if err := root.ExecuteContext(t.Context()); err == nil {
+			t.Fatalf("accepted %s", args)
+		}
+	}
+	for _, name := range []string{"demo", "demo2"} {
+		if raw, err := os.ReadFile(filepath.Join(m.Dir(name), "instance.json")); err != nil || string(raw) != "preserve" {
+			t.Fatalf("changed %s: %s, %v", name, raw, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(m.Root, ".local", "locks")); !os.IsNotExist(err) {
+		t.Fatal("retired commands entered lifecycle")
 	}
 }

@@ -47,7 +47,7 @@ function statePage(fields) {
     domains: [], tasks: [], decisions: [], orders: [], events: [], activity: [], issues: [], ...fields };
 }
 
-function demoSession(editExecution = () => {}, writable = true) {
+function demoSession(editExecution = () => {}, writable = true, initialAgent) {
   const form = Object.assign(new EventTarget(), {
     elements: {goal: {value: "购买一台显示器"}, mode: {value: "RESOURCE_PREAUTH"}, maxYuan: {value: "1000"}},
     reportValidity: () => true,
@@ -78,6 +78,10 @@ function demoSession(editExecution = () => {}, writable = true) {
     location: { hash: "" }, URLSearchParams, Event, EventSource: class extends EventTarget { close() { this.closed = true; } },
     setInterval(callback) { timers.push(callback); }, setTimeout() {},
     fetch(path, init) {
+      if (initialAgent && !init.body) {
+        calls.push({path});
+        return {ok: true, json: async () => path.startsWith("/api/state") ? statePage() : initialAgent};
+      }
       if (path.startsWith("/api/state")) return new Promise(() => {});
       const body = JSON.parse(init.body);
       calls.push({ path, ...body });
@@ -104,12 +108,52 @@ function demoSession(editExecution = () => {}, writable = true) {
   context.document.getElementById = id => Object.assign(getElementById(id), {ownerDocument:context.document});
   const source = readFileSync(new URL("./static/app.js", import.meta.url), "utf8");
   const run = code => runInNewContext(code, context);
-  run(source + '\nsnapshot = statePage(); renderCatalog(snapshot.catalog);');
+  run(source);
+  if (!initialAgent) run('snapshot = statePage(); renderCatalog(snapshot.catalog);');
   return {calls, run, tick(seconds) {
     now += seconds * 1000;
     for (const callback of timers) callback();
   } };
 }
+
+test("opening an empty demo only reads state and agent availability until a preset is started", async () => {
+  for (const available of [true, false]) {
+    const {run, calls} = demoSession(undefined, true, {available, nextRunId:"next", missing:available ? [] : ["LLM_MODEL"]});
+    await setImmediate();
+    assert.deepEqual(calls.map(c => c.path), ["/api/state?before=", "/api/demo/agent"]);
+    assert.equal(run('snapshot.tasks.length === 0 && !demo && $("tree-task").disabled'), true);
+    assert.equal(run('$("risk-list").firstChild.textContent'), "暂无任务");
+    assert.equal(run('$("demo-run").disabled'), !available);
+    run('chooseScenario("normal")');
+    assert.equal(run('$("demo-run").disabled'), false);
+    assert.equal(calls.length, 2);
+    await run('runDemo("run")');
+    const [create, quote, order] = calls.slice(2);
+    assert.deepEqual(calls.slice(2).map(c => c.path), ["/api/tasks", "/api/demo/quote", "/api/demo/order"]);
+    assert.equal(quote.taskId, create.id);
+    assert.equal(order.taskId, create.id);
+    assert.equal(run('demo.order.totalCents'), 80000);
+  }
+});
+
+test("a stale page cannot take a replacement allocation's operator session before the next refresh", async () => {
+  const {run} = demoSession();
+  await run(`
+    allocation = "old";
+    sessionStorage.setItem("grad-operator", "new-session");
+    let sent, reloaded = false;
+    location.reload = () => reloaded = true;
+    fetch = (path, init) => {
+      sent = init.headers.Authorization;
+      return {ok:false, headers:{get:()=>"new"}, json:async()=>({code:"UNAUTHORIZED"})};
+    };
+    chooseScenario("normal");
+    runDemo("run");
+  `);
+  assert.equal(run("sent"), "Bearer test");
+  assert.equal(run('stopped && reloaded && stream.closed && document.body.hidden'), true);
+  assert.equal(run('sessionStorage.getItem("grad-operator")'), "new-session");
+});
 
 test("switching scenario or root retires a paused quote, but keeps the step evidence", async () => {
   for (const action of [

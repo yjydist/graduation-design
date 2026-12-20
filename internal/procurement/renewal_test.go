@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -168,7 +170,7 @@ func TestInactiveHoldersDoNotBlockRenewal(t *testing.T) {
 			}
 			now = now.Add(25 * time.Hour)
 			net.ledger.now = now
-			if err := root.RefreshCredentials(ctx); err != nil || !a.Ready(ctx) {
+			if err := root.RefreshCredentials(ctx); err != nil || !a.Ready(ctx) || !net.nodes["B"].Ready(ctx) {
 				t.Fatalf("maintenance: %v", err)
 			}
 			if _, err := c.CreatePath(ctx, "other", protocol.ResourcePreauth, 100000, 3, "B1"); err != nil {
@@ -263,6 +265,256 @@ func TestLateIssuerCompletionCannotClearNewBatch(t *testing.T) {
 	checkIssuerProgress(t, a, "")
 }
 
+func TestReadinessFollowsRemoteRenewals(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(10000, 0)
+	net := bootstrapNetwork(t, &now)
+	b, c := net.nodes["B"], net.nodes["C"]
+	holder, err := c.WalletView(ctx, "C0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := holder.DID + "-1"
+	previous := base
+	wallet := b.Local.Wallet
+	revoke := func(id string) {
+		t.Helper()
+		if _, err := net.ledger.Submit(ctx, c.Managers["IC"], "RevokeCredential", protocol.Mutation{ID: id, ExpectedRevision: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		now = now.Add(25 * time.Hour)
+		net.ledger.now = now
+		if err := net.nodes["T"].RefreshCredentials(ctx); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := c.Local.Wallet.Material(ctx, "current-credential/"+base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var current string
+		if err := protocol.Decode(raw, &current); err != nil || current == previous {
+			t.Fatalf("C0 did not renew: %q, %v", current, err)
+		}
+		// B must identify the published credential without access to C's wallet.
+		b.Local.Wallet = unavailableMaterial{WalletStore: wallet, key: "presentation/" + previous}
+		if !b.Ready(ctx) {
+			t.Fatal("B still requires an expired presentation")
+		}
+		b.Local.Wallet = unavailableMaterial{WalletStore: wallet, key: "presentation/" + current}
+		checkHealth(t, b, http.StatusServiceUnavailable)
+		// Withdrawing a historical credential does not withdraw its successor.
+		revoke(previous)
+		checkHealth(t, b, http.StatusServiceUnavailable)
+		b.Local.Wallet = wallet
+		checkHealth(t, b, http.StatusOK)
+		previous = current
+	}
+	net.addResourceTask(t)
+	if _, err := c.Quote(ctx, "B1", resourceTask, "P1", 1); err != nil {
+		t.Fatal(err)
+	}
+	// Without a registered successor, automatic maintenance must leave C0 revoked.
+	revoke(previous)
+	now = now.Add(25 * time.Hour)
+	net.ledger.now = now
+	if err := net.nodes["T"].RefreshCredentials(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.ReissueIdentity(ctx, "IC"); err != nil {
+		t.Fatal(err)
+	}
+	checkHealth(t, b, http.StatusOK)
+	if err := c.ReissueIdentity(ctx, "C0"); protocol.CodeOf(err) != protocol.Unauthorized {
+		t.Fatalf("issued a successor to a revoked credential: %v", err)
+	}
+	last, err := protocol.ReadRecord[protocol.Credential](net.ledger.GetState, "credential/"+previous)
+	if err != nil || last.Status != protocol.Revoked || net.ledger.state[fmt.Sprintf("credential/%s-renew-%d", base, last.Expires)] != nil {
+		t.Fatalf("revoked terminal credential changed or gained a successor: %+v, %v", last, err)
+	}
+}
+
+type credentialReads struct {
+	procurement.Ledger
+	prefix  string
+	reads   atomic.Int32
+	timeout int32
+}
+
+func (l *credentialReads) Read(ctx context.Context, key string) ([]byte, error) {
+	if strings.HasPrefix(key, l.prefix) && l.reads.Add(1) == l.timeout {
+		return nil, context.DeadlineExceeded
+	}
+	return l.Ledger.Read(ctx, key)
+}
+
+func TestReadinessResumesAtLastRemoteCredential(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(10000, 0)
+	net := bootstrapNetwork(t, &now)
+	b, c := net.nodes["B"], net.nodes["C"]
+	holder, err := c.WalletView(ctx, "C0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	renew := func() {
+		t.Helper()
+		now = now.Add(25 * time.Hour)
+		net.ledger.now = now
+		if err := net.nodes["T"].RefreshCredentials(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 3 {
+		renew()
+	}
+	ledger := &credentialReads{Ledger: net.ledger, prefix: "credential/" + holder.DID + "-"}
+	b.Ledger = ledger
+	probe := func(want int32) {
+		t.Helper()
+		ledger.reads.Store(0)
+		checkHealth(t, b, http.StatusOK)
+		if got := ledger.reads.Load(); got != want {
+			t.Fatalf("C0 credential reads per probe = %d, want %d", got, want)
+		}
+	}
+	probe(4) // Base and three renewals.
+	probe(1)
+	ledger.reads.Store(0)
+	ledger.timeout = 1
+	checkHealth(t, b, http.StatusServiceUnavailable)
+	if ledger.reads.Load() != 1 {
+		t.Fatal("retried a failed read as if the hint were absent")
+	}
+	ledger.timeout = 0
+	probe(1)
+
+	// A separately prepared scene starts cold. Its failed third read must
+	// stop the probe, but the retry can resume at the second anchor.
+	other := *b
+	if _, _, err := other.Prepare(ctx); err != nil {
+		t.Fatal(err)
+	}
+	interrupted := &credentialReads{Ledger: net.ledger, prefix: ledger.prefix, timeout: 3}
+	other.Ledger = interrupted
+	if other.Ready(ctx) || !other.Ready(ctx) || interrupted.reads.Load() != 3+3 {
+		t.Fatalf("unexpected probe recovery after %d C0 reads", interrupted.reads.Load())
+	}
+
+	renew()
+	probe(2) // Expired hint and its successor.
+	probe(1)
+
+	// A missing hint must trigger a fresh lookup, not a cached success.
+	raw, err := c.Local.Wallet.Material(ctx, "current-credential/"+holder.DID+"-1")
+	var current string
+	if err != nil || protocol.Decode(raw, &current) != nil {
+		t.Fatalf("current C0 credential: %s, %v", raw, err)
+	}
+	key := "credential/" + current
+	anchor := net.ledger.state[key]
+	net.ledger.state[key] = []byte("{}")
+	checkHealth(t, b, http.StatusServiceUnavailable)
+	delete(net.ledger.state, key)
+	checkHealth(t, b, http.StatusServiceUnavailable)
+	net.ledger.state[key] = anchor
+	probe(2) // The fallback found the predecessor.
+
+	for _, actor := range []string{"C0", "IC"} {
+		if err := c.Rotate(ctx, actor); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.ReissueIdentity(ctx, actor); err != nil {
+			t.Fatal(err)
+		}
+		probe(1)
+		renew()
+		probe(2)
+	}
+
+	// Concurrent probes can discover the same new credential.
+	renew()
+	var probes sync.WaitGroup
+	for range 4 {
+		probes.Go(func() {
+			if !b.Ready(ctx) {
+				t.Error("concurrent probe failed after renewal")
+			}
+		})
+	}
+	probes.Wait()
+	probe(1)
+}
+
+func TestInterruptedRenewalAfterPredecessorRevocation(t *testing.T) {
+	for _, retry := range []string{"maintenance", "IC", "C0"} {
+		t.Run(retry, func(t *testing.T) {
+			ctx := t.Context()
+			now := time.Unix(10000, 0)
+			net := bootstrapNetwork(t, &now)
+			b, c, root := net.nodes["B"], net.nodes["C"], net.nodes["T"]
+			holder, err := c.WalletView(ctx, "C0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			base := holder.DID + "-1"
+			old, err := protocol.ReadRecord[protocol.Credential](net.ledger.GetState, "credential/"+base)
+			if err != nil {
+				t.Fatal(err)
+			}
+			next := fmt.Sprintf("%s-renew-%d", base, old.Expires)
+			checkPointer := func(want string) {
+				t.Helper()
+				raw, err := c.Local.Wallet.Material(ctx, "current-credential/"+base)
+				var got string
+				if err != nil || protocol.Decode(raw, &got) != nil || got != want {
+					t.Fatalf("publication pointer %q, want %q: %v", got, want, err)
+				}
+			}
+			now = now.Add(25 * time.Hour)
+			net.ledger.now = now
+			wallet := b.Local.Wallet
+			b.Local.Wallet = unavailableMaterial{wallet, "presentation/" + next}
+			interrupted := root.RefreshCredentials(ctx)
+			b.Local.Wallet = wallet
+			anchor := net.ledger.state["credential/"+next]
+			if interrupted == nil || len(anchor) == 0 {
+				t.Fatalf("expected interruption after registration: %v", interrupted)
+			}
+			checkPointer(base)
+			if _, err := net.ledger.Submit(ctx, c.Managers["IC"], "RevokeCredential", protocol.Mutation{ID: base, ExpectedRevision: old.Revision}); err != nil {
+				t.Fatal(err)
+			}
+			revoked := net.ledger.state["credential/"+base]
+			checkHealth(t, b, http.StatusServiceUnavailable)
+			if c.Ready(ctx) {
+				t.Error("C reported ready with an unpublished successor")
+			}
+			for range 2 {
+				if retry == "maintenance" {
+					err = root.RefreshCredentials(ctx)
+				} else {
+					err = c.ReissueIdentity(ctx, retry)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkPointer(next)
+				checkHealth(t, b, http.StatusOK)
+				checkHealth(t, c, http.StatusOK)
+			}
+			if !bytes.Equal(anchor, net.ledger.state["credential/"+next]) || !bytes.Equal(revoked, net.ledger.state["credential/"+base]) {
+				t.Fatal("delivery changed the committed renewal or its revoked predecessor")
+			}
+			net.addResourceTask(t)
+			if _, err := c.Quote(ctx, "B1", resourceTask, "P1", 1); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestNewTaskStraddlesCredentialExpiry(t *testing.T) {
 	ctx := t.Context()
 	now := time.Unix(10000, 0)
@@ -309,6 +561,7 @@ func TestRenewUncommittedGrantOnlyAfterConfirmingAbsence(t *testing.T) {
 			ctx := t.Context()
 			now := time.Unix(10000, 0)
 			net := bootstrapWithRoster(t, &now, procurement.TwoBuyers)
+			net.addResourceTask(t)
 			a, b := net.nodes["A"], net.nodes["B"]
 			if err := b.Rotate(ctx, "B2"); err != nil {
 				t.Fatal(err)
@@ -318,9 +571,9 @@ func TestRenewUncommittedGrantOnlyAfterConfirmingAbsence(t *testing.T) {
 			}
 			issue := func() (string, error) {
 				if method == "RegisterGrant" {
-					return a.Delegate(ctx, "A1", procurement.ResourceTask, "B2", 100000, "retry")
+					return a.Delegate(ctx, "A1", resourceTask, "B2", 100000, "retry")
 				}
-				return a.Replace(ctx, "A1", procurement.ResourceTask, "B1", "B2", 100000, "retry")
+				return a.Replace(ctx, "A1", resourceTask, "B1", "B2", 100000, "retry")
 			}
 			var draft any
 			a.Ledger = interruptedIssuance{Ledger: net.ledger, method: method, pending: &draft}
@@ -356,7 +609,7 @@ func TestRenewUncommittedGrantOnlyAfterConfirmingAbsence(t *testing.T) {
 				t.Fatalf("retry: %s %v", got, err)
 			}
 			checkDraft("issued/" + id + "/draft/" + protocol.DigestBytes([]byte(before.Token)))
-			if _, _, err := b.BuyerAssignment(ctx, "B2", procurement.ResourceTask); err != nil {
+			if _, _, err := b.BuyerAssignment(ctx, "B2", resourceTask); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -367,9 +620,10 @@ func TestReplacementTerminalStatesOverrideSuspension(t *testing.T) {
 	ctx := t.Context()
 	now := time.Unix(10000, 0)
 	net := bootstrapWithRoster(t, &now, procurement.TwoBuyers)
+	net.addResourceTask(t)
 	a := net.nodes["A"]
 	replace := func() (string, error) {
-		return a.Replace(ctx, "A1", procurement.ResourceTask, "B1", "B2", 100000, "retry")
+		return a.Replace(ctx, "A1", resourceTask, "B1", "B2", 100000, "retry")
 	}
 	restore := interruptRoute(t, a.Peers.Client, "/materials/path")
 	id, err := replace()
@@ -399,7 +653,7 @@ func TestReplacementTerminalStatesOverrideSuspension(t *testing.T) {
 	}
 	check(grant.Expires-1, protocol.DeliveryPending, protocol.AncestorInactive)
 	check(grant.Expires, protocol.StateConflict, protocol.GrantExpired)
-	if _, err := net.ledger.Submit(ctx, a.Managers["IA"], "CancelTask", protocol.Mutation{ID: procurement.ResourceTask, ExpectedRevision: 1}); err != nil {
+	if _, err := net.ledger.Submit(ctx, a.Managers["IA"], "CancelTask", protocol.Mutation{ID: resourceTask, ExpectedRevision: 1}); err != nil {
 		t.Fatal(err)
 	}
 	check(grant.Expires, protocol.StateConflict, protocol.TaskCancelled)
@@ -476,6 +730,7 @@ func TestSuspensionCannotExtendPinnedCredential(t *testing.T) {
 	ctx := t.Context()
 	now := time.Unix(10000, 0)
 	net := bootstrapWithRoster(t, &now, procurement.TwoBuyers)
+	net.addResourceTask(t)
 	a, b := net.nodes["A"], net.nodes["B"]
 	if err := b.Rotate(ctx, "B2"); err != nil {
 		t.Fatal(err)
@@ -484,7 +739,7 @@ func TestSuspensionCannotExtendPinnedCredential(t *testing.T) {
 		t.Fatal(err)
 	}
 	replace := func() (string, error) {
-		return a.Replace(ctx, "A1", procurement.ResourceTask, "B1", "B2", 100000, "short-binding")
+		return a.Replace(ctx, "A1", resourceTask, "B1", "B2", 100000, "short-binding")
 	}
 	restore := interruptRoute(t, a.Peers.Client, "/materials/path")
 	id, err := replace()
@@ -515,7 +770,9 @@ type simultaneousCredentialReads struct {
 }
 
 func (l *simultaneousCredentialReads) Read(ctx context.Context, key string) ([]byte, error) {
-	if strings.HasPrefix(key, "credential/") {
+	// Only local B holders count toward this barrier. Concurrent cross-domain
+	// reads cannot stand in for any of the required B0, B1 and B2 checks.
+	if strings.HasPrefix(key, "credential/") && strings.Contains(key, ":subjects:B") {
 		if l.waiting.Add(1) == l.want {
 			close(l.release)
 		}

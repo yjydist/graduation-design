@@ -20,7 +20,7 @@ func checkDisclosedDepartment(t *testing.T, scene *procurement.Scene, gateway pr
 		if _, err := scene.CreateConstrainedPath(ctx, task, protocol.ResourcePreauth, 100000, 3, "B1", constraints); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := scene.CreateConstrainedPath(ctx, procurement.ResourceTask, protocol.ResourcePreauth, 100000, 3, "B1", constraints); protocol.CodeOf(err) != protocol.StateConflict {
+		if _, err := scene.CreateConstrainedPath(ctx, resourceTask, protocol.ResourcePreauth, 100000, 3, "B1", constraints); protocol.CodeOf(err) != protocol.StateConflict {
 			t.Fatalf("existing task ignored requested constraint: %v", err)
 		}
 		req := protocol.AccessRequest{TaskID: task, Action: procurement.QuoteRead, Attributes: protocol.Attributes{"productId": "P1", "quantity": 1}}

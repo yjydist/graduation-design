@@ -16,12 +16,15 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"grad/internal/framework"
+	"grad/internal/lifecycle"
 	"grad/internal/procurement"
 	"grad/internal/protocol"
+	"grad/internal/workspace"
 )
 
 func TestReportFormatsAndRedaction(t *testing.T) {
@@ -493,14 +496,15 @@ func TestCentralizedBaselineVerify(t *testing.T) {
 
 func TestExperimentRunsUseIndependentOutputDirectories(t *testing.T) {
 	root := t.TempDir()
-	first, err := newRunDirectory(root)
+	manager := lifecycle.Manager{Root: root}
+	first, err := newRunDirectory(manager, root)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := writeSummary(first, summary{Instance: "first"}); err != nil {
 		t.Fatal(err)
 	}
-	second, err := newRunDirectory(root)
+	second, err := newRunDirectory(manager, root)
 	if err != nil || second == first {
 		t.Fatalf("second output dir: %q %v", second, err)
 	}
@@ -511,6 +515,285 @@ func TestExperimentRunsUseIndependentOutputDirectories(t *testing.T) {
 	var record summary
 	if err != nil || json.Unmarshal(raw, &record) != nil || record.Instance != "first" {
 		t.Fatal("partial output changed the previous summary")
+	}
+}
+
+func rejectOutput(t *testing.T, manager lifecycle.Manager, out string) {
+	t.Helper()
+	// A cancelled context keeps this an offline test even if validation regresses.
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	err := Run(ctx, manager, Options{Suite: "Exp-1", Out: out, Samples: 1, RevocationRounds: 1})
+	if err == nil || !strings.Contains(err.Error(), "--out .local/experiments") {
+		t.Errorf("expected independent output suggestion for %q, got %v", out, err)
+	}
+}
+
+func TestExperimentOutputSurvivesDamagedDemoParent(t *testing.T) {
+	manager := lifecycle.Manager{Root: t.TempDir()}
+	parent := filepath.Dir(manager.Dir("demo"))
+	if err := os.MkdirAll(filepath.Dir(parent), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(parent, []byte("unrelated"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newRunDirectory(manager, ".local/experiments"); err != nil {
+		t.Fatalf("independent output: %v", err)
+	}
+	if _, err := newRunDirectory(manager, filepath.Join(parent, "reports")); !errors.Is(err, syscall.ENOTDIR) {
+		t.Fatalf("expected malformed output path to fail with ENOTDIR, got %v", err)
+	}
+	if got, err := os.ReadFile(parent); err != nil || string(got) != "unrelated" {
+		t.Fatalf("damaged demo parent changed: %q, %v", got, err)
+	}
+}
+
+func TestExperimentOutputRemainsReservedDuringReset(t *testing.T) {
+	manager := lifecycle.Manager{Root: t.TempDir()}
+	dir := manager.Dir("demo")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(manager.Root, "alias")
+	if err := os.Symlink(dir, link); err != nil {
+		t.Fatal(err)
+	}
+	actual, err := resolveOutput(filepath.Join(link, "reports"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := outputReservations(manager)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Reset removes the allocation between discovery and comparison.
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{dir, actual} {
+		if err := checkOutput(entries, path); err == nil || !strings.Contains(err.Error(), "--out .local/experiments") {
+			t.Errorf("lost reservation for %s after reset: %v", path, err)
+		}
+	}
+}
+
+func TestExperimentOutputPreservesWorkspaceLocks(t *testing.T) {
+	for _, name := range []string{"instance-demo", "foreground-demo", "tokens-demo", "allocation", "fabric-tools"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			manager := lifecycle.Manager{Root: root}
+			lockDir := filepath.Join(root, ".local", "locks")
+			rejectOutput(t, manager, filepath.Join(lockDir, name))
+			rejectOutput(t, manager, filepath.Join(".local", "locks", name, "reports"))
+			if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+				t.Errorf("unexpected instance or output: %v, %v", entries, err)
+			}
+			if err := os.MkdirAll(lockDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(lockDir, filepath.Join(root, "lock-alias")); err != nil {
+				t.Fatal(err)
+			}
+			rejectOutput(t, manager, filepath.Join("lock-alias", name))
+			rejectOutput(t, manager, filepath.Join("lock-alias", name, "reports"))
+			if entries, err := os.ReadDir(lockDir); err != nil || len(entries) != 0 {
+				t.Errorf("created output in workspace locks: %v, %v", entries, err)
+			}
+			if _, err := newRunDirectory(manager, "lock-alias/"+name+"-standalone"); err != nil {
+				t.Fatalf("rejected independent sibling of lock: %v", err)
+			}
+			lock, err := workspace.Root(root).Lock(t.Context(), name)
+			if err != nil {
+				t.Fatalf("cannot acquire lock after output checks: %v", err)
+			}
+			lock.Close()
+		})
+	}
+}
+
+func TestExperimentRejectsDemoOutputFromCheckoutAlias(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "Checkout")
+	if err := os.MkdirAll(filepath.Join(dir, "cmd", "grad-clean"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "cmd", "grad-clean", "main.go"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(parent, "checkout")
+	if _, err := os.Stat(alias); os.IsNotExist(err) {
+		// A checkout differing only by case can have its own output tree.
+		if err := os.Mkdir(alias, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := newRunDirectory(lifecycle.Manager{Root: dir}, filepath.Join(alias, ".local/locks/instance-demo")); err != nil {
+			t.Fatalf("rejected independent checkout: %v", err)
+		}
+		alias = filepath.Join(parent, "linked")
+		if err := os.Symlink(dir, alias); err != nil {
+			t.Fatal(err)
+		}
+	}
+	canonical, err := workspace.FindRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := workspace.FindRoot(alias)
+	if err != nil {
+		t.Fatal(err)
+	}
+	demo := workspace.Root(canonical).Dir("demo")
+	rejectOutput(t, lifecycle.Manager{Root: root}, filepath.Join(demo, "reports"))
+	if _, err := os.Stat(filepath.Join(dir, ".local")); !os.IsNotExist(err) {
+		t.Fatalf("output check touched workspace: %v", err)
+	}
+}
+
+func TestExperimentOutputVolumeAlias(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// macOS exposes the same directory under two mount paths. Neither
+	// spelling contains a symlink after resolving /var to /private/var.
+	alias := filepath.Join("/System/Volumes/Data", root)
+	original, err := os.Stat(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other, err := os.Stat(alias); err != nil || !os.SameFile(original, other) {
+		t.Skip("temporary directory has no Data volume alias")
+	}
+	manager := lifecycle.Manager{Root: root}
+	for _, reserved := range manager.ReservedOutputPaths() {
+		rel, err := filepath.Rel(root, reserved)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rejectOutput(t, manager, filepath.Join(alias, rel, "reports"))
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+		t.Fatalf("output check touched workspace: %v, %v", entries, err)
+	}
+	demo := manager.Dir("demo")
+	if err := os.MkdirAll(demo, 0700); err != nil {
+		t.Fatal(err)
+	}
+	rejectOutput(t, manager, filepath.Join("/System/Volumes/Data", demo, "existing-parent", "reports"))
+	if entries, err := os.ReadDir(demo); err != nil || len(entries) != 0 {
+		t.Fatalf("output check touched demo: %v, %v", entries, err)
+	}
+	if _, err := newRunDirectory(manager, filepath.Join("/System/Volumes/Data", demo+"-standalone")); err != nil {
+		t.Fatalf("rejected independent sibling: %v", err)
+	}
+	reservations, err := outputReservations(manager)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(demo); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkOutput(reservations, filepath.Join("/System/Volumes/Data", demo, "reports")); err == nil {
+		t.Fatal("lost reservation through volume alias after reset")
+	}
+}
+
+func TestExperimentRejectsDemoOutputBeforeCreatingAnything(t *testing.T) {
+	root := t.TempDir()
+	manager := lifecycle.Manager{Root: root}
+	demo := manager.Dir("demo")
+	relative, err := filepath.Rel(root, demo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rejectOutput(t, manager, demo)
+	rejectOutput(t, manager, filepath.Join(relative, "reports"))
+	rejectOutput(t, manager, ".local/instances/demo/reports")
+	rejectOutput(t, manager, ".local/instances/.demo-reset-"+workspace.Root(root).ID()+"/reports")
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+		t.Fatalf("unexpected instance or output: %v, %v", entries, err)
+	}
+	if err := os.MkdirAll(demo, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{"alias": relative, "dangling": filepath.Join(demo, "missing")} {
+		if err := os.Symlink(target, filepath.Join(root, link)); err != nil {
+			t.Fatal(err)
+		}
+		rejectOutput(t, manager, filepath.Join(link, "nested", "reports"))
+	}
+	if entries, err := os.ReadDir(demo); err != nil || len(entries) != 0 {
+		t.Fatalf("created output in demo: %v, %v", entries, err)
+	}
+	if _, err := os.Stat(manager.Dir("")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected allocation: %v", err)
+	}
+	sibling := relative + "-standalone"
+	if err := os.MkdirAll(filepath.Join(root, sibling), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sibling, filepath.Join(root, "reports")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := newRunDirectory(manager, "reports/independent"); err != nil {
+		t.Fatalf("rejected link to independent sibling directory: %v", err)
+	}
+}
+
+func TestKeptAllocationAndIndependentReportSurviveDemoReset(t *testing.T) {
+	root := t.TempDir()
+	for _, tool := range []string{"docker", "ps"} {
+		if err := os.WriteFile(filepath.Join(root, tool), []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", root)
+	manager := lifecycle.Manager{Root: root}
+	if err := os.MkdirAll(manager.Dir("demo"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// With no chaincode binary, startup stops just after allocating the
+	// temporary instance. --keep-instance must retain this failure for inspection.
+	opts := Options{Suite: "Exp-1", Out: ".local/experiments", Keep: true, Samples: 1, RevocationRounds: 1}
+	if err := Run(t.Context(), manager, opts); !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "authregistry") {
+		t.Fatalf("expected startup to stop at missing chaincode, got %v", err)
+	}
+	dirs, err := os.ReadDir(manager.Dir(""))
+	if err != nil || len(dirs) != 1 {
+		t.Fatalf("missing retained allocation: %v, %v", dirs, err)
+	}
+	instance, err := manager.Load(dirs[0].Name())
+	if err != nil || !instance.Ephemeral {
+		t.Fatalf("invalid retained allocation: %v, %v", instance, err)
+	}
+	batch, err := newRunDirectory(manager, opts.Out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeSummary(batch, summary{Instance: instance.Name}); err != nil {
+		t.Fatal(err)
+	}
+	if err := saveCSV(batch, "functional.csv", [][]string{{"observed"}, {"ALLOW"}}); err != nil {
+		t.Fatal(err)
+	}
+	before := map[string][]byte{}
+	for _, path := range []string{filepath.Join(batch, "functional.csv"), filepath.Join(batch, "summary.json"), filepath.Join(manager.Dir(instance.Name), "instance.json")} {
+		before[path], err = os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := workspace.Root(root).Reset(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(manager.Dir("demo")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("demo remained after reset: %v", err)
+	}
+	for path, want := range before {
+		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("reset changed %s: %v", path, err)
+		}
 	}
 }
 
@@ -586,7 +869,7 @@ func TestUnexpectedStepResult(t *testing.T) {
 }
 
 func TestAllowedReceiptsMatchCurrentPurchase(t *testing.T) {
-	wallet := &functionalWallet{}
+	wallet := &functionalWallet{paths: []string{"task"}}
 	quoted, _ := wallet.Quote(t.Context(), "B2", "task", "P1", 1)
 	ordered, _ := wallet.Order(t.Context(), "B2", "task", quoted.Quote.ID)
 	for _, fault := range []string{"valid", "bare allow", "wrong buyer", "wrong task", "wrong decision", "wrong request", "invalid digest"} {

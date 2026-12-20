@@ -19,7 +19,27 @@ mise run test
 mise run demo
 ```
 
-该命令先构建, 再执行 `./build/grad up --open`. 默认启动或恢复持久实例 `demo`, 四个域和控制台就绪后用默认浏览器打开本机操作会话. 指定其他实例可用 `mise run demo -- --name demo2`. 再次运行会保留钱包和审计历史. 打开页面不会自动下单或调用模型. 没有模型时可直接运行三种预设.
+该命令先构建, 再执行 `./build/grad up --open`. 每个工作区只有一个持久演示 `demo`. T/A/B/C 的身份和凭证就绪后, 默认浏览器打开本机控制台. 首次进入时任务列表为空, 打开页面不会下单或调用模型. 没有模型时可直接运行三种预设. 重复启动保留原有钱包, 账本, 订单和审计历史.
+
+无桌面环境或浏览器未打开时, 就绪的服务仍会运行. 执行 `./build/grad console` 获取含操作凭据的地址, 仅在同一台机器的浏览器中打开, 请勿分享. 单独执行 `./build/grad up` 不打开浏览器, 摘要中的控制台地址只供查看.
+
+### 停机与重置
+
+**保留数据**时用 `./build/grad down` 停机, 下次执行 `mise run demo` 继续使用. 运行中的服务沿用启动时的程序和模型配置, 修改后需停机再开.
+
+**从零重建**会永久删除本工作区的演示钱包, 账本, 订单和审计历史. 确认可以丢弃这些数据后, 在仓库根目录依次执行以下命令.
+
+```sh
+mise run clean && mise run demo
+```
+
+`clean` 可直接停止托管进程, 回收演示容器, 网络, 卷和本地运行材料. 无需先停机或修复损坏的演示元数据. 它通过 Go 运行独立的清理入口, 需要可用的 Docker 服务, Docker CLI 和系统 `ps`, 无需应用或链码编译成功. 清理中断或复查失败时, 按报错解决阻塞后重复执行 `mise run clean`. 成功后再启动会生成新的根密钥和操作凭据, 旧页面不能操作新演示.
+
+演示独占 `.local/demo/<工作区标识>/`. 启动不复用旧的 `.local/instances/demo/`. 仅当旧目录中的 `instance.json` 和 `network.env` 能共同确认其属于本工作区的持久演示时, 重置才删除该旧目录. 两份记录均确认属于旧临时实例且分配 ID 匹配时, 重置会保留其目录和托管进程. 如果重置报告旧服务的路径无法确认, 请核实报错中的 PID, 在原工作区停止该服务后重试. 若 Docker 将同一旧临时分配标为持久, 重置会在删除前中止. 请核对报错中的资源, 分配 ID 和 `io.grad.ephemeral` 标签后再重试. 重置保留 `.env`, 共享工具和镜像, 其他历史命名实例, 临时验证实例和独立实验报告.
+
+旧演示的父目录 `.local/instances/` 可以单独挂载. `clean` 在同一挂载内使用 `.local/instances/.demo-reset-<工作区标识>/` 暂存已核实的旧演示, 中断后可重试. 不要在该位置存放报告. 如果待删目录本身或其子目录挂载了其他卷, `clean` 会在停机前报告挂载路径并退出. 请先确认数据位置, 解除挂载后再重试. 重置期间请保持挂载关系不变.
+
+如果运行中的演示目录丢失, `up` 会在创建新分配前检查前台锁. 若有前台分域服务, 先在对应的 `grad serve` 终端按 Ctrl-C 退出. 对于残留的托管服务, `up` 和 `down` 会报告 PID. 要保留数据, 请先恢复同一分配的原目录. 如果已部署的链码副本与当前构建不符, 或原根记录和钱包无法核对, 需要保留历史时请恢复同一分配的原始材料和匹配的程序. 不再支持在原账本上升级链码. 可以放弃历史时再重置.
 
 ### 模型采购
 
@@ -58,30 +78,35 @@ LLM_API_KEY=<本地密钥>
 
 选中时间线步骤查看披露字段, 摘要, 耗时和回执. 报价有效期 30 秒, 超时后重新演练. "信任与授权"可查看委托树, 调整风控及管理身份. "审计"可查决策, 订单与 Fabric 事件.
 
-### 实例管理
+### 命令行演练与盘点
 
-在无桌面环境或浏览器未打开时, 服务仍会运行. 执行 `./build/grad console --name demo` 获取含操作凭据的地址, 仅在同一台机器的浏览器中打开, 请勿分享. 使用命名实例时替换命令中的 `demo`. 普通 `./build/grad up` 只显示只读入口和手动命令. 临时实例没有控制台, 不能使用 `--open`.
-
-运行中的服务继续使用启动时的程序和模型配置. 更新旧服务或修改配置后, 先执行 `./build/grad down --name demo`, 再执行 `mise run demo`. 命名实例重启时为两条命令分别指定相同实例名.
-
-以下命令分别用于盘点实例, 另行演练两种根授权, 查询记录和停机.
+演示启动后, 可依次盘点实例, 用两种根授权分别创建任务并演练, 最后查询记录.
 
 ```sh
 ./build/grad ps
 ./build/grad scenario run
 ./build/grad inspect
-./build/grad down
 ```
-
-`up` 和 `down` 默认使用 `demo`, 支持用 `--name` 指定其他实例. 实例数据位于 `.local/instances/<name>/`. `down` 保留账本和钱包, `destroy --name <name>` 必须显式指定实例, 将删除账本卷和钱包. 验证请使用 `./build/grad up --ephemeral`, 完成后清理临时实例.
 
 `grad inspect` 从 A 域钱包分页读取业务任务并核对链上状态. `scenario fault` 输出的容错探针只在账本登记, 可按交易输出的任务 ID 调用链码 `Read(task/<id>)`. `grad risk get` 读取 C 的本地等级, 没有记录时为 `NORMAL`, 不能据此确认任务存在.
 
-Docker 资源按工作区隔离. `grad ps` 的 `HTTP` 列报告域服务状态, `RUNNING` 和 `CONTAINERS` 分别统计运行中和全部容器. 探测超时显示 `timeout`, 部分端口可用显示 `partial`, 已响应但未就绪显示 `not-ready`. 已有元数据损坏或端口越界显示 `invalid-metadata`, 保留原目录待恢复. `grad ps` 将缺少归属的旧实例显示为 `unowned`. 操作命令会拒绝未归属的实例. 同名的不同分配分别盘点, 清理临时资源时保留当前命名实例. 实例目录缺少 `instance.json` 时, `grad ps` 显示 `missing-metadata`, 临时属性显示为 `-`. 即使没有 Docker 资源, `clean` 和 `destroy` 也会报告错误并保留目录. 请先恢复该分配的原元数据. 已部署实例缺少 `data/t.db` 或 `registry/root.json` 时应从该实例的备份恢复原文件. 旧实例元数据缺少 `buyers` 时不会自动迁移, 使用原版 CLI 管理原数据. 使用当前版本可另选实例名, 如 `./build/grad up --name demo-new`.
+`grad ps` 只盘点, 不删除数据. `HTTP` 列报告域服务状态, `EPHEMERAL` 标记临时实例, `RUNNING` 和 `CONTAINERS` 分别统计运行中和全部容器. 元数据缺失显示 `missing-metadata`, 损坏或端口越界显示 `invalid-metadata`. 找不到对应本地分配的 Docker 资源显示 `orphaned`.
 
-链码构建使用 `-trimpath -buildvcs=false` 去除本机构建路径和 Git 版本戳. 首次切换构建方式可能需要升级既有副本. 已部署实例的链码副本缺失, 执行权限异常或内容与当前构建不一致时, 先运行 `./build/grad down --name <name>`, 再运行 `./build/grad up --name <name> --upgrade-chaincode`. 分域前台进程需先退出. 更新复用原账本和钱包. 此操作不转换钱包格式. 曾用旧版整域重签并保存布尔型 `reissued/` 标记的实例应保留原分配并用原版本管理, 新版另选实例名.
+### 独立临时验证
 
-默认服务进程为四个域分别监听回环端口. 若要在同一账本上验证进程隔离, 先结束该实例的 `grad serve` 进程并保持 Fabric 运行. 例如对本次启动的 `demo`, 核对 `.local/instances/demo/serve.pid` 对应的命令后向该 PID 发送 `TERM`. 然后在四个终端各运行一行.
+执行 `./build/grad up --ephemeral` 创建独立实例. 以下命令中的 `<临时实例>` 替换为本次启动摘要中的名称. 确认验证结束后再执行最后一行, 它会删除该临时分配的容器, 网络, 卷和本地目录.
+
+```sh
+./build/grad scenario run --name <临时实例>
+./build/grad scenario fault --name <临时实例>
+./build/grad destroy --name <临时实例>
+```
+
+临时实例使用 `.local/instances/<临时实例>/`, 没有控制台, 不能使用 `--open`. 需要保留现场时可用 `./build/grad down --name <临时实例>` 停机, 再用 `./build/grad up --ephemeral --name <临时实例>` 恢复. 定向销毁只接受可核对的临时分配. 遇到归属冲突时, 用 `./build/grad ps` 核对残留资源, 恢复同一分配的原始 `instance.json` 和 `network.env` 后再操作. 目录丢失但仍有托管进程或 Docker 资源时, `down` 会报错并保留现场.
+
+### 分域运行
+
+默认由一个托管进程为四个域分别监听回环端口. 若要在同一账本上验证进程隔离, 保持 Fabric 运行, 用 `ps` 核对演示目录中 `serve.pid` 对应的可执行路径, `serve` 命令, 工作区, 实例名和分配 ID. 仅在确认属于本次演示时向该进程发送 `TERM`. 等待它退出后, 在四个终端各运行一行.
 
 ```sh
 ./build/grad serve --name demo --domain T
@@ -90,15 +115,17 @@ Docker 资源按工作区隔离. `grad ps` 的 `HTTP` 列报告域服务状态, 
 ./build/grad serve --name demo --domain C
 ```
 
-四个域的 `GET /health` 均返回 200 后, 可执行 `./build/grad scenario run --name demo`. 分域运行结束后, 在四个终端按 Ctrl-C, 再用 `grad down` 停止该实例的 Fabric. 分域进程运行期间, 停止, 销毁和升级命令会提示先退出这些进程.
+四个域的 `GET /health` 均返回 200 后, 可执行 `./build/grad scenario run`. 分域运行结束后, 在四个终端按 Ctrl-C, 再用 `./build/grad down` 停止 Fabric. 分域前台进程仍在运行时, 停机, 定向销毁和重置均会提示先退出这些进程.
 
-### 实验与清理
+## 论文实验
 
 ```sh
 mise run exp -- --suite all --out .local/exp-verify
 ```
 
-手动验证结束后, 只对本次 `up --ephemeral` 输出的实例执行 `./build/grad destroy --name <instance>`. `grad exp` 默认自行清理. `grad clean --ephemeral` 批量清理本工作区所有托管临时实例, 包括 `--keep-instance` 保留的现场, 不用于单次验证收尾.
+实验使用独立的临时实例, 默认只回收本次分配. 可用 `--keep-instance` 保留现场, 核对后按临时实例名定向销毁. 每次运行创建独立批次. 输出目录须避开演示数据和管理锁, 具体范围见[实验说明](experiments/README.md).
+
+## 阅读入口
 
 | 入口 | 内容 |
 | --- | --- |

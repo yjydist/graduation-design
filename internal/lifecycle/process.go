@@ -9,11 +9,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
-
-	"grad/internal/demoagent"
 )
 
 func (m Manager) ready(ctx context.Context, i Instance) bool {
@@ -110,11 +107,7 @@ func (m Manager) startService(ctx context.Context, i Instance) error {
 	if existing != 0 {
 		return m.waitReady(ctx, i, existing)
 	}
-	executable, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	return m.launchService(ctx, i, exec.Command(executable, "serve", "--name", i.Name, "--allocation", i.AllocationID()))
+	return m.launchService(ctx, i, m.home().ServiceCommand(i.Name, i.AllocationID()))
 }
 
 // A new child is detached from the CLI, but its exit interrupts the initial
@@ -208,11 +201,9 @@ func (m Manager) waitReady(ctx context.Context, i Instance, existing int) error 
 	return nil
 }
 
-// stopInstanceService also guards against foreground processes started by an older binary.
+// After checking ownership and foreground locks, also guard against
+// foreground processes started by an older binary without those locks.
 func (m Manager) stopInstanceService(ctx context.Context, i Instance) error {
-	if err := m.requireNoForeground(i); err != nil {
-		return err
-	}
 	if err := m.stopService(ctx, i); err != nil {
 		return err
 	}
@@ -224,90 +215,25 @@ func (m Manager) stopInstanceService(ctx context.Context, i Instance) error {
 	return ctx.Err()
 }
 
-// servicePID verifies allocation ownership independently of HTTP or Fabric health.
 func (m Manager) servicePID(ctx context.Context, i Instance) (int, error) {
-	path := filepath.Join(m.Dir(i.Name), "serve.pid")
-	raw, err := os.ReadFile(path)
+	pid, err := m.home().ServicePID(ctx, i.Name, i.AllocationID())
+	if err != nil || pid != 0 {
+		return pid, err
+	}
+	return 0, m.clearPID(i)
+}
+
+func (m Manager) clearPID(i Instance) error {
+	err := os.Remove(filepath.Join(m.Dir(i.Name), "serve.pid"))
 	if errors.Is(err, os.ErrNotExist) {
-		return 0, nil
+		return nil
 	}
-	if err != nil {
-		return 0, err
-	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-	if err != nil || pid < 2 {
-		return 0, fmt.Errorf("invalid service PID for %s", i.Name)
-	}
-	running, err := m.serviceMatches(ctx, i, pid)
-	if err != nil {
-		return 0, err
-	}
-	if !running {
-		return 0, os.Remove(path)
-	}
-	return pid, nil
+	return err
 }
 
 func (m Manager) stopService(ctx context.Context, i Instance) error {
-	pid, err := m.servicePID(ctx, i)
-	if err != nil || pid == 0 {
+	if err := m.home().StopServices(ctx, i.Name, i.AllocationID()); err != nil {
 		return err
 	}
-	path := filepath.Join(m.Dir(i.Name), "serve.pid")
-	process, err := os.FindProcess(pid)
-	if err != nil {
-		return err
-	}
-	defer process.Release()
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if err = process.Signal(syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) {
-		return err
-	}
-	if err := waitServiceExit(ctx, func(ctx context.Context) (bool, error) {
-		return m.serviceMatches(ctx, i, pid)
-	}); err != nil {
-		return err
-	}
-	return os.Remove(path)
-}
-
-// Wait for confirmed exit before removing the PID or stopping Fabric.
-func waitServiceExit(ctx context.Context, running func(context.Context) (bool, error)) error {
-	// B drains its order and HTTP first, then A/C/T drain in parallel.
-	// Leave time for wallet cleanup and the final process check.
-	const grace = demoagent.OrderTimeout + 2*httpShutdownTimeout + 5*time.Second
-	wait, cancel := context.WithTimeout(ctx, grace)
-	defer cancel()
-	ticker := time.NewTicker(100 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		active, err := running(wait)
-		if err != nil || !active {
-			return err
-		}
-		select {
-		case <-wait.Done():
-			return wait.Err()
-		case <-ticker.C:
-		}
-	}
-}
-
-// serviceMatches treats an empty ps result with exit status 1 as a missing process.
-func (m Manager) serviceMatches(ctx context.Context, i Instance, pid int) (bool, error) {
-	raw, err := m.run(ctx, "ps", []string{"-ww", "-p", strconv.Itoa(pid), "-o", "command="})
-	if ctx.Err() != nil {
-		return false, ctx.Err()
-	}
-	command := strings.TrimSpace(string(raw))
-	if err != nil {
-		var exit *exec.ExitError
-		if errors.As(err, &exit) && exit.ExitCode() == 1 && command == "" && len(exit.Stderr) == 0 {
-			return false, nil
-		}
-		return false, err
-	}
-	return strings.HasSuffix(command, " serve --name "+i.Name+" --allocation "+i.AllocationID()), nil
+	return m.clearPID(i)
 }

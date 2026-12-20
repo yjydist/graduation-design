@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"grad/internal/demoagent"
@@ -24,8 +25,6 @@ import (
 	"grad/internal/protocol"
 	"grad/internal/store"
 	"grad/internal/web"
-
-	"golang.org/x/sys/unix"
 )
 
 type App struct {
@@ -79,29 +78,29 @@ var fabricUsers = map[string]string{
 // lockTokens pins the allocation until the caller closes the file. A reused
 // name must never supply a stale client with another allocation's credentials.
 func (m Manager) lockTokens(ctx context.Context, i Instance) (*os.File, error) {
-	lock, err := m.lock(ctx, "tokens-"+i.Name)
+	lock, err := m.home().LockTokens(ctx, i.Name)
 	if err != nil {
 		return nil, err
 	}
-	if err := m.checkAllocation(i); err != nil {
-		m.unlock(i.Name, lock)
+	if _, err := m.currentAllocation(i); err != nil {
+		m.home().Unlock(i.Name, lock)
 		return nil, err
 	}
 	return lock, nil
 }
 
-func (m Manager) checkAllocation(i Instance) error {
+func (m Manager) currentAllocation(i Instance) (Instance, error) {
 	current, err := m.Load(i.Name)
 	if err != nil {
-		return err
+		return Instance{}, err
 	}
 	if current.AllocationID() != i.AllocationID() || current.HTTPBase != i.HTTPBase || current.FabricBase != i.FabricBase || current.Ephemeral != i.Ephemeral || current.Roster != i.Roster {
-		return fmt.Errorf("instance %s allocation changed", i.Name)
+		return Instance{}, fmt.Errorf("instance %s allocation changed", i.Name)
 	}
 	if err := current.checkRoster(); err != nil {
-		return err
+		return Instance{}, err
 	}
-	return m.checkOwner(current)
+	return current, m.checkOwner(current)
 }
 
 func (m Manager) Open(ctx context.Context, i Instance) (*App, error) {
@@ -114,21 +113,34 @@ func (m Manager) Open(ctx context.Context, i Instance) (*App, error) {
 	return app, nil
 }
 
+// Reload under the instance lock. Neither a drill nor a standalone service
+// can finish a reservation on behalf of Up.
+func (m Manager) currentDeployment(ctx context.Context, i Instance) (Instance, error) {
+	current, err := m.currentAllocation(i)
+	if err != nil {
+		return Instance{}, err
+	}
+	if err := m.checkRuntimeDir(current.Name); err != nil {
+		return Instance{}, err
+	}
+	if err := m.checkDeployment(ctx, current); err != nil {
+		return Instance{}, err
+	}
+	if current.RootPending {
+		return Instance{}, fmt.Errorf("instance %s is reserved, finish deployment with grad up", i.Name)
+	}
+	return current, nil
+}
+
 // WithFaultProbe holds the lifecycle lock through the drill, including its recovery.
 func (m Manager) WithFaultProbe(ctx context.Context, i Instance, drill func(*fabric.Client, func(context.Context, ...string) error) error) error {
-	lock, err := m.lockInstance(ctx, i.Name)
+	lock, err := m.home().LockInstance(ctx, i.Name)
 	if err != nil {
 		return err
 	}
-	defer m.unlock(i.Name, lock)
-	current, err := m.Load(i.Name)
+	defer m.home().Unlock(i.Name, lock)
+	current, err := m.currentDeployment(ctx, i)
 	if err != nil {
-		return err
-	}
-	if current.AllocationID() != i.AllocationID() {
-		return fmt.Errorf("instance %s allocation changed", i.Name)
-	}
-	if err := m.checkOwner(current); err != nil {
 		return err
 	}
 	raw, err := m.fabric(ctx, current, "compose", "ps", "--status", "running", "--services", "orderer-c", "orderer-d")
@@ -523,39 +535,38 @@ func (app *App) enableDelivery(keys tokens) {
 // ServeForeground ties any manually started service to the current allocation
 // before it opens the instance directory or starts accepting requests.
 func (m Manager) ServeForeground(ctx context.Context, i Instance, domain string) error {
-	instanceLock, err := m.lockInstance(ctx, i.Name)
+	instanceLock, err := m.home().LockInstance(ctx, i.Name)
 	if err != nil {
 		return err
 	}
-	current, err := m.Load(i.Name)
-	if err == nil && current.AllocationID() != i.AllocationID() {
-		err = fmt.Errorf("instance %s allocation changed", i.Name)
-	}
-	if err == nil {
-		err = m.checkOwner(current)
-	}
+	current, err := m.currentDeployment(ctx, i)
 	if err != nil {
-		m.unlock(i.Name, instanceLock)
+		m.home().Unlock(i.Name, instanceLock)
 		return err
 	}
-	foreground, err := m.foregroundLock(current, unix.LOCK_SH)
+	foreground, err := m.home().ForegroundLock(current.Name, syscall.LOCK_SH)
 	instanceLock.Close()
 	if err != nil {
 		return err
 	}
 	defer foreground.Close()
-	return m.Serve(ctx, current, domain)
+	return m.serve(ctx, current, domain)
 }
 
-// Serve runs the same domain runtime in both process layouts.
+// Serve runs a managed child while its parent holds the instance lock.
 func (m Manager) Serve(ctx context.Context, i Instance, domain string) error {
-	if err := i.checkRoster(); err != nil {
+	current, err := m.currentDeployment(ctx, i)
+	if err != nil {
 		return err
 	}
-	if err := m.checkOwner(i); err != nil {
-		return err
+	return m.serve(ctx, current, domain)
+}
+
+func (m Manager) serve(ctx context.Context, i Instance, domain string) error {
+	if (i.Name == "demo") == i.Ephemeral {
+		return fmt.Errorf("cannot serve historical allocation %s", i.Name)
 	}
-	if err := m.stageChaincodeBinary(i, false); err != nil {
+	if err := m.stageChaincodeBinary(i); err != nil {
 		return err
 	}
 	serve := func(ctx context.Context, domain string) error {

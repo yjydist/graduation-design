@@ -1,16 +1,51 @@
 package procurement_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	"grad/internal/framework"
 	"grad/internal/procurement"
 	"grad/internal/protocol"
 	"grad/internal/store"
 )
+
+func TestReadinessDoesNotActivateStagedKey(t *testing.T) {
+	for _, name := range []string{"IA", "A1"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			now := time.Unix(10000, 0)
+			a := bootstrapNetwork(t, &now).nodes["A"]
+			wallet := a.Local.Wallet
+			a.Local.Wallet = unavailableActivation{wallet}
+			if err := a.Rotate(ctx, name); err == nil {
+				t.Fatal("expected local activation to fail after commit")
+			}
+			a.Local.Wallet = wallet
+			key := "actor/" + name
+			staged, err := wallet.Material(ctx, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			issuer := ""
+			if name == "IA" {
+				issuer = name
+			}
+			checkIssuerProgress(t, a, issuer)
+			if after, err := wallet.Material(ctx, key); err != nil || !bytes.Equal(after, staged) {
+				t.Fatalf("health modified the staged wallet row: %v", err)
+			}
+			if err := a.ReissueIdentity(ctx, name); err != nil {
+				t.Fatal(err)
+			}
+			checkIssuerProgress(t, a, "")
+		})
+	}
+}
 
 type interruptedRotation struct {
 	procurement.Ledger

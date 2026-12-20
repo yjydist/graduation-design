@@ -1,6 +1,7 @@
 package procurement_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/x509"
@@ -144,6 +145,18 @@ type testNetwork struct {
 	buyerDB string
 }
 
+const (
+	resourceTask  = "procurement-resource"
+	authorityTask = "procurement-authority"
+)
+
+func (net testNetwork) addResourceTask(t *testing.T) {
+	t.Helper()
+	if _, err := net.nodes["C"].CreatePath(t.Context(), resourceTask, protocol.ResourcePreauth, 100000, 3, "B1"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func bootstrapNetwork(t *testing.T, now *time.Time) testNetwork {
 	t.Helper()
 	return bootstrapWithRoster(t, now, procurement.SingleBuyer)
@@ -222,28 +235,9 @@ func bootstrapWithRoster(t *testing.T, now *time.Time, roster procurement.Roster
 		t.Cleanup(server.Close)
 		peers.Base[domain] = server.URL
 	}
-	for domain := range nodes {
-		request, err := http.NewRequestWithContext(ctx, http.MethodPost, peers.Base[domain]+"/bootstrap/complete", strings.NewReader("{}"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		request.Header.Set("Authorization", "Bearer "+peers.Token)
-		response, err := peers.Client.Do(request)
-		if err != nil {
-			t.Fatal(err)
-		}
-		response.Body.Close()
-		if response.StatusCode < 400 {
-			t.Fatalf("premature completion for %s", domain)
-		}
-		response, err = peers.Client.Get(peers.Base[domain] + "/health")
-		if err != nil {
-			t.Fatal(err)
-		}
-		response.Body.Close()
-		if response.StatusCode != http.StatusServiceUnavailable {
-			t.Fatalf("%s health before delivery: %d", domain, response.StatusCode)
-		}
+	for _, node := range nodes {
+		expectIncomplete(t, node)
+		checkHealth(t, node, http.StatusServiceUnavailable)
 	}
 	if err := nodes["T"].BootstrapNodes(ctx); err != nil {
 		t.Fatal(err)
@@ -251,17 +245,364 @@ func bootstrapWithRoster(t *testing.T, now *time.Time, roster procurement.Roster
 	if err := nodes["T"].BootstrapNodes(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for domain := range nodes {
-		response, err := peers.Client.Get(peers.Base[domain] + "/health")
-		if err != nil {
-			t.Fatal(err)
-		}
-		response.Body.Close()
-		if response.StatusCode != http.StatusOK {
-			t.Fatalf("%s health after delivery: %d", domain, response.StatusCode)
-		}
+	for _, node := range nodes {
+		checkHealth(t, node, http.StatusOK)
 	}
 	return testNetwork{nodes: nodes, ledger: ledger, gateway: gateway, buyerDB: buyerDB}
+}
+
+func checkHealth(t *testing.T, node *procurement.Scene, want int) {
+	t.Helper()
+	domain := node.Local.Domain
+	res, err := node.Peers.Client.Get(node.Peers.Base[domain] + "/health")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != want {
+		t.Fatalf("%s health %d, want %d", domain, res.StatusCode, want)
+	}
+}
+
+func expectIncomplete(t *testing.T, node *procurement.Scene) {
+	t.Helper()
+	ctx, peers, domain := t.Context(), node.Peers, node.Local.Domain
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, peers.Base[domain]+"/bootstrap/complete", strings.NewReader("{}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer "+peers.Token)
+	response, err := peers.Client.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response.Body.Close()
+	if ready, err := node.Bootstrapped(ctx); response.StatusCode < 400 || err != nil || ready {
+		t.Fatalf("premature completion for %s: HTTP %d, marker %t, %v", domain, response.StatusCode, ready, err)
+	}
+}
+
+func TestBootstrapDeliversIdentitiesWithoutTasks(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(10000, 0)
+	net := bootstrapWithRoster(t, &now, procurement.TwoBuyers)
+	for key := range net.ledger.state {
+		if strings.HasPrefix(key, "task/") || strings.HasPrefix(key, "grant/") {
+			t.Fatalf("bootstrap authorized a purchase: %s", key)
+		}
+	}
+	link, err := protocol.ReadRecord[protocol.IdentityLink](net.ledger.GetState, "link/link-A1-1-B1-1")
+	if err != nil || link.Status != protocol.Active {
+		t.Fatalf("missing identity association: %v, %v", link, err)
+	}
+	view, err := net.nodes["C"].Observe(ctx, "")
+	if err != nil || len(view.Actors) != 10 || len(view.Issues) != 0 || len(view.Tasks) != 0 {
+		t.Fatalf("initial actors %d, tasks %d, issues %v: %v", len(view.Actors), len(view.Tasks), view.Issues, err)
+	}
+	for domain, node := range net.nodes {
+		tasks, err := node.Local.CurrentTasks(ctx, "")
+		if err != nil || len(tasks.Tasks) != 0 {
+			t.Fatalf("%s wallet: %d tasks, %v", domain, len(tasks.Tasks), err)
+		}
+		for _, actor := range view.Actors {
+			if actor.Role == "issuer" || actor.Role == "root" {
+				continue
+			}
+			id := actor.DID + "-1"
+			if domain == actor.Domain {
+				if _, err := node.Local.Wallet.Material(ctx, "credential/"+id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if domain != "T" {
+				if _, err := node.Local.Wallet.Material(ctx, "presentation/"+id); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+}
+
+func removeWalletMaterial(t *testing.T, db *store.DB, key string) json.RawMessage {
+	t.Helper()
+	ctx := t.Context()
+	original, err := db.Material(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, "DELETE FROM wallet_materials WHERE id=?", key)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return original
+}
+
+func TestBootstrapRequiresCredentialDelivery(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(10000, 0)
+	net := bootstrapWithRoster(t, &now, procurement.TwoBuyers)
+	for _, test := range []struct{ domain, kind, actor string }{
+		{"B", "credential", "B1"}, {"B", "credential", "B2"}, {"C", "presentation", "A1"},
+		{"B", "presentation", "C0"}, {"A", "current-credential", "A0"},
+	} {
+		node := net.nodes[test.domain]
+		wallet := node.Local.Wallet
+		holder, err := node.WalletView(ctx, test.actor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := test.kind + "/" + holder.DID + "-1"
+		original := removeWalletMaterial(t, wallet.(*store.DB), key)
+		if node.Ready(ctx) {
+			t.Fatalf("%s ready without %s", test.domain, key)
+		}
+		if err := wallet.PutMaterial(ctx, "bootstrap/complete", []byte("false")); err != nil {
+			t.Fatal(err)
+		}
+		expectIncomplete(t, node)
+		if err := wallet.PutMaterial(ctx, key, original); err != nil {
+			t.Fatal(err)
+		}
+		if err := wallet.PutMaterial(ctx, "bootstrap/complete", []byte("true")); err != nil || !node.Ready(ctx) {
+			t.Fatalf("%s not ready after restoring %s: %v", test.domain, key, err)
+		}
+	}
+	if err := net.nodes["T"].BootstrapNodes(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestBootstrapRetryRestoresPublishedPresentation(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(10000, 0)
+	net := bootstrapNetwork(t, &now)
+	root, b := net.nodes["T"], net.nodes["B"]
+	buyer, err := b.WalletView(ctx, "B1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := b.Local.Wallet.(*store.DB)
+	read := func(key string) json.RawMessage {
+		t.Helper()
+		raw, err := db.Material(ctx, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	id := buyer.DID + "-1"
+	key, original := "presentation/"+id, "credential/"+id
+	pointer := read("current-credential/" + id)
+	ledger := maps.Clone(net.ledger.state)
+	presentation := removeWalletMaterial(t, db, key)
+	checkHealth(t, b, http.StatusServiceUnavailable)
+	if err := root.RefreshCredentials(ctx); protocol.CodeOf(err) != protocol.PathInvalid {
+		t.Fatalf("regular maintenance accepted missing presentation: %v", err)
+	}
+	if _, err := db.Material(ctx, key); protocol.CodeOf(err) != protocol.PathInvalid {
+		t.Fatalf("health or maintenance replaced missing presentation: %v", err)
+	}
+
+	// The issuer published its credential before T acknowledged bootstrap.
+	if err := root.Local.Wallet.PutMaterial(ctx, "bootstrap/complete", []byte("false")); err != nil {
+		t.Fatal(err)
+	}
+	credential := removeWalletMaterial(t, db, original)
+	if err := root.BootstrapNodes(ctx); protocol.CodeOf(err) != protocol.PathInvalid {
+		t.Fatalf("bootstrap without original credential: %v", err)
+	}
+	if _, err := db.Material(ctx, original); protocol.CodeOf(err) != protocol.PathInvalid || root.Ready(ctx) {
+		t.Fatalf("bootstrap replaced a committed credential or reported ready: %v", err)
+	}
+	if err := db.PutMaterial(ctx, original, credential); err != nil {
+		t.Fatal(err)
+	}
+	if err := root.BootstrapNodes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(read(key), presentation) || !bytes.Equal(read(original), credential) ||
+		!bytes.Equal(read("current-credential/"+id), pointer) || !maps.EqualFunc(ledger, net.ledger.state, bytes.Equal) {
+		t.Fatal("bootstrap retry changed signed material, publication pointer or ledger")
+	}
+	for _, node := range net.nodes {
+		checkHealth(t, node, http.StatusOK)
+	}
+}
+
+func TestReadinessDoesNotReplaceMissingBuyer(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(10000, 0)
+	net := bootstrapNetwork(t, &now)
+	b := net.nodes["B"]
+	db := b.Local.Wallet.(*store.DB)
+	const key = "actor/B1"
+	original := removeWalletMaterial(t, db, key)
+	checkHealth(t, b, http.StatusServiceUnavailable)
+	if _, err := db.Material(ctx, key); protocol.CodeOf(err) != protocol.PathInvalid {
+		t.Fatalf("health restored a missing key: %v", err)
+	}
+	if err := db.PutMaterial(ctx, key, original); err != nil {
+		t.Fatal(err)
+	}
+	checkHealth(t, b, http.StatusOK)
+	net.addResourceTask(t)
+}
+
+func TestCurrentCredentialRejectsPreviousHolderKey(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(10000, 0)
+	net := bootstrapNetwork(t, &now)
+	b := net.nodes["B"]
+	buyer, err := b.WalletView(ctx, "B1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Rotate(ctx, "B1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.ReissueIdentity(ctx, "B1"); err != nil {
+		t.Fatal(err)
+	}
+	checkHealth(t, b, http.StatusOK)
+	// Both credentials are active and unexpired. Only the second matches the holder.
+	key := "current-credential/" + buyer.DID + "-2"
+	wallet := b.Local.Wallet
+	current, err := wallet.Material(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := wallet.Material(ctx, "current-credential/"+buyer.DID+"-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wallet.PutMaterial(ctx, key, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := b.Prepare(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := net.nodes["T"].RefreshCredentials(ctx); protocol.CodeOf(err) != protocol.KeyVersionStale {
+		t.Errorf("maintenance accepted stale holder credential: %v", err)
+	}
+	checkHealth(t, b, http.StatusServiceUnavailable)
+	checkStaleBuyerCredential(t, b, buyer.DID+"-1")
+	if err := wallet.PutMaterial(ctx, key, current); err != nil {
+		t.Fatal(err)
+	}
+	checkHealth(t, b, http.StatusOK)
+	net.addResourceTask(t)
+}
+
+func checkStaleBuyerCredential(t *testing.T, b *procurement.Scene, object string) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, b.Peers.Base["B"]+"/scene/credential/B1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+b.Peers.Token)
+	res, err := b.Peers.Client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var refusal protocol.Error
+	if err := json.NewDecoder(res.Body).Decode(&refusal); err != nil || res.StatusCode != http.StatusUnprocessableEntity ||
+		refusal.Code != protocol.KeyVersionStale || refusal.Object != object {
+		t.Errorf("stale credential selection: HTTP %d, %+v, %v", res.StatusCode, refusal, err)
+	}
+}
+
+func TestRestartChecksCurrentCrossDomainMaterials(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(10000, 0)
+	net := bootstrapNetwork(t, &now)
+	b, c := net.nodes["B"], net.nodes["C"]
+	holder, err := c.WalletView(ctx, "C0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := "presentation/" + holder.DID + "-1"
+	db := b.Local.Wallet.(*store.DB)
+	original := removeWalletMaterial(t, db, key)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = store.OpenWallet(net.buyerDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	b.Local.Wallet = db
+	if _, _, err := b.Prepare(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := b.Bootstrapped(ctx); err != nil || !ready {
+		t.Fatalf("lost bootstrap marker: %t, %v", ready, err)
+	}
+	checkHealth(t, b, http.StatusServiceUnavailable)
+	var token string
+	if err := protocol.Decode(original, &token); err != nil {
+		t.Fatal(err)
+	}
+	// The issuer JWT alone matches the ledger digest but lacks the disclosures.
+	truncated, err := json.Marshal(protocol.IssuerJWT(token) + "~")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PutMaterial(ctx, key, truncated); err != nil {
+		t.Fatal(err)
+	}
+	checkHealth(t, b, http.StatusServiceUnavailable)
+	if err := db.PutMaterial(ctx, key, original); err != nil {
+		t.Fatal(err)
+	}
+	restore := interruptRoute(t, b.Peers.Client, "/scene/credential/C0")
+	checkHealth(t, b, http.StatusOK)
+	restore()
+	if err := c.Rotate(ctx, "IC"); err != nil {
+		t.Fatal(err)
+	}
+	checkHealth(t, b, http.StatusOK)
+	if err := c.ReissueIdentity(ctx, "IC"); err != nil {
+		t.Fatal(err)
+	}
+	checkHealth(t, b, http.StatusOK)
+	current, err := protocol.ReadRecord[protocol.Domain](net.ledger.GetState, "domain/C")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for old, active := range map[string]string{
+		key:                      key + "-issuer-2",
+		"certification/domain-C": "certification/" + current.Certification,
+	} {
+		prior, err := db.Material(ctx, old)
+		if err != nil {
+			t.Fatal(err)
+		}
+		valid, err := db.Material(ctx, active)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.PutMaterial(ctx, active, prior); err != nil {
+			t.Fatal(err)
+		}
+		checkHealth(t, b, http.StatusServiceUnavailable)
+		if err := db.PutMaterial(ctx, active, valid); err != nil {
+			t.Fatal(err)
+		}
+		checkHealth(t, b, http.StatusOK)
+	}
+	for key := range net.ledger.state {
+		if strings.HasPrefix(key, "task/") || strings.HasPrefix(key, "grant/") {
+			t.Fatalf("restart authorized a purchase: %s", key)
+		}
+	}
+	net.addResourceTask(t)
+	if _, err := c.Quote(ctx, "B1", resourceTask, "P1", 1); err != nil {
+		t.Fatalf("purchase after recovery and reissue: %v", err)
+	}
 }
 
 func TestSingleBuyerRosterSurvivesReissueAndRestart(t *testing.T) {
@@ -291,7 +632,7 @@ func TestSingleBuyerRosterSurvivesReissueAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	view, err := c.Observe(ctx, "")
-	if err != nil || len(view.Issues) != 0 || len(view.Actors) != 9 || len(view.Tasks) != 3 ||
+	if err != nil || len(view.Issues) != 0 || len(view.Actors) != 9 || len(view.Tasks) != 1 ||
 		slices.ContainsFunc(view.Actors, func(a procurement.ActorSummary) bool { return a.Name == "B2" }) {
 		t.Fatalf("unexpected roster or task set: actors=%v tasks=%d issues=%v err=%v", view.Actors, len(view.Tasks), view.Issues, err)
 	}
@@ -301,6 +642,10 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 	ctx := t.Context()
 	now := time.Unix(10000, 0)
 	net := bootstrapWithRoster(t, &now, procurement.TwoBuyers)
+	net.addResourceTask(t)
+	if _, err := net.nodes["C"].CreatePath(ctx, authorityTask, protocol.DomainAuthority, 100000, 3, "B1"); err != nil {
+		t.Fatal(err)
+	}
 	nodes, ledger, gateway, buyerDB := net.nodes, net.ledger, net.gateway, net.buyerDB
 	cluster := nodes["C"]
 	peers, ports := cluster.Peers, cluster.Ports
@@ -327,8 +672,8 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 		t.Fatalf("unanchored delivery: %v", err)
 	}
 
-	quoteRequest := protocol.AccessRequest{TaskID: procurement.ResourceTask, Action: procurement.QuoteRead, Attributes: map[string]any{"productId": "P1", "quantity": 1}}
-	for _, task := range []string{procurement.ResourceTask, procurement.AuthorityTask} {
+	quoteRequest := protocol.AccessRequest{TaskID: resourceTask, Action: procurement.QuoteRead, Attributes: map[string]any{"productId": "P1", "quantity": 1}}
+	for _, task := range []string{resourceTask, authorityTask} {
 		for _, product := range []string{"P1", "P2"} {
 			quotation, err := cluster.Quote(ctx, "B1", task, product, 1)
 			if err != nil || quotation.Quote == nil {
@@ -387,7 +732,7 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 				_, err := scene.Quote(ctx, "B1", "unassigned", "P1", 1)
 				check(t, protocol.PathInvalid, err)
 			}
-			_, err := scene.Quote(ctx, "B1", procurement.ResourceTask, "P1", 1)
+			_, err := scene.Quote(ctx, "B1", resourceTask, "P1", 1)
 			check(t, "ALLOW", err)
 		}
 	})
@@ -402,7 +747,7 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 	_, err = gateway.Execute(ctx, replayed)
 	check(t, protocol.ChallengeReplay, err)
 	// SG4 uses dynamic ancestor state and key versions.
-	g1 := procurement.ResourceTask + "-G1"
+	g1 := resourceTask + "-G1"
 	check(t, "ALLOW", cluster.GrantStatus(ctx, g1, protocol.Suspended))
 	inactive, err := gateway.Execute(ctx, proof())
 	check(t, protocol.AncestorInactive, err)
@@ -411,21 +756,21 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 	}
 	check(t, "ALLOW", cluster.GrantStatus(ctx, g1, protocol.Active))
 	// SG5 uses the quote owner, not the caller's claimed price.
-	quote, err := cluster.Quote(ctx, "B1", procurement.ResourceTask, "P2", 1)
+	quote, err := cluster.Quote(ctx, "B1", resourceTask, "P2", 1)
 	check(t, "ALLOW", err)
-	_, err = cluster.Order(ctx, "B1", procurement.ResourceTask, "altered")
+	_, err = cluster.Order(ctx, "B1", resourceTask, "altered")
 	check(t, protocol.Unauthorized, err)
 	// SG6 evaluates the latest C risk before committing.
-	check(t, "ALLOW", cluster.GatewayStore.SetRisk(ctx, procurement.ResourceTask, framework.Elevated))
-	elevated, err := cluster.Order(ctx, "B1", procurement.ResourceTask, quote.Quote.ID)
+	check(t, "ALLOW", cluster.GatewayStore.SetRisk(ctx, resourceTask, framework.Elevated))
+	elevated, err := cluster.Order(ctx, "B1", resourceTask, quote.Quote.ID)
 	check(t, protocol.PolicyDenied, err)
 	if elevated.Decision.Reason != "TASK_RISK_ELEVATED" || !slices.Equal(elevated.Decision.VerifiedDisclosures, []string{"domain", "role"}) {
 		t.Fatalf("elevated order audit: %+v", elevated.Decision)
 	}
-	_, err = cluster.Quote(ctx, "B1", procurement.ResourceTask, "P1", 1)
+	_, err = cluster.Quote(ctx, "B1", resourceTask, "P1", 1)
 	check(t, "ALLOW", err)
-	check(t, "ALLOW", cluster.GatewayStore.SetRisk(ctx, procurement.ResourceTask, framework.Blocked))
-	_, err = cluster.Quote(ctx, "B1", procurement.ResourceTask, "P1", 1)
+	check(t, "ALLOW", cluster.GatewayStore.SetRisk(ctx, resourceTask, framework.Blocked))
+	_, err = cluster.Quote(ctx, "B1", resourceTask, "P1", 1)
 	check(t, protocol.PolicyDenied, err)
 	checkRotationRecovery(t, cluster, nodes["B"], buyerDB)
 	_, err = gateway.Execute(ctx, proof())
@@ -446,7 +791,7 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 		}) {
 			t.Fatal("observation omitted rotated actor")
 		}
-		task, err := cluster.ObserveTask(ctx, procurement.ResourceTask)
+		task, err := cluster.ObserveTask(ctx, resourceTask)
 		if err != nil || task.Risk != framework.Blocked || len(task.Grants) != 3 ||
 			!slices.ContainsFunc(task.Grants, func(grant protocol.Grant) bool {
 				return grant.ParentID != "" && grant.Rights.Constraints["business.amount"].Max != nil
@@ -722,11 +1067,11 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 				t.Error(err)
 			}
 		})
-		_, err := cluster.Quote(ctx, "B1", procurement.AuthorityTask, "P1", 1)
+		_, err := cluster.Quote(ctx, "B1", authorityTask, "P1", 1)
 		if protocol.CodeOf(err) != protocol.PathInvalid {
 			t.Fatalf("previous authority path: %v", err)
 		}
-		if err := cluster.IssueRootGrant(ctx, procurement.AuthorityTask, "old-authority", "A0", "A1", 2); protocol.CodeOf(err) != protocol.PathInvalid {
+		if err := cluster.IssueRootGrant(ctx, authorityTask, "old-authority", "A0", "A1", 2); protocol.CodeOf(err) != protocol.PathInvalid {
 			t.Fatalf("old signer: %v", err)
 		}
 		_, err = cluster.CreatePath(ctx, "previous-authority-issuance", protocol.DomainAuthority, 100000, 3, "B1")
@@ -759,11 +1104,11 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 				t.Error(err)
 			}
 		})
-		_, err = cluster.Quote(t.Context(), "B1", procurement.ResourceTask, "P1", 1)
+		_, err = cluster.Quote(t.Context(), "B1", resourceTask, "P1", 1)
 		if protocol.CodeOf(err) != protocol.PathInvalid {
 			t.Fatalf("existing resource path after authority withdrawal: %v", err)
 		}
-		err = cluster.IssueRootGrant(t.Context(), procurement.ResourceTask, "withdrawn-resource-root", "C0", "A1", 2)
+		err = cluster.IssueRootGrant(t.Context(), resourceTask, "withdrawn-resource-root", "C0", "A1", 2)
 		if protocol.CodeOf(err) != protocol.PathInvalid {
 			t.Fatalf("new root from withdrawn resource authority: %v", err)
 		}
@@ -934,13 +1279,12 @@ func TestProcurementAndSecurityBoundaries(t *testing.T) {
 		if ready, err := nodes["T"].Bootstrapped(ctx); !ready || err != nil {
 			t.Fatal("expired bootstrap never became ready")
 		}
-		for _, base := range []string{procurement.ResourceTask, procurement.AuthorityTask} {
-			raw, err := ledger.Read(ctx, "task/"+base)
-			check(t, "ALLOW", err)
-			var original protocol.Task
-			check(t, "ALLOW", protocol.Decode(raw, &original))
-			_, err = cluster.Quote(ctx, "B1", fmt.Sprintf("%s-renew-%d", base, original.Expires), "P1", 1)
-			check(t, "ALLOW", err)
+		_, err = ledger.Snapshot(ctx, prior, now.Unix())
+		check(t, protocol.GrantExpired, err)
+		for key := range ledger.state {
+			if strings.HasPrefix(key, "task/") && strings.Contains(key, "-renew-") {
+				t.Fatalf("bootstrap renewed a business task: %s", key)
+			}
 		}
 		check(t, "ALLOW", nodes["T"].RefreshCredentials(ctx))
 		if !nodes["B"].Ready(ctx) {

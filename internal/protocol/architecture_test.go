@@ -29,11 +29,13 @@ var allowedImports = map[string][]string{
 	"demoagent":   {"grad/internal/accesshttp", "grad/internal/protocol", "grad/internal/procurement"},
 	"web":         {"grad/internal/accesshttp", "grad/internal/protocol", "grad/internal/procurement", "grad/internal/framework", "grad/internal/demoagent"},
 	"lifecycle": {"grad/internal/demoagent", "grad/internal/fabric", "grad/internal/framework", "grad/internal/policy",
-		"grad/internal/procurement", "grad/internal/protocol", "grad/internal/store", "grad/internal/web", "golang.org/x/sys/unix"},
+		"grad/internal/procurement", "grad/internal/protocol", "grad/internal/store", "grad/internal/web", "grad/internal/workspace"},
 	"exp": {"grad/internal/demoagent", "grad/internal/fabric", "grad/internal/framework", "grad/internal/lifecycle",
 		"grad/internal/procurement", "grad/internal/protocol", "grad/internal/store"},
-	"cmd/grad":      {"grad/internal/exp", "grad/internal/lifecycle", "grad/internal/protocol", "github.com/spf13/cobra"},
-	"cmd/chaincode": {"grad/internal/chaincode", "grad/internal/protocol", "github.com/hyperledger/fabric-chaincode-go/v2/shim"},
+	"workspace":      {},
+	"cmd/grad-clean": {"grad/internal/workspace"},
+	"cmd/grad":       {"grad/internal/workspace", "grad/internal/exp", "grad/internal/lifecycle", "grad/internal/protocol", "github.com/spf13/cobra"},
+	"cmd/chaincode":  {"grad/internal/chaincode", "grad/internal/protocol", "github.com/hyperledger/fabric-chaincode-go/v2/shim"},
 }
 
 // Parse all production files so inactive build tags cannot hide dependencies.
@@ -99,11 +101,12 @@ func checkImports(directory, path string, source any) error {
 
 func TestForbiddenImports(t *testing.T) {
 	for _, pair := range [][2]string{
+		{"workspace", "lifecycle"}, {"workspace", "protocol"}, {"cmd/grad-clean", "lifecycle"},
 		{"protocol", "procurement"}, {"framework", "procurement"}, {"framework", "fabric"},
 		{"procurement", "fabric"}, {"procurement", "store"}, {"procurement", "policy"},
 		{"fabric", "procurement"}, {"store", "procurement"}, {"policy", "procurement"}, {"chaincode", "procurement"},
 	} {
-		source := fmt.Sprintf("//go:build alternate\n\npackage %s\nimport _ %q", pair[0], "grad/internal/"+pair[1])
+		source := fmt.Sprintf("//go:build alternate\n\npackage testpkg\nimport _ %q", "grad/internal/"+pair[1])
 		if err := checkImports(pair[0], "alternate.go", source); err == nil || !strings.Contains(err.Error(), "across its package boundary") {
 			t.Errorf("expected %s importing %s to violate the boundary, got %v", pair[0], pair[1], err)
 		}

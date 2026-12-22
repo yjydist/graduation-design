@@ -116,7 +116,7 @@ func checkFunctionalQuote(did, task, product string, execution procurement.Execu
 	quote := execution.Quote
 	if !execution.Decision.Allow || execution.Decision.Code != "ALLOW" || !matchesRequest(execution) || quote == nil || execution.Order != nil ||
 		execution.Actor != did || execution.TaskID != task || execution.Action != procurement.QuoteRead ||
-		quote.ID == "" || quote.Expires <= execution.CreatedAt || did == "" || quote.Actor != did ||
+		!protocol.ValidRecordID(quote.ID) || quote.Expires <= execution.CreatedAt || did == "" || quote.Actor != did ||
 		quote.TaskID != task || quote.Product != product || quote.Quantity != 1 || quote.Total != price {
 		return fmt.Errorf("%s: expected an allowed %d cent quote for %s", product, price, task)
 	}
@@ -145,7 +145,7 @@ func checkFunctionalOrder(product string, quote *procurement.Quote, execution pr
 	order := execution.Order
 	if !execution.Decision.Allow || execution.Decision.Code != "ALLOW" || order == nil ||
 		order.RequestHash != execution.RequestHash ||
-		order.ID == "" || order.QuoteID != quote.ID || order.Actor != quote.Actor || order.TaskID != quote.TaskID || order.Total != quote.Total {
+		!protocol.ValidRecordID(order.ID) || order.QuoteID != quote.ID || order.Actor != quote.Actor || order.TaskID != quote.TaskID || order.Total != quote.Total {
 		return fmt.Errorf("%s: expected a matching order receipt for quote %s", product, quote.ID)
 	}
 	return nil

@@ -637,7 +637,7 @@ func TestAllowedReceiptsMatchCurrentPurchase(t *testing.T) {
 	wallet := &functionalWallet{paths: []string{"task"}}
 	quoted, _ := wallet.Quote(t.Context(), "B2", "task", "P1", 1)
 	ordered, _ := wallet.Order(t.Context(), "B2", "task", quoted.Quote.ID)
-	for _, fault := range []string{"valid", "bare allow", "wrong buyer", "wrong task", "wrong decision", "wrong request", "invalid digest"} {
+	for _, fault := range []string{"valid", "bare allow", "invalid ID", "wrong buyer", "wrong task", "wrong decision", "wrong request", "invalid digest"} {
 		t.Run(fault, func(t *testing.T) {
 			q, o := quoted, ordered
 			quote, order := *q.Quote, *o.Order
@@ -645,6 +645,8 @@ func TestAllowedReceiptsMatchCurrentPurchase(t *testing.T) {
 			switch fault {
 			case "bare allow":
 				q.Quote, o.Order = nil, nil
+			case "invalid ID":
+				quote.ID, order.ID = "bad/id", "bad/id"
 			case "wrong buyer":
 				q.Actor, quote.Actor, o.Actor, order.Actor = "did:B1", "did:B1", "did:B1", "did:B1"
 			case "wrong task":

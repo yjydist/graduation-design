@@ -151,7 +151,10 @@ func modelOptions(t *testing.T, fault string) Options {
 			name, args = "create_order", map[string]string{"quoteId": q.ID}
 		}
 		switch fault {
-		case "stop":
+		case "stop", "after quote":
+			if fault == "after quote" && name == "request_quote" {
+				break
+			}
 			fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"no"}}]}`)
 			return
 		case "batch":
@@ -248,6 +251,15 @@ func TestFunctionalBothClients(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestControlledStopAfterQuoteIsNotADenial(t *testing.T) {
+	opts := modelOptions(t, "after quote")
+	w := &functionalWallet{}
+	_, err := functionalCases(t.Context(), w, "did:B1", t.TempDir(), opts)
+	if err == nil || !strings.Contains(err.Error(), "tool calls=1") || len(w.calls) != 1 {
+		t.Fatalf("incomplete purchase: %v, calls %v", err, w.calls)
 	}
 }
 

@@ -85,7 +85,7 @@ func (m Model) start(goal Goal) conversation {
 	if goal.ProductID == "" {
 		c.Tools = append(c.Tools, function("list_catalog", "List products, resolutions and prices in cents.", ""))
 	} else {
-		instruction = "For this controlled test, request one quote for the given productId, then submit its exact quoteId for a simulated order. The gateway decides if the order is allowed."
+		instruction = "你是模拟采购测试的执行员. 每轮必须调用一个函数, 不要回复文字. 第一轮用输入的 productId 调用 request_quote. 收到报价后, 下一轮立即用返回的原始 quoteId 调用 create_order. 不自行判断预算或跳过下单, 是否允许成交由网关裁决."
 		c.Choice = "required"
 	}
 	data, _ := json.Marshal(goal)

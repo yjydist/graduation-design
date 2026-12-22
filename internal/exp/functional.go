@@ -103,7 +103,7 @@ func functionalPurchase(ctx context.Context, wallet demoagent.BuyerWallet, did, 
 			return nil, ordered, err
 		}
 		if len(steps) != 2 || steps[0].Execution == nil || steps[1].Execution == nil || steps[0].Tool != "request_quote" || steps[1].Tool != "create_order" {
-			return nil, ordered, errors.New("model did not complete quotation and order")
+			return nil, ordered, fmt.Errorf("model did not complete quotation and order (tool calls=%d)", len(steps))
 		}
 		quoted, ordered = *steps[0].Execution, *steps[1].Execution
 	}

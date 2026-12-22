@@ -3,7 +3,7 @@ x-labels: &labels
   io.grad.instance: ${GRAD_INSTANCE}
   io.grad.workspace: ${GRAD_WORKSPACE}
   io.grad.allocation: ${GRAD_ALLOCATION}
-  io.grad.ephemeral: ${GRAD_EPHEMERAL}
+  io.grad.ephemeral: "true"
 x-peer: &peer
   labels: *labels
   image: hyperledger/fabric-peer:3.1.5@sha256:e07c735b6f2d131315f3ae6e582c5aa602143d9d14805bb98be8ebc9d6baa82c
@@ -136,6 +136,7 @@ services:
     environment:
       CHAINCODE_SERVER_ADDRESS: 0.0.0.0:9999
       CHAINCODE_ID: ${GRAD_PACKAGE_ID:-}
+      GRAD_CHANNEL: ${GRAD_CHANNEL}
       GRAD_ROOT_PATH: /registry-bin/root.json
     volumes:
       - ${FABRIC_INSTANCE}/registry:/registry-bin:ro

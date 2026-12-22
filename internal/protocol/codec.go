@@ -33,7 +33,6 @@ const (
 	PolicyDenied         = "POLICY_DENIED"
 	TaskCancelled        = "TASK_CANCELLED"
 	IdempotencyConflict  = "IDEMPOTENCY_CONFLICT"
-	DeliveryPending      = "DELIVERY_PENDING"
 
 	MaxJSONBytes = 256 * 1024
 	NonceBytes   = 32
@@ -58,7 +57,7 @@ func Reject(code, object string) error { return &Error{Code: code, Object: objec
 // IsRejectionCode recognizes rejection codes shared across protocol transports.
 func IsRejectionCode(code string) bool {
 	switch code {
-	case InvalidSchema, Unauthorized, StateConflict, StateUnavailable, DomainInactive, KeyVersionStale, AncestorInactive, PathInvalid, DelegationExpansion, GrantExpired, DIDDocumentMismatch, DIDKeyPurposeInvalid, IssuerScopeInvalid, ChallengeReplay, PolicyDenied, TaskCancelled, IdempotencyConflict, DeliveryPending:
+	case InvalidSchema, Unauthorized, StateConflict, StateUnavailable, DomainInactive, KeyVersionStale, AncestorInactive, PathInvalid, DelegationExpansion, GrantExpired, DIDDocumentMismatch, DIDKeyPurposeInvalid, IssuerScopeInvalid, ChallengeReplay, PolicyDenied, TaskCancelled, IdempotencyConflict:
 		return true
 	}
 	return false

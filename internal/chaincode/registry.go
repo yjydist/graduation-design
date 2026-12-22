@@ -16,7 +16,8 @@ import (
 
 // Registry restricts initialization to the root identity provisioned for this channel.
 type Registry struct {
-	Root protocol.Root
+	Root    protocol.Root
+	Channel string
 }
 
 func (r Registry) Init(shim.ChaincodeStubInterface) *pb.Response {
@@ -24,7 +25,7 @@ func (r Registry) Init(shim.ChaincodeStubInterface) *pb.Response {
 }
 
 func (r Registry) Invoke(stub shim.ChaincodeStubInterface) *pb.Response {
-	if stub.GetChannelID() != protocol.Channel {
+	if r.Channel == "" || stub.GetChannelID() != r.Channel {
 		return shim.Error(protocol.Unauthorized)
 	}
 	method, args := stub.GetFunctionAndParameters()

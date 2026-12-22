@@ -8,12 +8,12 @@ import (
 )
 
 // fitsEvidence reserves space for the built-in procurement wallet before the
-// request becomes immutable. It must not depend on which peer has caught up.
-func (request pathRequest) fitsEvidence(rights protocol.Rights) bool {
+// task reaches the ledger. It must not depend on which peer has caught up.
+func fitsEvidence(task string, depth int, rights protocol.Rights) bool {
 	// Allow 3 KiB for domain certifications, 7 KiB for the four distinct
 	// holder presentations and 2 KiB for the request, task metadata and KB-JWT.
 	const envelope = 12 * 1024
-	// Per grant, include the ES256 header, signature, DIDs, renewed credential
+	// Per grant, include the ES256 header, signature, DIDs, credential
 	// IDs, digests, timestamps and JSON framing, excluding the variable fields.
 	const grantOverhead = 1280
 
@@ -21,7 +21,7 @@ func (request pathRequest) fitsEvidence(rights protocol.Rights) bool {
 	if err != nil {
 		return false
 	}
-	id, err := json.Marshal(request.ID)
+	id, err := json.Marshal(task)
 	if err != nil {
 		return false
 	}
@@ -29,5 +29,5 @@ func (request pathRequest) fitsEvidence(rights protocol.Rights) bool {
 	// grant's task ID, grant ID and (except at the root) parent ID.
 	variable := len(scope) + 3*len(id)
 	grant := grantOverhead + base64.RawURLEncoding.EncodedLen(variable)
-	return envelope+variable+request.Depth*grant <= protocol.MaxJSONBytes
+	return envelope+variable+depth*grant <= protocol.MaxJSONBytes
 }

@@ -1,21 +1,15 @@
 package web
 
 import (
-	"bytes"
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"reflect"
 	"strings"
 	"testing"
-	"time"
 
-	"grad/internal/accesshttp"
 	"grad/internal/demoagent"
 	"grad/internal/framework"
 	"grad/internal/procurement"
@@ -24,51 +18,16 @@ import (
 
 const exampleBuyer = "did:web:127.0.0.1%3A18302:subjects:B1"
 
-// The browser tests consume these same HTTP responses, including empty sections.
-func checkBrowserResponse(t *testing.T, name string, response []byte) {
-	t.Helper()
-	raw, err := os.ReadFile("testdata/console.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var examples map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &examples); err != nil {
-		t.Fatal(err)
-	}
-	want, err := protocol.CanonicalJSON(examples[name])
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := protocol.CanonicalJSON(response)
-	if err != nil || !bytes.Equal(got, want) {
-		t.Fatalf("%s differs from the browser fixture: %s (%v)", name, response, err)
-	}
-}
-
 type demoConsole struct {
-	Console
-	healthy   bool
-	calls     []any
-	err       error
-	execution procurement.Execution
-	tasks     []procurement.TaskOverview
-	detail    procurement.TaskSummary
+	calls  []any
+	err    error
+	detail procurement.TaskSummary
 }
 
-func (s *demoConsole) Observe(context.Context, string) (procurement.Observation, error) {
-	view := procurement.Observation{
-		Tasks:  append([]procurement.TaskOverview{}, s.tasks...),
-		Actors: []procurement.ActorSummary{{Name: "B1", Domain: "B", Role: "buyer", Status: protocol.Active, DID: exampleBuyer, KeyVersion: 2}},
-		Decisions: []framework.Decision{{ID: "D0", Actor: exampleBuyer, TaskID: "T0", Action: procurement.OrderCreate, CreatedAt: 90,
-			Code: protocol.PolicyDenied, Reason: procurement.AmountLimitExceeded, FailedObject: "Q1", BlockNumber: 42, CacheHit: true, RequestHash: "request-digest", ChainHash: "chain-digest",
-			VerifiedDisclosures: []string{"domain", "role"}, StateMillis: 0.2, CryptoMillis: 1.5, TransactionMillis: 0.4}},
-		DecisionsBefore: "42",
-		Issues:          []procurement.ObservationIssue{{Section: "domain", ID: "A", Code: protocol.StateUnavailable}},
-	}
-	if s.healthy {
-		view.Issues = []procurement.ObservationIssue{}
-	}
-	return view, s.err
+func (s *demoConsole) DemoState(context.Context) (procurement.DemoState, error) {
+	return procurement.DemoState{
+		Actors: []procurement.ActorSummary{{Name: "B1", DID: exampleBuyer}},
+	}, s.err
 }
 
 func (s *demoConsole) ObserveTask(_ context.Context, id string) (procurement.TaskSummary, error) {
@@ -92,41 +51,12 @@ func (s *demoConsole) SetTaskRisk(_ context.Context, task, risk string) error {
 	return s.err
 }
 
-func (s *demoConsole) SetDomainStatus(_ context.Context, domain, status string) error {
-	s.calls = []any{domain, status}
-	return s.err
-}
+type testEvents []procurement.EventNotice
 
-func (s *demoConsole) Rotate(_ context.Context, actor string) error {
-	s.calls = []any{actor}
-	return s.err
-}
+func (e testEvents) Events(context.Context) ([]procurement.EventNotice, error) { return e, nil }
 
-func (s *demoConsole) ReissueIdentity(_ context.Context, actor string) error {
-	s.calls = []any{actor}
-	return s.err
-}
-
-func (s *demoConsole) Quote(_ context.Context, actor, task, product string, quantity int64) (procurement.Execution, error) {
-	s.calls = []any{actor, task, product, quantity}
-	return s.execution, s.err
-}
-
-func (s *demoConsole) Order(_ context.Context, actor, task, quote string) (procurement.Execution, error) {
-	s.calls = []any{actor, task, quote}
-	return s.execution, s.err
-}
-
-type testEvents struct{}
-
-func (testEvents) Events(context.Context) ([]framework.EventNotice, error) {
-	return []framework.EventNotice{{TxID: "tx123", Block: 8, Kind: "grant", ID: "G1", Status: protocol.Active, ObservedUnixNs: 100000000000}}, nil
-}
-
-func testHandler(console Console, hub *Hub) http.Handler {
-	return Handler(console, InstanceView{
-		Name: "demo", Channel: "grad", Ports: map[string]int{"B": 18302},
-	}, testEvents{}, hub, "test-operator", nil)
+func testHandler(console Console) http.Handler {
+	return Handler(console, InstanceView{Name: "demo", Channel: "grad", Ports: map[string]int{"B": 18302}}, nil, "test-operator", nil)
 }
 
 func consoleRequest(method, path, body string) *http.Request {
@@ -137,71 +67,73 @@ func consoleRequest(method, path, body string) *http.Request {
 	return request
 }
 
-func TestEventReadFailureKeepsObservation(t *testing.T) {
+func TestConsoleKeepsEvidenceOnTheSelectedTask(t *testing.T) {
+	events := testEvents{
+		{Kind: "grant", ID: "G1", Block: 11, Status: protocol.Revoked},
+		{Kind: "grant", ID: "G10"},
+		{Kind: "task", ID: "G1"},
+		{Kind: "identity", ID: "T1"},
+		{Kind: "grant", ID: "T1"},
+		{Kind: "task", ID: "T1", Block: 7},
+	}
+	c := &demoConsole{detail: procurement.TaskSummary{
+		Grants: []protocol.Grant{{GrantClaims: protocol.GrantClaims{ID: "G1", TaskID: "T1"}}},
+		Evidence: []procurement.Execution{{
+			Decision: framework.Decision{ID: "D1", TaskID: "T1", Allow: true, Code: "ALLOW", Action: procurement.OrderCreate, BlockNumber: 10, RequestHash: "digest", VerifiedDisclosures: []string{"role"}},
+			Order:    &procurement.Order{ID: "O1", TaskID: "T1", Total: 80000, RequestHash: "digest"},
+		}},
+	}}
+	page := Handler(c, InstanceView{Name: "demo"}, events, "operator", nil)
 	w := httptest.NewRecorder()
-	Handler(&demoConsole{}, InstanceView{Name: "demo"}, &procurement.DomainHTTP{}, NewHub(), "operator", nil).ServeHTTP(w, consoleRequest("GET", "/api/state", ""))
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"section":"events"`) || !strings.Contains(w.Body.String(), `"decisionId":"D0"`) {
-		t.Fatalf("event outage: %s", w.Body.String())
+	page.ServeHTTP(w, consoleRequest("GET", "/api/tasks/T1", ""))
+	var view taskView
+	if w.Code != 200 || protocol.Decode(w.Body.Bytes(), &view) != nil || view.ID != "T1" ||
+		!reflect.DeepEqual(view.Events, []procurement.EventNotice{events[0], events[5]}) ||
+		!reflect.DeepEqual(view.Evidence, c.detail.Evidence) {
+		t.Fatalf("unexpected task evidence: %d %s", w.Code, w.Body)
 	}
 }
 
-func TestConsoleReturnsDegradedSnapshotWithRecentEvents(t *testing.T) {
-	hub := NewHub()
-	defer hub.Close()
-	hub.Publish(Activity{Source: "FABRIC-EV", Action: "grant", Time: time.Unix(100, 0).UTC()})
+func TestStateSharesProcurementCatalog(t *testing.T) {
 	w := httptest.NewRecorder()
-	testHandler(&demoConsole{}, hub).ServeHTTP(w, consoleRequest("GET", "/api/state", ""))
-	if w.Code != http.StatusOK || w.Header().Get("X-Grad-Instance") != "demo" {
-		t.Fatalf("GET /api/state: %d %v", w.Code, w.Header())
+	testHandler(&demoConsole{}).ServeHTTP(w, consoleRequest("GET", "/api/state", ""))
+	var view struct {
+		Instance InstanceView               `json:"instance"`
+		Actors   []procurement.ActorSummary `json:"actors"`
+		Catalog  []procurement.CatalogItem  `json:"catalog"`
 	}
-	checkBrowserResponse(t, "degraded", w.Body.Bytes())
-	for _, expected := range []string{`"name":"B1"`, `"keyVersion":2`, `"stateMillis":0.2`,
-		`"code":"STATE_UNAVAILABLE"`, `"txId":"tx123"`, `"source":"FABRIC-EV"`,
-		`"verifiedDisclosures":["domain","role"]`, `"decisionsBefore":"42"`,
-		`"code":"POLICY_DENIED"`, `"reason":"AMOUNT_LIMIT_EXCEEDED"`, `"failedObject":"Q1"`,
-		`"blockNumber":42`, `"cacheHit":true`, `"requestHash":"request-digest"`, `"chainHash":"chain-digest"`,
-		`"cryptoMillis":1.5`, `"transactionMillis":0.4`} {
-		if !strings.Contains(w.Body.String(), expected) {
-			t.Errorf("snapshot missing %s", expected)
+	if w.Code != 200 || w.Header().Get("X-Grad-Instance") != "demo" || protocol.Decode(w.Body.Bytes(), &view) != nil ||
+		view.Instance.Name != "demo" || len(view.Actors) != 1 || view.Actors[0].DID != exampleBuyer ||
+		!reflect.DeepEqual(view.Catalog, procurement.CatalogItems()) {
+		t.Fatalf("unexpected public state: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestConsoleRejectsRemovedRoutes(t *testing.T) {
+	c := &demoConsole{}
+	page := testHandler(c)
+	for _, tc := range []struct {
+		method, path string
+		want         int
+	}{
+		{"GET", "/api/tasks?taskId=T1", 405},
+		{"GET", "/api/history/decisions", 404},
+		{"GET", "/api/history/orders", 404},
+		{"GET", "/api/stream", 404},
+		{"POST", "/internal/activity", 404},
+		{"POST", "/api/demo/quote", 404},
+		{"POST", "/api/demo/order", 404},
+		{"POST", "/api/tasks/t/replace", 404},
+		{"POST", "/api/domains/A/status", 404},
+		{"POST", "/api/actors/B1/rotate", 404},
+	} {
+		r := consoleRequest(tc.method, tc.path, "{}")
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		page.ServeHTTP(w, r)
+		if w.Code != tc.want || c.calls != nil {
+			t.Errorf("%s %s: %d %v", tc.method, tc.path, w.Code, c.calls)
 		}
-	}
-	for _, forbidden := range []string{"privateKey", "tokens.env", "Authorization", "salt", "mcpConfig", "endpoints", "B2"} {
-		if strings.Contains(w.Body.String(), forbidden) {
-			t.Errorf("snapshot has private field %q", forbidden)
-		}
-	}
-}
-
-func TestConsoleTaskSnapshot(t *testing.T) {
-	hub := NewHub()
-	defer hub.Close()
-	w := httptest.NewRecorder()
-	testHandler(&demoConsole{healthy: true, tasks: []procurement.TaskOverview{{
-		ID: "T1", Mode: protocol.ResourcePreauth, Risk: framework.Normal,
-		State: protocol.State{Status: protocol.Active, Revision: 1}, MaxCents: new(int64(100000)),
-	}}}, hub).ServeHTTP(w, consoleRequest("GET", "/api/state", ""))
-	if w.Code != http.StatusOK {
-		t.Fatal(w.Body.String())
-	}
-	checkBrowserResponse(t, "state", w.Body.Bytes())
-}
-
-func (s *demoConsole) AuditHistory(_ context.Context, section, before string) (procurement.AuditPage, error) {
-	s.calls = []any{section, before}
-	return procurement.AuditPage{Decisions: []framework.Decision{{ID: "older", Code: protocol.PolicyDenied}}, Before: "2"}, nil
-}
-
-func TestConsoleReadsOlderAudit(t *testing.T) {
-	hub := NewHub()
-	defer hub.Close()
-	console := &demoConsole{}
-	w := httptest.NewRecorder()
-	testHandler(console, hub).ServeHTTP(w, consoleRequest("GET", "/api/history/decisions?before=42", ""))
-	checkBrowserResponse(t, "history", w.Body.Bytes())
-	var page procurement.AuditPage
-	if w.Code != 200 || protocol.Decode(w.Body.Bytes(), &page) != nil || page.Before != "2" ||
-		len(page.Decisions) != 1 || page.Decisions[0].ID != "older" || !reflect.DeepEqual(console.calls, []any{"decisions", "42"}) {
-		t.Fatalf("unexpected history page: %d %s", w.Code, w.Body)
 	}
 }
 
@@ -212,29 +144,21 @@ func TestConsoleManagementRoutes(t *testing.T) {
 	}{
 		{"/api/grants/G1/status", `{"status":"REVOKED"}`, "grant.status", "", []any{"G1", protocol.Revoked}},
 		{"/api/tasks", `{"id":"T1","mode":"RESOURCE_PREAUTH","maxCents":200}`, "task.create", "grant-created", []any{"T1", protocol.ResourcePreauth, int64(200), 3, "B1"}},
-		{"/api/tasks/T1/risk", `{"risk":"BLOCKED"}`, "task.risk", "", []any{"T1", framework.Blocked}},
-		{"/api/domains/A/status", `{"status":"SUSPENDED"}`, "domain.status", "", []any{"A", protocol.Suspended}},
-		{"/api/actors/B1/rotate", `{}`, "actor.rotate", "", []any{"B1"}},
-		{"/api/actors/B1/reissue", `{}`, "actor.reissue", "", []any{"B1"}},
+		{"/api/tasks/T1/risk", `{"risk":"BLOCKED"}`, "task.risk", "", []any{"T1", procurement.Blocked}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.action, func(t *testing.T) {
-			hub := NewHub()
-			defer hub.Close()
 			console := &demoConsole{}
 			r := consoleRequest("POST", tc.path, tc.body)
 			r.Header.Set("Content-Type", "application/json; charset=utf-8")
 			r.Header.Set("Origin", "http://"+r.Host)
 			r.Header.Set("Sec-Fetch-Site", "same-origin")
 			w := httptest.NewRecorder()
-			testHandler(console, hub).ServeHTTP(w, r)
+			testHandler(console).ServeHTTP(w, r)
 			var reply mutationReply
 			if w.Code != http.StatusOK || protocol.Decode(w.Body.Bytes(), &reply) != nil ||
 				reply != (mutationReply{Code: "ALLOW", GrantID: tc.grant}) || !reflect.DeepEqual(console.calls, tc.expected) {
 				t.Fatalf("mutation rejected or sent wrong arguments: %d %s %v", w.Code, w.Body, console.calls)
-			}
-			if events := hub.snapshot(); len(events) != 1 || events[0].Action != tc.action {
-				t.Fatalf("unexpected notification: %v", events)
 			}
 		})
 	}
@@ -246,19 +170,17 @@ func TestConsoleLimitCheckedBeforeMutation(t *testing.T) {
 		valid bool
 	}{{-1, false}, {0, false}, {1, true}, {9007199254740991, true}, {9007199254740992, false}} {
 		t.Run(fmt.Sprintf("amount/%d", tc.cents), func(t *testing.T) {
-			hub := NewHub()
-			defer hub.Close()
 			console := &demoConsole{}
 			r := consoleRequest("POST", "/api/tasks", fmt.Sprintf(`{"id":"t","mode":"RESOURCE_PREAUTH","maxCents":%d}`, tc.cents))
 			r.Header.Set("Content-Type", "application/json")
 			w := httptest.NewRecorder()
-			testHandler(console, hub).ServeHTTP(w, r)
+			testHandler(console).ServeHTTP(w, r)
 			if tc.valid {
-				if w.Code != 200 || len(console.calls) == 0 || len(hub.snapshot()) != 1 {
+				if w.Code != 200 || len(console.calls) == 0 {
 					t.Fatalf("valid limit rejected: %d %s", w.Code, w.Body)
 				}
 			} else if w.Code != 400 || !strings.Contains(w.Body.String(), protocol.InvalidSchema) ||
-				len(console.calls) != 0 || len(hub.snapshot()) != 0 {
+				len(console.calls) != 0 {
 				t.Fatalf("unsafe mutation: %d %s calls=%v", w.Code, w.Body, console.calls)
 			}
 		})
@@ -266,133 +188,77 @@ func TestConsoleLimitCheckedBeforeMutation(t *testing.T) {
 }
 
 func TestConsoleRejectsBuyerAndPathOverrides(t *testing.T) {
-	hub := NewHub()
-	defer hub.Close()
 	console := &demoConsole{}
-	page := testHandler(console, hub)
-	for _, tc := range []struct {
-		path, body string
-		status     int
-	}{
-		{"/api/tasks", `{"id":"t","mode":"RESOURCE_PREAUTH","maxCents":100000,"target":"B1"}`, 400},
-		{"/api/tasks", `{"id":"t","mode":"RESOURCE_PREAUTH","maxCents":100000,"depth":3}`, 400},
-		{"/api/demo/quote", `{"taskId":"t","productId":"P1","actor":"B1"}`, 400},
-		{"/api/demo/quote", `{"taskId":"t","productId":"P1","quantity":1}`, 400},
-		{"/api/demo/order", `{"taskId":"t","quoteId":"q","actor":"B2"}`, 400},
-		{"/api/tasks/t/replace", `{}`, 404},
+	page := testHandler(console)
+	for _, body := range []string{
+		`{"id":".","mode":"RESOURCE_PREAUTH","maxCents":100000}`,
+		`{"id":"..","mode":"RESOURCE_PREAUTH","maxCents":100000}`,
+		`{"id":"t","mode":"RESOURCE_PREAUTH","maxCents":100000,"target":"B1"}`,
+		`{"id":"t","mode":"RESOURCE_PREAUTH","maxCents":100000,"depth":3}`,
 	} {
-		r := consoleRequest("POST", tc.path, tc.body)
+		r := consoleRequest("POST", "/api/tasks", body)
 		r.Header.Set("Content-Type", "application/json")
 		w := httptest.NewRecorder()
 		page.ServeHTTP(w, r)
-		if w.Code != tc.status || (tc.status == 400 && !strings.Contains(w.Body.String(), protocol.InvalidSchema)) ||
-			len(console.calls) != 0 || len(hub.snapshot()) != 0 {
-			t.Fatalf("%s %s: %d %s calls=%v", tc.path, tc.body, w.Code, w.Body, console.calls)
+		if w.Code != 400 || !strings.Contains(w.Body.String(), protocol.InvalidSchema) || len(console.calls) != 0 {
+			t.Fatalf("invalid task %s: %d %s calls=%v", body, w.Code, w.Body, console.calls)
 		}
 	}
 }
 
-func TestConsoleIsolatesUnsafeStoredLimits(t *testing.T) {
-	hub := NewHub()
-	defer hub.Close()
-	safe, unsafe := int64(9007199254740991), int64(9007199254740992)
-	console := &demoConsole{tasks: []procurement.TaskOverview{
-		{ID: "old", Mode: protocol.ResourcePreauth, MaxCents: &unsafe},
-		{ID: "new", Mode: protocol.ResourcePreauth, MaxCents: &safe},
-	}}
-	handler := testHandler(console, hub)
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, consoleRequest("GET", "/api/state", ""))
-	var view stateView
-	issue := procurement.ObservationIssue{Section: "maxCents", ID: "old", Code: protocol.InvalidSchema}
-	if w.Code != 200 || protocol.Decode(w.Body.Bytes(), &view) != nil || len(view.Tasks) != 2 ||
-		view.Tasks[0].ID != "old" || view.Tasks[0].MaxCents != nil || view.Tasks[1].MaxCents == nil || *view.Tasks[1].MaxCents != safe ||
-		len(view.Issues) != 2 || view.Issues[1] != issue || console.tasks[0].MaxCents != &unsafe {
-		t.Fatalf("bad task projection: %d %s", w.Code, w.Body)
-	}
+func TestConsoleRejectsUnsafeAmountsAndUnrelatedEvidence(t *testing.T) {
+	unsafe := int64(9007199254740992)
 	rights := protocol.Rights{Constraints: map[string]protocol.Constraint{"business.amount": {Max: &unsafe}}}
 	for _, detail := range []procurement.TaskSummary{
 		{Task: protocol.Task{Rights: rights}},
-		{Grants: []protocol.Grant{{GrantClaims: protocol.GrantClaims{Rights: rights}}}},
+		{Grants: []protocol.Grant{{GrantClaims: protocol.GrantClaims{TaskID: "T1", Rights: rights}}}},
+		{Evidence: []procurement.Execution{{Decision: framework.Decision{TaskID: "T1"}, Order: &procurement.Order{TaskID: "T1", Total: unsafe}}}},
+		{Grants: []protocol.Grant{{GrantClaims: protocol.GrantClaims{TaskID: "T2"}}}},
+		{Evidence: []procurement.Execution{{Decision: framework.Decision{TaskID: "T1"}, Order: &procurement.Order{TaskID: "T2", Total: 80000}}}},
+		{Evidence: []procurement.Execution{{Decision: framework.Decision{TaskID: "T2"}}}},
 	} {
-		console.detail = detail
-		for _, path := range []string{"/api/tasks/old", "/api/tasks?taskId=old"} {
-			w := httptest.NewRecorder()
-			handler.ServeHTTP(w, consoleRequest("GET", path, ""))
-			if w.Code != 400 || !strings.Contains(w.Body.String(), protocol.InvalidSchema) {
-				t.Fatalf("unsafe details at %s: %d %s", path, w.Code, w.Body)
-			}
+		w := httptest.NewRecorder()
+		testHandler(&demoConsole{detail: detail}).ServeHTTP(w, consoleRequest("GET", "/api/tasks/T1", ""))
+		if w.Code != 400 || !strings.Contains(w.Body.String(), protocol.InvalidSchema) || strings.Contains(w.Body.String(), "T2") {
+			t.Fatalf("unsafe details: %d %s", w.Code, w.Body)
 		}
 	}
 }
 
-func TestConsoleDemoRoutesKeepReceiptsAndAuditedRefusals(t *testing.T) {
-	quoteBody := `{"taskId":"T1","productId":"P1"}`
-	orderBody := `{"taskId":"T1","quoteId":"Q1"}`
-	approved := func(id, action string, amount int64) framework.Decision {
-		return framework.Decision{ID: id, Allow: true, Code: "ALLOW", Actor: exampleBuyer, TaskID: "T1",
-			Action: action, StateRead: new(true), CreatedAt: 100, RequestHash: protocol.DigestBytes([]byte(id)),
-			Business: protocol.Attributes{"total": json.Number("80000"), "amount": json.Number(fmt.Sprint(amount)), "product": "P1", "quantity": json.Number("1")}}
-	}
-	cases := []struct {
-		name, path, body string
-		calls            []any
-		execution        procurement.Execution
-		err              error
-		status           int
-	}{
-		{"quote", "/api/demo/quote", quoteBody, []any{"B1", "T1", "P1", int64(1)},
-			procurement.Execution{Decision: approved("D1", procurement.QuoteRead, 0),
-				Quote: &procurement.Quote{ID: "Q1", Expires: 130, Total: 80000, Actor: exampleBuyer, TaskID: "T1", Product: "P1", Quantity: 1}}, nil, 200},
-		{"order", "/api/demo/order", orderBody, []any{"B1", "T1", "Q1"},
-			procurement.Execution{Decision: approved("D2", procurement.OrderCreate, 80000),
-				Order: &procurement.Order{ID: "O2", QuoteID: "Q1", Total: 80000, Actor: exampleBuyer, TaskID: "T1",
-					CreatedAt: 100, RequestHash: protocol.DigestBytes([]byte("D2"))}}, nil, 200},
-		{"stale quote", "/api/demo/quote", quoteBody, []any{"B1", "T1", "P1", int64(1)},
-			procurement.Execution{Decision: framework.Decision{ID: "D3", Code: protocol.KeyVersionStale, FailedObject: "B1"}}, protocol.Reject(protocol.KeyVersionStale, "B1"), 422},
-		{"over-limit order", "/api/demo/order", orderBody, []any{"B1", "T1", "Q1"},
-			procurement.Execution{Decision: framework.Decision{ID: "D4", Code: protocol.PolicyDenied, Reason: procurement.AmountLimitExceeded, RequestHash: "digest"}}, protocol.Deny(procurement.AmountLimitExceeded, "Q1"), 422},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			hub := NewHub()
-			defer hub.Close()
-			console := &demoConsole{execution: tc.execution, err: tc.err}
-			r := consoleRequest("POST", tc.path, tc.body)
-			r.Header.Set("Content-Type", "application/json")
-			w := httptest.NewRecorder()
-			testHandler(console, hub).ServeHTTP(w, r)
-			if tc.status == http.StatusOK {
-				checkBrowserResponse(t, tc.name, w.Body.Bytes())
-			}
-			var got procurement.Execution
-			if w.Code != tc.status || protocol.Decode(w.Body.Bytes(), &got) != nil || !reflect.DeepEqual(got, tc.execution) ||
-				!reflect.DeepEqual(console.calls, tc.calls) || len(hub.snapshot()) != 1 {
-				t.Fatalf("POST %s: %d %s, calls %v", tc.path, w.Code, w.Body, console.calls)
-			}
-		})
-	}
-}
-
-func TestNewConsoleWritesRejectCrossSiteBeforeDispatch(t *testing.T) {
-	for _, path := range []string{"/api/demo/quote", "/api/demo/order", "/api/actors/B1/reissue"} {
-		hub := NewHub()
-		t.Cleanup(hub.Close)
+func TestConsoleWritesRejectCrossSiteBeforeDispatch(t *testing.T) {
+	for _, path := range []string{"/api/tasks", "/api/tasks/T1/risk", "/api/grants/G1/status"} {
 		console := &demoConsole{}
 		w := httptest.NewRecorder()
 		r := consoleRequest("POST", path, "{}")
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("Sec-Fetch-Site", "cross-site")
-		testHandler(console, hub).ServeHTTP(w, r)
+		testHandler(console).ServeHTTP(w, r)
 		var rejection protocol.Error
 		if w.Code != http.StatusForbidden || protocol.Decode(w.Body.Bytes(), &rejection) != nil || rejection.Code != protocol.Unauthorized ||
-			console.calls != nil || len(hub.snapshot()) != 0 {
+			console.calls != nil {
 			t.Fatalf("POST %s: %d %s, calls %v", path, w.Code, w.Body, console.calls)
 		}
 	}
 }
 
-func TestConsoleRejectsInvalidWritesWithoutPublishing(t *testing.T) {
+func TestConsoleRejectsAmbiguousWriteHeaders(t *testing.T) {
+	console := &demoConsole{}
+	handler := testHandler(console)
+	for header, status := range map[string]int{"Authorization": 403, "Origin": 403, "Sec-Fetch-Site": 403, "Content-Type": 400} {
+		r := consoleRequest("POST", "/api/tasks/T1/risk", `{"risk":"NORMAL"}`)
+		r.Header.Set("Origin", "http://"+r.Host)
+		r.Header.Set("Sec-Fetch-Site", "same-origin")
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Add(header, "another-value")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		if w.Code != status || console.calls != nil {
+			t.Errorf("duplicate %s: %d, calls %v", header, w.Code, console.calls)
+		}
+	}
+}
+
+func TestConsoleRejectsInvalidWrites(t *testing.T) {
 	cases := []struct {
 		name, header, value, body string
 		backend                   error
@@ -414,9 +280,7 @@ func TestConsoleRejectsInvalidWritesWithoutPublishing(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			hub := NewHub()
-			defer hub.Close()
-			r := consoleRequest("POST", "/api/actors/B1/rotate", tc.body)
+			r := consoleRequest("POST", "/api/tasks/task/risk", tc.body)
 			r.Header.Set("Content-Type", "application/json")
 			switch tc.header {
 			case "Host":
@@ -427,10 +291,10 @@ func TestConsoleRejectsInvalidWritesWithoutPublishing(t *testing.T) {
 			}
 			console := &demoConsole{err: tc.backend}
 			w := httptest.NewRecorder()
-			testHandler(console, hub).ServeHTTP(w, r)
+			testHandler(console).ServeHTTP(w, r)
 			var rejection protocol.Error
 			if w.Code != tc.status || protocol.Decode(w.Body.Bytes(), &rejection) != nil || rejection.Code != tc.code ||
-				(tc.backend == nil && console.calls != nil) || len(hub.snapshot()) != 0 {
+				(tc.backend == nil && console.calls != nil) {
 				t.Fatalf("unexpected rejection: %d %s, calls %v", w.Code, w.Body, console.calls)
 			}
 			if tc.name == "conflict" && rejection.Object != "B1" || strings.Contains(w.Body.String(), "sensitive") {
@@ -441,15 +305,13 @@ func TestConsoleRejectsInvalidWritesWithoutPublishing(t *testing.T) {
 }
 
 func TestConsoleServesOnlyEmbeddedPageAndAssets(t *testing.T) {
-	hub := NewHub()
-	defer hub.Close()
-	handler := testHandler(&demoConsole{}, hub)
+	handler := testHandler(&demoConsole{})
 	for _, asset := range []struct{ path, mime, content string }{
-		{"/", "text/html", `<script src="/static/app.js" defer>`},
-		{"/static/app.css", "text/css", ".workbench"},
+		{"/", "text/html", "/static/app.js"},
+		{"/static/app.css", "text/css", "@font-face"},
 		{"/static/ibm-plex-sans.woff2", "font/woff2", "wOF2"},
 		{"/static/ibm-plex-sans-LICENSE.txt", "text/plain", "SIL OPEN FONT LICENSE"},
-		{"/static/app.js", "text/javascript", `new EventSource("/api/stream")`},
+		{"/static/app.js", "text/javascript", "/api/state"},
 	} {
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, consoleRequest("GET", asset.path, ""))
@@ -469,39 +331,37 @@ func TestConsoleServesOnlyEmbeddedPageAndAssets(t *testing.T) {
 	}
 }
 
-func TestAgentControlUsesProtectedBuyerService(t *testing.T) {
+type testAgent struct {
+	state     demoagent.State
+	err       error
+	calls     int
+	started   demoagent.Request
+	cancelled string
+}
+
+func (a *testAgent) Status(context.Context) (demoagent.State, error) {
+	a.calls++
+	return a.state, a.err
+}
+
+func (a *testAgent) Start(ctx context.Context, in demoagent.Request) (demoagent.State, error) {
+	a.started = in
+	return a.Status(ctx)
+}
+
+func (a *testAgent) Cancel(ctx context.Context, id string) (demoagent.State, error) {
+	a.cancelled = id
+	return a.Status(ctx)
+}
+
+func TestAgentControlUsesOnlyInjectedRunner(t *testing.T) {
 	const token = "test-operator"
-	runID := base64.RawURLEncoding.EncodeToString(make([]byte, protocol.NonceBytes))
+	runID := protocol.GenerateNonce()
+	agent := &testAgent{state: demoagent.State{NextRunID: runID, Capability: demoagent.Capability{Available: true, Model: "example"}}}
+	page := Handler(&demoConsole{}, InstanceView{Name: "test"}, nil, token, agent)
 	start := `{"runId":"` + runID + `","taskId":"test","goal":"private-goal"}`
-	route := "/api/demo/runs"
+	const route = "/api/demo/runs"
 	cancel := route + "/" + runID + "/cancel"
-	seen := make(chan string, 8)
-	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		seen <- r.URL.Path
-		if r.Header.Get("Authorization") != "Bearer private-admin" || r.Header.Get("X-Grad-Allocation") != "allocation" {
-			t.Error("missing buyer authentication")
-		}
-		w.Header().Set("X-Grad-Allocation", "allocation")
-		if r.URL.Path == "/internal/demo/runs" {
-			var in demoagent.Request
-			if err := accesshttp.ReadJSON(w, r, &in); err != nil || in.RunID != runID || in.Goal != "private-goal" || in.TaskID != "test" {
-				t.Error("incorrect parameters")
-			}
-		}
-		state := demoagent.State{NextRunID: runID, Capability: demoagent.Capability{Available: true, Model: "example"}}
-		if r.Method == "POST" {
-			state.NextRunID = base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{1}, protocol.NonceBytes))
-			state.Run = &demoagent.Run{RunID: runID, Actor: "B1", TaskID: "test", Status: "running", Steps: []demoagent.Step{}}
-			if strings.HasSuffix(r.URL.Path, "/cancel") {
-				state.Run.Status = "cancelled"
-			}
-		}
-		accesshttp.WriteJSON(w, 200, state)
-	}))
-	defer service.Close()
-	hub := NewHub()
-	defer hub.Close()
-	page := Handler(&demoConsole{}, InstanceView{Name: "test"}, nil, hub, token, demoagent.NewClient(service.URL, "private-admin", "allocation"))
 	send := func(method, path, body, header, value string, want int) {
 		t.Helper()
 		req := consoleRequest(method, path, body)
@@ -512,17 +372,24 @@ func TestAgentControlUsesProtectedBuyerService(t *testing.T) {
 			req.Header.Set(header, value)
 		}
 		w := httptest.NewRecorder()
+		before := agent.calls
 		page.ServeHTTP(w, req)
 		if w.Code != want || strings.Contains(w.Body.String(), "private") || strings.Contains(w.Body.String(), token) {
 			t.Fatalf("unexpected response to %s: %d", path, w.Code)
 		}
 		if want == 200 {
-			checkBrowserResponse(t, map[string]string{"/api/demo/agent": "agent", route: "start", cancel: "cancel"}[path], w.Body.Bytes())
-			if got := <-seen; got != strings.Replace(path, "/api/", "/internal/", 1) || !strings.Contains(w.Body.String(), runID) {
-				t.Fatalf("invalid forwarding: %s", got)
+			var got demoagent.State
+			if protocol.Decode(w.Body.Bytes(), &got) != nil || !reflect.DeepEqual(got, agent.state) {
+				t.Fatalf("unexpected state for %s: %+v", path, got)
 			}
-		} else if len(seen) != 0 {
-			t.Fatal("request should not have reached B")
+		}
+		// Invalid requests must stop before the runner. Accepted calls include its errors.
+		calls := 1
+		if want == 400 || want == 403 {
+			calls = 0
+		}
+		if agent.calls-before != calls {
+			t.Fatalf("%s: got %d calls, want %d", path, agent.calls-before, calls)
 		}
 	}
 	send("GET", "/api/demo/agent", "", "", "", 200)
@@ -534,15 +401,27 @@ func TestAgentControlUsesProtectedBuyerService(t *testing.T) {
 		send("POST", op.path, op.body, "Sec-Fetch-Site", "cross-site", 403)
 		send("POST", op.path, op.body, "Content-Type", "text/plain", 400)
 		send("POST", op.path, `{"apiKey":"private"}`, "", "", 400)
-		send("POST", op.path, op.body, "", "", 200)
 	}
-	service.Close()
+	agent.state.NextRunID = protocol.GenerateNonce()
+	agent.state.Run = &demoagent.Run{RunID: runID, Actor: "B1", TaskID: "test", Status: "running", Steps: []demoagent.Step{}}
+	send("POST", route, start, "", "", 200)
+	if agent.started != (demoagent.Request{RunID: runID, TaskID: "test", Goal: "private-goal"}) {
+		t.Fatal("wrong start parameters")
+	}
+	agent.state.Run.Status = "cancelled"
+	send("POST", cancel, "{}", "", "", 200)
+	if agent.cancelled != runID {
+		t.Fatal("cancel selected the wrong run")
+	}
+	agent.err = protocol.Reject(protocol.StateConflict, runID)
+	send("POST", route, start, "", "", 409)
+	agent.err = errors.New("private configuration detail")
 	send("GET", "/api/demo/agent", "", "", "", 503)
 	send("POST", route, start, "", "", 503)
 	send("POST", cancel, "{}", "", "", 503)
 	w := httptest.NewRecorder()
 	page.ServeHTTP(w, consoleRequest("GET", "/api/state", ""))
 	if w.Code != 200 {
-		t.Fatal("B outage blocked the snapshot")
+		t.Fatal("runner failure blocked the snapshot")
 	}
 }

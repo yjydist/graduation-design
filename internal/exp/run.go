@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"grad/internal/lifecycle"
+	"grad/internal/workspace"
 )
 
 const (
@@ -24,8 +26,6 @@ const (
 
 type Options struct {
 	Suite            string
-	Out              string
-	Keep             bool
 	Endpoint         string
 	Model            string
 	Samples          int
@@ -46,7 +46,15 @@ type summary struct {
 	Suites    []suiteReport `json:"suites"`
 }
 
-func Run(ctx context.Context, manager lifecycle.Manager, options Options) (runErr error) {
+func Run(ctx context.Context, manager lifecycle.Manager, options Options) error {
+	return options.run(ctx, manager, workspace.Root(manager.Root), manager.Progress)
+}
+
+type batchRuntime interface {
+	Run(context.Context, bool, bool, func(context.Context, *lifecycle.App) error) error
+}
+
+func (options Options) run(ctx context.Context, manager batchRuntime, root workspace.Root, progress io.Writer) error {
 	if (options.Endpoint == "") != (options.Model == "") {
 		return errors.New("--openai-endpoint and --model must be used together")
 	}
@@ -66,61 +74,54 @@ func Run(ctx context.Context, manager lifecycle.Manager, options Options) (runEr
 		}
 		names = []string{options.Suite}
 	}
-	out, err := newRunDirectory(manager, options.Out)
+	out, err := root.NewRunDirectory()
 	if err != nil {
 		return err
 	}
-	if manager.Progress != nil {
-		fmt.Fprintln(manager.Progress, "实验输出", out)
+	if progress != nil {
+		fmt.Fprintln(progress, "实验输出", out)
 	}
 	start := time.Now().UTC()
-	manager.SecondBuyer = slices.Contains(names, "Exp-2") || slices.Contains(names, "Exp-3")
-	instance, created, err := manager.Up(ctx, "", true)
-	if created && !options.Keep {
-		defer func() {
-			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 45*time.Second)
-			defer cancel()
-			runErr = errors.Join(runErr, manager.DestroyCreated(cleanup, instance))
-		}()
-	}
-	if err != nil {
-		return err
-	}
-	app, err := manager.Open(ctx, instance)
-	if err != nil {
-		return err
-	}
-	defer app.Close()
-	record := summary{Instance: instance.Name, Channel: instance.Channel, StartedAt: start}
-	for _, name := range names {
-		if manager.Progress != nil {
-			fmt.Fprintln(manager.Progress, name, instance.Name)
-		}
-		var suite suiteReport
-		switch name {
-		case "Exp-1":
-			suite, err = functional(ctx, app, out, options)
-		case "Exp-2":
-			suite, err = security(ctx, app, out)
-		case "Exp-3":
-			suite, err = dynamic(ctx, app, out, options.RevocationRounds)
-		case "Exp-4":
-			var measurement *lifecycle.App
-			measurement, err = manager.OpenMeasurement(ctx, instance)
-			if err == nil {
-				suite, err = performance(ctx, measurement, out, options.Samples)
-				err = errors.Join(err, measurement.Close())
+	secondBuyer := slices.Contains(names, "Exp-2") || slices.Contains(names, "Exp-3")
+	return manager.Run(ctx, false, secondBuyer, func(ctx context.Context, app *lifecycle.App) error {
+		record := summary{Instance: app.Instance.Name, Channel: app.Instance.Channel, StartedAt: start}
+		for _, name := range names {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if progress != nil {
+				fmt.Fprintln(progress, name, record.Instance)
+			}
+			suite, err := options.runSuite(ctx, app, name, out)
+			if err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+			record.Suites = append(record.Suites, suite)
+			if err := writeSummary(out, record); err != nil {
+				return err
 			}
 		}
+		return nil
+	})
+}
+
+func (options Options) runSuite(ctx context.Context, app *lifecycle.App, name, out string) (suiteReport, error) {
+	switch name {
+	case "Exp-1":
+		return functional(ctx, app, out, options)
+	case "Exp-2":
+		return security(ctx, app, out)
+	case "Exp-3":
+		return dynamic(ctx, app, out, options.RevocationRounds)
+	case "Exp-4":
+		measurement, err := app.OpenMeasurement(ctx)
 		if err != nil {
-			return fmt.Errorf("%s: %w", name, err)
+			return suiteReport{}, err
 		}
-		record.Suites = append(record.Suites, suite)
-		if err := writeSummary(out, record); err != nil {
-			return err
-		}
+		report, err := performance(ctx, measurement, out, options.Samples)
+		return report, errors.Join(err, measurement.Close())
 	}
-	return nil
+	return suiteReport{}, fmt.Errorf("unknown experiment %q", name)
 }
 
 func writeSummary(out string, record summary) error {

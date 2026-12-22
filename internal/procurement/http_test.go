@@ -45,66 +45,19 @@ func TestDistributionRetryLimits(t *testing.T) {
 	})
 }
 
-type eventLogFunc func(context.Context) []framework.EventNotice
-
-func (f eventLogFunc) Events(ctx context.Context) ([]framework.EventNotice, error) {
-	return f(ctx), nil
-}
-
-func TestHTTPEventsRequiresGatewayAdmin(t *testing.T) {
+func TestNoManagementEndpoints(t *testing.T) {
 	admin := protocol.GenerateNonce()
-	want := framework.EventNotice{TxID: "tx", Block: 42, Kind: "grant", ID: "G1", Status: protocol.Revoked, ObservedUnixNs: 123456}
-	calls := 0
-	gateway := &Gateway{Gateway: framework.Gateway{EventLog: eventLogFunc(func(context.Context) []framework.EventNotice {
-		calls++
-		return []framework.EventNotice{want}
-	})}}
-	for _, tc := range []struct {
-		name, domain, token string
-		gateway             *Gateway
-		status              int
-	}{
-		{"missing", "C", "", gateway, http.StatusForbidden},
-		{"invalid", "C", protocol.GenerateNonce(), gateway, http.StatusForbidden},
-		{"admin", "C", admin, gateway, http.StatusOK},
-		{"empty", "C", admin, &Gateway{}, http.StatusOK},
-		{"other domain", "B", admin, gateway, http.StatusNotFound},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			before := calls
-			request := httptest.NewRequest(http.MethodGet, "/events", nil)
-			if tc.token != "" {
-				request.Header.Set("Authorization", "Bearer "+tc.token)
-			}
+	h := HTTPDomain("C", &Domain{GatewayStore: &Commerce{}}, &Gateway{}, admin)
+	for _, route := range []string{"/events", "/orders", "/decisions", "/risk/task", "/materials/grants/grant", "/scene/tasks", "/bootstrap/live"} {
+		for _, method := range []string{"GET", "POST", "PUT"} {
+			req := httptest.NewRequest(method, route, nil)
+			req.Header.Set("Authorization", "Bearer "+admin)
 			response := httptest.NewRecorder()
-			HTTPDomain(tc.domain, nil, tc.gateway, admin).ServeHTTP(response, request)
-			if response.Code != tc.status {
-				t.Fatalf("HTTP %d, want %d: %s", response.Code, tc.status, response.Body)
+			h.ServeHTTP(response, req)
+			if response.Code != 404 && response.Code != 405 {
+				t.Fatalf("%s %s: %d", method, route, response.Code)
 			}
-			wantCalls := 0
-			if tc.name == "admin" {
-				wantCalls = 1
-			}
-			if calls-before != wantCalls {
-				t.Fatalf("event log calls: got %d, want %d", calls-before, wantCalls)
-			}
-			switch tc.name {
-			case "missing", "invalid":
-				var rejection protocol.Error
-				if err := protocol.Decode(response.Body.Bytes(), &rejection); err != nil || rejection.Code != protocol.Unauthorized {
-					t.Fatalf("rejection = %s, %v", response.Body, err)
-				}
-			case "admin":
-				var notices []framework.EventNotice
-				if err := protocol.Decode(response.Body.Bytes(), &notices); err != nil || len(notices) != 1 || notices[0] != want {
-					t.Fatalf("notices = %s, %v", response.Body, err)
-				}
-			case "empty":
-				if response.Body.String() != "[]\n" {
-					t.Fatalf("empty log = %s", response.Body)
-				}
-			}
-		})
+		}
 	}
 }
 
@@ -127,34 +80,6 @@ func TestChallengeQuotaRequiresActorCredential(t *testing.T) {
 	client.ChallengeToken = ChallengeTokens(admin)
 	if challenge, err := client.Challenge(t.Context(), request); err != nil || challenge.Actor != "B1" {
 		t.Fatalf("valid challenge: %+v, %v", challenge, err)
-	}
-}
-
-type actorAudit struct{ GatewayStore }
-
-func (actorAudit) Decisions(_ context.Context, actor string) ([]framework.Decision, error) {
-	return []framework.Decision{{Actor: actor}}, nil
-}
-
-func TestReadOnlyAuditToken(t *testing.T) {
-	audit := protocol.GenerateNonce()
-	server := httptest.NewServer(HTTPDomain("C", &Scene{AuditReadToken: audit}, &Gateway{Gateway: framework.Gateway{Store: actorAudit{}}}, protocol.GenerateNonce()))
-	defer server.Close()
-	client := HTTPAccess{Base: server.URL, Client: server.Client()}
-	rows, err := client.Decisions(t.Context(), "did:web:b.local:buyer", audit)
-	if err != nil || len(rows) != 1 || rows[0].Actor != "did:web:b.local:buyer" {
-		t.Fatalf("audit %v %v", rows, err)
-	}
-	if err := client.SetRisk(t.Context(), "task", framework.Normal, audit); protocol.CodeOf(err) != protocol.Unauthorized {
-		t.Fatal(err)
-	}
-	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL+"/decisions", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	request.Header.Set("Authorization", "Bearer "+audit)
-	if err := client.exchange(request, &rows); protocol.CodeOf(err) != protocol.Unauthorized {
-		t.Fatal(err)
 	}
 }
 

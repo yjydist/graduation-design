@@ -34,7 +34,7 @@ func (r Root) Run(ctx context.Context, program string, args []string, env ...str
 		if errors.Is(signalErr, syscall.ESRCH) {
 			return cause
 		}
-		return fmt.Errorf("%w, recheck instance state with grad ps", errors.Join(cause, signalErr))
+		return errors.Join(cause, signalErr)
 	}
 	cancelled := make(chan error, 1)
 	stop := context.AfterFunc(ctx, func() { cancelled <- terminate(ctx.Err()) })

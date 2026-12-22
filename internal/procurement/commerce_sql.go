@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strconv"
 
 	"grad/internal/framework"
 	"grad/internal/protocol"
@@ -13,14 +14,17 @@ import (
 // Commerce attaches catalog storage to a domain gateway. Both share the transaction that commits access.
 type Commerce struct {
 	framework.Store
+	gatewayManagement
 	database commerceDatabase
 }
 
 type commerceDatabase interface {
+	gatewayManagement
 	WithTx(context.Context, func(*sql.Tx) error) error
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-	WithBusiness(func(*sql.Tx) framework.BusinessHandler) framework.Store
-	DecisionHistory(context.Context, int64, int) ([]framework.Decision, int64, error)
+	WithBusiness(string, func(*sql.Tx) framework.BusinessHandler) framework.Store
+	TaskDecisions(context.Context, string) ([]framework.Decision, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
 func NewCommerce(ctx context.Context, storage commerceDatabase) (*Commerce, error) {
@@ -31,20 +35,18 @@ CREATE TABLE IF NOT EXISTS orders (
   idem TEXT NOT NULL, request_hash TEXT NOT NULL, quote TEXT NOT NULL REFERENCES quotes(id),
   total INTEGER NOT NULL, created INTEGER NOT NULL, UNIQUE(actor, task_id, action, idem)
 );
-CREATE UNIQUE INDEX IF NOT EXISTS orders_by_quote ON orders(quote);
-CREATE INDEX IF NOT EXISTS orders_by_time ON orders(created);
-CREATE INDEX IF NOT EXISTS orders_by_actor_time ON orders(actor,created);`)
+CREATE UNIQUE INDEX IF NOT EXISTS orders_by_quote ON orders(quote);`)
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	access := storage.WithBusiness(func(tx *sql.Tx) framework.BusinessHandler {
+	access := storage.WithBusiness(Normal, func(tx *sql.Tx) framework.BusinessHandler {
 		return func(ctx context.Context, req protocol.AccessRequest, audit framework.Decision) (framework.Operation, error) {
 			return preparePurchase(ctx, tx, req, audit)
 		}
 	})
-	return &Commerce{Store: access, database: storage}, nil
+	return &Commerce{Store: access, gatewayManagement: storage, database: storage}, nil
 }
 
 // preparePurchase reads the immutable quotation under the gateway write lock.
@@ -105,42 +107,90 @@ func preparePurchase(ctx context.Context, tx *sql.Tx, req protocol.AccessRequest
 	return framework.Operation{Facts: protocol.Attributes{"amount": amount, "total": q.Total, "product": q.Product, "quantity": q.Quantity}, Apply: apply}, nil
 }
 
-func (d *Commerce) Orders(ctx context.Context, actor string) ([]Order, error) {
-	const recent = "ORDER BY created DESC,rowid DESC LIMIT 200"
-	if actor == "" {
-		orders, _, err := d.readOrders(ctx, 200, recent)
-		return orders, err
-	}
-	orders, _, err := d.readOrders(ctx, 200, "WHERE actor=? "+recent, actor)
-	return orders, err
-}
-
-func (d *Commerce) DecisionHistory(ctx context.Context, before int64, limit int) ([]framework.Decision, int64, error) {
-	return d.database.DecisionHistory(ctx, before, limit)
-}
-
-func (d *Commerce) OrderHistory(ctx context.Context, before int64, limit int) ([]Order, int64, error) {
-	return d.readOrders(ctx, limit, `WHERE rowid<=? ORDER BY rowid DESC LIMIT ?`, before, limit+1)
-}
-
-func (d *Commerce) readOrders(ctx context.Context, limit int, clause string, args ...any) ([]Order, int64, error) {
-	orders := make([]Order, 0)
-	rows, err := d.database.QueryContext(ctx, `SELECT rowid,id,actor,task_id,quote,request_hash,total,created FROM orders `+clause, args...)
+// TaskEvidence keeps each audit decision visible, but only attaches a receipt
+// to the approval corroborated by the original quote and the buyer's request.
+func (d *Commerce) TaskEvidence(ctx context.Context, task, buyer string) ([]Execution, error) {
+	decisions, err := d.database.TaskDecisions(ctx, task)
 	if err != nil {
-		return nil, 0, err
+		return nil, err
+	}
+	evidence := make([]Execution, len(decisions))
+	approved := make(map[string]*Execution)
+	for i, a := range decisions {
+		evidence[i].Decision = a
+		// Newest first. Idempotent retries must not multiply the receipt.
+		if a.Allow && a.Code == "ALLOW" && a.Action == OrderCreate && a.Actor == buyer && a.TaskID == task && protocol.ValidDigest(a.RequestHash) {
+			approved[a.RequestHash] = &evidence[i]
+		}
+	}
+	if len(approved) == 0 {
+		return evidence, nil
+	}
+	rows, err := d.database.QueryContext(ctx, `SELECT o.id,o.quote,o.idem,o.request_hash,o.total,o.created,q.product
+        FROM orders o JOIN quotes q ON q.id=o.quote AND q.actor=o.actor AND q.task_id=o.task_id
+        WHERE o.task_id=? AND o.actor=? AND o.action=? AND o.total=q.total AND q.quantity=1 AND o.created<q.expires
+        ORDER BY o.rowid DESC LIMIT 200`, task, buyer, OrderCreate)
+	if err != nil {
+		return nil, err
 	}
 	defer rows.Close()
-
 	for rows.Next() {
-		var rowID int64
-		var order Order
-		if err := rows.Scan(&rowID, &order.ID, &order.Actor, &order.TaskID, &order.QuoteID, &order.RequestHash, &order.Total, &order.CreatedAt); err != nil {
-			return nil, 0, err
+		order := Order{Actor: buyer, TaskID: task}
+		var key, product string
+		if err := rows.Scan(&order.ID, &order.QuoteID, &key, &order.RequestHash, &order.Total, &order.CreatedAt, &product); err != nil {
+			return nil, err
 		}
-		if len(orders) == limit {
-			return orders, rowID, nil
+		a := approved[order.RequestHash]
+		price, known := ProductPrice(product)
+		total := json.Number(strconv.FormatInt(order.Total, 10))
+		if a == nil || !known || price != order.Total || len(a.Business) != 4 || a.Business["product"] != product || a.Business["quantity"] != json.Number("1") ||
+			a.Business["amount"] != total || a.Business["total"] != total || protocol.ValidateNonce(order.ID) != nil || protocol.ValidateNonce(order.QuoteID) != nil {
+			continue
 		}
-		orders = append(orders, order)
+		request, err := orderRequest(buyer, task, order.QuoteID)
+		if err != nil {
+			return nil, err
+		}
+		hash, err := protocol.Digest(request)
+		if err != nil {
+			return nil, err
+		}
+		if key == request.IdempotencyKey && hash == order.RequestHash {
+			a.Order = &order
+		}
 	}
-	return orders, 0, rows.Err()
+	return evidence, rows.Err()
+}
+
+func (d *Commerce) OrderCount(ctx context.Context) (int, error) {
+	var count int
+	err := d.database.QueryRowContext(ctx, "SELECT COUNT(*) FROM orders").Scan(&count)
+	return count, err
+}
+
+// OrdersForTask reads all committed orders, including those lacking a matching
+// decision. On error the returned prefix can prove a leak, never its absence.
+func (d *Commerce) OrdersForTask(ctx context.Context, task string) ([]Order, error) {
+	if !protocol.ValidRecordID(task) {
+		return nil, protocol.Reject(protocol.InvalidSchema, task)
+	}
+	rows, err := d.database.QueryContext(ctx, `SELECT id,actor,task_id,quote,request_hash,total,created
+		FROM orders WHERE task_id=? ORDER BY rowid DESC`, task)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	orders := []Order{}
+	for rows.Next() {
+		var o Order
+		if err := rows.Scan(&o.ID, &o.Actor, &o.TaskID, &o.QuoteID, &o.RequestHash, &o.Total, &o.CreatedAt); err != nil {
+			return orders, err
+		}
+		if !protocol.ValidRecordID(o.ID) || !protocol.ValidRecordID(o.Actor) || !protocol.ValidRecordID(o.QuoteID) ||
+			!protocol.ValidDigest(o.RequestHash) || o.Total <= 0 || o.CreatedAt <= 0 {
+			return orders, protocol.Reject(protocol.StateUnavailable, task)
+		}
+		orders = append(orders, o)
+	}
+	return orders, rows.Err()
 }

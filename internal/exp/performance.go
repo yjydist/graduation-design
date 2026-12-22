@@ -96,7 +96,7 @@ func performance(ctx context.Context, app *lifecycle.App, out string, sampleCoun
 	defer func() { runErr = errors.Join(runErr, os.RemoveAll(dir)) }()
 
 	task := "performance-" + protocol.GenerateNonce()[:10]
-	leaf, err := app.Scene.CreatePath(ctx, task, protocol.ResourcePreauth, 100000, 3, "B1")
+	leaf, err := app.Client.CreatePath(ctx, task, protocol.ResourcePreauth, 100000, 3, "B1")
 	if err != nil {
 		return suiteReport{}, err
 	}
@@ -160,7 +160,7 @@ func performance(ctx context.Context, app *lifecycle.App, out string, sampleCoun
 		if cfg.name == "B1" {
 			depthGateway = gateway
 		}
-		samples, err := paired(ctx, app.Scene, gateway, commerce, task, cfg.name, sampleCount)
+		samples, err := paired(ctx, app.Client, gateway, commerce, task, cfg.name, sampleCount)
 		if err != nil {
 			return suiteReport{}, err
 		}
@@ -176,7 +176,7 @@ func performance(ctx context.Context, app *lifecycle.App, out string, sampleCoun
 		comparison = append(comparison, comparisonRows(cfg.name, samples)...)
 	}
 
-	cluster := *app.Scene
+	cluster := *app.Client
 	cluster.Access = depthGateway
 	depths, err := depthRows(ctx, &cluster, depthGateway.Execute, depthGateway.State, task, sampleCount)
 	if err != nil {
@@ -290,7 +290,7 @@ func (r *countedDIDs) ResolveDID(ctx context.Context, did string) ([]byte, error
 	return r.DIDResolver.ResolveDID(ctx, did)
 }
 
-func paired(ctx context.Context, scene *procurement.Scene, gateway procurement.Gateway, orders procurement.GatewayStore, task, name string, sampleCount int) ([]measurement, error) {
+func paired(ctx context.Context, scene *procurement.Client, gateway procurement.Gateway, orders orderSource, task, name string, sampleCount int) ([]measurement, error) {
 	dids := countedDIDs{DIDResolver: gateway.Verifier.DIDs}
 	if gateway.Verifier.Documents != nil {
 		gateway.Verifier.DIDs = &dids
@@ -340,17 +340,11 @@ func paired(ctx context.Context, scene *procurement.Scene, gateway procurement.G
 			}
 		}
 	}
-	if err := checkPairedOrders(ctx, orders, task, denied); err != nil {
+	// Check the measured store, including warmups. C never received these requests.
+	if err := checkDeniedOrders(ctx, orders, task, denied); err != nil {
 		return nil, fmt.Errorf("%s P2: %w", name, err)
 	}
 	return samples, nil
-}
-
-// Read the measured configuration's own store once after all warmups and
-// samples. The remote C domain has no orders from this isolated gateway.
-func checkPairedOrders(ctx context.Context, store procurement.GatewayStore, task string, denied map[string]bool) error {
-	audit := &procurement.Scene{Local: framework.Node{Domain: "C"}, GatewayStore: store}
-	return checkDeniedOrders(ctx, audit, task, denied)
 }
 
 func snapshotRecords(view protocol.VerifiedChainSnapshot) (map[string][]byte, error) {

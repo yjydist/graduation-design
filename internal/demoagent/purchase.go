@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 
@@ -26,6 +27,8 @@ type Step struct {
 	QuoteID     string                 `json:"quoteId,omitempty"`
 	RequestHash string                 `json:"requestHash,omitempty"`
 	Execution   *procurement.Execution `json:"execution,omitempty"`
+	// Keep the exact quote selected from this round, even after later quotes.
+	ordered *procurement.Quote
 }
 
 const (
@@ -119,10 +122,13 @@ func (s *Step) observe(action string, q procurement.Quote, out procurement.Execu
 	if protocol.ValidDigest(out.SubmittedHash) {
 		s.RequestHash = out.SubmittedHash
 	}
-	if !matchesExecution(action, q, out, err) {
+	var failure *protocol.Error
+	consistent := err == nil && out.Allow || !out.Allow && errors.As(err, &failure) &&
+		failure.Code == out.Code && failure.Reason == out.Reason && failure.Object == out.FailedObject
+	if !consistent || !matchesExecution(action, q, out, s.RequestHash) {
 		s.Code = protocol.StateUnavailable
 		if action == procurement.OrderCreate && (out.SubmittedHash != "" || out.HasDecision() || err == nil) {
-			s.Code = "UNCONFIRMED"
+			s.Code, s.ordered = "UNCONFIRMED", &q
 		}
 		return
 	}
@@ -131,16 +137,15 @@ func (s *Step) observe(action string, q procurement.Quote, out procurement.Execu
 
 // A decision is evidence for this call only when it agrees with the wallet's
 // request and any receipt. Early refusals precede holder verification.
-func matchesExecution(action string, q procurement.Quote, out procurement.Execution, err error) bool {
+func matchesExecution(action string, q procurement.Quote, out procurement.Execution, submitted string) bool {
 	d := out.Decision
-	if !protocol.ValidDigest(out.SubmittedHash) || !protocol.ValidRecordID(d.ID) ||
-		d.TaskID != q.TaskID || d.Action != action || d.Allow != (err == nil) || d.Code != protocol.CodeOf(err) {
+	if !protocol.ValidDigest(submitted) || !protocol.ValidRecordID(d.ID) || d.CreatedAt <= 0 ||
+		d.StateMillis < 0 || d.CryptoMillis < 0 || d.TransactionMillis < 0 || slices.Contains(d.VerifiedDisclosures, "") ||
+		d.TaskID != q.TaskID || d.Action != action || d.Allow != (d.Code == "ALLOW") {
 		return false
 	}
 	if !d.Allow {
-		var failure *protocol.Error
-		if out.Quote != nil || out.Order != nil || !protocol.IsRejectionCode(d.Code) ||
-			!errors.As(err, &failure) || failure.Reason != d.Reason || failure.Object != d.FailedObject {
+		if out.Quote != nil || out.Order != nil || !protocol.IsRejectionCode(d.Code) {
 			return false
 		}
 		if d.Actor == "" {
@@ -148,7 +153,7 @@ func matchesExecution(action string, q procurement.Quote, out procurement.Execut
 				len(d.VerifiedDisclosures) == 0 && len(d.Business) == 0
 		}
 	}
-	if d.Actor != q.Actor || d.RequestHash != out.SubmittedHash {
+	if d.Actor != q.Actor || d.RequestHash != submitted {
 		return false
 	}
 	if !d.Allow && len(d.Business) == 0 {
@@ -173,7 +178,7 @@ func matchesExecution(action string, q procurement.Quote, out procurement.Execut
 	}
 	o := out.Order
 	return out.Quote == nil && o != nil && protocol.ValidRecordID(o.ID) && o.Actor == q.Actor && o.TaskID == q.TaskID &&
-		o.QuoteID == q.ID && o.Total == q.Total && o.RequestHash == d.RequestHash
+		o.QuoteID == q.ID && o.Total == q.Total && o.RequestHash == d.RequestHash && o.CreatedAt > 0 && o.CreatedAt < q.Expires
 }
 
 // HTTP preserves exact JSON numbers, while a local gateway uses int64.

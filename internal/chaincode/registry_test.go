@@ -21,7 +21,7 @@ func testRegistry(t *testing.T, mode string) {
 	const principalDomain, buyerDomain, resourceDomain = "NorthLab", "PartnerCo", "SupplierOrg"
 	root := newActor(t, "T", "root", "root")
 	s := &ledgerStub{t: t, state: make(map[string][]byte), history: make(map[string][]*queryresult.KeyModification), at: 20}
-	registry := Registry{Root: protocol.Root{ApplicationKey: root.identity.ApplicationKey, Manager: root.identity.Manager}}
+	registry := Registry{Channel: "test-channel", Root: protocol.Root{ApplicationKey: root.identity.ApplicationKey, Manager: root.identity.Manager}}
 	invoke := func(as actor, code, method string, args ...string) []byte {
 		t.Helper()
 		s.method, s.args, s.creator = method, args, as.creator
@@ -48,6 +48,9 @@ func testRegistry(t *testing.T, mode string) {
 	b2 := newActor(t, buyerDomain, "b2", "buyer")
 	c1 := newActor(t, resourceDomain, "c1", "owner")
 	a0 := newActor(t, principalDomain, "a0", "owner")
+	registry.Channel = "other-channel"
+	invoke(root, protocol.Unauthorized, "Initialize")
+	registry.Channel = s.GetChannelID()
 	invoke(a1, protocol.Unauthorized, "Initialize")
 	invoke(root, "", "Initialize")
 	invoke(root, protocol.StateConflict, "Initialize")

@@ -14,23 +14,19 @@ import (
 )
 
 func functional(ctx context.Context, app *lifecycle.App, out string, opts Options) (suiteReport, error) {
-	buyer, err := app.Scene.WalletView(ctx, "B1")
+	buyer, err := app.Client.WalletView(ctx, "B1")
 	if err != nil {
 		return suiteReport{}, err
 	}
-	return functionalCases(ctx, app.Scene, buyer.DID, out, opts)
+	return functionalCases(ctx, app.Client, buyer.DID, out, opts)
 }
 
-type orderHistory interface {
-	AuditHistory(context.Context, string, string) (procurement.AuditPage, error)
+type functionalClient interface {
+	purchaseClient
+	orderSource
 }
 
-type functionalScene interface {
-	purchaseScene
-	orderHistory
-}
-
-func functionalCases(ctx context.Context, scene functionalScene, did, out string, opts Options) (suiteReport, error) {
+func functionalCases(ctx context.Context, scene functionalClient, did, out string, opts Options) (suiteReport, error) {
 	rows := [][]string{{"mode", "product", "amount_cents", "quote_tool", "order_tool", "expected", "observed", "client"}}
 	if (opts.Endpoint == "") != (opts.Model == "") {
 		return suiteReport{}, errors.New("both model and endpoint are required")
@@ -61,31 +57,6 @@ func functionalCases(ctx context.Context, scene functionalScene, did, out string
 	}
 	file := "functional.csv"
 	return suiteReport{Name: "Exp-1", Rows: len(rows) - 1, Files: []string{file}}, saveCSV(out, file, rows)
-}
-
-// A denial has no receipt. Independently check every committed order for
-// this task against the rejected quotes before reporting success.
-func checkDeniedOrders(ctx context.Context, history orderHistory, task string, denied map[string]bool) error {
-	seen := make(map[string]bool)
-	for before := ""; ; {
-		page, err := history.AuditHistory(ctx, "orders", before)
-		if err != nil {
-			return fmt.Errorf("read orders for %s: %w", task, err)
-		}
-		for _, order := range page.Orders {
-			if order.TaskID == task && denied[order.QuoteID] {
-				return fmt.Errorf("order committed for denied quote %s in task %s", order.QuoteID, task)
-			}
-		}
-		if page.Before == "" {
-			return nil
-		}
-		if seen[page.Before] {
-			return fmt.Errorf("repeated order history cursor for %s", task)
-		}
-		seen[page.Before] = true
-		before = page.Before
-	}
 }
 
 // The controlled model must actually request both operations. An early

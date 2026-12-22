@@ -16,17 +16,14 @@ func clean(ctx context.Context) error {
 	if len(os.Args) != 1 {
 		return errors.New("mise run clean 不接受参数")
 	}
-	root, err := workspace.FindRoot(".")
+	root, err := workspace.FindRoot()
 	if err != nil {
 		return err
 	}
-	if _, err := fmt.Fprintln(os.Stderr, "即将重置本工作区的 demo, 永久删除演示钱包, 账本, 订单和审计历史. 临时实例和独立实验报告保留."); err != nil {
-		return err
-	}
 	if err := workspace.Root(root).Reset(ctx); err != nil {
-		return fmt.Errorf("重置未完成. %w. 请检查阻塞资源, Docker 和访问权限后重试 mise run clean", err)
+		return fmt.Errorf("临时会话清理未完成. %w. 请排查后重试 mise run clean", err)
 	}
-	_, err = fmt.Fprintln(os.Stderr, "演示已重置并复查, 可运行 mise run demo.")
+	_, err = fmt.Fprintln(os.Stderr, "已清理本工作区的闲置会话, 历史实例和实验报告保留.")
 	return err
 }
 

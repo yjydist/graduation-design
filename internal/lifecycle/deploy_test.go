@@ -28,60 +28,30 @@ func copyWrapper(t *testing.T, m Manager, script string) {
 	putScript(t, filepath.Join(m.Root, path), string(data))
 }
 
-// Exercise the deployment decision at the same interface as the Fabric CLI.
-func TestDeploymentRequiresSuccessfulProbes(t *testing.T) {
-	for _, probe := range []string{"queryapproved", "querycommitted", "bad-package", "bad-version", "bad-json", "duplicate-key", "present", "empty"} {
-		t.Run(probe, func(t *testing.T) {
-			m := Manager{Root: t.TempDir()}
-			i, err := m.reserve(t.Context(), "deploy", true)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Mkdir(filepath.Join(m.Dir(i.Name), "registry"), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			t.Setenv("PROBE", probe)
-			putScript(t, filepath.Join(m.Root, "infra/fabric/network.sh"), `#!/bin/sh
+func TestDeployOnceAndStopOnFailure(t *testing.T) {
+	for _, fail := range []string{"install", "approveformyorg", "commit", ""} {
+		m := Manager{Root: t.TempDir()}
+		i := Instance{Name: "session", Workspace: "test", Allocation: strings.Repeat("a", 64), packageID: "cc", FabricBase: 18000}
+		t.Setenv("FAIL", fail)
+		t.Setenv("COMPOSE_PROJECT_NAME", "unrelated")
+		putScript(t, filepath.Join(m.Root, "infra/fabric/network.sh"), `#!/bin/sh
 set -eu
+[ "$COMPOSE_PROJECT_NAME" = grad-test-session ]
+[ "$GRAD_PACKAGE_ID" = cc ]
+[ "$FABRIC_ADMIN_D" = 18007 ]
 [ "$1" = peer ] || exit 0
-echo diagnostic >&2
-id=$(cat "$FABRIC_INSTANCE/registry/package.id")
-if [ "$PROBE" = "$6" ]; then echo timeout >&2; exit 5; fi
-case "$6" in
-    queryinstalled) printf '{"installed_chaincodes":[{"package_id":"%s"}]}\n' "$id"; exit 0 ;;
-    install|approveformyorg|commit) echo "$6" >> writes; exit 0 ;;
-esac
-case "$PROBE" in
-    empty) echo '{}'; exit 0 ;;
-    duplicate-key) [ "$6" = querycommitted ] || { echo '{}'; exit 0; }; echo '{"chaincode_definitions":[{"name":"authregistry","version":"2.0","sequence":2}],"chaincode_definitions":[]}'; exit 0 ;;
-    bad-json) echo '{"error":"unavailable"}'; exit 0 ;;
-esac
-version=1.0
-if [ "$PROBE" = bad-version ]; then version=2.0; fi
-if [ "$PROBE" = bad-package ]; then id="old-$id"; fi
-case "$6" in
-    queryapproved) printf '{"approved_chaincode_definitions":[{"name":"authregistry","sequence":1,"version":"1.0","source":{"Type":{"LocalPackage":{"package_id":"%s"}}}}]}\n' "$id" ;;
-    querycommitted) printf '{"chaincode_definitions":[{"name":"authregistry","sequence":1,"version":"%s"}]}\n' "$version" ;;
-    *) exit 1 ;;
-esac
+echo "$2 $6" >> writes
+[ "$FAIL" != "$6" ] || exit 1
 `)
-			i.RootPending = false
-			err = m.prepareChaincode(t.Context(), i, &App{Instance: i, manager: m})
-			if (err == nil) != (probe == "empty" || probe == "present") {
-				t.Fatalf("probe %s: %v", probe, err)
-			}
-			if strings.HasPrefix(probe, "query") && !strings.Contains(err.Error(), "timeout") {
-				t.Fatalf("query error lost: %v", err)
-			}
-			writes, err := os.ReadFile(filepath.Join(m.Root, "writes"))
-			if probe == "empty" {
-				if err != nil || string(writes) != strings.Repeat("approveformyorg\n", 3)+"commit\n" {
-					t.Fatalf("initial deployment: %s %v", writes, err)
-				}
-			} else if !os.IsNotExist(err) {
-				t.Fatalf("unexpected writes: %s %v", writes, err)
-			}
-		})
+		err := m.prepareChaincode(t.Context(), i)
+		writes, _ := os.ReadFile(filepath.Join(m.Root, "writes"))
+		want := "a install\na approveformyorg\nb install\nb approveformyorg\nc install\nc approveformyorg\nc commit\n"
+		if fail != "" {
+			want = want[:strings.Index(want, fail)+len(fail)+1]
+		}
+		if (err != nil) != (fail != "") || string(writes) != want {
+			t.Fatalf("fail=%s: %v %q", fail, err, writes)
+		}
 	}
 }
 
@@ -112,12 +82,8 @@ echo '{}' > "$4/config/core.yaml"
 		if err := damage(); err != nil {
 			t.Fatal(err)
 		}
-		results := make(chan error, 2)
 		for range 2 {
-			go func() { results <- m.prepareFabricTools(t.Context()) }()
-		}
-		for range 2 {
-			if err := <-results; err != nil {
+			if _, err := m.home().Run(t.Context(), "sh", []string{"infra/fabric/tools.sh"}); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -133,11 +99,8 @@ func TestJoinChecksLastAttempt(t *testing.T) {
 		for _, ready := range []string{"20", "never"} {
 			t.Run(kind+"-"+ready, func(t *testing.T) {
 				m := Manager{Root: t.TempDir()}
-				i, err := m.reserve(t.Context(), "join", true)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if err := m.networkEnv(i, ""); err != nil {
+				i := Instance{Name: "join", FabricBase: 18000}
+				if err := os.MkdirAll(m.Dir(i.Name), 0700); err != nil {
 					t.Fatal(err)
 				}
 				copyWrapper(t, m, "network.sh")
@@ -157,7 +120,7 @@ fi
 echo '{"consensusRelation": "consenter"}'
 `)
 				}
-				_, err = m.fabric(t.Context(), i, "up")
+				_, err := m.fabric(t.Context(), i, "up")
 				if ready == "20" && err != nil {
 					t.Fatalf("missed last join: %v", err)
 				}

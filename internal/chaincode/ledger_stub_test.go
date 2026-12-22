@@ -38,7 +38,7 @@ type ledgerStub struct {
 	failEvent    bool
 }
 
-func (s *ledgerStub) GetChannelID() string                         { return protocol.Channel }
+func (s *ledgerStub) GetChannelID() string                         { return "test-channel" }
 func (s *ledgerStub) GetCreator() ([]byte, error)                  { return s.creator, nil }
 func (s *ledgerStub) GetFunctionAndParameters() (string, []string) { return s.method, s.args }
 func (s *ledgerStub) GetTxTimestamp() (*timestamppb.Timestamp, error) {

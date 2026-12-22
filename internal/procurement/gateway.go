@@ -2,13 +2,31 @@ package procurement
 
 import (
 	"context"
+	"log/slog"
 
 	"grad/internal/framework"
 	"grad/internal/protocol"
 )
 
+// EventNotice describes a registry change observed after cache invalidation.
+type EventNotice struct {
+	TxID           string `json:"txId"`
+	Block          uint64 `json:"block"`
+	Kind           string `json:"kind"`
+	ID             string `json:"id"`
+	Status         string `json:"status"`
+	ObservedUnixNs int64  `json:"observedUnixNs"`
+}
+
+// EventLog provides a read-only snapshot of recent registry changes.
+type EventLog interface {
+	Events(context.Context) ([]EventNotice, error)
+}
+
 type Gateway struct {
 	framework.Gateway
+	EventLog EventLog
+	Logger   *slog.Logger
 }
 
 func (g Gateway) Execute(ctx context.Context, evidence protocol.AccessEvidence) (Execution, error) {

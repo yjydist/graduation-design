@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"grad/internal/demoagent"
@@ -28,8 +27,8 @@ import (
 )
 
 type App struct {
-	domain      string
-	Scene       *procurement.Scene
+	node        *procurement.Domain
+	Client      *procurement.Client
 	Registry    *fabric.Client
 	Gateway     procurement.Gateway
 	Root        protocol.Root
@@ -38,7 +37,8 @@ type App struct {
 	connections map[protocol.Management]*fabric.Client
 	wallet      *store.DB
 
-	Logger *slog.Logger
+	document []byte
+	admin    string
 }
 
 func (app *App) dir() string { return app.manager.Dir(app.Instance.Name) }
@@ -51,11 +51,11 @@ type ledgerClients struct {
 // cachedRegistry adapts Fabric verification and events to the gateway ports.
 type cachedRegistry struct{ *fabric.CachedRegistry }
 
-func (v cachedRegistry) Events(context.Context) ([]framework.EventNotice, error) {
+func (v cachedRegistry) Events(context.Context) ([]procurement.EventNotice, error) {
 	changes := v.CachedRegistry.Events()
-	notices := make([]framework.EventNotice, len(changes))
+	notices := make([]procurement.EventNotice, len(changes))
 	for i, change := range changes {
-		notices[i] = framework.EventNotice{TxID: change.TxID, Block: change.Block, Kind: change.Change.Kind,
+		notices[i] = procurement.EventNotice{TxID: change.TxID, Block: change.Block, Kind: change.Change.Kind,
 			ID: change.Change.ID, Status: change.Change.Status, ObservedUnixNs: change.Received.UnixNano()}
 	}
 	return notices, nil
@@ -75,246 +75,76 @@ var fabricUsers = map[string]string{
 	"A0": "User1", "A1": "User2", "B0": "User1", "B1": "User2", "B2": "User3", "C0": "User1",
 }
 
-// lockTokens pins the allocation until the caller closes the file. A reused
-// name must never supply a stale client with another allocation's credentials.
-func (m Manager) lockTokens(ctx context.Context, i Instance) (*os.File, error) {
-	lock, err := m.home().LockTokens(ctx, i.Name)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := m.currentAllocation(i); err != nil {
-		m.home().Unlock(i.Name, lock)
-		return nil, err
-	}
-	return lock, nil
-}
-
-func (m Manager) currentAllocation(i Instance) (Instance, error) {
-	current, err := m.Load(i.Name)
-	if err != nil {
-		return Instance{}, err
-	}
-	if current.AllocationID() != i.AllocationID() || current.HTTPBase != i.HTTPBase || current.FabricBase != i.FabricBase || current.Ephemeral != i.Ephemeral || current.Roster != i.Roster {
-		return Instance{}, fmt.Errorf("instance %s allocation changed", i.Name)
-	}
-	if err := current.checkRoster(); err != nil {
-		return Instance{}, err
-	}
-	return current, m.checkOwner(current)
-}
-
-func (m Manager) Open(ctx context.Context, i Instance) (*App, error) {
-	app := &App{Instance: i, manager: m, Scene: &procurement.Scene{Roster: i.Roster, Ports: i.Ports()}}
-	keys, err := app.readTokens(ctx)
-	if err != nil {
-		return nil, err
-	}
-	app.enableDelivery(keys)
-	return app, nil
-}
-
-// Reload under the instance lock. Neither a drill nor a standalone service
-// can finish a reservation on behalf of Up.
-func (m Manager) currentDeployment(ctx context.Context, i Instance) (Instance, error) {
-	current, err := m.currentAllocation(i)
-	if err != nil {
-		return Instance{}, err
-	}
-	if err := m.checkRuntimeDir(current.Name); err != nil {
-		return Instance{}, err
-	}
-	if err := m.checkDeployment(ctx, current); err != nil {
-		return Instance{}, err
-	}
-	if current.RootPending {
-		return Instance{}, fmt.Errorf("instance %s is reserved, finish deployment with grad up", i.Name)
-	}
-	return current, nil
-}
-
-// WithFaultProbe holds the lifecycle lock through the drill, including its recovery.
-func (m Manager) WithFaultProbe(ctx context.Context, i Instance, drill func(*fabric.Client, func(context.Context, ...string) error) error) error {
-	lock, err := m.home().LockInstance(ctx, i.Name)
-	if err != nil {
-		return err
-	}
-	defer m.home().Unlock(i.Name, lock)
-	current, err := m.currentDeployment(ctx, i)
-	if err != nil {
-		return err
-	}
-	raw, err := m.fabric(ctx, current, "compose", "ps", "--status", "running", "--services", "orderer-c", "orderer-d")
-	if err != nil {
-		return err
-	}
-	if len(strings.Fields(string(raw))) != 2 {
-		return fmt.Errorf("fault drill requires orderer-c and orderer-d to be running in %s", current.Name)
-	}
-	app := App{Instance: current, manager: m}
-	_, probe, err := app.openFabric("a", "Admin")
-	if err != nil {
-		return err
-	}
-	defer probe.Close()
-	return drill(probe, func(ctx context.Context, args ...string) error {
-		_, err := m.fabric(ctx, current, append([]string{"compose"}, args...)...)
-		return err
-	})
-}
-
-// OpenMeasurement prepares a gateway and dedicated Fabric reader for experiments.
-// The experiment supplies the gateway's storage. Wallets stay on their serving nodes.
-func (m Manager) OpenMeasurement(ctx context.Context, i Instance) (*App, error) {
-	app, err := m.Open(ctx, i)
-	if err != nil {
-		return nil, err
-	}
-	fail := func(err error) (*App, error) { return nil, errors.Join(err, app.Close()) }
+// OpenMeasurement gives the experiment an independent Fabric reader, verifier and
+// gateway. Its public client still uses the serving wallets. Storage is per run.
+func (session *App) OpenMeasurement(ctx context.Context) (*App, error) {
+	client := *session.Client
+	app := &App{Instance: session.Instance, manager: session.manager, Client: &client, document: session.document}
 	manager, reader, err := app.openFabric("c", "User4")
 	if err != nil {
-		return fail(err)
+		return nil, err
 	}
 	app.Registry = reader
 	app.connections = map[protocol.Management]*fabric.Client{manager: reader}
 	if err := app.configureGateway(ctx); err != nil {
-		return fail(err)
+		return nil, errors.Join(err, app.Close())
 	}
 	return app, nil
 }
 
-// pinnedRoot checks the original T material before opening SQLite, which
-// would otherwise silently create an empty wallet. Only a new allocation
-// can provision an unpinned root before its first Fabric deployment.
-func (m Manager) pinnedRoot(i Instance) (protocol.Root, error) {
-	var root protocol.Root
-	dir := m.Dir(i.Name)
-	raw, err := os.ReadFile(filepath.Join(dir, "registry", "root.json"))
-	if i.RootPending && errors.Is(err, os.ErrNotExist) {
-		return root, nil
+func (i Instance) newDomain(name string) *procurement.Domain {
+	return &procurement.Domain{
+		Topology: procurement.Topology{Roster: i.Roster, Ports: i.Ports()},
+		Local:    framework.Node{Domain: name},
+		Managers: make(map[string]protocol.Management),
 	}
-	if err != nil {
-		return root, fmt.Errorf("restore T root from backup before starting %s: %w", i.Name, err)
-	}
-	if protocol.Decode(raw, &root) != nil || !root.ApplicationKey.Valid() || !root.Manager.Valid() {
-		return root, fmt.Errorf("invalid instance root for %s, restore T root from backup", i.Name)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "data", "t.db")); err != nil {
-		return root, fmt.Errorf("restore T wallet from backup before starting %s: %w", i.Name, err)
-	}
-	return root, nil
 }
 
-// openDomain opens only the wallet, Fabric identities and peer for this domain.
+// Each domain has its own wallet and an independent set of Fabric signers.
 func (m Manager) openDomain(ctx context.Context, i Instance, domain string) (*App, error) {
 	open := store.OpenWallet
 	if domain == "C" {
 		open = store.Open
 	}
-	return m.openDomainWith(ctx, i, domain, open)
-}
-
-// Reuse requires the same private key, document and Fabric manager as a cold start.
-func (m Manager) verifyRunningRoot(ctx context.Context, i Instance) error {
-	app, err := m.openDomainWith(ctx, i, "T", store.OpenWalletReadOnly)
-	if err != nil {
-		return err
-	}
-	return app.Close()
-}
-
-func (m Manager) openDomainWith(ctx context.Context, i Instance, domain string, open func(string) (*store.DB, error)) (*App, error) {
-	if _, ok := i.Ports()[domain]; !ok {
-		return nil, fmt.Errorf("unknown domain %q", domain)
-	}
-	var pinned protocol.Root
-	if domain == "T" {
-		var err error
-		pinned, err = m.pinnedRoot(i)
-		if err != nil {
-			return nil, err
-		}
-	}
-	app := &App{domain: domain, Instance: i, manager: m, Logger: slog.New(slog.NewTextHandler(os.Stderr, nil)),
+	node := i.newDomain(domain)
+	app := &App{node: node, Instance: i, manager: m,
 		connections: make(map[protocol.Management]*fabric.Client)}
-	scene := &procurement.Scene{Roster: i.Roster, Local: framework.Node{Capabilities: procurement.DomainCapabilities(domain), Domain: domain}, Ports: i.Ports(), Managers: make(map[string]protocol.Management)}
-	app.Scene = scene
 	fail := func(err error) (*App, error) { return nil, errors.Join(err, app.Close()) }
 	db, err := open(filepath.Join(app.dir(), "data", strings.ToLower(domain)+".db"))
 	if err != nil {
 		return fail(err)
 	}
-	scene.Local.Wallet = db
+	node.Local.Wallet = db
 	app.wallet = db
-	for _, actor := range scene.Actors(domain) {
+	for _, actor := range node.Actors(domain) {
 		manager, client, err := app.openFabric(strings.ToLower(domain), fabricUsers[actor])
 		if err != nil {
 			return fail(err)
 		}
-		scene.Managers[actor], app.connections[manager] = manager, client
+		node.Managers[actor], app.connections[manager] = manager, client
 	}
 	reader := "I" + domain
 	if domain == "T" {
 		reader = "T"
 	}
-	app.Registry = app.connections[scene.Managers[reader]]
-	scene.Ledger = ledgerClients{app.Registry, app.connections}
-	scene.Local.Registry = app.Registry
-	if pinned.DID != "" {
-		if _, err := scene.DIDDocument(ctx, domain, "/.well-known/did.json"); err != nil {
-			return fail(fmt.Errorf("restore T wallet from backup before starting: %w", err))
-		}
-	}
-	root, _, err := scene.Prepare(ctx)
+	app.Registry = app.connections[node.Managers[reader]]
+	node.Ledger = ledgerClients{app.Registry, app.connections}
+	node.Local.Registry = app.Registry
+	app.Root, app.document, err = node.Prepare(ctx)
 	if err != nil {
 		return fail(err)
-	}
-	if pinned.DID != "" && (pinned.ApplicationKey != root.ApplicationKey || pinned.Manager != root.Manager) {
-		return fail(protocol.Reject(protocol.StateConflict, "T"))
-	}
-	app.Root = root
-	if domain == "C" {
-		if err := app.configureGateway(ctx); err != nil {
-			return fail(err)
-		}
-		commerce, err := procurement.NewCommerce(ctx, app.wallet)
-		if err != nil {
-			return fail(err)
-		}
-		app.Gateway.Store, scene.GatewayStore = commerce, commerce
 	}
 	return app, nil
 }
 
 func (app *App) configureGateway(ctx context.Context) error {
-	raw, err := os.ReadFile(filepath.Join(app.dir(), "registry", "root.json"))
-	if err != nil {
-		return err
-	}
-	if err := protocol.Decode(raw, &app.Root); err != nil {
-		return err
-	}
-	public, err := protocol.ParsePublicKey(app.Root.PublicKey)
-	if err != nil {
-		return err
-	}
-	doc, err := protocol.NewDIDDocument(app.Root.DID, app.Root.KeyID, public)
-	if err != nil {
-		return err
-	}
-	document, err := protocol.MarshalCanonical(doc)
-	if err != nil {
-		return err
-	}
-	if protocol.DigestBytes(document) != app.Root.DocumentDigest {
-		return protocol.Reject(protocol.Unauthorized, app.Root.DID)
-	}
 	engine, err := policy.New(ctx)
 	if err != nil {
 		return err
 	}
-	app.Gateway = procurement.Gateway{Gateway: framework.Gateway{Policy: engine, Audience: "C", Logger: app.Logger,
+	app.Gateway = procurement.Gateway{Logger: slog.Default(), Gateway: framework.Gateway{Policy: engine, Audience: "C",
 		Verifier: protocol.EvidenceVerifier{DIDs: procurement.LocalDIDs{Ports: app.Instance.Ports(), Client: procurement.LocalHTTPClient()},
-			RootDocument: document, Documents: protocol.NewDIDCache(128), Cache: protocol.NewSignatureCache(512)}}}
+			RootDocument: app.document, Documents: protocol.NewDIDCache(128), Cache: protocol.NewSignatureCache(512)}}}
 	return nil
 }
 
@@ -330,9 +160,8 @@ func (app *App) Close() error {
 	if app.wallet != nil {
 		err = errors.Join(err, app.wallet.Close())
 	}
-	if app.Scene != nil && app.Scene.Peers != nil {
-		app.Scene.Peers.Client.CloseIdleConnections()
-		app.Scene.Audit.Client.CloseIdleConnections()
+	if resolver, ok := app.Gateway.Verifier.DIDs.(procurement.LocalDIDs); ok {
+		resolver.Client.CloseIdleConnections()
 	}
 	return err
 }
@@ -390,124 +219,12 @@ func peerCA(dir, org string) string {
 	return filepath.Join(dir, "crypto", "peerOrganizations", org+".local", "peers", "peer-"+org+"."+org+".local", "tls", "ca.crt")
 }
 
-type tokens map[string]string
-
-var domainTokens = map[string][]string{
-	"T": {"ADMIN"}, "A": {"ADMIN"}, "B": {"ADMIN", "AUDIT_B"}, "C": {"ADMIN", "AUDIT_B"},
-}
-var operatorTokens = []string{"ADMIN", "AUDIT_B"}
-
-func (app *App) readTokens(ctx context.Context) (tokens, error) {
-	lock, err := app.manager.lockTokens(ctx, app.Instance)
-	if err != nil {
-		return nil, err
-	}
-	defer lock.Close()
-	names := operatorTokens
-	filename := "tokens.env"
-	if app.domain != "" {
-		names = domainTokens[app.domain]
-		filename = "tokens-" + app.domain + ".env"
-	}
-	return readTokenFile(filepath.Join(app.dir(), filename), names)
-}
-
-func readTokenFile(path string, names []string) (tokens, error) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	result := make(tokens)
-	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
-		name, value, ok := strings.Cut(line, "=")
-		if !ok || protocol.ValidateNonce(value) != nil {
-			return nil, fmt.Errorf("invalid token file")
-		}
-		result[name] = value
-	}
-	if len(result) != len(names) {
-		return nil, fmt.Errorf("unexpected token set in %s", path)
-	}
-	for _, name := range names {
-		if result[name] == "" {
-			return nil, fmt.Errorf("missing %s token", name)
-		}
-	}
-	return result, nil
-}
-
-func (m Manager) issueTokens(ctx context.Context, i Instance) error {
-	lock, err := m.lockTokens(ctx, i)
-	if err != nil {
-		return err
-	}
-	defer lock.Close()
-	app := App{Instance: i, manager: m}
-	keys, err := readTokenFile(filepath.Join(app.dir(), "tokens.env"), operatorTokens)
-	missingOperator := errors.Is(err, os.ErrNotExist)
-	if missingOperator {
-		keys = make(tokens)
-	} else if err != nil {
-		return err
-	}
-	var missingDomains []string
-	for _, domain := range []string{"T", "A", "B", "C"} {
-		names := domainTokens[domain]
-		filename := "tokens-" + domain + ".env"
-		local, err := readTokenFile(filepath.Join(app.dir(), filename), names)
-		if errors.Is(err, os.ErrNotExist) {
-			missingDomains = append(missingDomains, domain)
-			continue
-		}
-		if err != nil {
-			return err
-		}
-		for _, name := range names {
-			if keys[name] != "" && keys[name] != local[name] {
-				return fmt.Errorf("inconsistent shared token %s in domain %s", name, domain)
-			}
-			keys[name] = local[name]
-		}
-	}
-	for _, name := range operatorTokens {
-		if keys[name] == "" {
-			keys[name] = protocol.GenerateNonce()
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	if missingOperator {
-		if err := app.writeTokenFile("tokens.env", operatorTokens, keys); err != nil {
-			return err
-		}
-	}
-	for _, domain := range missingDomains {
-		if err := app.writeTokenFile("tokens-"+domain+".env", domainTokens[domain], keys); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (app *App) writeTokenFile(filename string, names []string, keys tokens) error {
-	var lines strings.Builder
-	for _, name := range names {
-		fmt.Fprintf(&lines, "%s=%s\n", name, keys[name])
-	}
-	return writeFile(filepath.Join(app.dir(), filename), []byte(lines.String()), 0o600)
-}
-
 // ConsoleURL opens an operator session using a URL fragment kept on the browser side.
-func (app *App) ConsoleURL(ctx context.Context) (string, error) {
-	if app.Instance.Ephemeral {
-		return "", fmt.Errorf("instance %s has no console", app.Instance.Name)
+func (app *App) ConsoleURL() string {
+	if !app.Instance.Demo || app.admin == "" {
+		return ""
 	}
-	keys, err := app.readTokens(ctx)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("http://127.0.0.1:%d/#operator=%s", app.Instance.ConsolePort(), consoleToken(keys["ADMIN"])), nil
+	return fmt.Sprintf("http://127.0.0.1:%d/#operator=%s", app.Instance.ConsolePort(), consoleToken(app.admin))
 }
 
 func consoleToken(admin string) string {
@@ -517,160 +234,71 @@ func consoleToken(admin string) string {
 	return protocol.DigestBytes([]byte("grad-console\x00" + admin))
 }
 
-func (app *App) enableDelivery(keys tokens) {
-	app.Scene.Audit = procurement.HTTPAccess{Base: app.URL("C"), Client: procurement.LocalHTTPClient()}
-	access := app.Scene.Audit
-	access.ChallengeToken = procurement.ChallengeTokens(keys["ADMIN"])
-	app.Scene.Access = access
-	app.Scene.AuditReadToken = keys["AUDIT_B"]
-	bases := make(map[string]string)
-	for domain := range app.Instance.Ports() {
-		bases[domain] = app.URL(domain)
-	}
-	client := procurement.LocalHTTPClient()
-	client.Timeout = 120 * time.Second
-	app.Scene.Peers = &procurement.DomainHTTP{Base: bases, Token: keys["ADMIN"], Client: client}
-}
-
-// ServeForeground ties any manually started service to the current allocation
-// before it opens the instance directory or starts accepting requests.
-func (m Manager) ServeForeground(ctx context.Context, i Instance, domain string) error {
-	instanceLock, err := m.home().LockInstance(ctx, i.Name)
-	if err != nil {
-		return err
-	}
-	current, err := m.currentDeployment(ctx, i)
-	if err != nil {
-		m.home().Unlock(i.Name, instanceLock)
-		return err
-	}
-	foreground, err := m.home().ForegroundLock(current.Name, syscall.LOCK_SH)
-	instanceLock.Close()
-	if err != nil {
-		return err
-	}
-	defer foreground.Close()
-	return m.serve(ctx, current, domain)
-}
-
-// Serve runs a managed child while its parent holds the instance lock.
-func (m Manager) Serve(ctx context.Context, i Instance, domain string) error {
-	current, err := m.currentDeployment(ctx, i)
-	if err != nil {
-		return err
-	}
-	return m.serve(ctx, current, domain)
-}
-
-func (m Manager) serve(ctx context.Context, i Instance, domain string) error {
-	if (i.Name == "demo") == i.Ephemeral {
-		return fmt.Errorf("cannot serve historical allocation %s", i.Name)
-	}
-	if err := m.stageChaincodeBinary(i); err != nil {
-		return err
-	}
-	serve := func(ctx context.Context, domain string) error {
+// serve borrows the deployed trust root. All other resources live only for use.
+func (m Manager) serve(ctx context.Context, i Instance, t *App, model demoagent.Config, use func(context.Context, *App) error) (err error) {
+	apps := []*App{t}
+	defer func() {
+		for _, app := range apps[1:] {
+			err = errors.Join(err, app.Close())
+		}
+	}()
+	for _, domain := range []string{"A", "B", "C"} {
 		app, err := m.openDomain(ctx, i, domain)
 		if err != nil {
 			return err
 		}
-		return errors.Join(m.serveNode(ctx, app), app.Close())
+		apps = append(apps, app)
 	}
-	if domain != "" {
-		return serve(ctx, domain)
+	c := apps[len(apps)-1]
+	c.document = t.document
+	if err := c.configureGateway(ctx); err != nil {
+		return err
 	}
-	return i.serveDomains(ctx, serve)
-}
-
-// On normal shutdown, keep the other domains available until B has drained
-// its admitted order. A domain failure still stops the whole instance.
-func (i Instance) serveDomains(ctx context.Context, serve func(context.Context, string) error) error {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	peers, stopPeers := context.WithCancel(context.WithoutCancel(ctx))
-	defer stopPeers()
-	domains := i.Ports()
-	done := make(chan error, len(domains))
-	for d := range domains {
-		nodeCtx := ctx
-		if !i.Ephemeral && d != "B" {
-			nodeCtx = peers
-		}
-		go func() { done <- serve(nodeCtx, d) }()
-	}
-	var first error
-	for range domains {
-		err := <-done
-		if first == nil {
-			first = err
-		}
-		cancel()
-		stopPeers()
-	}
-	return first
-}
-
-func (m Manager) serveNode(ctx context.Context, app *App) error {
-	keys, err := app.readTokens(ctx)
+	commerce, err := procurement.NewCommerce(ctx, c.wallet)
 	if err != nil {
 		return err
 	}
-	app.enableDelivery(keys)
-	ctx, cancel := context.WithCancel(ctx)
-	var workers sync.WaitGroup
-	defer func() { cancel(); workers.Wait() }()
-	logger := app.Logger
-	var hub *web.Hub
-	if !app.Instance.Ephemeral && app.domain == "C" {
-		hub = web.NewHub()
-		defer hub.Close()
-		logger = slog.New(consoleLogHandler{Handler: logger.Handler(), publish: hub.Publish})
+	c.Gateway.Store, c.node.GatewayStore = commerce, commerce
+	// Keep event invalidation alive until B has finished its last order.
+	cache := fabric.NewCachedRegistry(c.Registry, 128, func() { c.Gateway.Verifier.Cache.Clear(); c.Gateway.Verifier.Documents.Clear() })
+	c.Gateway.State = cache
+	c.Gateway.EventLog = cachedRegistry{cache}
+	stream, stop := context.WithCancel(context.WithoutCancel(ctx))
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cache.Listen(stream, c.Registry, nil)
+	}()
+	defer func() { stop(); <-done }()
+
+	admin := protocol.GenerateNonce()
+	access := procurement.HTTPAccess{Base: c.URL("C"), Client: procurement.LocalHTTPClient(), ChallengeToken: procurement.ChallengeTokens(admin)}
+	defer access.Client.CloseIdleConnections()
+	nodes := make(map[string]*procurement.Domain)
+	for _, app := range apps {
+		domain := app.node.Local.Domain
+		nodes[domain] = app.node
+		if domain == "A" || domain == "B" {
+			app.node.Access = access
+		}
 	}
-	if !app.Instance.Ephemeral && app.domain == "B" {
-		endpoint := "http://127.0.0.1:" + strconv.Itoa(app.Instance.ConsolePort())
-		logger = slog.New(consoleLogHandler{Handler: logger.Handler(), publish: remoteActivity(endpoint, keys["ADMIN"])})
+	client := procurement.NewClient(nodes, access)
+	if err := client.Bootstrap(ctx); err != nil {
+		return fmt.Errorf("bootstrap session: %w", err)
 	}
-	if app.domain == "C" {
-		cache := fabric.NewCachedRegistry(app.Registry, 128, func() { app.Gateway.Verifier.Cache.Clear(); app.Gateway.Verifier.Documents.Clear() })
-		app.Gateway.State = cache
-		app.Gateway.EventLog = cachedRegistry{cache}
-		app.Gateway.Logger = logger
-		workers.Go(func() {
-			cache.Listen(ctx, app.Registry, func(notice fabric.ChangeNotice) {
-				logger.InfoContext(ctx, "[FABRIC-EV]", "tx", notice.TxID, "block", notice.Block, "kind", notice.Change.Kind, "id", notice.Change.ID, "status", notice.Change.Status, "observed_unix_ns", notice.Received.UnixNano())
-			})
-		})
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	listeners, err := app.listenHTTP(keys, logger, hub)
+	session := &App{Instance: i, manager: m, Client: client, Gateway: procurement.Gateway{EventLog: c.Gateway.EventLog}, document: t.document, admin: admin}
+	var runner *demoagent.Runner
+	if i.Demo {
+		runner = demoagent.New(model, nodes["B"], slog.Default())
+	}
+	listeners, err := session.listenHTTP(apps, runner)
 	if err != nil {
 		return err
 	}
-	if app.domain == "T" {
-		workers.Go(func() {
-			for ctx.Err() == nil {
-				delay := time.Second
-				ready, err := app.Scene.Bootstrapped(ctx)
-				if err == nil {
-					if ready {
-						err = app.Scene.RefreshCredentials(ctx)
-					} else {
-						err = app.Scene.BootstrapNodes(ctx)
-					}
-				}
-				if err != nil {
-					logger.WarnContext(ctx, "credential maintenance pending", "error", err)
-				} else {
-					delay = time.Minute
-				}
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(delay):
-				}
-			}
-		})
-	}
-	return serveHTTP(ctx, listeners)
+	return serveHTTP(ctx, listeners, func(ctx context.Context) error { return use(ctx, session) })
 }
 
 const httpShutdownTimeout = 5 * time.Second
@@ -678,63 +306,45 @@ const httpShutdownTimeout = 5 * time.Second
 type httpListener struct {
 	net.Listener
 	server *http.Server
-	// Stop long-lived work before HTTP drains and the domain closes its wallet.
-	stop func()
+	stop   func()
 }
 
-// listenHTTP owns one domain port and, for persistent C, the console port.
-func (app *App) listenHTTP(keys tokens, logger *slog.Logger, hub *web.Hub) ([]httpListener, error) {
+// The console receives only the three control operations on B's runner.
+// No domain port accepts model or wallet management commands.
+func (session *App) listenHTTP(apps []*App, runner *demoagent.Runner) ([]httpListener, error) {
+	i := session.Instance
+	ports := i.Ports()
 	var listeners []httpListener
-	bind := func(port int, srv *http.Server, stop func()) error {
-		address := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-		ln, err := net.Listen("tcp4", address)
+	bind := func(port int, handler http.Handler, stop func()) error {
+		ln, err := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(port))
 		if err != nil {
-			if stop != nil {
-				stop()
+			for _, l := range listeners {
+				l.Close()
 			}
-			for _, bound := range listeners {
-				bound.Close()
+			if runner != nil {
+				runner.Close()
 			}
 			return err
 		}
+		scoped := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Grad-Allocation", i.Allocation)
+			handler.ServeHTTP(w, r)
+		})
+		srv := &http.Server{Handler: scoped, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second, WriteTimeout: 2 * time.Minute}
 		listeners = append(listeners, httpListener{ln, srv, stop})
 		return nil
 	}
-	ports := app.Instance.Ports()
-	allocation := app.Instance.AllocationID()
-	owned := func(handler http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("X-Grad-Instance", app.Instance.Name)
-			w.Header().Set("X-Grad-Allocation", allocation)
-			handler.ServeHTTP(w, r)
-		})
+	for _, app := range apps {
+		domain := app.node.Local.Domain
+		if err := bind(ports[domain], procurement.HTTPDomain(domain, app.node, &app.Gateway, session.admin), nil); err != nil {
+			return nil, err
+		}
 	}
-	port, ok := ports[app.domain]
-	if !ok {
-		return nil, fmt.Errorf("unknown domain %q", app.domain)
-	}
-	handler := procurement.HTTPDomain(app.domain, app.Scene, &app.Gateway, keys["ADMIN"])
-	var stop func()
-	if !app.Instance.Ephemeral && app.domain == "B" {
-		runner := demoagent.New(demoagent.Options{
-			Root: app.manager.Root, Allocation: allocation, Wallet: app.Scene, Logger: logger,
-		})
-		handler = runner.Handler(keys["ADMIN"], handler)
-		stop = runner.Close
-	}
-	srv := &http.Server{Handler: owned(handler), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second}
-	if err := bind(port, srv, stop); err != nil {
-		return nil, err
-	}
-	if !app.Instance.Ephemeral && app.domain == "C" {
-		view := web.InstanceView{Name: app.Instance.Name, Channel: app.Instance.Channel, Ports: ports}
-		console := &procurement.Scene{Roster: app.Instance.Roster, Peers: app.Scene.Peers, Ports: ports, Access: app.Scene.Access}
-		agent := demoagent.NewClient(app.URL("B"), keys["ADMIN"], allocation)
-		page := web.Handler(console, view, app.Scene.Peers, hub, consoleToken(keys["ADMIN"]), agent)
-		srv := &http.Server{Handler: owned(consoleActivity(page, hub, keys["ADMIN"])),
-			ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, IdleTimeout: 60 * time.Second, WriteTimeout: 0}
-		if err := bind(app.Instance.ConsolePort(), srv, hub.Close); err != nil {
-			return nil, fmt.Errorf("console port %d: %w", app.Instance.ConsolePort(), err)
+	if runner != nil {
+		view := web.InstanceView{Name: i.Name, Channel: i.Channel, Ports: ports}
+		page := web.Handler(session.Client, view, session.Gateway.EventLog, consoleToken(session.admin), runner)
+		if err := bind(i.ConsolePort(), page, runner.Close); err != nil {
+			return nil, err
 		}
 	}
 	return listeners, nil
@@ -742,7 +352,9 @@ func (app *App) listenHTTP(keys tokens, logger *slog.Logger, hub *web.Hub) ([]ht
 
 // net/http gives a newly accepted connection several seconds to send its first
 // header during Shutdown. Close preconnections promptly and drain active requests.
-func serveHTTP(ctx context.Context, listeners []httpListener) error {
+func serveHTTP(ctx context.Context, listeners []httpListener, use func(context.Context) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	var mu sync.Mutex
 	waiting := make(map[net.Conn]bool)
 	draining := false
@@ -762,16 +374,17 @@ func serveHTTP(ctx context.Context, listeners []httpListener) error {
 	statuses := make(chan error, len(listeners))
 	for _, bound := range listeners {
 		bound.server.ConnState = track
-		go func() { statuses <- bound.server.Serve(bound.Listener) }()
+		go func() {
+			err := bound.server.Serve(bound.Listener)
+			if errors.Is(err, http.ErrServerClosed) {
+				err = nil
+			}
+			statuses <- err
+			cancel()
+		}()
 	}
-	var err error
-	select {
-	case <-ctx.Done():
-	case err = <-statuses:
-		if errors.Is(err, http.ErrServerClosed) {
-			err = nil
-		}
-	}
+	err := use(ctx)
+	// The runner may still need all four HTTP listeners to finish an admitted order.
 	for _, bound := range listeners {
 		if bound.stop != nil {
 			bound.stop()
@@ -789,6 +402,9 @@ func serveHTTP(ctx context.Context, listeners []httpListener) error {
 		if shutdownErr := bound.server.Shutdown(shutdown); shutdownErr != nil {
 			err = errors.Join(err, shutdownErr, bound.server.Close())
 		}
+	}
+	for range listeners {
+		err = errors.Join(err, <-statuses)
 	}
 	return err
 }

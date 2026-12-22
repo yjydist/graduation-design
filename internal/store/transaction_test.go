@@ -12,9 +12,41 @@ import (
 	"grad/internal/protocol"
 )
 
+func TestRiskChangeAfterChallengeAppliesAtCommit(t *testing.T) {
+	ctx := t.Context()
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	access := db.WithBusiness("READY", func(*sql.Tx) framework.BusinessHandler { return nil })
+	c := protocol.Challenge{ID: "c", ChallengeRequest: protocol.ChallengeRequest{TaskID: "task"}, Window: protocol.Window{NotBefore: 1, Expires: 30}}
+	if err := access.PutChallenge(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetRisk(ctx, c.TaskID, "FROZEN"); err != nil {
+		t.Fatal(err)
+	}
+	audit := framework.Decision{ID: "decision", TaskID: c.TaskID, Risk: "READY"}
+	out, err := access.CommitAccess(ctx, c, 30, audit, func() time.Time { return time.Unix(10, 0) }, "",
+		func(_ framework.BusinessHandler, d *framework.Decision) (json.RawMessage, error) {
+			if d.Risk == "FROZEN" {
+				return nil, protocol.Reject(protocol.PolicyDenied, d.TaskID)
+			}
+			return nil, nil
+		})
+	if protocol.CodeOf(err) != protocol.PolicyDenied || out.Allow || out.Risk != "FROZEN" {
+		t.Fatalf("commit used stale risk: %+v, %v", out.Decision, err)
+	}
+	rows, err := db.TaskDecisions(ctx, c.TaskID)
+	if err != nil || len(rows) != 1 || rows[0].Risk != "FROZEN" || rows[0].Code != protocol.PolicyDenied {
+		t.Fatalf("audit after risk change: %+v, %v", rows, err)
+	}
+}
+
 func TestOnlyCommittedReceiptsAreReturned(t *testing.T) {
 	// This string fits only if the success code and elapsed time are omitted.
-	pending := framework.Outcome{Decision: framework.Decision{ID: "decision", Actor: "a", TaskID: "t", Action: "do", RequestHash: "h", Risk: framework.Normal, CreatedAt: 10}, Receipt: json.RawMessage(`""`)}
+	pending := framework.Outcome{Decision: framework.Decision{ID: "decision", Actor: "a", TaskID: "t", Action: "do", RequestHash: "h", Risk: "READY", CreatedAt: 10}, Receipt: json.RawMessage(`""`)}
 	raw, err := json.Marshal(pending)
 	if err != nil {
 		t.Fatal(err)
@@ -46,7 +78,7 @@ func TestOnlyCommittedReceiptsAreReturned(t *testing.T) {
 				}
 				defer db.Close()
 				var tx *sql.Tx
-				access := db.WithBusiness(func(x *sql.Tx) framework.BusinessHandler { tx = x; return nil })
+				access := db.WithBusiness("READY", func(x *sql.Tx) framework.BusinessHandler { tx = x; return nil })
 				c := protocol.Challenge{ID: "c", Window: protocol.Window{NotBefore: 1, Expires: 40}}
 				if err := db.PutChallenge(ctx, c); err != nil {
 					t.Fatal(err)
@@ -54,7 +86,7 @@ func TestOnlyCommittedReceiptsAreReturned(t *testing.T) {
 				clock := func() time.Time { return time.Unix(10, 0) }
 				audit := framework.Decision{ID: "decision", Actor: "a", TaskID: "t", Action: "do", RequestHash: "h"}
 				out, err := access.CommitAccess(ctx, c, 40, audit, clock, key, func(_ framework.BusinessHandler, d *framework.Decision) (json.RawMessage, error) {
-					if _, err := tx.Exec("INSERT INTO risk_contexts(task_id,risk) VALUES('side-effect','BLOCKED')"); err != nil {
+					if _, err := tx.Exec("INSERT INTO risk_contexts(task_id,risk) VALUES('side-effect','FROZEN')"); err != nil {
 						return nil, err
 					}
 					d.Business = test.facts
@@ -66,9 +98,9 @@ func TestOnlyCommittedReceiptsAreReturned(t *testing.T) {
 				if protocol.CodeOf(err) != test.code || out.Code != test.code || out.Allow != (test.code == "ALLOW") {
 					t.Fatalf("%+v, %v", out.Decision, err)
 				}
-				wantRisk, wantReceipt, wantRows := framework.Normal, "", 0
+				wantRisk, wantReceipt, wantRows := "", "", 0
 				if out.Allow {
-					wantRisk, wantReceipt = framework.Blocked, test.receipt
+					wantRisk, wantReceipt = "FROZEN", test.receipt
 					if key != "" {
 						wantRows = 1
 					}
@@ -80,8 +112,8 @@ func TestOnlyCommittedReceiptsAreReturned(t *testing.T) {
 				if err := db.conn.QueryRow("SELECT count(*) FROM access_receipts").Scan(&rows); err != nil || rows != wantRows {
 					t.Fatal(rows, err)
 				}
-				decisions, err := db.Decisions(ctx, "a")
-				if err != nil || len(decisions) != 1 || decisions[0].Code != test.code || decisions[0].Business["operation"] != test.facts["operation"] {
+				decisions, err := db.TaskDecisions(ctx, audit.TaskID)
+				if err != nil || len(decisions) != 1 || decisions[0].Actor != audit.Actor || decisions[0].Code != test.code || decisions[0].Business["operation"] != test.facts["operation"] {
 					t.Fatalf("audit mismatch: %d records, %v", len(decisions), err)
 				}
 				if _, err := protocol.MarshalCanonical(out); err != nil {
@@ -118,7 +150,7 @@ func checkInvalidStoredReceipt(t *testing.T, receipt, facts string) {
 	}
 	clock := func() time.Time { return time.Unix(10, 0) }
 	audit := framework.Decision{ID: "audit", Actor: "a", TaskID: "t", Action: "do", RequestHash: "h"}
-	access := db.WithBusiness(func(*sql.Tx) framework.BusinessHandler {
+	access := db.WithBusiness("READY", func(*sql.Tx) framework.BusinessHandler {
 		t.Fatal("existing idempotency key executed business again")
 		return nil
 	})

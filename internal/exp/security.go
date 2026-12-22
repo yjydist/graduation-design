@@ -25,9 +25,9 @@ func checkRiskDenial(risk string, execution procurement.Execution, err error) er
 }
 
 func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport, error) {
-	events := &eventObserver{log: app.Scene.Peers}
+	events := &eventObserver{log: app.Gateway.EventLog}
 
-	cluster := app.Scene
+	cluster := app.Client
 	buyer, err := cluster.WalletView(ctx, "B1")
 	if err != nil {
 		return suiteReport{}, err
@@ -63,19 +63,22 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 	if err := checkFunctionalOrder("P1", seedQuote.Quote, seed, err); err != nil {
 		return suiteReport{}, fmt.Errorf("seed idempotency: %w", err)
 	}
-	initialOrders, err := cluster.AuditOrders(ctx)
+	initial, err := cluster.OrderCount(ctx)
 	if err != nil {
 		return suiteReport{}, err
+	}
+	if initial < 1 {
+		return suiteReport{}, errors.New("order audit missed the committed seed order")
 	}
 
 	rows := [][]string{{"goal", "case", "expected", "observed", "unexpected_orders"}}
 	record := func(goal, label, want string, err error) error {
 		got := protocol.CodeOf(err)
-		orders, queryErr := cluster.AuditOrders(ctx)
+		current, queryErr := cluster.OrderCount(ctx)
 		if queryErr != nil {
 			return queryErr
 		}
-		delta := len(orders) - len(initialOrders)
+		delta := current - initial
 		rows = append(rows, []string{goal, label, want, got, fmt.Sprint(delta)})
 		if got != want || delta != 0 {
 			return fmt.Errorf("%s %s expected %s, got %s (%v); unexpected orders=%d", goal, label, want, got, err, delta)
@@ -265,7 +268,7 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 	if err := checkFunctionalQuote(buyer.DID, testID, "P1", riskQuote, err); err != nil {
 		return suiteReport{}, err
 	}
-	for _, risk := range []string{framework.Elevated, framework.Blocked} {
+	for _, risk := range []string{procurement.Elevated, procurement.Blocked} {
 		if err := cluster.SetTaskRisk(ctx, testID, risk); err != nil {
 			return suiteReport{}, err
 		}
@@ -278,7 +281,7 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 		}
 	}
 	blocked, err := cluster.Quote(ctx, "B1", testID, "P1", 1)
-	if failure := checkRiskDenial(framework.Blocked, blocked, err); failure != nil {
+	if failure := checkRiskDenial(procurement.Blocked, blocked, err); failure != nil {
 		return suiteReport{}, failure
 	}
 	if err := record("SG5", "blocked-quote", protocol.PolicyDenied, err); err != nil {
@@ -328,12 +331,9 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 	if err := cluster.IssueIdentity(ctx, "B1", window); err != nil {
 		return suiteReport{}, err
 	}
-	audit, err := cluster.AuditDecisions(ctx)
-	if err != nil {
-		return suiteReport{}, err
-	}
-	if err := record("SG6", "decision-audit", "ALLOW", checkSecurityAudit(audit, accepted.Decision, expired.Decision, overLimit.Decision)); err != nil {
-		return suiteReport{}, err
+	auditErr := checkSecurityAudit(ctx, cluster.DecisionByID, accepted.Decision, expired.Decision, overLimit.Decision)
+	if err := record("SG6", "decision-audit", "ALLOW", auditErr); err != nil {
+		return suiteReport{}, errors.Join(err, auditErr)
 	}
 
 	file := "security.csv"
@@ -342,7 +342,7 @@ func security(ctx context.Context, app *lifecycle.App, out string) (suiteReport,
 
 type securityRecorder func(goal, label, code string, err error) error
 
-func securityAuthority(ctx context.Context, scene *procurement.Scene, events *eventObserver, task, did string, record securityRecorder) (runErr error) {
+func securityAuthority(ctx context.Context, scene *procurement.Client, events *eventObserver, task, did string, record securityRecorder) (runErr error) {
 	leaf, err := scene.CreatePath(ctx, task, protocol.DomainAuthority, 100000, 3, "B1")
 	if err != nil {
 		return err
@@ -376,7 +376,7 @@ func securityAuthority(ctx context.Context, scene *procurement.Scene, events *ev
 }
 
 // securityResourceAuthority isolates a resource authority change from the buyer's grant and identity state.
-func securityResourceAuthority(ctx context.Context, scene *procurement.Scene, events *eventObserver, task, did string, record securityRecorder) (runErr error) {
+func securityResourceAuthority(ctx context.Context, scene *procurement.Client, events *eventObserver, task, did string, record securityRecorder) (runErr error) {
 	leaf, err := scene.CreatePath(ctx, task, protocol.ResourcePreauth, 100000, 3, "B1")
 	if err != nil {
 		return err
@@ -417,7 +417,7 @@ func securityResourceAuthority(ctx context.Context, scene *procurement.Scene, ev
 	return record("SG1", "resource-root-issuance-denied", protocol.PathInvalid, err)
 }
 
-func securityDisclosures(ctx context.Context, scene *procurement.Scene, prefix, did string, record securityRecorder) error {
+func securityDisclosures(ctx context.Context, scene *procurement.Client, prefix, did string, record securityRecorder) error {
 	for _, required := range []string{"procurement", "research"} {
 		constraints := map[string]protocol.Constraint{"disclosed.department": {Equal: &required}}
 		if _, err := scene.CreateConstrainedPath(ctx, prefix+"-"+required, protocol.ResourcePreauth, 100000, 3, "B1", constraints); err != nil {
@@ -451,9 +451,14 @@ func securityDisclosures(ctx context.Context, scene *procurement.Scene, prefix, 
 	return nil
 }
 
-// Compare the same request at the real issuing boundary. An authentication
-// error from the transport is not proof that A refused B1 as a signer.
-func checkDelegateRoles(ctx context.Context, scene *procurement.Scene, task string, record securityRecorder) error {
+type delegationScene interface {
+	GrantTree(context.Context, string) ([]protocol.Grant, error)
+	Delegate(context.Context, string, string, string, int64, string) (string, error)
+	WalletView(context.Context, string) (procurement.WalletView, error)
+}
+
+// A generic failure is not proof that A refused B1 as a signer.
+func checkDelegateRoles(ctx context.Context, scene delegationScene, task string, record securityRecorder) error {
 	before, err := scene.GrantTree(ctx, task)
 	if err != nil {
 		return err
@@ -501,20 +506,25 @@ func checkDelegateRoles(ctx context.Context, scene *procurement.Scene, task stri
 	return nil
 }
 
-func checkSecurityAudit(audit []framework.Decision, receipts ...framework.Decision) error {
+func checkSecurityAudit(ctx context.Context, read func(context.Context, string) (framework.Decision, error), receipts ...framework.Decision) error {
 	for _, receipt := range receipts {
-		if !protocol.ValidDigest(receipt.RequestHash) || !protocol.ValidDigest(receipt.ChainHash) ||
-			!slices.ContainsFunc(audit, func(row framework.Decision) bool {
-				return row.ID == receipt.ID && row.Allow == (receipt.Code == "ALLOW") && row.Code == receipt.Code &&
-					row.Risk == framework.Normal && row.GrantID == receipt.GrantID && row.Reason == receipt.Reason &&
-					row.RequestHash == receipt.RequestHash && row.ChainHash == receipt.ChainHash
-			}) {
+		if !protocol.ValidRecordID(receipt.ID) || !protocol.ValidDigest(receipt.RequestHash) || !protocol.ValidDigest(receipt.ChainHash) {
+			return errors.New("invalid decision identifier or digest")
+		}
+		row, err := read(ctx, receipt.ID)
+		if err != nil {
+			return fmt.Errorf("read decision %s: %w", receipt.ID, err)
+		}
+		if row.ID != receipt.ID || row.Allow != receipt.Allow || row.Allow != (receipt.Code == "ALLOW") || row.Code != receipt.Code ||
+			row.TaskID != receipt.TaskID || row.Actor != receipt.Actor || row.Action != receipt.Action ||
+			row.Risk != procurement.Normal || row.GrantID != receipt.GrantID || row.Reason != receipt.Reason ||
+			row.RequestHash != receipt.RequestHash || row.ChainHash != receipt.ChainHash {
 			return fmt.Errorf("missing verifiable %s audit record for decision %s", receipt.Code, receipt.ID)
 		}
 	}
 	return nil
 }
 
-func evidenceFor(ctx context.Context, cluster *procurement.Scene, task string) (protocol.AccessEvidence, error) {
+func evidenceFor(ctx context.Context, cluster *procurement.Client, task string) (protocol.AccessEvidence, error) {
 	return cluster.Evidence(ctx, "B1", protocol.AccessRequest{TaskID: task, Action: procurement.QuoteRead, Attributes: map[string]any{"productId": "P1", "quantity": 1}}, nil)
 }

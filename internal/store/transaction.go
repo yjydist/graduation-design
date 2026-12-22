@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -12,13 +13,14 @@ import (
 )
 
 // WithBusiness binds each new access to a handler using the very same SQLite transaction.
-func (d *DB) WithBusiness(bind func(*sql.Tx) framework.BusinessHandler) framework.Store {
-	return accessStore{DB: d, bind: bind}
+func (d *DB) WithBusiness(defaultRisk string, bind func(*sql.Tx) framework.BusinessHandler) framework.Store {
+	return accessStore{DB: d, defaultRisk: defaultRisk, bind: bind}
 }
 
 type accessStore struct {
 	*DB
-	bind func(*sql.Tx) framework.BusinessHandler
+	defaultRisk string
+	bind        func(*sql.Tx) framework.BusinessHandler
 }
 
 func (d accessStore) CommitAccess(ctx context.Context, submitted protocol.Challenge, expires int64, decision framework.Decision, clock func() time.Time, key string, execute framework.AuthorizedWrite) (framework.Outcome, error) {
@@ -30,7 +32,7 @@ func (d accessStore) CommitAccess(ctx context.Context, submitted protocol.Challe
 			clock = time.Now
 		}
 		decision.CreatedAt = clock().Unix()
-		refusal = commitAccess(ctx, tx, submitted, expires, &decision, func() error {
+		refusal = d.commitAccess(ctx, tx, submitted, expires, &decision, func() error {
 			var err error
 			receipt, err = applyOnce(ctx, tx, key, &decision, func() (json.RawMessage, error) {
 				return execute(d.bind(tx), &decision)
@@ -84,7 +86,7 @@ func invalidReceipt(id string) error {
 	return &protocol.Error{Code: protocol.StateUnavailable, Object: id, Reason: "INVALID_RECEIPT"}
 }
 
-func commitAccess(ctx context.Context, tx *sql.Tx, submitted protocol.Challenge, expires int64, decision *framework.Decision, execute func() error) error {
+func (d accessStore) commitAccess(ctx context.Context, tx *sql.Tx, submitted protocol.Challenge, expires int64, decision *framework.Decision, execute func() error) error {
 	now := decision.CreatedAt
 	var stored []byte
 	var used sql.NullInt64
@@ -110,7 +112,7 @@ func commitAccess(ctx context.Context, tx *sql.Tx, submitted protocol.Challenge,
 	if err != nil {
 		return err
 	}
-	decision.Risk = risk
+	decision.Risk = cmp.Or(risk, d.defaultRisk)
 	// Denials are audited and consume the challenge. Roll back any partial
 	// business writes independently before committing that audit.
 	if _, err := tx.ExecContext(ctx, "SAVEPOINT business"); err != nil {

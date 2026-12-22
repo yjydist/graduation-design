@@ -16,12 +16,12 @@ description = "运行全部离线单测和依赖边界检查"
 run = "go test ./..."
 
 [tasks.demo]
-description = "启动或恢复本工作区的 demo 并打开演示控制台"
+description = "启动临时演示并打开控制台, Ctrl+C 退出清理"
 depends = ["build"]
 run = "./build/grad up --open"
 
 [tasks.clean]
-description = "重置本工作区的 demo, 永久删除演示钱包, 账本, 订单和审计历史"
+description = "清理本工作区已中断的临时会话, 保留历史数据"
 run = "go run ./cmd/grad-clean"
 
 [tasks.exp]

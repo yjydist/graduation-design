@@ -7,6 +7,12 @@ import (
 	"grad/internal/protocol"
 )
 
+const (
+	Normal   = "NORMAL"
+	Elevated = "ELEVATED"
+	Blocked  = "BLOCKED"
+)
+
 type Quote struct {
 	ID       string `json:"quoteId"`
 	Actor    string `json:"actor"`
@@ -37,19 +43,23 @@ type Execution struct {
 	SubmittedHash string `json:"-"`
 }
 
-type GatewayStore interface {
-	framework.Store
-	Orders(context.Context, string) ([]Order, error)
-	DecisionHistory(context.Context, int64, int) ([]framework.Decision, int64, error)
-	OrderHistory(context.Context, int64, int) ([]Order, int64, error)
+type gatewayManagement interface {
+	DecisionByID(context.Context, string) (framework.Decision, error)
+	SetRisk(context.Context, string, string) error
+	Risk(context.Context, string) (string, error)
 }
 
-// SetTaskRisk changes the gateway risk for a registered task.
-func (c *Scene) SetTaskRisk(ctx context.Context, task, risk string) error {
-	if c.Local.Domain == "" && c.Peers != nil {
-		return (HTTPAccess{Base: c.Peers.Base["C"], Client: c.Peers.Client}).SetRisk(ctx, task, risk, c.Peers.Token)
-	}
-	if !protocol.ValidRecordID(task) || (risk != framework.Normal && risk != framework.Elevated && risk != framework.Blocked) {
+// GatewayStore binds C's administrative views to the store that commits purchases.
+type GatewayStore interface {
+	framework.Store
+	gatewayManagement
+	TaskEvidence(ctx context.Context, task, buyer string) ([]Execution, error)
+	OrderCount(context.Context) (int, error)
+	OrdersForTask(context.Context, string) ([]Order, error)
+}
+
+func (c *Domain) setTaskRisk(ctx context.Context, task, risk string) error {
+	if !protocol.ValidRecordID(task) || (risk != Normal && risk != Elevated && risk != Blocked) {
 		return protocol.Reject(protocol.InvalidSchema, task)
 	}
 	if _, err := getLedger[protocol.Task](ctx, c, "task/"+task); err != nil {

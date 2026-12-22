@@ -19,7 +19,7 @@ func TestBuyerAssignmentRequiresCurrentDeliveredPath(t *testing.T) {
 	ctx := t.Context()
 	now := time.Unix(10000, 0)
 	net := bootstrapWithRoster(t, &now, procurement.TwoBuyers)
-	buyer, issuer := net.nodes["B"], net.nodes["A"]
+	buyer, issuer := net.nodes["B"], net.client
 	const task = "assigned"
 	if _, err := issuer.CreatePath(ctx, task, protocol.ResourcePreauth, 130000, 3, "B1"); err != nil {
 		t.Fatal(err)
@@ -49,20 +49,13 @@ func TestBuyerAssignmentRequiresCurrentDeliveredPath(t *testing.T) {
 	check("B2", 0)
 }
 
-func TestBuyerAuditThroughGateway(t *testing.T) {
+func TestManagementAuditDistinguishesVerifiedBuyers(t *testing.T) {
 	ctx := t.Context()
 	now := time.Unix(10000, 0)
 	net := bootstrapWithRoster(t, &now, procurement.TwoBuyers)
 	net.addResourceTask(t)
-	issuer, buyer, gateway := net.nodes["A"], net.nodes["B"], net.nodes["C"]
-	gateway.AuditReadToken = protocol.GenerateNonce()
-	buyer.AuditReadToken = gateway.AuditReadToken
-	buyer.Audit = procurement.HTTPAccess{Base: buyer.Peers.Base["C"], Client: buyer.Peers.Client}
-	access := buyer.Audit
-	access.ChallengeToken = procurement.ChallengeTokens(buyer.Peers.Token)
-	buyer.Access = access
+	issuer, buyer := net.client, net.nodes["B"]
 
-	// Two buyers on one task distinguish holder filtering from task filtering.
 	const task = resourceTask
 	if _, err := issuer.Delegate(ctx, "A1", task, "B2", 100000, "audit"); err != nil {
 		t.Fatal(err)
@@ -75,8 +68,8 @@ func TestBuyerAuditThroughGateway(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := buyer.Local.Wallet.VerifyAccountCommitment(ctx, "B", "B1", identity.AccountCommitment); err != nil || !ok {
-		t.Fatalf("local account commitment: %v %v", ok, err)
+	if commitment, err := buyer.Local.Wallet.AccountCommitment(ctx, "B", "B1"); err != nil || commitment == "" || commitment != identity.AccountCommitment {
+		t.Fatalf("local account commitment does not match the registered buyer: %v", err)
 	}
 	over, err := buyer.Order(ctx, "B1", task, q.Quote.ID)
 	if protocol.CodeOf(err) != protocol.PolicyDenied || over.Reason != procurement.AmountLimitExceeded {
@@ -93,14 +86,11 @@ func TestBuyerAuditThroughGateway(t *testing.T) {
 	if protocol.CodeOf(err) != protocol.AncestorInactive || !early.HasDecision() || early.Actor != "" {
 		t.Fatalf("expected refusal before holder verification: %v", err)
 	}
-	rows, err := buyer.Decisions(ctx, "B1")
-	if err != nil || len(rows) != 2 || rows[0].ID != over.ID || rows[1].ID != q.ID ||
-		rows[0].Actor != q.Actor || rows[1].Actor != q.Actor {
-		t.Fatalf("unexpected B1 audit: %+v %v", rows, err)
-	}
-	rows, err = buyer.Decisions(ctx, "B2")
-	if err != nil || len(rows) != 1 || rows[0].ID != other.ID || rows[0].Actor != other.Actor {
-		t.Fatalf("unexpected B2 audit: %+v %v", rows, err)
+	for i, want := range []procurement.Execution{early, other, over, q} {
+		got, err := net.client.DecisionByID(ctx, want.ID)
+		if err != nil || got.ID != want.ID || got.Actor != want.Actor || got.Code != want.Code || got.RequestHash != want.RequestHash {
+			t.Fatalf("audit row %d: %+v, expected %+v: %v", i, got, want.Decision, err)
+		}
 	}
 }
 
@@ -129,7 +119,7 @@ func TestRoundMatchesGatewayEvidence(t *testing.T) {
 	net := bootstrapNetwork(t, &now)
 	net.addResourceTask(t)
 	buyer, gateway := net.nodes["B"], net.nodes["C"]
-	access := &countedAccess{Access: procurement.HTTPAccess{Base: buyer.Peers.Base["C"], Client: buyer.Peers.Client, ChallengeToken: procurement.ChallengeTokens(buyer.Peers.Token)}}
+	access := &countedAccess{Access: buyer.Access}
 	buyer.Access = access
 	const task = resourceTask
 	did, limit, err := buyer.BuyerAssignment(ctx, "B1", task)
@@ -167,8 +157,8 @@ func TestRoundMatchesGatewayEvidence(t *testing.T) {
 		}
 	}
 	call("create_order", order("invented"), "TOOL_REJECTED")
-	if rows, err := gateway.GatewayStore.Decisions(ctx, ""); err != nil || len(rows) != 0 {
-		t.Fatalf("out-of-scope access %v, %v", rows, err)
+	if evidence, err := gateway.GatewayStore.TaskEvidence(ctx, task, did); err != nil || len(evidence) != 0 {
+		t.Fatalf("out-of-scope access %v, %v", evidence, err)
 	}
 	p2 := call("request_quote", quote("P2"), "ALLOW")
 	if p2.Execution == nil || p2.Execution.Quote.Total != 120000 || p2.RequestHash != p2.Execution.RequestHash {
@@ -225,21 +215,55 @@ func TestRoundMatchesGatewayEvidence(t *testing.T) {
 	lost("create_order", order(firstQuote.QuoteID), "TOOL_REJECTED")
 	lost("create_order", order(secondQuote.QuoteID), "TOOL_REJECTED")
 	lost("request_quote", quote("P2"), "TOOL_REJECTED")
-	orders, err := gateway.GatewayStore.Orders(ctx, did)
-	if err != nil || len(orders) != 3 || unknown.Execution != nil || orders[0].RequestHash != unknown.RequestHash ||
+	orders, err := gateway.GatewayStore.OrdersForTask(ctx, task)
+	if err != nil || len(orders) != 3 || orders[0].Actor != did || unknown.Execution != nil || orders[0].RequestHash != unknown.RequestHash ||
 		orders[0].QuoteID != firstQuote.QuoteID || access.orders.Load() != 4 {
 		t.Fatalf("unknown order: %+v, %v %v", unknown, orders, err)
+	}
+	run := demoagent.Run{TaskID: task, Actor: "B1", Steps: []demoagent.Step{firstQuote, secondQuote, unknown},
+		Result: &demoagent.Result{Index: 2, State: "pending"}}
+	view, err := net.client.ObserveTask(ctx, task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := run.Reconcile(view.Evidence).Result
+	if result.State != "approved" || result.Reconciled == nil || result.Reconciled.Order == nil ||
+		*result.Reconciled.Order != orders[0] || run.Result.State != "pending" || access.orders.Load() != 4 {
+		t.Fatalf("lost response not resolved from selected quote: %+v", result)
 	}
 	access.loseReply.Store(false)
 
 	revoked := begin(t)
 	before := revoked("request_quote", quote("P1"), "ALLOW")
-	if err := gateway.GrantStatus(ctx, task+"-G1", protocol.Revoked); err != nil {
+	if err := net.client.GrantStatus(ctx, task+"-G1", protocol.Revoked); err != nil {
 		t.Fatal(err)
 	}
 	early := revoked("create_order", order(before.QuoteID), protocol.AncestorInactive)
 	if early.Execution == nil || early.Execution.Actor != "" || early.Execution.Reason != protocol.Revoked ||
 		early.Execution.RequestHash != "" || !protocol.ValidDigest(early.RequestHash) || len(early.Execution.VerifiedDisclosures) != 0 {
 		t.Fatalf("early denial: %+v", early)
+	}
+}
+
+func TestEvidenceDoesNotSharePurchaseInputs(t *testing.T) {
+	now := time.Unix(10000, 0)
+	net := bootstrapNetwork(t, &now)
+	net.addResourceTask(t)
+	req := protocol.AccessRequest{TaskID: resourceTask, Action: procurement.QuoteRead, Attributes: protocol.Attributes{"quantity": 1, "productId": "P1"}}
+	first, err := net.client.Evidence(t.Context(), "B1", req, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Request.Attributes["quantity"] = 2
+	second, err := net.client.Evidence(t.Context(), "B1", req, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Request.Attributes["quantity"] != 1 {
+		t.Fatal("changed proof affected the next request")
+	}
+	out, err := net.client.Access.Execute(t.Context(), second)
+	if err != nil || out.Quote == nil || out.Quote.Total != 80000 {
+		t.Fatalf("single unit quote: %+v %v", out.Quote, err)
 	}
 }

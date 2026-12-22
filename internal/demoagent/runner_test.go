@@ -87,7 +87,11 @@ func testRunner(t *testing.T, model replyModel) (*Runner, Request) {
 	t.Cleanup(srv.Close)
 	setModel(t)
 	t.Setenv("LLM_BASE_URL", srv.URL+"/v1/")
-	r := New(Options{Root: t.TempDir(), Allocation: protocol.GenerateNonce(), Wallet: &testBuyer{}})
+	cfg, err := Load(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := New(cfg, &testBuyer{}, nil)
 	t.Cleanup(r.Close)
 	return r, Request{RunID: r.next, TaskID: "task", Goal: "private-goal"}
 }
@@ -203,12 +207,12 @@ func TestAcceptedCancelKeepsReceiptAfterNextStart(t *testing.T) {
 
 	// The order completes during cancellation. Start the next run while the
 	// first run's terminal activity is still being delivered.
-	order, err := r.opt.Wallet.Order(ctx, "B1", "task", "quote-P1")
+	order, err := r.wallet.Order(ctx, "B1", "task", "quote-P1")
 	if err != nil {
 		t.Error(err)
 	}
 	r.mu.Lock()
-	first.run.Steps = []Step{{Tool: "create_order", Code: "ALLOW", Execution: &order}}
+	first.run.record(Step{Tool: "create_order", Code: "ALLOW", Execution: &order})
 	first.run.Status = "cancelled"
 	r.mu.Unlock()
 	second, err := r.Start(ctx, next)
@@ -279,7 +283,7 @@ func TestModelTerminationAndRedaction(t *testing.T) {
 				}
 			})
 			var log bytes.Buffer
-			r.opt.Logger = slog.New(slog.NewTextHandler(&log, nil))
+			r.logger = slog.New(slog.NewTextHandler(&log, nil))
 			if tc.status == "timeout" {
 				r.timeout = 100 * time.Millisecond
 			}
@@ -295,7 +299,7 @@ func TestModelTerminationAndRedaction(t *testing.T) {
 			if run.Status != tc.status || run.Stage != tc.stage || len(run.Steps) != tc.steps || strings.Contains(string(raw)+log.String(), "private") {
 				t.Errorf("unexpected outcome %+v or private output", run)
 			}
-			if r.opt.Wallet.(*testBuyer).orders.Load() != 0 {
+			if r.wallet.(*testBuyer).orders.Load() != 0 {
 				t.Fatal("unrequested order")
 			}
 		})
@@ -335,7 +339,7 @@ func TestModelOrderAndInterruption(t *testing.T) {
 					t.Error("continued after submitting order")
 				}
 			})
-			wallet := r.opt.Wallet.(*testBuyer)
+			wallet := r.wallet.(*testBuyer)
 			wallet.interrupt = tc == "interrupted"
 			if tc == "cancel during order" {
 				wallet.onOrder = func() {
@@ -352,17 +356,20 @@ func TestModelOrderAndInterruption(t *testing.T) {
 				t.Fatalf("bad order path %+v", run)
 			}
 			order := run.Steps[2]
+			if run.Result == nil || run.Result.Index != 2 || run.Result.Reconciled != nil {
+				t.Fatalf("missing direct verdict: %+v", run.Result)
+			}
 			switch tc {
 			case "interrupted":
-				if run.Stage != "tools" || order.Code != "UNCONFIRMED" || order.Execution != nil || !protocol.ValidDigest(order.RequestHash) {
+				if run.Result.State != "pending" || run.Stage != "tools" || order.Code != "UNCONFIRMED" || order.Execution != nil || !protocol.ValidDigest(order.RequestHash) {
 					t.Fatal(run)
 				}
 			case "over limit":
-				if run.Status != "completed" || order.Execution == nil || order.Code != protocol.PolicyDenied || order.Execution.Reason != procurement.AmountLimitExceeded || order.Execution.Order != nil {
+				if run.Result.State != "denied" || run.Status != "completed" || order.Execution == nil || order.Code != protocol.PolicyDenied || order.Execution.Reason != procurement.AmountLimitExceeded || order.Execution.Order != nil {
 					t.Fatal(run)
 				}
 			default:
-				if order.Execution == nil || order.Execution.Order == nil || (tc == "allow" && run.Status != "completed") || (tc == "cancel during order" && run.Status != "cancelled") {
+				if run.Result.State != "approved" || order.Execution == nil || order.Execution.Order == nil || (tc == "allow" && run.Status != "completed") || (tc == "cancel during order" && run.Status != "cancelled") {
 					t.Fatal(run)
 				}
 			}
@@ -405,29 +412,33 @@ func TestRoundBindingsAndSingleOrder(t *testing.T) {
 
 func TestRoundRejectsMismatchedGatewayEvidence(t *testing.T) {
 	hash := protocol.DigestBytes([]byte("original"))
-	want := procurement.Quote{ID: "Q1", Actor: "buyer-did", TaskID: "T", Quantity: 1, Product: "P1", Total: 80000}
+	want := procurement.Quote{ID: "Q1", Actor: "buyer-did", TaskID: "T", Quantity: 1, Product: "P1", Total: 80000, Expires: 20}
 	fixture := func() procurement.Execution {
 		return procurement.Execution{
 			SubmittedHash: hash,
 			Decision: framework.Decision{ID: "D1", Code: "ALLOW", Allow: true, RequestHash: hash,
-				TaskID: want.TaskID, Actor: want.Actor, Action: procurement.OrderCreate,
+				TaskID: want.TaskID, Actor: want.Actor, Action: procurement.OrderCreate, CreatedAt: 10,
 				Business: protocol.Attributes{"product": "P1", "amount": 80000, "total": 80000, "quantity": 1}},
-			Order: &procurement.Order{ID: "O1", Actor: want.Actor, TaskID: want.TaskID, QuoteID: "Q1", Total: 80000, RequestHash: hash},
+			Order: &procurement.Order{ID: "O1", Actor: want.Actor, TaskID: want.TaskID, QuoteID: "Q1", Total: 80000, RequestHash: hash, CreatedAt: 10},
 		}
 	}
-	if !matchesExecution(procurement.OrderCreate, want, fixture(), nil) {
+	if !matchesExecution(procurement.OrderCreate, want, fixture(), hash) {
 		t.Fatal("valid receipt rejected")
 	}
 	for name, change := range map[string]func(*procurement.Execution){
-		"task":     func(e *procurement.Execution) { e.TaskID = "T2" },
-		"action":   func(e *procurement.Execution) { e.Action = procurement.QuoteRead },
-		"actor":    func(e *procurement.Execution) { e.Actor = "" },
-		"amount":   func(e *procurement.Execution) { e.Business["amount"] = 0 },
-		"quantity": func(e *procurement.Execution) { e.Business["quantity"] = "1" },
-		"quote":    func(e *procurement.Execution) { e.Order.QuoteID = "Q2" },
-		"order":    func(e *procurement.Execution) { e.Order.ID = "" },
-		"digest":   func(e *procurement.Execution) { e.Order.RequestHash = "other" },
-		"receipt":  func(e *procurement.Execution) { e.Order = nil },
+		"task":       func(e *procurement.Execution) { e.TaskID = "T2" },
+		"action":     func(e *procurement.Execution) { e.Action = procurement.QuoteRead },
+		"actor":      func(e *procurement.Execution) { e.Actor = "" },
+		"amount":     func(e *procurement.Execution) { e.Business["amount"] = 0 },
+		"quantity":   func(e *procurement.Execution) { e.Business["quantity"] = "1" },
+		"quote":      func(e *procurement.Execution) { e.Order.QuoteID = "Q2" },
+		"order":      func(e *procurement.Execution) { e.Order.ID = "" },
+		"digest":     func(e *procurement.Execution) { e.Order.RequestHash = "other" },
+		"receipt":    func(e *procurement.Execution) { e.Order = nil },
+		"expired":    func(e *procurement.Execution) { e.Order.CreatedAt = want.Expires },
+		"time":       func(e *procurement.Execution) { e.CreatedAt = 0 },
+		"timing":     func(e *procurement.Execution) { e.CryptoMillis = -1 },
+		"disclosure": func(e *procurement.Execution) { e.VerifiedDisclosures = []string{""} },
 	} {
 		out := fixture()
 		change(&out)
@@ -437,36 +448,6 @@ func TestRoundRejectsMismatchedGatewayEvidence(t *testing.T) {
 			t.Errorf("%s: %+v", name, step)
 		}
 	}
-}
-
-func TestControlRejectsActorAndWrongAllocation(t *testing.T) {
-	r, in := testRunner(t, func(_ context.Context, w http.ResponseWriter, _ conversation) {
-		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"stop"}}]}`)
-	})
-	b := r.Handler("admin", http.NotFoundHandler())
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		w.Header().Set("X-Grad-Allocation", r.opt.Allocation)
-		b.ServeHTTP(w, req)
-	}))
-	defer srv.Close()
-	ctx := t.Context()
-	if _, err := NewClient(srv.URL, "admin", "other").Start(ctx, in); err == nil {
-		t.Fatal("wrong allocation accepted")
-	}
-	if _, err := NewClient(srv.URL, "wrong", r.opt.Allocation).Start(ctx, in); protocol.CodeOf(err) != protocol.Unauthorized {
-		t.Fatal("missing credential check")
-	}
-	c := NewClient(srv.URL, "admin", r.opt.Allocation)
-	if _, err := c.exchange(ctx, "runs", map[string]string{"actor": "B1", "taskId": in.TaskID, "goal": in.Goal, "runId": in.RunID}); protocol.CodeOf(err) != protocol.InvalidSchema {
-		t.Fatalf("obsolete actor accepted: %v", err)
-	}
-	if state, err := c.Status(ctx); err != nil || state.Run != nil {
-		t.Fatal("invalid run launched")
-	}
-	if state, err := c.Start(ctx, in); err != nil || state.Run.Actor != "B1" {
-		t.Fatal(err)
-	}
-	finish(t, r)
 }
 
 type blockedOrderActivity struct {
@@ -494,8 +475,8 @@ func TestCancelReturnsWhileOrderActivityIsPending(t *testing.T) {
 	})
 	h := blockedOrderActivity{Handler: slog.Default().Handler(), blocked: make(chan struct{}), release: make(chan struct{})}
 	defer close(h.release)
-	r.opt.Wallet.(*testBuyer).onOrder = func() {
-		r.opt.Logger = slog.New(h)
+	r.wallet.(*testBuyer).onOrder = func() {
+		r.logger = slog.New(h)
 		r.current.cancel()
 	}
 	ctx, stop := context.WithTimeout(t.Context(), 3*time.Second)
@@ -511,5 +492,83 @@ func TestCancelReturnsWhileOrderActivityIsPending(t *testing.T) {
 	result, err := r.Cancel(ctx, in.RunID)
 	if err != nil || result.Run.Status != "cancelled" || len(result.Run.Steps) != 2 || result.Run.Steps[1].Execution.Order == nil {
 		t.Fatalf("missing order receipt before activity completion: %+v %v", result, err)
+	}
+}
+
+func TestReconcileUsesOnlyThisRoundsSubmittedOrder(t *testing.T) {
+	buyer := &testBuyer{interrupt: true}
+	round := NewRound(buyer, "task", "did:B1")
+	run := Run{TaskID: "task", Actor: "B1", Status: "cancelled"}
+	for _, id := range []string{"P1", "P2"} {
+		run.record(round.Call(t.Context(), "request_quote", `{"productId":"`+id+`"}`))
+	}
+	if run.Result == nil || run.Result.State != "quoted" || run.Result.Index != 1 {
+		t.Fatal("missing quote")
+	}
+	run.record(round.Call(t.Context(), "create_order", `{"quoteId":"quote-P1"}`))
+	other := new(testBuyer)
+	order, _ := other.Order(t.Context(), "B1", "task", "quote-P1")
+	order.SubmittedHash = "" // C never provides the buyer's local proof.
+	denied := order
+	denied.Allow, denied.Code, denied.Order = false, protocol.PolicyDenied, nil
+	contradiction := denied
+	contradiction.Business = approved("B1", "task", "P2", procurement.OrderCreate).Business
+	withOrder := denied
+	withOrder.Order = order.Order
+	foreign := order
+	foreign.TaskID = "other"
+	wrongActor := order
+	wrongActor.Actor = "did:B2"
+	for _, entries := range [][]procurement.Execution{nil, {order, denied}, {denied, denied}, {withOrder}, {contradiction}, {foreign}, {wrongActor}} {
+		if got := run.Reconcile(entries); got.Result.State != "pending" || got.Result.Reconciled != nil {
+			t.Errorf("inconclusive evidence: %+v", got.Result)
+		}
+	}
+	for _, hash := range []string{"", protocol.DigestBytes([]byte("another"))} {
+		bad := run
+		bad.Steps = slices.Clone(run.Steps)
+		bad.Steps[2].RequestHash = hash
+		if bad.Reconcile([]procurement.Execution{order}).Result.State != "pending" {
+			t.Error("reconstructed wallet digest from audit")
+		}
+	}
+	for want, evidence := range map[string]procurement.Execution{"approved": order, "denied": denied} {
+		got := run.Reconcile([]procurement.Execution{evidence})
+		if got.Result.State != want || got.Result.Index != 2 || got.Result.Reconciled == nil ||
+			got.Status != "cancelled" || got.Steps[2].Code != "UNCONFIRMED" || got.Steps[2].Execution != nil || run.Result.State != "pending" {
+			t.Fatalf("wrong projection %s: %+v", want, got)
+		}
+		if got.Reconcile(nil).Result.State != want || buyer.orders.Load() != 1 {
+			t.Fatal("lost result or resubmitted")
+		}
+	}
+}
+
+func TestRejectionMustAgreeWithWalletAndBusinessFacts(t *testing.T) {
+	q := procurement.Quote{ID: "Q", TaskID: "task", Actor: "did:B1", Product: "P1", Quantity: 1, Total: 80000}
+	for _, action := range []string{procurement.QuoteRead, procurement.OrderCreate} {
+		check := func(out procurement.Execution, want bool) {
+			t.Helper()
+			var step Step
+			step.observe(action, q, out, protocol.Deny("", ""))
+			if (step.Execution != nil) != want {
+				t.Fatalf("unexpected evidence for %s: %+v", action, out)
+			}
+		}
+		reject := approved("B1", q.TaskID, q.Product, action)
+		reject.Code, reject.Allow = protocol.PolicyDenied, false
+		check(reject, true)
+		for key, wrong := range map[string]any{"product": "P2", "quantity": 2, "amount": 1, "total": 120000, "extra": 1} {
+			bad := reject
+			bad.Business = approved("B1", q.TaskID, q.Product, action).Business
+			bad.Business[key] = wrong
+			check(bad, false)
+		}
+		reject.Business = nil
+		check(reject, true)
+		reject.Actor, reject.RequestHash = "", ""
+		check(reject, true)
+		reject.FailedObject = "other"
+		check(reject, false)
 	}
 }

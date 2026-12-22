@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log/slog"
 	"maps"
 	"slices"
 	"time"
@@ -23,29 +22,12 @@ type VerificationState interface {
 	Verify(context.Context, string, int64) (VerificationResult, error)
 }
 
-// EventNotice describes a registry change observed after cache invalidation.
-type EventNotice struct {
-	TxID           string `json:"txId"`
-	Block          uint64 `json:"block"`
-	Kind           string `json:"kind"`
-	ID             string `json:"id"`
-	Status         string `json:"status"`
-	ObservedUnixNs int64  `json:"observedUnixNs"`
-}
-
-// EventLog provides a read-only snapshot of recent registry changes.
-type EventLog interface {
-	Events(context.Context) ([]EventNotice, error)
-}
-
 type Gateway struct {
 	Store    Store
 	State    VerificationState
-	EventLog EventLog
 	Verifier protocol.EvidenceVerifier
 	Policy   PolicyEvaluator
 	Audience string
-	Logger   *slog.Logger
 	Clock    func() time.Time
 }
 

@@ -1,22 +1,18 @@
 # 论文实验
 
-`grad exp` 为每次运行启动隔离的临时 Fabric 实例并在结束时销毁. `--keep-instance` 用于保留现场, 核验完成后仅对本次分配执行 `grad destroy --name <临时实例>`. `mise run clean` 只重置默认演示, 保留实验实例和独立报告.
+`grad exp` 为每次运行启动隔离的临时 Fabric 实例并在结束时销毁. 同一工作区一次仅运行一轮实验或演示, 请先退出正在运行的演示. 运行失败时保留已写入的报告.
 
-`--out` 默认为 `.local/experiments`, 相对路径以仓库根为基准. 每次运行在输出根目录下创建独立的 `run-*` 子目录并打印产物路径. 创建批次和实例前会检查实际输出位置. 如果 `link` 指向 `archive/data`, 则 `link/../reports` 指向 `archive/reports`.
-
-请使用独立输出目录. 命令拒绝 `.local/demo/<工作区标识>/`, 旧目录 `.local/instances/demo/`, 回收暂存区 `.local/instances/.demo-reset-<工作区标识>/` 和 `.local/locks/` 下的 `instance-demo`, `foreground-demo`, `tokens-demo`, `allocation`, `fabric-tools`. 这些位置的子路径和锁名的大小写别名也不可用. 最后两项是实例分配和 Fabric 工具安装共用的锁, 即使还没有启动过实例也要保留其文件路径.
-
-Linux 需要能读取 `/proc/self/mountinfo` 来排除绑定挂载的演示子目录. 演示父目录损坏, 缺少搜索权限或链接循环时, 仍可使用独立的默认输出目录.
+每次运行先核对固定输出位置, 在 `.local/experiments/` 下新建独立的 `run-*` 目录并打印路径. 请勿将输出位置链接或挂载到会话目录. Linux 需要能读取 `/proc/self/mountinfo` 以核对绑定挂载.
 
 ```sh
-mise run exp -- --suite all --out .local/exp-verify
-mise run exp -- --suite Exp-4 --out .local/exp4
+mise run exp -- --suite all
+mise run exp -- --suite Exp-4
 ```
 
 `--revocation-rounds` 控制 Exp-3 的撤销轮次, 默认 10. `--samples` 控制 Exp-4 每个配置和结果组合以及每个跳数的预热后样本数, 默认 20. 两个参数均接受正整数. Exp-4 至少 20 个有效样本时标为 `paper`. 低于该下限时, `summary.json` 的 Exp-4 条目和 Exp-4 CSV 均标为 `smoke`, 供快速冒烟验证.
 
 ```sh
-mise run exp -- --suite all --revocation-rounds 1 --samples 2 --out .local/exp-smoke
+mise run exp -- --suite all --revocation-rounds 1 --samples 2
 ```
 
 | 实验 | 机制 | 主要输出 |
@@ -40,10 +36,10 @@ mise run exp -- --suite all --revocation-rounds 1 --samples 2 --out .local/exp-s
 
 ### 运行受控模型实验
 
-Exp-1 默认通过 `Scene.Quote` 和 `Scene.Order` 执行, 只在同时提供以下两个参数时改用兼容 Chat Completions 的模型. 需要认证时在环境中设置 `OPENAI_API_KEY`. 此处使用完整请求地址. 两个参数仅适用于 `Exp-1` 或 `all` 中的功能实验.
+Exp-1 默认通过 `Client.Quote` 和 `Client.Order` 执行, 只在同时提供以下两个参数时改用兼容 Chat Completions 的模型. 需要认证时在环境中设置 `OPENAI_API_KEY`. 此处使用完整请求地址. 两个参数仅适用于 `Exp-1` 或 `all` 中的功能实验.
 
 ```sh
-mise run exp -- --suite Exp-1 --out .local/exp-model \
+mise run exp -- --suite Exp-1 \
   --openai-endpoint 'https://example.invalid/v1/chat/completions' --model '<模型名>'
 ```
 

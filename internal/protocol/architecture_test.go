@@ -26,15 +26,15 @@ var allowedImports = map[string][]string{
 	"procurement": {"grad/internal/accesshttp", "grad/internal/framework", "grad/internal/protocol"},
 	"policy":      {"grad/internal/protocol", "grad/internal/framework", "github.com/open-policy-agent/opa/v1/rego"},
 	"store":       {"grad/internal/protocol", "grad/internal/framework", "modernc.org/sqlite"},
-	"demoagent":   {"grad/internal/accesshttp", "grad/internal/protocol", "grad/internal/procurement"},
-	"web":         {"grad/internal/accesshttp", "grad/internal/protocol", "grad/internal/procurement", "grad/internal/framework", "grad/internal/demoagent"},
+	"demoagent":   {"grad/internal/protocol", "grad/internal/procurement"},
+	"web":         {"grad/internal/accesshttp", "grad/internal/protocol", "grad/internal/procurement", "grad/internal/demoagent"},
 	"lifecycle": {"grad/internal/demoagent", "grad/internal/fabric", "grad/internal/framework", "grad/internal/policy",
 		"grad/internal/procurement", "grad/internal/protocol", "grad/internal/store", "grad/internal/web", "grad/internal/workspace"},
 	"exp": {"grad/internal/demoagent", "grad/internal/fabric", "grad/internal/framework", "grad/internal/lifecycle",
-		"grad/internal/procurement", "grad/internal/protocol", "grad/internal/store"},
+		"grad/internal/procurement", "grad/internal/protocol", "grad/internal/store", "grad/internal/workspace"},
 	"workspace":      {},
 	"cmd/grad-clean": {"grad/internal/workspace"},
-	"cmd/grad":       {"grad/internal/workspace", "grad/internal/exp", "grad/internal/lifecycle", "grad/internal/protocol", "github.com/spf13/cobra"},
+	"cmd/grad":       {"grad/internal/workspace", "grad/internal/exp", "grad/internal/lifecycle", "github.com/spf13/cobra"},
 	"cmd/chaincode":  {"grad/internal/chaincode", "grad/internal/protocol", "github.com/hyperledger/fabric-chaincode-go/v2/shim"},
 }
 
@@ -102,7 +102,7 @@ func checkImports(directory, path string, source any) error {
 func TestForbiddenImports(t *testing.T) {
 	for _, pair := range [][2]string{
 		{"workspace", "lifecycle"}, {"workspace", "protocol"}, {"cmd/grad-clean", "lifecycle"},
-		{"protocol", "procurement"}, {"framework", "procurement"}, {"framework", "fabric"},
+		{"protocol", "procurement"}, {"framework", "procurement"}, {"framework", "fabric"}, {"web", "framework"},
 		{"procurement", "fabric"}, {"procurement", "store"}, {"procurement", "policy"},
 		{"fabric", "procurement"}, {"store", "procurement"}, {"policy", "procurement"}, {"chaincode", "procurement"},
 	} {

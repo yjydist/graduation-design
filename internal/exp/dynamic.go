@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"time"
 
-	"grad/internal/framework"
 	"grad/internal/lifecycle"
 	"grad/internal/procurement"
 	"grad/internal/protocol"
@@ -22,7 +21,7 @@ func checkStep(step, want, got string, err error) error {
 }
 
 func dynamic(ctx context.Context, app *lifecycle.App, out string, revocationRounds int) (_ suiteReport, runErr error) {
-	events := &eventObserver{log: app.Scene.Peers}
+	events := &eventObserver{log: app.Gateway.EventLog}
 
 	steps := [][]string{{"step", "actor", "expected", "observed"}}
 	var rounds []revocationRound
@@ -36,27 +35,27 @@ func dynamic(ctx context.Context, app *lifecycle.App, out string, revocationRoun
 		steps = append(steps, []string{step, actor, want, got})
 		return checkStep(step, want, got, err)
 	}
-	b1, err := app.Scene.WalletView(ctx, "B1")
+	b1, err := app.Client.WalletView(ctx, "B1")
 	if err != nil {
 		return suiteReport{}, err
 	}
-	b2, err := app.Scene.WalletView(ctx, "B2")
+	b2, err := app.Client.WalletView(ctx, "B2")
 	if err != nil {
 		return suiteReport{}, err
 	}
 	task := "dynamic-" + protocol.GenerateNonce()[:10]
-	if _, err := app.Scene.CreatePath(ctx, task, protocol.ResourcePreauth, 100000, 3, "B1"); err != nil {
+	if _, err := app.Client.CreatePath(ctx, task, protocol.ResourcePreauth, 100000, 3, "B1"); err != nil {
 		return suiteReport{}, err
 	}
 	parent := task + "-G1"
 	for _, action := range []struct{ state, want string }{{protocol.Suspended, protocol.AncestorInactive}, {protocol.Active, "ALLOW"}} {
-		if err := app.Scene.GrantStatus(ctx, parent, action.state); err != nil {
+		if err := app.Client.GrantStatus(ctx, parent, action.state); err != nil {
 			return suiteReport{}, err
 		}
 		if _, err := events.waitEvent(ctx, "grant", parent, action.state); err != nil {
 			return suiteReport{}, err
 		}
-		quoted, err := app.Scene.Quote(ctx, "B1", task, "P1", 1)
+		quoted, err := app.Client.Quote(ctx, "B1", task, "P1", 1)
 		if action.want == "ALLOW" {
 			err = checkFunctionalQuote(b1.DID, task, "P1", quoted, err)
 		}
@@ -64,30 +63,30 @@ func dynamic(ctx context.Context, app *lifecycle.App, out string, revocationRoun
 			return suiteReport{}, err
 		}
 	}
-	reassigned, err := app.Scene.Replace(ctx, "A1", task, "B1", "B2", 100000, "dynamic-replace")
+	reassigned, err := app.Client.Replace(ctx, "A1", task, "B1", "B2", 100000, "dynamic-replace")
 	if err != nil {
 		return suiteReport{}, err
 	}
 	if _, err := events.waitEvent(ctx, "grant", reassigned, protocol.Active); err != nil {
 		return suiteReport{}, err
 	}
-	_, err = app.Scene.Quote(ctx, "B1", task, "P1", 1)
+	_, err = app.Client.Quote(ctx, "B1", task, "P1", 1)
 	if err := record("replaced-old", "B1", protocol.AncestorInactive, err); err != nil {
 		return suiteReport{}, err
 	}
-	quote, err := app.Scene.Quote(ctx, "B2", task, "P1", 1)
+	quote, err := app.Client.Quote(ctx, "B2", task, "P1", 1)
 	if err := record("replaced-new", "B2", "ALLOW", checkFunctionalQuote(b2.DID, task, "P1", quote, err)); err != nil {
 		return suiteReport{}, err
 	}
 	for _, risk := range []struct{ level, quoteCode, orderCode string }{
-		{framework.Elevated, "ALLOW", protocol.PolicyDenied},
-		{framework.Blocked, protocol.PolicyDenied, protocol.PolicyDenied},
-		{framework.Normal, "ALLOW", "ALLOW"},
+		{procurement.Elevated, "ALLOW", protocol.PolicyDenied},
+		{procurement.Blocked, protocol.PolicyDenied, protocol.PolicyDenied},
+		{procurement.Normal, "ALLOW", "ALLOW"},
 	} {
-		if err := app.Scene.SetTaskRisk(ctx, task, risk.level); err != nil {
+		if err := app.Client.SetTaskRisk(ctx, task, risk.level); err != nil {
 			return suiteReport{}, err
 		}
-		quoted, err := app.Scene.Quote(ctx, "B2", task, "P1", 1)
+		quoted, err := app.Client.Quote(ctx, "B2", task, "P1", 1)
 		if risk.quoteCode == protocol.PolicyDenied {
 			if failure := checkRiskDenial(risk.level, quoted, err); failure != nil {
 				return suiteReport{}, failure
@@ -98,7 +97,7 @@ func dynamic(ctx context.Context, app *lifecycle.App, out string, revocationRoun
 		if err := record(risk.level+"-quote", "B2", risk.quoteCode, err); err != nil {
 			return suiteReport{}, err
 		}
-		ordered, err := app.Scene.Order(ctx, "B2", task, quote.Quote.ID)
+		ordered, err := app.Client.Order(ctx, "B2", task, quote.Quote.ID)
 		if risk.orderCode == protocol.PolicyDenied {
 			if failure := checkRiskDenial(risk.level, ordered, err); failure != nil {
 				return suiteReport{}, failure
@@ -113,16 +112,16 @@ func dynamic(ctx context.Context, app *lifecycle.App, out string, revocationRoun
 	for i := range revocationRounds {
 		round := i + 1
 		id := fmt.Sprintf("revoke-%d-%s", round, protocol.GenerateNonce()[:8])
-		if _, err := app.Scene.CreatePath(ctx, id, protocol.ResourcePreauth, 100000, 3, "B1"); err != nil {
+		if _, err := app.Client.CreatePath(ctx, id, protocol.ResourcePreauth, 100000, 3, "B1"); err != nil {
 			return suiteReport{}, err
 		}
-		quote, err := app.Scene.Quote(ctx, "B1", id, "P1", 1)
+		quote, err := app.Client.Quote(ctx, "B1", id, "P1", 1)
 		if err := checkFunctionalQuote(b1.DID, id, "P1", quote, err); err != nil {
 			return suiteReport{}, fmt.Errorf("revocation round %d: %w", round, err)
 		}
 		var warmErr error
 		waitErr := waitUntilWithTimeout(ctx, 8*time.Second, func(ctx context.Context) bool {
-			warm, err := app.Scene.Quote(ctx, "B1", id, "P1", 1)
+			warm, err := app.Client.Quote(ctx, "B1", id, "P1", 1)
 			if err != nil {
 				return false
 			}
@@ -132,14 +131,14 @@ func dynamic(ctx context.Context, app *lifecycle.App, out string, revocationRoun
 		if err := errors.Join(waitErr, warmErr); err != nil {
 			return suiteReport{}, fmt.Errorf("cache warmup: %w", err)
 		}
-		evidence, err := app.Scene.Evidence(ctx, "B1", protocol.AccessRequest{TaskID: id, Action: procurement.OrderCreate,
+		evidence, err := app.Client.Evidence(ctx, "B1", protocol.AccessRequest{TaskID: id, Action: procurement.OrderCreate,
 			Attributes: map[string]any{"quoteId": quote.Quote.ID}, IdempotencyKey: "post-revoke"}, nil)
 		if err != nil {
 			return suiteReport{}, err
 		}
 		// The client starts timing before the management call forwards the request.
 		requested := time.Now()
-		if err := app.Scene.GrantStatus(ctx, id+"-G1", protocol.Revoked); err != nil {
+		if err := app.Client.GrantStatus(ctx, id+"-G1", protocol.Revoked); err != nil {
 			return suiteReport{}, err
 		}
 		confirmed := time.Now()
@@ -147,11 +146,11 @@ func dynamic(ctx context.Context, app *lifecycle.App, out string, revocationRoun
 		if err != nil {
 			return suiteReport{}, err
 		}
-		access, resultErr := app.Scene.Access.Execute(ctx, evidence)
+		access, resultErr := app.Client.Access.Execute(ctx, evidence)
 		responded := time.Now()
 		rounds = append(rounds, measureRevocation(requested, confirmed, responded, event))
 		// An unexpected response may still hide a committed order. Audit outside the timed interval.
-		orders, auditErr := app.Scene.AuditOrders(ctx)
+		orders, auditErr := taskOrders(ctx, app.Client, id)
 		if err := rounds[i].checkResult(id, access, resultErr, orders, auditErr); err != nil {
 			return suiteReport{}, fmt.Errorf("revocation round %d: %w", round, err)
 		}
@@ -189,7 +188,7 @@ func (r *revocationRound) checkResult(task string, access procurement.Execution,
 	return auditErr
 }
 
-func measureRevocation(requested, confirmed, responded time.Time, event framework.EventNotice) revocationRound {
+func measureRevocation(requested, confirmed, responded time.Time, event procurement.EventNotice) revocationRound {
 	observed := time.Unix(0, event.ObservedUnixNs)
 	// Only the client-side timestamps share a monotonic clock.
 	return revocationRound{
@@ -256,16 +255,16 @@ func waitUntilWithTimeout(ctx context.Context, timeout time.Duration, check func
 }
 
 type eventObserver struct {
-	log       framework.EventLog
+	log       procurement.EventLog
 	lastBlock uint64
 }
 
 // waitEvent follows sequential writes, using the last matched block to exclude old transitions.
-func (o *eventObserver) waitEvent(ctx context.Context, kind, id, status string) (framework.EventNotice, error) {
-	var found framework.EventNotice
+func (o *eventObserver) waitEvent(ctx context.Context, kind, id, status string) (procurement.EventNotice, error) {
+	var found procurement.EventNotice
 	var pollErr error
 	err := waitUntilWithTimeout(ctx, 12*time.Second, func(wait context.Context) bool {
-		var notices []framework.EventNotice
+		var notices []procurement.EventNotice
 		notices, pollErr = o.log.Events(wait)
 		if pollErr != nil {
 			return false
@@ -280,7 +279,7 @@ func (o *eventObserver) waitEvent(ctx context.Context, kind, id, status string) 
 	})
 	if err != nil {
 		if pollErr != nil {
-			return found, fmt.Errorf("await %s %s %s event after block %d: %w (last GET /events: %v)", kind, id, status, o.lastBlock, err, pollErr)
+			return found, fmt.Errorf("await %s %s %s event after block %d: %w (last read: %v)", kind, id, status, o.lastBlock, err, pollErr)
 		}
 		return found, fmt.Errorf("await %s %s %s event after block %d: %w", kind, id, status, o.lastBlock, err)
 	}

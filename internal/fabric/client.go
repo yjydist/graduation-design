@@ -16,14 +16,17 @@ import (
 
 	"github.com/hyperledger/fabric-gateway/pkg/client"
 	"github.com/hyperledger/fabric-gateway/pkg/identity"
-	commonpb "github.com/hyperledger/fabric-protos-go-apiv2/common"
 	gatewaypb "github.com/hyperledger/fabric-protos-go-apiv2/gateway"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/status"
-	"google.golang.org/protobuf/proto"
+)
+
+const (
+	Channel  = "authchannel"
+	Registry = "authregistry"
 )
 
 var _ framework.Ledger = (*Client)(nil)
@@ -94,12 +97,12 @@ func Open(cfg Connection) (*Client, error) {
 		conn.Close()
 		return nil, err
 	}
-	network := gw.GetNetwork(protocol.Channel)
+	network := gw.GetNetwork(Channel)
 	peerMSP := cfg.PeerMSP
 	if peerMSP == "" {
 		peerMSP = cfg.MSP
 	}
-	return &Client{gw, conn, network, network.GetContract(protocol.Registry), peerMSP}, nil
+	return &Client{gw, conn, network, network.GetContract(Registry), peerMSP}, nil
 }
 
 func (c *Client) Close() error { return errors.Join(c.gateway.Close(), c.conn.Close()) }
@@ -149,36 +152,6 @@ func (c *Client) evaluate(ctx context.Context, method string, args ...string) ([
 	return raw, registryError(err)
 }
 
-// Height reads the configured peer's committed block count.
-func (c *Client) Height(ctx context.Context) (uint64, error) {
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-	raw, err := c.network.GetContract("qscc").EvaluateWithContext(ctx, "GetChainInfo",
-		client.WithArguments(protocol.Channel), client.WithEndorsingOrganizations(c.msp))
-	if err != nil {
-		return 0, err
-	}
-	var chain commonpb.BlockchainInfo
-	if err := proto.Unmarshal(raw, &chain); err != nil {
-		return 0, err
-	}
-	if chain.Height == 0 {
-		return 0, fmt.Errorf("empty channel %s", protocol.Channel)
-	}
-	return chain.Height, nil
-}
-
-// OrderingStalled identifies an acknowledged broadcast without a commit, or a Fabric ordering quorum refusal.
-func OrderingStalled(err error) bool {
-	var pending *client.CommitStatusError
-	if errors.As(err, &pending) {
-		return errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded
-	}
-	var submitted *client.SubmitError
-	return errors.As(err, &submitted) && status.Code(err) == codes.Unavailable &&
-		status.Convert(err).Message() == "insufficient number of orderers could successfully process transaction to satisfy quorum requirement"
-}
-
 func (c *Client) Read(ctx context.Context, key string) ([]byte, error) {
 	return c.evaluate(ctx, "Read", key)
 }
@@ -194,7 +167,7 @@ func (c *Client) Snapshot(ctx context.Context, leaf string, now int64) (protocol
 }
 
 func (c *Client) events(ctx context.Context, from uint64) (<-chan *client.ChaincodeEvent, error) {
-	return c.network.ChaincodeEvents(ctx, protocol.Registry, client.WithStartBlock(from))
+	return c.network.ChaincodeEvents(ctx, Registry, client.WithStartBlock(from))
 }
 
 func registryError(err error) error {

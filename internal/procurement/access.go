@@ -2,14 +2,14 @@ package procurement
 
 import (
 	"context"
+	"maps"
 
-	"grad/internal/framework"
 	"grad/internal/protocol"
 )
 
 // BuyerAssignment returns the limit on a delivered, currently active B wallet
 // path. C independently verifies each subsequent quote or order.
-func (c *Scene) BuyerAssignment(ctx context.Context, actor, task string) (string, int64, error) {
+func (c *Domain) BuyerAssignment(ctx context.Context, actor, task string) (string, int64, error) {
 	profile, ok := c.actorProfileOf(actor)
 	if !ok || profile.role != "buyer" || c.Local.Domain != "B" {
 		return "", 0, protocol.Reject(protocol.Unauthorized, actor)
@@ -49,24 +49,58 @@ func (c *Scene) BuyerAssignment(ctx context.Context, actor, task string) (string
 	return did, *limit, nil
 }
 
-func (c *Scene) Quote(ctx context.Context, actor, task, product string, quantity int64) (Execution, error) {
-	return c.execute(ctx, actor, protocol.AccessRequest{TaskID: task, Action: QuoteRead, Attributes: map[string]any{"productId": product, "quantity": quantity}})
+func quoteRequest(task, product string, quantity int64) protocol.AccessRequest {
+	return protocol.AccessRequest{Audience: "C", Resource: Catalog, TaskID: task, Action: QuoteRead, Attributes: map[string]any{"productId": product, "quantity": quantity}}
 }
 
-func (c *Scene) Order(ctx context.Context, actor, task, quote string) (Execution, error) {
+func (c *Client) Quote(ctx context.Context, actor, task, product string, quantity int64) (Execution, error) {
+	return c.execute(ctx, actor, quoteRequest(task, product, quantity))
+}
+
+func (c *Domain) Quote(ctx context.Context, actor, task, product string, quantity int64) (Execution, error) {
+	return c.execute(ctx, c.Access, actor, quoteRequest(task, product, quantity))
+}
+
+func (c *Client) Order(ctx context.Context, actor, task, quote string) (Execution, error) {
+	req, err := c.order(ctx, actor, task, quote)
+	if err != nil {
+		return Execution{}, err
+	}
+	return c.execute(ctx, actor, req)
+}
+
+func (c *Domain) Order(ctx context.Context, actor, task, quote string) (Execution, error) {
+	req, err := c.order(ctx, actor, task, quote)
+	if err != nil {
+		return Execution{}, err
+	}
+	return c.execute(ctx, c.Access, actor, req)
+}
+
+func (c Topology) order(ctx context.Context, actor, task, quote string) (protocol.AccessRequest, error) {
 	wallet, err := c.WalletView(ctx, actor)
 	if err != nil {
-		return Execution{}, err
+		return protocol.AccessRequest{}, err
 	}
-	id, err := protocol.Digest([]string{wallet.DID, task, OrderCreate, quote})
-	if err != nil {
-		return Execution{}, err
-	}
-	return c.execute(ctx, actor, protocol.AccessRequest{TaskID: task, Action: OrderCreate, Attributes: map[string]any{"quoteId": quote}, IdempotencyKey: id})
+	return orderRequest(wallet.DID, task, quote)
 }
 
-func (c *Scene) execute(ctx context.Context, actor string, request protocol.AccessRequest) (Execution, error) {
-	proof, err := c.Evidence(ctx, actor, request, nil)
+// Reconciliation uses the same request and idempotency key as the wallet.
+func orderRequest(did, task, quote string) (protocol.AccessRequest, error) {
+	id, err := protocol.Digest([]string{did, task, OrderCreate, quote})
+	return protocol.AccessRequest{Audience: "C", Resource: Catalog, TaskID: task, Action: OrderCreate, Attributes: protocol.Attributes{"quoteId": quote}, IdempotencyKey: id}, err
+}
+
+func (c *Client) execute(ctx context.Context, actor string, req protocol.AccessRequest) (Execution, error) {
+	profile, ok := c.actorProfileOf(actor)
+	if !ok {
+		return Execution{}, protocol.Reject(protocol.Unauthorized, actor)
+	}
+	return c.nodes[profile.domain].execute(ctx, c.Access, actor, req)
+}
+
+func (c *Domain) execute(ctx context.Context, access Access, actor string, request protocol.AccessRequest) (Execution, error) {
+	proof, err := c.present(ctx, access, actor, request, nil)
 	if err != nil {
 		return Execution{}, err
 	}
@@ -74,51 +108,27 @@ func (c *Scene) execute(ctx context.Context, actor string, request protocol.Acce
 	if err != nil {
 		return Execution{}, err
 	}
-	result, err := c.Access.Execute(ctx, proof)
+	result, err := access.Execute(ctx, proof)
 	result.SubmittedHash = hash
 	return result, err
 }
 
 // Evidence builds a signed request without exposing any wallet private keys.
 // Empty disclosure selections use the wallet default.
-func (c *Scene) Evidence(ctx context.Context, name string, req protocol.AccessRequest, disclose []string) (protocol.AccessEvidence, error) {
+func (c *Client) Evidence(ctx context.Context, name string, req protocol.AccessRequest, disclose []string) (protocol.AccessEvidence, error) {
+	// The caller can reuse its purchase inputs while testing a modified proof.
+	req.Attributes = maps.Clone(req.Attributes)
+	req.Audience, req.Resource = "C", Catalog
 	profile, ok := c.actorProfileOf(name)
 	if !ok {
 		return protocol.AccessEvidence{}, protocol.Reject(protocol.Unauthorized, name)
 	}
-	req.Audience, req.Resource = "C", Catalog
-	if !req.Valid() {
-		return protocol.AccessEvidence{}, protocol.Reject(protocol.InvalidSchema, "")
-	}
-	in := proofRequest{Actor: name, Request: req, Disclose: disclose}
-	if c.Local.Domain == profile.domain {
-		return c.present(ctx, in)
-	}
-	// The caller's gateway may use an isolated experiment store. Confirm the remote
-	// assignment before reserving a slot there. The signing wallet reloads its own path.
-	if _, err := c.assigned(ctx, name, req.TaskID); err != nil {
-		return protocol.AccessEvidence{}, err
-	}
-	challenge, err := c.requestChallenge(ctx, c.actorDID(profile), req)
-	if err != nil {
-		return protocol.AccessEvidence{}, err
-	}
-	in.Challenge = challenge
-	var evidence protocol.AccessEvidence
-	err = c.Peers.post(ctx, profile.domain, "/scene/presentation", in, &evidence)
-	return evidence, err
+	return c.nodes[profile.domain].present(ctx, c.Access, name, req, disclose)
 }
 
-func (c *Scene) requestChallenge(ctx context.Context, did string, req protocol.AccessRequest) (protocol.Challenge, error) {
-	hash, err := protocol.Digest(req)
-	if err != nil {
-		return protocol.Challenge{}, err
-	}
-	return c.Access.Challenge(ctx, protocol.ChallengeRequest{Actor: did, TaskID: req.TaskID, Audience: req.Audience, RequestHash: hash})
-}
-
-func (c *Scene) present(ctx context.Context, in proofRequest) (protocol.AccessEvidence, error) {
-	name, req, disclose, challenge := in.Actor, in.Request, in.Disclose, in.Challenge
+// Sign only inside the holder's domain and only after loading the delivered
+// path. An experiment can supply its own challenge and execution gateway.
+func (c *Domain) present(ctx context.Context, access Access, name string, req protocol.AccessRequest, disclose []string) (protocol.AccessEvidence, error) {
 	wallet, err := c.wallet(ctx, name)
 	if err != nil {
 		return protocol.AccessEvidence{}, err
@@ -196,11 +206,16 @@ func (c *Scene) present(ctx context.Context, in proofRequest) (protocol.AccessEv
 	if err != nil {
 		return proof, err
 	}
-	if challenge.ID == "" {
-		challenge, err = c.requestChallenge(ctx, actor.DID, req)
-		if err != nil {
-			return proof, err
-		}
+	if access == nil {
+		return proof, protocol.Reject(protocol.StateUnavailable, req.Audience)
+	}
+	hash, err := protocol.Digest(req)
+	if err != nil {
+		return proof, err
+	}
+	challenge, err := access.Challenge(ctx, protocol.ChallengeRequest{Actor: actor.DID, TaskID: req.TaskID, Audience: req.Audience, RequestHash: hash})
+	if err != nil {
+		return proof, err
 	}
 	if challenge.Actor != actor.DID {
 		return proof, protocol.Reject(protocol.Unauthorized, name)
@@ -213,12 +228,4 @@ func (c *Scene) present(ctx context.Context, in proofRequest) (protocol.AccessEv
 	binding.IssuedAt = c.now().Unix()
 	proof.LeafPresentation, err = protocol.BindPresentation(presentation, key, actor.KeyID, binding)
 	return proof, err
-}
-
-func (c *Scene) Decisions(ctx context.Context, name string) ([]framework.Decision, error) {
-	wallet, err := c.wallet(ctx, name)
-	if err != nil {
-		return nil, err
-	}
-	return c.Audit.Decisions(ctx, wallet.Identity.DID, c.AuditReadToken)
 }

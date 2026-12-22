@@ -43,7 +43,6 @@ func (w editorWallet) PutMaterial(_ context.Context, key string, data json.RawMe
 }
 
 type archiveStore struct {
-	Store
 	challenge protocol.Challenge
 	audit     []Decision
 	writes    int
@@ -68,6 +67,7 @@ func (s *archiveStore) RecordDecision(_ context.Context, d Decision) error {
 
 func (s *archiveStore) CommitAccess(ctx context.Context, c protocol.Challenge, _ int64, d Decision, _ func() time.Time, _ string, authorize AuthorizedWrite) (Outcome, error) {
 	s.challenge = protocol.Challenge{}
+	d.Risk = "DRAFT"
 	receipt, err := authorize(func(_ context.Context, req protocol.AccessRequest, _ Decision) (Operation, error) {
 		return Operation{
 			Facts: protocol.Attributes{"file": req.Resource},
@@ -85,7 +85,7 @@ func (s *archiveStore) CommitAccess(ctx context.Context, c protocol.Challenge, _
 type archivePolicy bool
 
 func (open archivePolicy) Authorize(_ context.Context, input map[string]any) error {
-	if !open || input["action"] != "archive" || input["role"] != "editor" || input["business"].(protocol.Attributes)["file"] != "report" {
+	if !open || input["action"] != "archive" || input["role"] != "editor" || input["risk"] != "DRAFT" || input["business"].(protocol.Attributes)["file"] != "report" {
 		return protocol.Reject(protocol.PolicyDenied, "report")
 	}
 	return nil
@@ -152,7 +152,7 @@ func TestIndependentGateway(t *testing.T) {
 
 	// Present only the grant the editor's node checked against the registry.
 	wallet := editorWallet{materials: map[string]json.RawMessage{}}
-	node := Node{Domain: "team", Capabilities: Capabilities{WalletClient: true}, Wallet: wallet, Registry: r}
+	node := Node{Domain: "team", Wallet: wallet, Registry: r}
 	check(node.ReceiveGrant(ctx, protocol.GrantInput{Claims: grant, Token: token}))
 	var received protocol.GrantInput
 	check(protocol.Decode(wallet.materials["grant/"+grant.ID], &received))
@@ -184,7 +184,8 @@ func TestIndependentGateway(t *testing.T) {
 	c, err := gw.Challenge(ctx, protocol.ChallengeRequest{Actor: editor.DID, TaskID: task.ID, Audience: gw.Audience, RequestHash: hash})
 	check(err)
 	out, err := gw.Execute(ctx, protocol.AccessEvidence{Request: req, ChallengeID: c.ID, LeafID: grant.ID})
-	if protocol.CodeOf(err) != protocol.TaskCancelled || out.Code != protocol.TaskCancelled || store.writes != 1 {
+	if protocol.CodeOf(err) != protocol.TaskCancelled || out.Code != protocol.TaskCancelled || store.writes != 1 ||
+		len(store.audit) != 3 || store.audit[2].Code != protocol.TaskCancelled {
 		t.Fatalf("cancelled at expiry: %+v %v", out, err)
 	}
 }

@@ -5,18 +5,14 @@ import (
 	"testing"
 	"time"
 
-	"grad/internal/procurement"
 	"grad/internal/protocol"
 )
 
-func TestPathEvidenceBudgetBeforeReservation(t *testing.T) {
+func TestPathEvidenceBudgetBeforeRegistration(t *testing.T) {
 	ctx := t.Context()
 	now := time.Unix(1800000000, 0)
 	net := bootstrapNetwork(t, &now)
-	peers := net.nodes["C"].Peers
-	c := &procurement.Scene{Peers: peers, Ports: net.nodes["C"].Ports, Access: procurement.HTTPAccess{
-		Client: peers.Client, Base: peers.Base["C"], ChallengeToken: procurement.ChallengeTokens(peers.Token),
-	}}
+	c := net.client
 	create := func(id string, depth int, filler string) error {
 		constraints := map[string]protocol.Constraint{"request.productId": {In: []string{"P1", filler}}}
 		_, err := c.CreateConstrainedPath(ctx, id, protocol.ResourcePreauth, 100000, depth, "B1", constraints)
@@ -37,9 +33,6 @@ func TestPathEvidenceBudgetBeforeReservation(t *testing.T) {
 		}
 		if _, err := net.ledger.Read(ctx, "task/"+tc.id); protocol.CodeOf(err) != protocol.PathInvalid {
 			t.Fatalf("%s: oversized task reached the ledger: %v", tc.id, err)
-		}
-		if _, err := net.nodes["A"].Local.Wallet.Material(ctx, "task-request/"+tc.id); protocol.CodeOf(err) != protocol.PathInvalid {
-			t.Fatalf("%s: oversized task reserved the ID: %v", tc.id, err)
 		}
 	}
 

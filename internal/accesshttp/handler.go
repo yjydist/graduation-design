@@ -101,7 +101,7 @@ func Status(err error) int {
 		return http.StatusForbidden
 	case protocol.StateConflict, protocol.IdempotencyConflict, protocol.ChallengeReplay:
 		return http.StatusConflict
-	case protocol.StateUnavailable, protocol.DeliveryPending:
+	case protocol.StateUnavailable:
 		return http.StatusServiceUnavailable
 	default:
 		return http.StatusUnprocessableEntity

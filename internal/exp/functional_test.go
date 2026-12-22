@@ -47,7 +47,7 @@ func (w *functionalWallet) decision(actor, task, product, action string) procure
 	hash := protocol.DigestBytes([]byte(action))
 	return procurement.Execution{SubmittedHash: hash, Decision: framework.Decision{
 		Actor: "did:" + actor, TaskID: task, Action: action, ID: "decision", Code: "ALLOW", Allow: true, RequestHash: hash,
-		Business: protocol.Attributes{"product": product, "total": price, "amount": amount, "quantity": 1},
+		CreatedAt: 1, Business: protocol.Attributes{"product": product, "total": price, "amount": amount, "quantity": 1},
 	}}
 }
 
@@ -73,41 +73,36 @@ func (w *functionalWallet) Order(_ context.Context, actor, task, quote string) (
 		}
 		return out, protocol.Deny(out.Reason, "")
 	}
-	out.Order = &procurement.Order{ID: "order", Actor: out.Actor, QuoteID: quote, TaskID: task, Total: 80000, RequestHash: out.RequestHash}
+	out.Order = &procurement.Order{ID: "order", Actor: out.Actor, QuoteID: quote, TaskID: task, Total: 80000, RequestHash: out.RequestHash, CreatedAt: out.CreatedAt}
 	if w.editReceipt != nil {
 		w.editReceipt(&out)
 	}
 	return out, nil
 }
 
-func (w *functionalWallet) AuditHistory(_ context.Context, section, before string) (procurement.AuditPage, error) {
-	if section != "orders" {
-		return procurement.AuditPage{}, fmt.Errorf("unexpected audit section %s", section)
+func (w *functionalWallet) OrdersForTask(_ context.Context, task string) ([]procurement.Order, error) {
+	if task != w.paths[len(w.paths)-1] {
+		return nil, fmt.Errorf("unexpected audit task %s", task)
 	}
 	w.audits++
-	switch before {
-	case "":
-		return procurement.AuditPage{Orders: []procurement.Order{
-			{TaskID: w.paths[0], QuoteID: "q-P1"},
-			{TaskID: "other", QuoteID: "q-P2"},
-		}, Before: "older"}, nil
-	case "older":
-		switch w.fault {
-		case "audit unavailable":
-			return procurement.AuditPage{}, fmt.Errorf("audit unavailable")
-		case "repeated cursor":
-			if w.audits == 2 {
-				return procurement.AuditPage{Before: "older"}, nil
-			}
-		case "committed despite refusal":
-			if len(w.paths) == 2 {
-				return procurement.AuditPage{Orders: []procurement.Order{{TaskID: w.paths[1], QuoteID: "q-P2"}}}, nil
-			}
+	orders := []procurement.Order{{ID: "order", TaskID: task, QuoteID: "q-P1"}}
+	switch w.fault {
+	case "nil orders":
+		return nil, nil
+	case "audit unavailable":
+		return orders, fmt.Errorf("audit unavailable")
+	case "wrong task":
+		orders[0].TaskID = "other"
+	case "missing order ID":
+		orders[0].ID = ""
+	case "invalid quote ID":
+		orders[0].QuoteID = "invalid/id"
+	case "committed despite refusal":
+		if len(w.paths) == 2 {
+			orders = append(orders, procurement.Order{ID: "leak", TaskID: task, QuoteID: "q-P2"})
 		}
-		return procurement.AuditPage{Orders: []procurement.Order{{TaskID: w.paths[len(w.paths)-1], QuoteID: "q-P1"}}}, nil
-	default:
-		return procurement.AuditPage{}, fmt.Errorf("unexpected audit cursor %s", before)
 	}
+	return orders, nil
 }
 
 func modelOptions(t *testing.T, fault string) Options {
@@ -185,8 +180,8 @@ func TestFunctionalBothClients(t *testing.T) {
 			w := &functionalWallet{}
 			out := t.TempDir()
 			report, err := functionalCases(t.Context(), w, "did:B1", out, opts)
-			if err != nil || len(w.paths) != 2 || report.Rows != 4 || len(w.calls) != 8 || w.audits != 4 {
-				t.Fatalf("report %+v, audit pages %d: %v", report, w.audits, err)
+			if err != nil || len(w.paths) != 2 || report.Rows != 4 || len(w.calls) != 8 || w.audits != 2 {
+				t.Fatalf("report %+v, task audits %d: %v", report, w.audits, err)
 			}
 			raw, err := os.ReadFile(filepath.Join(out, "functional.csv"))
 			if err != nil || bytes.Contains(raw, []byte("private-key")) {
@@ -213,11 +208,12 @@ func TestFunctionalBothClients(t *testing.T) {
 					t.Errorf("accepted %s", fault)
 				}
 			}
-			for _, fault := range []string{"committed despite refusal", "audit unavailable", "repeated cursor"} {
+			for _, fault := range []string{"committed despite refusal", "audit unavailable", "nil orders", "wrong task", "missing order ID", "invalid quote ID"} {
 				t.Run(fault, func(t *testing.T) {
 					out := t.TempDir()
 					w := &functionalWallet{fault: fault}
-					if _, err := functionalCases(t.Context(), w, "did:B1", out, opts); err == nil {
+					_, err := functionalCases(t.Context(), w, "did:B1", out, opts)
+					if err == nil {
 						t.Fatalf("P2 denial accepted with %s", fault)
 					}
 					if _, err := os.Stat(filepath.Join(out, "functional.csv")); !os.IsNotExist(err) {

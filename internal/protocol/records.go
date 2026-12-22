@@ -7,8 +7,6 @@ import (
 )
 
 const (
-	Channel         = "authchannel"
-	Registry        = "authregistry"
 	RegistryChanged = "RegistryChanged"
 	RootKey         = "root"
 

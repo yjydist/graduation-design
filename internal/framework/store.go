@@ -8,12 +8,6 @@ import (
 	"grad/internal/protocol"
 )
 
-const (
-	Normal   = "NORMAL"
-	Elevated = "ELEVATED"
-	Blocked  = "BLOCKED"
-)
-
 type Decision struct {
 	ID                  string              `json:"decisionId"`
 	Actor               string              `json:"actor"`
@@ -49,45 +43,22 @@ func (d *Decision) BoundAuditFields() {
 	}
 }
 
-// WalletStore persists a domain's private wallet materials and tasks.
+// WalletStore persists a domain's private wallet materials.
 type WalletStore interface {
 	AccountCommitment(context.Context, string, string) (string, error)
-	VerifyAccountCommitment(context.Context, string, string, string) (bool, error)
-	KeepMaterial(context.Context, string, json.RawMessage) (json.RawMessage, error)
 	PutMaterial(context.Context, string, json.RawMessage) error
-	// ReplaceMaterial atomically changes the expected bytes. Repeating the same replacement succeeds.
-	ReplaceMaterial(ctx context.Context, id string, expected, replacement json.RawMessage) error
 	Material(context.Context, string) (json.RawMessage, error)
-	// GrantKeys returns ordered wallet keys strictly after a grant ID. Empty
-	// task or subject omits that filter. A zero limit reads all matching keys.
-	GrantKeys(ctx context.Context, task, subject, after string, limit int) ([]string, error)
-	PutTask(context.Context, protocol.Task) error
-	Task(context.Context, string) (protocol.Task, error)
-	TaskPage(ctx context.Context, before int64, limit int) (TaskPage, error)
-}
-
-// WalletTask carries an inclusive cursor so a byte-limited page can resume at the first unread task.
-type WalletTask struct {
-	protocol.Task
-	Cursor int64
-}
-
-// TaskPage holds the tasks and the first unread task cursor, when present.
-type TaskPage struct {
-	Tasks  []WalletTask
-	Before int64
+	GrantKeys(ctx context.Context, task string) ([]string, error)
 }
 
 // Store commits a verified access and its decision under one write lock.
+// CommitAccess supplies the transaction's current risk to the authorized write.
 // A protocol refusal consumes the challenge and records the denial. Other errors roll back.
 type Store interface {
 	PutChallenge(context.Context, protocol.Challenge) error
 	Challenge(context.Context, string) (protocol.Challenge, error)
 	CommitAccess(ctx context.Context, challenge protocol.Challenge, expires int64, decision Decision, clock func() time.Time, idempotencyKey string, execute AuthorizedWrite) (Outcome, error)
 	RecordDecision(context.Context, Decision) error
-	SetRisk(context.Context, string, string) error
-	Risk(context.Context, string) (string, error)
-	Decisions(context.Context, string) ([]Decision, error)
 }
 
 // Outcome carries the audited decision and the receipt from the committed transaction.

@@ -46,7 +46,7 @@ func (r Registry) Invoke(stub shim.ChaincodeStubInterface) *pb.Response {
 	if err != nil {
 		return shim.Error(protocol.Unauthorized)
 	}
-	caller := protocol.Management{MSP: msp, Fingerprint: protocol.DigestBytes(cert.Raw)}
+	caller := protocol.Management{Organization: msp, SubjectDigest: protocol.DigestBytes(cert.Raw)}
 	if !caller.Valid() {
 		return shim.Error(protocol.Unauthorized)
 	}

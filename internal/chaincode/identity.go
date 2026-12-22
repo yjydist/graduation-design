@@ -12,8 +12,8 @@ func (tx *transaction) registerDomain(input protocol.RegisterDomainInput) error 
 	if tx.caller != tx.root.Manager {
 		return protocol.Reject(protocol.Unauthorized, domain.ID)
 	}
-	msp := domain.Admin.MSP
-	if !protocol.ValidRecordID(domain.ID) || !protocol.ValidRecordID(domain.DID) || domain.DID == tx.root.DID || registrar.Manager != domain.Registrar || msp == tx.root.Manager.MSP || domain.Registrar.MSP != msp ||
+	msp := domain.Admin.Organization
+	if !protocol.ValidRecordID(domain.ID) || !protocol.ValidRecordID(domain.DID) || domain.DID == tx.root.DID || registrar.Manager != domain.Registrar || msp == tx.root.Manager.Organization || domain.Registrar.Organization != msp ||
 		!domain.Admin.Valid() || !domain.Registrar.Valid() || domain.Certification != "" || len(domain.Authorities) != 0 {
 		return protocol.Reject(protocol.InvalidSchema, domain.ID)
 	}
@@ -154,7 +154,9 @@ func (tx *transaction) registerIdentity(identity protocol.Identity) error {
 }
 
 // Each management certificate identifies one subject in its MSP.
-func managerKey(m protocol.Management) string { return "manager/" + m.MSP + "/" + m.Fingerprint }
+func managerKey(m protocol.Management) string {
+	return "manager/" + m.Organization + "/" + m.SubjectDigest
+}
 
 func (tx *transaction) activeManager(domain protocol.Domain, manager protocol.Management) error {
 	if tx.caller != manager {
@@ -185,7 +187,7 @@ func (tx *transaction) createIdentity(domain protocol.Domain, identity protocol.
 		return protocol.Reject(protocol.InvalidSchema, identity.DID)
 	}
 	if !identity.ApplicationKey.Valid() || identity.KeyVersion != 1 || !identity.Manager.Valid() ||
-		identity.Manager.MSP != domain.Registrar.MSP || !protocol.ValidDigest(identity.AccountCommitment) || identity.Role == "" {
+		identity.Manager.Organization != domain.Registrar.Organization || !protocol.ValidDigest(identity.AccountCommitment) || identity.Role == "" {
 		return protocol.Reject(protocol.InvalidSchema, identity.DID)
 	}
 	if err := tx.vacant("identity/" + identity.DID); err != nil {

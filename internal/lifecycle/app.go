@@ -189,7 +189,7 @@ func (app *App) openFabric(org, user string) (protocol.Management, *fabric.Clien
 	if err != nil {
 		return protocol.Management{}, nil, err
 	}
-	manager := protocol.Management{MSP: strings.ToUpper(org) + "Msp", Fingerprint: protocol.DigestBytes(cert.Raw)}
+	manager := protocol.Management{Organization: strings.ToUpper(org) + "Msp", SubjectDigest: protocol.DigestBytes(cert.Raw)}
 	// The trust root has no peer. Its gateway uses the resource organization's peer.
 	peerOrg := org
 	if org == "t" {
@@ -200,7 +200,7 @@ func (app *App) openFabric(org, user string) (protocol.Management, *fabric.Clien
 		return protocol.Management{}, nil, fmt.Errorf("unknown peer organization %s", peerOrg)
 	}
 	client, err := fabric.Open(fabric.Connection{Endpoint: net.JoinHostPort("127.0.0.1", strconv.Itoa(app.Instance.FabricBase+offset)),
-		TLSServerName: "peer-" + peerOrg, TLSRoot: peerCA(app.dir(), peerOrg), PeerMSP: strings.ToUpper(peerOrg) + "Msp", MSP: manager.MSP, Certificate: signcert, PrivateKey: key})
+		TLSServerName: "peer-" + peerOrg, TLSRoot: peerCA(app.dir(), peerOrg), PeerMSP: strings.ToUpper(peerOrg) + "Msp", MSP: manager.Organization, Certificate: signcert, PrivateKey: key})
 	return manager, client, err
 }
 

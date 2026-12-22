@@ -114,8 +114,8 @@ func newActor(t *testing.T, domain, id, role string) actor {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manager := protocol.Management{MSP: domain + "Msp", Fingerprint: protocol.DigestBytes(der)}
-	raw, err := proto.Marshal(&msp.SerializedIdentity{Mspid: manager.MSP, IdBytes: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})})
+	manager := protocol.Management{Organization: domain + "Msp", SubjectDigest: protocol.DigestBytes(der)}
+	raw, err := proto.Marshal(&msp.SerializedIdentity{Mspid: manager.Organization, IdBytes: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})})
 	if err != nil {
 		t.Fatal(err)
 	}

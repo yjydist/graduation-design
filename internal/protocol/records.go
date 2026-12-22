@@ -54,13 +54,14 @@ func (k ApplicationKey) Valid() bool {
 		!strings.ContainsAny(fragment, "#/?") && k.KeyVersion > 0 && ValidDigest(k.DocumentDigest)
 }
 
+// Management binds a principal to its issuing organization, independently of the ledger.
 type Management struct {
-	MSP         string `json:"mspId"`
-	Fingerprint string `json:"certificateSha256"`
+	Organization  string `json:"organization"`
+	SubjectDigest string `json:"subjectDigest"`
 }
 
 func (m Management) Valid() bool {
-	return ValidRecordID(m.MSP) && ValidDigest(m.Fingerprint)
+	return ValidRecordID(m.Organization) && ValidDigest(m.SubjectDigest)
 }
 
 type Root struct {

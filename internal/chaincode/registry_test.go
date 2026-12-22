@@ -51,6 +51,7 @@ func testRegistry(t *testing.T, mode string) {
 	registry.Channel = "other-channel"
 	invoke(root, protocol.Unauthorized, "Initialize")
 	registry.Channel = s.GetChannelID()
+	invoke(newActor(t, "T", "other", "root"), protocol.Unauthorized, "Initialize")
 	invoke(a1, protocol.Unauthorized, "Initialize")
 	invoke(root, "", "Initialize")
 	invoke(root, protocol.StateConflict, "Initialize")

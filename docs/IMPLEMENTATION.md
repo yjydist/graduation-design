@@ -23,7 +23,7 @@
 
 ## 2 部署与链上登记
 
-通道和链码名由 Fabric 适配器定义, 部署时经 `GRAD_CHANNEL` 绑定链码允许的通道.
+管理主体 `Management` 由 `organization` 和 `subjectDigest` 标识. 前者为合法记录标识, 后者为 64 位十六进制摘要. 本次部署分别取组织 MSP ID 和证书 DER 的 SHA-256. 装配端从管理证书构造登记, 链码独立从调用身份取值, 两项均须匹配. 通道和链码名由 Fabric 适配器定义, 部署时经 `GRAD_CHANNEL` 绑定链码允许的通道.
 
 `Initialize` 读取部署预置 T 根, 仅接受绑定的 TMsp 和证书 DER 哈希, 按 `protocol.RootModes()` 的固定顺序写入根记录及两种授权模式. 签发场景按 `Task.RootIssuer` 返回的 DID 选择签名钱包. 登记任务和核验路径通过 `Root.AuthorizedIssuer` 同时检查模式许可, 资源所有者与签发规则. 未知模式, 未启用模式及空签发者均拒绝. 所有调用先经 Fabric 通道身份校验. 合约查阅 MSP 与证书指纹确定实际调用角色.
 

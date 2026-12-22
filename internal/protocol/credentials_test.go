@@ -6,6 +6,19 @@ import (
 	"testing"
 )
 
+func TestManagementBinding(t *testing.T) {
+	manager := Management{Organization: "library", SubjectDigest: DigestBytes([]byte("registrar"))}
+	raw, err := MarshalCanonical(manager)
+	if err != nil || !manager.Valid() || string(raw) != `{"organization":"library","subjectDigest":"`+manager.SubjectDigest+`"}` {
+		t.Fatalf("unexpected binding: %s %v", raw, err)
+	}
+	for _, invalid := range []Management{{SubjectDigest: manager.SubjectDigest}, {Organization: "library", SubjectDigest: "registrar"}} {
+		if invalid.Valid() {
+			t.Fatal("accepted incomplete management binding")
+		}
+	}
+}
+
 func fixtureKey(t *testing.T, name string) (*ecdsa.PrivateKey, ApplicationKey, []byte) {
 	t.Helper()
 	key, err := GenerateKey()

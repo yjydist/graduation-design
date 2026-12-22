@@ -61,7 +61,7 @@ func (tx *transaction) checkNewGrant(input protocol.GrantInput) (protocol.Grant,
 	if err != nil {
 		return grant, err
 	}
-	if tx.caller != issuer.Manager || tx.caller.MSP == tx.root.Manager.MSP {
+	if tx.caller != issuer.Manager || tx.caller.Organization == tx.root.Manager.Organization {
 		return grant, protocol.Reject(protocol.Unauthorized, candidate.ID)
 	}
 	pub, err := protocol.ParsePublicKey(issuer.PublicKey)
@@ -127,7 +127,7 @@ func (tx *transaction) grantStatus(method string, input protocol.Mutation) error
 	if err != nil {
 		return err
 	}
-	if tx.caller.MSP == tx.root.Manager.MSP {
+	if tx.caller.Organization == tx.root.Manager.Organization {
 		return protocol.Reject(protocol.Unauthorized, input.ID)
 	}
 	issuer, err := read[protocol.Identity](tx.stub, "identity/"+grant.Issuer)

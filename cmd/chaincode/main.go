@@ -31,7 +31,7 @@ func run() error {
 	if err := protocol.Decode(raw, &root); err != nil {
 		return err
 	}
-	if !root.ApplicationKey.Valid() || !root.Manager.Valid() || root.Manager.MSP != "TMsp" {
+	if !root.ApplicationKey.Valid() || !root.Manager.Valid() || root.Manager.Organization != "TMsp" {
 		return fmt.Errorf("invalid pre-provisioned T root")
 	}
 	server := shim.ChaincodeServer{

@@ -19,7 +19,7 @@ mise run exp -- --suite all --revocation-rounds 1 --samples 2
 | --- | --- | --- |
 | Exp-1 | 为两种根授权分别创建 B1 的三跳路径, 单笔限额 1000 元. 确定性或受控模型客户端均核对 800 元订单回执及钱包, 决策和回执的请求摘要. 1200 元下单须因 `AMOUNT_LIMIT_EXCEEDED` 被拒, 并从 C 的订单历史确认该任务和报价没有成交. | `functional.csv`. |
 | Exp-2 | SG1-SG6 回归, 覆盖双模式根授权, 自定义 SD-JWT 披露约束, 同一任务下 B1 无签发权且 A1 可以签发, 风险, 报价过期和超额拒单的业务原因, 放行和拒绝审计. | `security.csv`. |
-| Exp-3 | 暂停/恢复, B1 到 B2 改派, 风险切换. 从客户端发起撤销请求起测量提交确认, 原生事件到达和下一次访问拒绝. | `dynamic.csv`, `revocation.csv`, `revocation_summary.csv`. |
+| Exp-3 | 暂停/恢复, B1 到 B2 改派, 风险切换与风险驱动的委托期限收缩. 从客户端发起撤销请求起测量提交确认, 原生事件到达和下一次访问拒绝. | `dynamic.csv`, `expiry.csv`, `revocation.csv`, `revocation_summary.csv`. |
 | Exp-4 | C0, B0, B1, B2 使用磁盘 WAL SQLite 对照相同采购输入. 预热和采样均核对报价金额, 成交回执和超额拒绝原因, 报价过期等其他拒绝导致实验失败. 计时外从各配置的订单库核对 P2 无成交. `comparison.csv` 分开统计 `ALLOW` 和 `POLICY_DENIED`, 事务计时包含 SQLite 提交. 1/2/4/8 跳固定使用无缓存的合约快照, 在预热和采样时均核对 B1 的单件 P1 报价及任务, 同时报出实际核验的身份数和域认证数. | `comparison.csv`, `depth.csv`, `performance_samples.csv`. |
 
 所有套件生成 `summary.json`. [实验计划](实验计划.md)说明配对输入, 统计和数据边界.
@@ -31,7 +31,7 @@ mise run exp -- --suite all --revocation-rounds 1 --samples 2
 | R1 跨域交互 | Exp-1 的 A 到 B 到 C 采购闭环, Exp-3 的动态调整. |
 | R2 身份信任 | Exp-2 的凭证摘要, 资格, 持有者和换钥检查, 以及离线签发者签名和链码双域关联测试. |
 | R3 轻量认证 | Exp-2 的请求绑定, Exp-4 的逐键, 合约聚合与缓存对照. |
-| R4 细粒度委托 | Exp-2 的权限扩张和任务拼接, Exp-3 的风险, 撤销与改派. |
+| R4 细粒度委托 | Exp-2 的权限扩张和任务拼接, Exp-3 的风险, 撤销, 改派与短期委托到期核验. |
 | R5 原型验证 | Exp-1 至 Exp-4 的原始 CSV, 汇总及实例隔离. |
 
 ### 运行受控模型实验

@@ -214,6 +214,9 @@ func (tx *transaction) replaceGrant(input protocol.ReplaceGrantInput) error {
 		next.Subject == old.Subject || next.IssuerCredential != old.IssuerCredential {
 		return protocol.Reject(protocol.PathInvalid, input.ID)
 	}
+	if next.Depth > old.Depth || !next.Window.Within(old.Window) || !next.Rights.Within(old.Rights) {
+		return protocol.Reject(protocol.DelegationExpansion, next.ID)
+	}
 	grant, err := tx.checkNewGrant(input.Replacement)
 	if err != nil {
 		return err

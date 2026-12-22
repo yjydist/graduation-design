@@ -247,6 +247,40 @@ func TestDelegationRequiresRoleAndNarrowerRights(t *testing.T) {
 	}
 }
 
+func TestRiskShortensReplacementWithoutExtendingItOnRecovery(t *testing.T) {
+	ctx := t.Context()
+	now := time.Unix(10000, 0)
+	net := bootstrapWithRoster(t, &now, procurement.TwoBuyers)
+	net.addResourceTask(t)
+	c := net.client
+	if err := c.SetTaskRisk(ctx, resourceTask, procurement.Elevated); err != nil {
+		t.Fatal(err)
+	}
+	short, err := c.Replace(ctx, "A1", resourceTask, "B1", "B2", 90000, "risk")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SetTaskRisk(ctx, resourceTask, procurement.Normal); err != nil {
+		t.Fatal(err)
+	}
+	deadline := now.Add(procurement.RestrictedGrantLifetime)
+	now = deadline.Add(-time.Second)
+	if out, err := c.Quote(ctx, "B2", resourceTask, "P1", 1); err != nil || out.GrantID != short {
+		t.Fatalf("short grant before deadline: %v", err)
+	}
+	if _, err := c.Replace(ctx, "A1", resourceTask, "B2", "B1", 100000, "expanded"); protocol.CodeOf(err) != protocol.DelegationExpansion {
+		t.Fatalf("reassignment restored original amount: %v", err)
+	}
+	now = deadline
+	out, err := c.Quote(ctx, "B2", resourceTask, "P1", 1)
+	if protocol.CodeOf(err) != protocol.GrantExpired || out.FailedObject != short || !out.HasDecision() || out.Quote != nil {
+		t.Fatalf("expected gateway expiry at the exact second: %+v, %v", out, err)
+	}
+	if _, err := c.ActiveGrant(ctx, resourceTask+"-G0", now.Unix()); err != nil {
+		t.Fatalf("parent must still be valid: %v", err)
+	}
+}
+
 func TestAtomicReplacementAndOldBuyerRefusal(t *testing.T) {
 	ctx := t.Context()
 	now := time.Unix(10000, 0)

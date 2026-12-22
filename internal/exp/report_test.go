@@ -622,6 +622,30 @@ func TestRevocationRequiresCurrentOrderDecision(t *testing.T) {
 	}
 }
 
+func TestExpiryRequiresTheReplacementAndAGatewayDecision(t *testing.T) {
+	grant := protocol.Grant{GrantClaims: protocol.GrantClaims{ID: "short", TaskID: "task", Window: protocol.Window{NotBefore: 5, Expires: 15}}}
+	err := protocol.Reject(protocol.GrantExpired, grant.ID)
+	out := procurement.Execution{Decision: framework.Decision{ID: "decision", FailedObject: grant.ID, CreatedAt: 15,
+		Code: protocol.GrantExpired, TaskID: grant.TaskID, Action: procurement.QuoteRead, StateRead: new(true)}}
+	if !expiredAtGateway(grant, out, err) {
+		t.Fatal("rejected expiration at the deadline")
+	}
+	for _, change := range []func(*procurement.Execution){
+		func(e *procurement.Execution) { e.ID = "" },
+		func(e *procurement.Execution) { e.CreatedAt-- },
+		func(e *procurement.Execution) { e.FailedObject = "parent" },
+		func(e *procurement.Execution) { e.StateRead = new(false) },
+		func(e *procurement.Execution) { e.Quote = &procurement.Quote{} },
+		func(e *procurement.Execution) { e.Code = protocol.PolicyDenied },
+	} {
+		invalid := out
+		change(&invalid)
+		if expiredAtGateway(grant, invalid, err) {
+			t.Fatalf("invalid expiry evidence: %+v", invalid)
+		}
+	}
+}
+
 func TestUnexpectedStepResult(t *testing.T) {
 	err := checkStep("SUSPENDED", protocol.AncestorInactive, "ALLOW", nil)
 	if err == nil || err.Error() != "SUSPENDED expected ANCESTOR_INACTIVE, got ALLOW" {

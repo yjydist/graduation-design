@@ -11,8 +11,10 @@ import (
 )
 
 const (
-	operationDigestLength = 16
-	MaxTaskIDBytes        = protocol.MaxRecordIDBytes - len("-B1-") - operationDigestLength
+	// Limit elevated-risk handovers to a short, signed window in the prototype.
+	RestrictedGrantLifetime = 10 * time.Second
+	operationDigestLength   = 16
+	MaxTaskIDBytes          = protocol.MaxRecordIDBytes - len("-B1-") - operationDigestLength
 )
 
 // CreatePath registers a new task and delivers its grants. A one-hop resource
@@ -98,6 +100,7 @@ type grantStep struct {
 	depth                      int
 	limit                      int64
 	replace                    *protocol.Grant
+	restricted                 bool
 }
 
 // issue returns an ID only after the ledger acknowledges the grant. If
@@ -160,6 +163,15 @@ func (d *Domain) issueGrant(ctx context.Context, step grantStep, issuer, subject
 		claims.TaskDigest = parent.Claims.TaskDigest
 		claims.ParentID, claims.ParentDigest = step.parent, protocol.DigestBytes([]byte(parent.Token))
 		claims.Window, claims.Rights = parent.Claims.Window, parent.Claims.Rights
+	}
+	if old := step.replace; old != nil {
+		// The old signed window is already contained in its parent's window.
+		claims.Window, claims.Rights = old.Window, old.Rights
+		if step.restricted {
+			now := d.now()
+			claims.NotBefore = max(claims.NotBefore, now.Unix())
+			claims.Expires = min(claims.Expires, now.Add(RestrictedGrantLifetime).Unix())
+		}
 	}
 	if step.limit > 0 {
 		claims.Rights = withAmountLimit(claims.Rights, step.limit)
@@ -269,6 +281,11 @@ func (c *Client) assign(ctx context.Context, actor, task, oldActor, target strin
 		if step.replace == nil {
 			return "", protocol.Reject(protocol.Unauthorized, actor)
 		}
+		risk, err := c.nodes["C"].GatewayStore.Risk(ctx, task)
+		if err != nil {
+			return "", err
+		}
+		step.restricted = risk != "" && risk != Normal
 		name = target
 	}
 	step.id = task + "-" + name + "-" + protocol.DigestBytes([]byte(operation))[:operationDigestLength]
@@ -313,4 +330,16 @@ func (c Topology) profileForDID(did string) (actorProfile, error) {
 
 func (c *Client) GrantTree(ctx context.Context, task string) ([]protocol.Grant, error) {
 	return c.nodes["A"].Local.Grants(ctx, task)
+}
+
+// ActiveGrant checks the entire path on C's peer at the decision timestamp.
+func (c *Client) ActiveGrant(ctx context.Context, id string, at int64) (protocol.Grant, error) {
+	view, err := c.nodes["C"].Ledger.Snapshot(ctx, id, at)
+	if err != nil {
+		return protocol.Grant{}, err
+	}
+	if len(view.Grants) == 0 || view.Grants[len(view.Grants)-1].ID != id {
+		return protocol.Grant{}, protocol.Reject(protocol.PathInvalid, id)
+	}
+	return view.Grants[len(view.Grants)-1], nil
 }

@@ -155,7 +155,10 @@ func dynamic(ctx context.Context, app *lifecycle.App, out string, revocationRoun
 			return suiteReport{}, fmt.Errorf("revocation round %d: %w", round, err)
 		}
 	}
-	return suiteReport{Name: "Exp-3", Rows: len(steps) + len(rounds) - 1, Files: []string{"dynamic.csv", "revocation.csv", "revocation_summary.csv"}}, nil
+	if err := grantExpiry(ctx, app.Client, events, b2.DID, out); err != nil {
+		return suiteReport{}, fmt.Errorf("dynamic expiry: %w", err)
+	}
+	return suiteReport{Name: "Exp-3", Rows: len(steps) - 1 + len(rounds) + 1, Files: []string{"dynamic.csv", "revocation.csv", "revocation_summary.csv", "expiry.csv"}}, nil
 }
 
 type revocationRound struct {

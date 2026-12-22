@@ -10,9 +10,9 @@
 - [x] 用非采购业务验证框架准入与审计. 模型演示和确定性实验都经 B 的钱包访问 C 网关.
 - [x] 同一前台进程内保留四域独立钱包, DID 与挑战准入 HTTP. 每次演示独立引导, 退出回收本次分配.
 - [x] 分开无钱包采购客户端与域节点. 用四项存储操作验证通用准入, 以独立网关和订单库验证实验隔离.
-- [x] 完成[运行环境](openspec/changes/trim-runtime-metadata/verification.md), [单任务检视](openspec/changes/focus-task-inspection/verification.md), [管理审计](openspec/changes/unify-management-audit/verification.md)与[成交核对](openspec/changes/centralize-order-evidence/verification.md)精简. 验证命令行, 浏览器和[四组真链回归](experiments/README.md#精简后的回归验证).
-- [x] 依次完成[前台会话](openspec/changes/run-foreground-fabric-sessions/verification.md), [按域签名与委托](openspec/changes/simplify-session-coordination/verification.md)和[单一模型演示](openspec/changes/streamline-agent-demo/verification.md). 核对两种授权下的采购结果, 一键启动, 浏览器干预和[四组完整回归](experiments/README.md#前台会话回归).
-- [x] 依次完成[管理身份与场景策略解耦](openspec/changes/isolate-management-and-domain-policy/verification.md), [定向查账与动态期限](openspec/changes/focus-audit-and-verify-grant-expiry/verification.md)和[演示服务端核对](openspec/changes/consolidate-demo-verdict/verification.md). 验证 [R4 到期边界](experiments/README.md#r4-动态期限补充验证), 一键启动, 订单响应丢失及退出回收.
+- [x] 完成[运行环境](openspec/changes/archive/2026-12-22-trim-runtime-metadata/verification.md), [单任务检视](openspec/changes/archive/2026-12-22-focus-task-inspection/verification.md), [管理审计](openspec/changes/archive/2026-12-22-unify-management-audit/verification.md)与[成交核对](openspec/changes/archive/2026-12-22-centralize-order-evidence/verification.md)精简. 验证命令行, 浏览器和[四组真链回归](experiments/README.md#精简后的回归验证).
+- [x] 依次完成[前台会话](openspec/changes/archive/2026-12-22-run-foreground-fabric-sessions/verification.md), [按域签名与委托](openspec/changes/archive/2026-12-22-simplify-session-coordination/verification.md)和[单一模型演示](openspec/changes/archive/2026-12-22-streamline-agent-demo/verification.md). 核对两种授权下的采购结果, 一键启动, 浏览器干预和[四组完整回归](experiments/README.md#前台会话回归).
+- [x] 依次完成[管理身份与场景策略解耦](openspec/changes/archive/2026-12-22-isolate-management-and-domain-policy/verification.md), [定向查账与动态期限](openspec/changes/archive/2026-12-22-focus-audit-and-verify-grant-expiry/verification.md)和[演示服务端核对](openspec/changes/archive/2026-12-22-consolidate-demo-verdict/verification.md). 验证 [R4 到期边界](experiments/README.md#r4-动态期限补充验证), 一键启动, 订单响应丢失及退出回收.
 
 ## 论文实验与写作
 

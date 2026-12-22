@@ -15,7 +15,7 @@
 ## 正确性
 
 - mise run build, mise run test, go vet ./... 通过. CGO_ENABLED=1 下 demoagent, web, lifecycle, workspace, procurement, exp, framework 和 store 八个包的竞态检查通过. node --test internal/web/demo.test.mjs 共 21 项通过.
-- 完整命令 ./build/grad exp --suite all --samples 20 --revocation-rounds 10. 批次 [run-2066929063](../../../experiments/README.md#前台会话回归) 通过. 4 例功能, 36 例安全, 10 步动态调整, 10 轮撤权无漏放和未确认, 160 条下单样本. 复算下单与撤权统计. 1/2/4/8 跳各 20 个样本的汇总均为 ALLOW. 仅保存深度汇总, 未独立复算其分位数.
+- 完整命令 ./build/grad exp --suite all --samples 20 --revocation-rounds 10. 批次 [run-2066929063](../../../../experiments/README.md#前台会话回归) 通过. 4 例功能, 36 例安全, 10 步动态调整, 10 轮撤权无漏放和未确认, 160 条下单样本. 复算下单与撤权统计. 1/2/4/8 跳各 20 个样本的汇总均为 ALLOW. 仅保存深度汇总, 未独立复算其分位数.
 - 在 s-be1af2f87ed00788 和 s-e77ff68468a88b30 用 mise run demo 构建和组网. 测试启动器接收本机链接并交给无头 Chrome, 地址片段被清除, 同工作区第二次启动被拒. 在 1440x1000 与 390x844 视口检查页面, 证据展开无横向溢出.
 - 第二次浏览器验收使用本机函数调用替身, 真实 B1 钱包和 C 网关. C0 签发 1000 元后 P1 成交 800 元, A0 签发 1300 元后 P2 成交 1200 元. 分别核对任务, 三跳, 上限, 原始请求摘要, 报价和订单. 另验主动停止, 超额拒绝, 取消, 模型 HTTP 503 均无订单. 风控, 暂停, 恢复和撤销不改写已成交事实.
 - 模拟 Ctrl+C 后 mise 退出码 130, 会话清理完成. 本工作区临时容器, 网络, 卷和会话目录均无残留. 未清理历史实例或其他工作区.

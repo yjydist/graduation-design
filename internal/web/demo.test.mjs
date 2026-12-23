@@ -164,6 +164,7 @@ test("risk and grant changes preserve the recorded trade and distinguish the eve
   report(api);
   await tick();
   await run('change("/api/grants/G1/status",{status:"REVOKED"})');
+  assert.equal(byId("grant-feedback").textContent, "操作已提交");
   assert.match(byId("ledger-status").textContent, /#10.+#11/);
   assert.match(byId("flow-status").textContent, /失效/);
   assert.match(byId("result-heading").textContent, /成交/);
@@ -199,7 +200,7 @@ test("B1 can choose an earlier quote, cancel after submission still shows the or
   report(api, "approved", "running");
   byId("agent-cancel").dispatchEvent(new Event("click"));
   await setImmediate();
-  assert.equal(run("demo.run.steps.at(-1).execution.order.quoteId"),"q-P1", byId("toast").textContent);
+  assert.equal(run("demo.run.steps.at(-1).execution.order.quoteId"),"q-P1", byId("demo-feedback").textContent);
   assert.equal(run("demo.run.status"),"cancelled");
   assert.match(byId("agent-progress").textContent,/已取消/);
   assert.match(byId("result-heading").textContent,/成交/);
@@ -363,12 +364,56 @@ test("failed refresh keeps known facts, a new allocation clears the session", as
   assert.ok(api.reloaded && api.removed);
 });
 
-test("limits stay exact to a cent and text length counts Unicode code points", async () => {
+test("limits stay exact to a cent", async () => {
   const {run} = await session();
   assert.equal(run('yuanToCents("90071992547409.91")'),Number.MAX_SAFE_INTEGER);
   for (const text of ["0","1.234","90071992547409.92","-2"]) assert.equal(run('yuanToCents("'+text+'")'),null);
-  assert.equal(run('demoForm.elements.goal.value = "😀".repeat(300); purchaseGoal().length'),600);
-  assert.throws(()=>run('demoForm.elements.goal.value += "a";purchaseGoal()'),/300/);
+});
+
+test("inline feedback counts trimmed code points and blocks invalid purchases", async () => {
+  const {run, byId, calls} = await session();
+  const form = byId("demo-form");
+  const edit = (field, value) => {
+    form.elements[field].value = value;
+    form.dispatchEvent(new Event("input"));
+  };
+  for (const goal of ["  ", "😀".repeat(301)]) {
+    edit("goal", goal);
+    assert.ok(byId("goal-error").textContent);
+    assert.equal(byId("demo-run").disabled, true);
+    await run("runDemo()");
+  }
+  edit("goal", " " + "😀".repeat(300) + " ");
+  assert.equal(byId("goal-count").textContent, "300 / 300");
+  assert.equal(byId("goal-error").textContent, "");
+  edit("maxYuan", "1.234");
+  assert.ok(byId("limit-error").textContent);
+  assert.equal(byId("demo-run").disabled, true);
+  await run("runDemo()");
+  assert.equal(calls.filter(c => c.body).length, 0);
+  edit("maxYuan", "1199.99");
+  assert.equal(byId("limit-error").textContent, "");
+  assert.equal(byId("catalog-items").children[1].comparison.textContent, "超出 0.01 元");
+  assert.equal(byId("demo-run").disabled, false);
+  await run("runDemo()");
+  assert.equal(calls.find(c => c.path === "/api/demo/runs").body.goal, "😀".repeat(300));
+});
+
+test("run shortcuts appear only when their record or grant controls are available", async () => {
+  const {run, byId, api} = await session();
+  assert.equal(byId("view-record").hidden, true);
+  assert.equal(byId("manage-grants").hidden, true);
+  api.interceptor = path => {
+    if (path === "/api/tasks") throw new Error("lost");
+  };
+  await run("runDemo()");
+  assert.equal(byId("view-record").hidden, false);
+  assert.equal(byId("manage-grants").hidden, true);
+  assert.equal(byId("demo-feedback").textContent, "lost");
+  api.interceptor = undefined;
+  await run("runDemo()");
+  assert.equal(byId("manage-grants").hidden, false);
+  assert.equal(byId("demo-feedback").textContent, "");
 });
 
 test("invalid indexes, foreign evidence and changed steps cannot replace the original quote", async () => {

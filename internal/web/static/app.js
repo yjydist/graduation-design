@@ -19,22 +19,13 @@ const canWrite = !!operatorToken;
 let allocation = canWrite && sessionStorage.getItem("grad-allocation");
 let snapshot, agent, demo, task;
 let busy = false, polling = false, stopped = false;
-let agentSequence = 0, agentError = "", toastTimer;
+let agentSequence = 0, agentError = "";
 
 function element(tag, label, className) {
   const node = document.createElement(tag);
   if (label !== undefined) node.textContent = label;
   if (className) node.className = className;
   return node;
-}
-
-function notice(message, error = false) {
-  const toast = $("toast");
-  toast.textContent = message;
-  toast.dataset.error = error;
-  toast.hidden = false;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { toast.hidden = true; }, 4500);
 }
 
 async function request(path, body) {
@@ -90,6 +81,8 @@ async function submitChange(path, body) {
 }
 
 function renderCatalog(items) {
+  $("catalog-notice").hidden = items.length > 0;
+  $("catalog-notice").textContent = "供应商暂未提供商品, 可稍后刷新.";
   $("catalog-items").replaceChildren(...items.map(item => {
     const row = element("li");
     const icon = $("monitor-icon").content.cloneNode(true);
@@ -104,7 +97,7 @@ function renderCatalog(items) {
 
 // Compare one catalog item with the form, independent of any past gateway decision.
 function comparePrices(limit) {
-  $("catalog-basis").textContent = limit ? "单价对比上限 " + yuan(limit) : "";
+  $("catalog-basis").textContent = limit ? "单笔上限 " + yuan(limit) : "";
   for (const row of $("catalog-items").children) {
     const over = limit && row.price > limit;
     row.comparison.textContent = !limit ? "" : over ? "超出 " + yuan(row.price - limit) : "额度内";
@@ -128,11 +121,13 @@ function yuanToCents(value) {
   return positiveInteger(cents) ? cents : null;
 }
 
-function purchaseGoal() {
-  const goal = demoForm.elements.goal.value.trim();
-  if (!goal) throw new Error("请填写采购目标");
-  if (Array.from(goal).length > 300) throw new Error("采购目标最多 300 个字符, 请缩短后重试.");
-  return goal;
+function purchaseInput() {
+  const fields = demoForm.elements;
+  const goal = fields.goal.value.trim();
+  const length = Array.from(goal).length;
+  const limit = yuanToCents(fields.maxYuan.value);
+  const goalError = !goal ? "请填写采购目标." : length > 300 ? "采购目标最多 300 个字符, 请缩短后重试." : "";
+  return {goal, length, goalError, limit, mode: fields.mode.value};
 }
 
 function validTime(seconds) {
@@ -273,6 +268,10 @@ function refresh() {
     try {
       await loadState();
     } catch (error) {
+      if (!snapshot) {
+        $("instance").textContent = "会话不可用";
+        $("catalog-notice").textContent = "未能读取目录, 请刷新.";
+      }
       warning("会话信息不可用, 请刷新. " + error.message);
       return;
     }
@@ -297,15 +296,19 @@ function running() {
 
 // A foreground operation invalidates any older poll, including one that may
 // still hold the pre-cancellation state.
-async function operate(work) {
+async function operate(work, feedback = $("demo-feedback")) {
   if (busy || stopped) return;
   busy = true;
   ++agentSequence;
+  feedback.textContent = "";
   render();
   try {
     await work();
   } catch (error) {
-    if (!stopped) notice(error.message, true);
+    if (!stopped) {
+      feedback.className = "error";
+      feedback.textContent = error.message;
+    }
   } finally {
     busy = false;
     render();
@@ -314,14 +317,13 @@ async function operate(work) {
 
 function runDemo() {
   if ($("demo-run").disabled || !demoForm.reportValidity()) return;
+  const {goal, goalError, mode, limit} = purchaseInput();
+  if (goalError || !limit) return;
   return operate(async () => {
-    const goal = purchaseGoal();
-    const mode = demoForm.elements.mode.value;
-    const limit = yuanToCents(demoForm.elements.maxYuan.value);
-    if (!limit) throw new Error("授权上限应为 1 至 9007199254740991 分的整数");
     const taskId = "demo-" + crypto.randomUUID();
     demo = {taskId, mode, goal, limit};
     task = undefined;
+    $("grant-feedback").textContent = "";
     $("demo-evidence").open = false;
     render();
     try {
@@ -348,38 +350,50 @@ function runDemo() {
 }
 
 function change(path, body) {
+  const feedback = $("grant-feedback");
   return operate(async () => {
     try {
       await submitChange(path, body);
-      notice("操作已提交");
+      feedback.className = "";
+      feedback.textContent = "操作已提交";
     } finally {
       await refreshTask();
     }
-  });
+  }, feedback);
 }
 
 function renderControls() {
   const locked = busy || running() || !canWrite;
-  for (const field of demoForm.querySelectorAll("select, input, textarea")) field.disabled = locked;
+  for (const field of demoForm.querySelectorAll("input, textarea")) field.disabled = locked;
   const other = agent?.run?.status === "running" && !running();
-  $("demo-run").disabled = locked || !snapshot || !agent?.available || !!agentError || other;
   $("agent-cancel").hidden = !running() || !canWrite;
   $("agent-cancel").disabled = busy;
   $("refresh").disabled = busy || polling;
   $("read-only").hidden = canWrite;
   if (!canWrite) $("read-only").textContent = "当前为只读会话. 请使用本次演示的操作链接.";
-  $("demo-hint").textContent = agentError || (!agent ? "正在读取模型配置" :
+  const loading = busy && !agent && !agentError;
+  $("model-name").textContent = agent?.model || (loading ? "正在读取" : "不可用");
+  $("demo-hint").dataset.error = String(!!agentError || agent?.available === false);
+  $("demo-hint").textContent = agentError || (loading ? "正在读取模型配置" :
+    !agent ? "请刷新以读取模型配置." :
     !agent.available ? "模型不可用, 请检查 .env 后重启演示." :
     other ? "已有其他采购运行, 请稍后刷新." :
-    "B1 使用 " + agent.model + " 选品, 没有合适商品时可以放弃采购.");
-  const fields = demoForm.elements;
-  const limit = yuanToCents(fields.maxYuan.value);
+    "B1 可放弃采购. 成交后仅生成模拟订单.");
+
+  const {goal, length, goalError, limit, mode} = purchaseInput();
+  $("goal-count").textContent = length + " / 300";
+  $("goal-error").textContent = goalError;
+  $("limit-error").textContent = limit ? "" : "请输入 0.01 到 90071992547409.91 元之间的金额, 精确到分.";
+  demoForm.elements.goal.ariaInvalid = String(!!goalError);
+  demoForm.elements.maxYuan.ariaInvalid = String(!limit);
+  $("demo-run").disabled = locked || !snapshot || !agent?.available || !!agentError || other || !limit || !!goalError;
   comparePrices(limit);
-  const edited = demo && (limit !== demo.limit || fields.mode.value !== demo.mode || fields.goal.value.trim() !== demo.goal);
+  const edited = demo && (limit !== demo.limit || mode !== demo.mode || goal !== demo.goal);
   $("result-context").textContent = edited ? "上轮结果" : "C 域";
 }
 
 function renderInterventions() {
+  $("manage-grants").hidden = !task;
   $("intervention").hidden = !task;
   if (!task) return;
   const root = $("interventions");
@@ -398,12 +412,12 @@ function renderInterventions() {
   for (const grant of task.path) {
     const row = element("div", undefined, "toolbar");
     const label = nameOf(grant.iss) + " -> " + nameOf(grant.sub);
-    const badge = element("span", grantLabels[grant.status], "badge");
+    const badge = element("span", grantLabels[grant.status], "grant-status");
     badge.dataset.value = grant.status;
     row.append(element("strong", label), badge);
     function action(text, status) {
       const revoke = status === "REVOKED";
-      const button = element("button", text, revoke ? "button danger" : "button");
+      const button = element("button", text, revoke ? "danger" : "");
       button.disabled = !canWrite || busy;
       button.addEventListener("click", () => {
         if (!revoke || window.confirm("确认撤销 " + label + " 的委托? 此操作无法撤回.")) {
@@ -460,7 +474,7 @@ function renderVerdict(step) {
   if (run.status === "unknown") return display("pending", "运行状态未知", "请刷新核对, 不会自动重新下单.");
   if (run.status === "rejected") return display("pending", "运行未受理", demo.error);
   if (!running()) {
-    return display("idle", run.status === "completed" ? "模型未下单" : "未提交订单", "本轮没有产生订单回执.");
+    return display("stopped", run.status === "completed" ? "模型未下单" : "未提交订单", "本轮没有产生订单回执.");
   }
   if (step?.state === "quoted") return display("active", "报价 " + yuan(quote.totalCents), quote.productId + " / 下单时再次核验.");
   display("active", "B1 正在选品", "等待模型调用采购工具.");
@@ -489,6 +503,7 @@ function renderPath(decision) {
 }
 
 function renderEvidence(step) {
+  $("view-record").hidden = !demo;
   $("timeline-panel").hidden = !demo;
   if (!demo) return;
   $("demo-task").textContent = demo.taskId;
